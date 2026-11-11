@@ -26,7 +26,8 @@ from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
 # work scene, two steps: write the SBs, then place them (moves.py, 2026-10-24)
-MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v7"
+# v8: step 1 links each SB to earlier steps in the same call (user 11-11, design 4.2/4.6)
+MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v8"
 CONTENT_BYTES = 16000  # an assembled block stays under the canonical 16384-byte limit
 
 
@@ -302,6 +303,9 @@ class CompiledBlock:
     # what the person's turns and each part point to, apart (null: the whole message)
     pointers: str = ""
     under: int | None = None  # chat scene: the block of this window it builds on (step 1)
+    # step 1's links (user 11-11): "N<k>" of the window's STEPS, "b<k>" of an earlier block of
+    # this window; empty: the SB stands alone (no default link to its neighbour)
+    after: tuple[str, ...] = ()
 
 
 
@@ -419,9 +423,12 @@ class SemanticCompiler:
     def _compile_moves(
         self, new, context, known_lines, window: bool, trace: dict | None, tail: bool = True
     ):
-        """Step 1 of the work scene's two steps: write the SBs, no links (moves.py).
-        ``known_lines`` carries only the language decided for this user."""
-        lang = (known_lines or {}).get("language", "zh") if isinstance(known_lines, dict) else "zh"
+        """Step 1: write the SBs; in the chat scene, link each to earlier steps in the same call
+        (user 11-11, moves.py). ``known_lines`` carries the language decided for this user and
+        ``steps``: the earlier steps shown as STEPS (one line each, N1 ... in order)."""
+        known_lines = known_lines if isinstance(known_lines, dict) else {}
+        lang = known_lines.get("language", "zh")
+        steps = known_lines.get("steps") or []
         roles = [m.role for m in new]
         start = move_mode.tail_start(roles, self.scene) if window and tail else None
         carry = start is not None and len(new) // 2 <= start  # a window always moves on
@@ -454,8 +461,9 @@ class SemanticCompiler:
         # the spans are cut from the raw text, which the readout gives: with blocks, what step 1
         # read numbers its paragraphs as the raw text does
         texts = [new[i].content for i in use] if self.blocks else [m["text"] for m in material]
-        if self.scene == "chat":  # by the thing talked about
-            prompt = move_mode.step1_prompt_topic(lang, material, ctx, self.blocks)
+        invalid_refs: list[str] = []
+        if self.scene == "chat":  # by the thing talked about; links written in the same call
+            prompt = move_mode.step1_prompt_topic(lang, material, ctx, self.blocks, steps)
             answer: list[str] = []
 
             def check(d):
@@ -467,7 +475,9 @@ class SemanticCompiler:
                 return move_mode.extract_after_json(raw.split("STOP:")[0])
 
             data = self._ask_json(prompt, check, extract)
-            sbs = move_mode.parse_step1_chat(data, used_roles, paras, texts)
+            sbs = move_mode.parse_step1_chat(
+                data, used_roles, paras, texts, n_steps=len(steps), invalid=invalid_refs
+            )
             # the compiler stops where its SBs close (design 4.7); what it left opens the next
             # window
             done = move_mode.stop_at(answer[0], len(material)) if window else len(material)
@@ -514,7 +524,7 @@ class SemanticCompiler:
                 CompiledBlock(
                     content=content,
                     source_record_ids=tuple(new[i].record_id for i in sb["sources"]),
-                    # every SB gets a place in the graph; its links come from step 2 (placement)
+                    # every SB gets a place in the graph; its links are step 1's (chat scene)
                     lines=(
                         LineOut(thread=None, after=None, committed=sb["happened"], summary=None),
                     ),
@@ -522,6 +532,7 @@ class SemanticCompiler:
                     spans=spans,
                     pointers=pointers,
                     under=sb.get("under"),
+                    after=tuple(sb.get("after", [])),
                 )
             )
         if trace is not None:
@@ -535,6 +546,8 @@ class SemanticCompiler:
                     ],
                 }
             )
+            if invalid_refs:  # refs dropped by the contract (later or unknown): kept for audit
+                trace["invalid_refs"] = invalid_refs
         if not window:
             return tuple(out)
         return tuple(out), kept
@@ -594,6 +607,7 @@ def blocks_to_json(blocks: tuple[CompiledBlock, ...], version: str = PROMPT_VERS
                 **({"spans": {r: list(p) for r, p in b.spans}} if b.spans else {}),
                 **({"pointers": b.pointers} if b.pointers else {}),
                 **({"under": b.under} if b.under is not None else {}),
+                **({"after": list(b.after)} if b.after else {}),
             }
             for b in blocks
         ],
@@ -615,6 +629,7 @@ def blocks_from_json(data: dict) -> tuple[CompiledBlock, ...]:
             ),
             pointers=b.get("pointers", ""),
             under=b.get("under"),
+            after=tuple(b.get("after", ())),
         )
         for b in data["blocks"]
     )

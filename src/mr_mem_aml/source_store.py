@@ -442,6 +442,22 @@ class AmlSourceStore:
             "WHERE user_id=? AND seq BETWEEN ? AND ? ORDER BY seq", (user_id, first_seq, last_seq)
         )
 
+    def window_containing(
+        self, user_id: str, first_seq: int, last_seq: int
+    ) -> tuple[RawMessage, ...]:
+        """The messages of the compile window that holds these seqs (the narrowest journaled
+        one covering them), () when none does. For the fork-copy check: a step compiled in a
+        window is compared by that window's messages, not by its request's."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT first_seq, last_seq FROM windows WHERE user_id=? AND first_seq<=? "
+                "AND last_seq>=? ORDER BY last_seq-first_seq LIMIT 1",
+                (user_id, first_seq, last_seq),
+            ).fetchone()
+        if row is None:
+            return ()
+        return self.messages_between(user_id, row[0], row[1])
+
     def chars_before(self, user_id: str, seq: int) -> int:
         """Characters of the user's messages stored before ``seq``."""
         with self._lock:
