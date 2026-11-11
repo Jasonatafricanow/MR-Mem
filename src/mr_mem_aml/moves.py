@@ -475,6 +475,13 @@ STEP1_TOPIC = {
         '8. turns 写这件事所在的消息范围（"M3-M20"，只有一条写 "M3"）。只有这件事从某条消息中'
         "途开始或在中途结束时，才写 from（照原文抄下它开头的几个词）或 to（结尾的几个词），"
         "否则不写。\n"
+        "9. after 写这一步接在哪些更早的步骤上，就是「这一步是在那一步的基础上推进的」：执行"
+        "那一步定下的事、汇报那件事的结果、回头改那一步的决定、把那一步的想法接着往下想。可以"
+        "接几步，也可以一步都不接；大多数步骤都接着某一步，确实没有关联的（谈着工作随口说一句"
+        "别的）单独放着，不要硬连。方向改了、换了做法仍是同一件事，接回去；话头相接、时间重合、"
+        "字面相近、同一类事反复发生、同属一个大项目，都不是接的理由。只写它直接接的那一步，更"
+        "早的前因由那一步自己往回接。编号只能用 STEPS 里的 N 编号，或本次 JSON 里排在它前面的"
+        "SB 的序号（第一个是 b1）；没有可接的就不写 after。\n"
         "\n"
         "## 在哪里停\n"
         "一次回答最多大约 {cap} 个 SB。按顺序编；下一件事会让你超出这个数时，就停在它前面；后面"
@@ -486,10 +493,16 @@ STEP1_TOPIC = {
         "字符串里不要用"
         "英文双引号（引用用「」）：\n"
         '[{{"turns":"M1-M9","text":"人询问……，助手给出……","when":"before",'
-        '"status":"confirmed","standing":false}},\n'
+        '"status":"confirmed","standing":false,"after":["N2"]}},\n'
         ' {{"turns":"M10-M14","text":"……","when":"after","status":"likely",'
+        '"standing":false,"after":["b1"]}},\n'
+        ' {{"turns":"M15","text":"……","when":"before","status":"confirmed",'
         '"standing":false}}]\n'
+        "（第三个 SB 与前面的步骤无关，没有 after，单独放着。）\n"
         "JSON 之后另起一行写 STOP: M<k>，k 是你编到的最后一条消息。\n"
+        "\n"
+        "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n"
+        "{steps}\n"
         "\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
         "{context}\n"
@@ -580,6 +593,16 @@ STEP1_TOPIC = {
         '8. turns: the run of messages the thing is in ("M3-M20", or "M3" for one). Only when '
         "it starts or ends midway through a message, from copies exactly the first few words of "
         "it, to the last few; otherwise leave them out.\n"
+        "9. after: which earlier steps this one builds on - carrying out what that step settled, "
+        "reporting how that matter came out, going back to change that step's decision, taking "
+        "its thought further. It can build on several steps, or on none; most steps build on "
+        "one, and one with nothing to do with them (a passing remark on something else in the "
+        "middle of work) stands alone - do not force a link. A changed direction or another way "
+        "is still the same matter: link back. Words following words, times overlapping, similar "
+        "wording, the same kind of thing happening again, being part of one big project: none "
+        "of these is building on. Write only the step it builds on directly; earlier causes "
+        "are reached through that step's own links. Use only the N ids in STEPS, or the number "
+        "of an SB earlier in this JSON (the first is b1); nothing to build on: no after.\n"
         "\n"
         "## Where to stop\n"
         "One answer holds about {cap} SBs at most. Compile in order; when the next thing would "
@@ -592,10 +615,17 @@ STEP1_TOPIC = {
         "restate the messages one by one). Then write a line JSON: followed by only a valid JSON "
         "array, no double quotes inside strings:\n"
         '[{{"turns":"M1-M9","text":"The person asks ..., the assistant gives ...",'
-        '"when":"before","status":"confirmed","standing":false}},\n'
+        '"when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
         ' {{"turns":"M10-M14","text":"...","when":"after","status":"likely",'
+        '"standing":false,"after":["b1"]}},\n'
+        ' {{"turns":"M15","text":"...","when":"before","status":"confirmed",'
         '"standing":false}}]\n'
+        "(The third SB has nothing to do with the earlier steps: no after, it stands alone.)\n"
         "After the JSON write a line STOP: M<k>, the last message you compiled.\n"
+        "\n"
+        "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
+        "other agents):\n"
+        "{steps}\n"
         "\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
         "{context}\n"
@@ -621,11 +651,22 @@ def stop_at(text: str, n: int) -> int:
 
 def compiled_before(sbs: list[dict], done: int) -> list[dict]:
     """The SBs whose words all come before NEW message ``done`` (the answer stopped there); an SB
-    built on one left out builds on nothing here."""
+    built on one left out builds on nothing here. Its b links are renumbered to the kept order;
+    one pointing at an SB left out is dropped (N links to earlier steps stay)."""
     keep = [b for b in sbs if all(i < done for i in b["sources"])]
     index = {id(b): n for n, b in enumerate(keep)}
     return [
-        {**b, "under": index.get(id(sbs[b["under"]])) if b.get("under") is not None else None}
+        {
+            **b,
+            "under": index.get(id(sbs[b["under"]])) if b.get("under") is not None else None,
+            "after": [
+                ref
+                if ref[0] == "N"
+                else f"b{index[id(sbs[int(ref[1:]) - 1])] + 1}"
+                for ref in b.get("after", [])
+                if ref[0] == "N" or id(sbs[int(ref[1:]) - 1]) in index
+            ],
+        }
         for b in keep
     ]
 
@@ -655,10 +696,12 @@ _TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=\n## )", re.S)
 
 
 def step1_prompt_topic(
-    lang: str, new: list[dict], context: list[dict], blocks: bool = False
+    lang: str, new: list[dict], context: list[dict], blocks: bool = False,
+    steps: list[str] | None = None,
 ) -> str:
     """The chat scene's step 1 (STEP1_TOPIC): NEW messages are M1, M2 ... in order. ``blocks``:
-    it asks for block numbers."""
+    it asks for block numbers. ``steps``: the earlier steps it may link to (STEPS, N1 ... in
+    order, one line each: id, where and when, the step's text), "" shown as none."""
     order = list(dict.fromkeys(m.get("session") for m in [*context, *new]))
     tag = (
         (lambda m: f" {SESSION[lang]}{chr(65 + order.index(m.get('session')) % 26)}")
@@ -670,6 +713,7 @@ def step1_prompt_topic(
         template = _TOPIC_RULE_8.sub(lambda _: TOPIC_BLOCKS_RULE[lang], template)
     return template.format(
         cap=ANSWER_SBS,
+        steps="\n".join(steps or []) or "-",
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
         or "-",
         new="\n".join(_numbered(lang, f"M{i + 1}", m, tag(m)) for i, m in enumerate(new)),
@@ -770,13 +814,39 @@ def _fragments(texts, idxs, items: dict, first, last) -> tuple[dict, int]:
     return out, int(bool(first) and not found)
 
 
+def parse_after(value, n_steps: int, at: int, invalid: list | None = None) -> list[str]:
+    """One SB's links as step 1 wrote them (design 4.2, user 11-11): only refs to an earlier
+    place - "N<k>" of STEPS (1 <= k <= n_steps) or "b<k>" of an SB earlier in this output
+    (1 <= k < at, its 1-based place in the compiled order). Everything else is dropped and
+    recorded in ``invalid`` (a later or unknown ref cannot make a cycle, and nothing is linked
+    by default)."""
+    out: list[str] = []
+    for item in value if isinstance(value, list) else ([value] if value else []):
+        ref = str(item).strip()
+        k = ref[1:]
+        if (
+            ref[:1] in ("N", "b")
+            and k.isdigit()
+            and (0 < int(k) <= n_steps if ref[0] == "N" else 0 < int(k) < at)
+        ):
+            if ref not in out:
+                out.append(ref)
+        elif invalid is not None:
+            invalid.append(ref)
+    return out
+
+
 def parse_step1_chat(
-    data: object, roles: list[str], paras: list[int] | None = None, texts: list[str] | None = None
+    data: object, roles: list[str], paras: list[int] | None = None, texts: list[str] | None = None,
+    n_steps: int = 0, invalid: list | None = None,
 ) -> list[dict]:
     """SBs of the chat step 1 (STEP1_CHAT) as parse_step1_slim4 gives them, nested ones (next)
     unfolded: "situation" is the text and its [status; when]; "under" the SB of this window it
     builds on (after sorting), None for none. Sources: its turns; "pointers": the fragment of the
-    words of each message it comes from (character spans when texts are given), None for whole."""
+    words of each message it comes from (character spans when texts are given), None for whole.
+    "after": the earlier steps it links to (design 4.2, user 11-11): N refs of STEPS and b refs
+    naming an earlier SB of this output in the compiled order; an SB with no links has none -
+    nothing is joined to its neighbour by default."""
     if isinstance(data, dict):
         data = next((v for v in data.values() if isinstance(v, list)), None)
     if not isinstance(data, list):
@@ -827,6 +897,7 @@ def parse_step1_chat(
                 "happened": past_as_said(when, status),
                 "standing": b.get("standing") is True or str(b.get("standing")).lower() == "true",
                 "unresolved": None,
+                "after": b.get("after"),  # raw refs; checked once the order is settled
             }
         )
         kept[at] = out[-1]
@@ -837,6 +908,9 @@ def parse_step1_chat(
         while parent is not None and parent not in kept:  # an SB dropped: the one it built on
             parent = flat[parent][1]
         sb["under"] = None if parent is None else index[id(kept[parent])]
+        # b<k> names the k-th SB of this output in the compiled order (design 4.2: an earlier
+        # place); only those are kept, everything else is dropped and recorded
+        sb["after"] = parse_after(sb["after"], n_steps, index[id(sb)] + 1, invalid)
     if texts:  # an SB's own words: its fragment without the words of what branches from it there
         for sb in out:
             for kid in (k for k in out if k.get("under") is not None and out[k["under"]] is sb):
@@ -978,10 +1052,11 @@ def extract_json_array(text: str) -> list:
 
 # --- the stretch layer (docs/LCE_FROZEN.md, 2026-10-31) ---------------------------------------
 # After a window's SBs, one call: the SBs in order cut into stretches (a stretch is the part of a
-# Line that has grown and settled: the semantic summary of a stretch of Path A), each closed one
-# summarized once - cause, who, when, what, consequence - which helps retrieval and the local
-# projection; where the talk took up an earlier stretch again; and which steps still in progress
+# Line cut where the talk leaves it), each closed one summarized once - cause, who, when, what,
+# consequence - which helps retrieval and the local projection; and which steps still in progress
 # these SBs settle (the terminator is the memory side's own: never shown to the answer model).
+# The links between SBs are step 1's (user 11-11): the order inside a stretch is not a link, and
+# "from" (an earlier stretch taken up again) is provenance of the summary, not an edge.
 STRETCH = {
     "zh": (
         "下面是一段对话按顺序编出的 SB，每个带着它所在消息的时间范围：开头的 o1、o2……是上次还没"
@@ -994,7 +1069,8 @@ STRETCH = {
         "码），或者开了新的会话、隔了很久，这一段就到此为止。\n"
         "2. 段里的 SB 不必挨着：中间插进别的事，之后又回到原来的话题，前后是同一段（sbs 写 "
         "s1-s3,s5-s6）。和前后哪个话题都没有关系的 SB（谈着工作随口说一句别的）不放进任何段，"
-        "不要为了凑齐硬塞。一个 SB 最多在一段里。\n"
+        "不要为了凑齐硬塞。一个 SB 最多在一段里。段只管话题的收口和摘要：SB 之间的连线在上一"
+        "步已经给出，段里的先后不代表连线。\n"
         "3. o1、o2……已经是同一段的开头，不拆开，都写在同一段里；照第 1 条看这一段到哪里为止，"
         "话题接着往下走就把后面的 s 也写进这一段。\n"
         "4. closed：话题已经离开这一段，填 true。只有到最后还在聊的那一段可以填 false，等它收口"
@@ -1042,7 +1118,9 @@ STRETCH = {
         "between and the talk then returns to its course, both parts are one stretch (sbs "
         "\"s1-s3,s5-s6\"). An SB that has nothing to do with the courses around it (a passing "
         "remark on something else in the middle of work) goes into no stretch: do not force it "
-        "in to make the list complete. An SB is in one stretch at most.\n"
+        "in to make the list complete. An SB is in one stretch at most. A stretch only closes a "
+        "course and summarizes it: the links between SBs were given in the previous step, and "
+        "their order inside a stretch is not a link.\n"
         "3. o1, o2 ... are already the start of one stretch, not split: all of them in the same "
         "stretch; by rule 1, see where that stretch ends: when the talk goes on along its course "
         "the s's that follow are written into it.\n"

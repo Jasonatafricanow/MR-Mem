@@ -1,0 +1,439 @@
+"""Compile-time links (user 11-11, design 4.2/4.6): step 1 writes each SB's links in the same
+call that cuts the SBs; the stretch layer only closes courses and summarizes. Contracts tested
+here, and the real failure modes they guard against:
+
+  - only refs to an earlier place are accepted (N ids of STEPS, b ids of earlier SBs); anything
+    else is dropped and logged - no cycle is possible;
+  - an SB with no links stands alone: no code joins it to its neighbour (the old default);
+  - an unrelated aside ("had baozi for dinner" in the middle of development) is not linked and
+    does not cut the course in two;
+  - fork copies (sessions sharing the same messages) are one step: they are not candidates for
+    each other and never linked to each other.
+"""
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from mr_mem_aml.compiler import SemanticCompiler, blocks_from_json, blocks_to_json
+from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.moves import compiled_before, parse_after, parse_step1_chat
+from mr_mem_aml.runtime import MemoryRuntime
+
+pytest.importorskip("lce")
+
+
+# --- the ref contract (parse) ------------------------------------------------------
+
+
+def test_only_earlier_refs_are_accepted():
+    invalid = []
+    # 3 STEPS, this SB is the 3rd of the answer: b1, b2 earlier; b3 itself and b4 later
+    got = parse_after(["N1", "N3", "b1", "b2", "b3", "b4", "N4", "N0", "x2", ""], 3, 3, invalid)
+    assert got == ["N1", "N3", "b1", "b2"]
+    assert invalid == ["b3", "b4", "N4", "N0", "x2", ""]
+
+
+def test_no_links_written_means_none():
+    assert parse_after(None, 5, 2) == []
+    assert parse_after([], 5, 2) == []
+
+
+def test_refs_are_deduplicated_and_bare_string_accepted():
+    assert parse_after(["N2", "N2", "b1"], 3, 3) == ["N2", "b1"]
+    assert parse_after("N2", 3, 1) == ["N2"]
+
+
+def _sb(turns, text, after=None, **kw):
+    row = {"turns": turns, "text": text, "when": "before", "status": "confirmed", **kw}
+    if after is not None:
+        row["after"] = after
+    return row
+
+
+def test_parse_links_name_earlier_sbs_in_the_compiled_order():
+    # the answer lists the later SB first; b numbers name the compiled (sorted) order:
+    # b1 = "first thing", b2 = "second thing". The first SB can only use N refs; the second
+    # links to b1; a ref to itself or later is dropped.
+    data = [
+        _sb("M3", "second thing", after=["b1", "N1", "b2", "b3"]),
+        _sb("M1", "first thing", after=["N2"]),
+    ]
+    invalid = []
+    out = parse_step1_chat(data, ["user", "assistant", "user"], n_steps=2, invalid=invalid)
+    assert [b["situation"].split(" [")[0] for b in out] == ["first thing", "second thing"]
+    assert out[0]["after"] == ["N2"]  # nothing earlier in the output: only the N ref
+    assert out[1]["after"] == ["b1", "N1"]
+    assert invalid == ["b2", "b3"]
+
+
+def test_a_link_to_a_dropped_sb_is_dropped():
+    data = [
+        _sb("M1", "kept"),
+        _sb("M9", "no sources here"),  # M9 does not exist: the SB is dropped
+        _sb("M3", "links to the dropped one", after=["b2"]),
+    ]
+    invalid = []
+    out = parse_step1_chat(data, ["user", "assistant", "user"], n_steps=0, invalid=invalid)
+    assert len(out) == 2
+    assert out[1]["after"] == []
+    assert "b2" in invalid
+
+
+def test_a_link_to_itself_or_later_is_dropped():
+    # compiled order: "starts earlier" is b1, "spans later" is b2; b2 names itself
+    data = [
+        _sb("M2-M3", "spans later", after=["b2"]),
+        _sb("M1-M3", "starts earlier"),
+    ]
+    invalid = []
+    out = parse_step1_chat(data, ["user", "assistant", "user"], n_steps=0, invalid=invalid)
+    assert out[0]["situation"].startswith("starts earlier")
+    assert out[1]["after"] == []
+    assert invalid == ["b2"]
+
+
+def test_compiled_before_renumbers_links_and_drops_the_cut_ones():
+    sbs = [
+        {"sources": [0], "under": None, "after": ["N1"]},
+        {"sources": [1], "under": None, "after": ["b1", "N2"]},
+        {"sources": [2], "under": None, "after": ["b2"]},  # cut: its words are past the stop
+    ]
+    keep = compiled_before(sbs, 2)
+    assert len(keep) == 2
+    assert keep[0]["after"] == ["N1"]
+    assert keep[1]["after"] == ["b1", "N2"]
+    # a kept SB linking to the cut one loses that link
+    sbs[1]["after"] = ["b3"]
+    assert compiled_before(sbs, 2)[1]["after"] == []
+
+
+def test_the_prompt_shows_the_steps_and_asks_for_links():
+    from mr_mem_aml.moves import step1_prompt_topic
+
+    prompt = step1_prompt_topic(
+        "zh",
+        [{"role": "user", "text": "继续做登录页"}],
+        [],
+        steps=["N1 [2026-11-01 10:00 其他会话] 人决定先做登录页"],
+    )
+    assert "STEPS" in prompt and "N1 [2026-11-01 10:00 其他会话]" in prompt
+    assert "after" in prompt and "单独放着" in prompt
+    empty = step1_prompt_topic("zh", [{"role": "user", "text": "hi"}], [])
+    assert "STEPS（更早的步骤" in empty and "：\n-\n" in empty  # the section is there, empty
+
+
+# --- runtime: links on the graph, no default chain ----------------------------------
+
+
+class LinkBackend:
+    """Step 1 answers from a script: one SB per NEW message. ``links`` maps a message text to
+    the SB texts it builds on (and "N<k>" refs pass through); the b numbers are worked out from
+    the answer's order, as the contract says. The stretch layer puts every SB into one open
+    stretch (as the live tests do)."""
+
+    def __init__(self, links: dict[str, list[str]] | None = None, stretches=None):
+        self.links = links or {}
+        self.stretches = stretches
+        self.prompts: list[str] = []
+
+    def complete(self, prompt: str) -> str:
+        self.prompts.append(prompt)
+        if re.search(r"\nSBS[:：]\n", prompt):
+            if self.stretches is not None:
+                return json.dumps(self.stretches)
+            body = re.split(r"\nSBS[:：]\n", prompt, maxsplit=1)[1]
+            sbs = len(re.findall(r"^s\d+\b", body, re.M))
+            opened = len(re.findall(r"^o\d+\b", body, re.M))
+            first = "o1" if opened else "s1"
+            return json.dumps(
+                {"stretches": [{"sbs": f"{first}-s{sbs}", "from": None, "closed": False}],
+                 "settles": {}}
+            )
+        messages = []
+        for line in re.split(r"\nNEW[:：]\n", prompt, maxsplit=1)[1].split("\n"):
+            m = re.match(r"^\[M(\d+)[^\]]*?\s(\S+)\] ?(.*)$", line)
+            if m:
+                messages.append((int(m.group(1)), m.group(3)))
+        position = {text: n for n, (_, text) in enumerate(messages, 1)}
+        rows = []
+        for k, text in messages:
+            after = [
+                ref
+                if ref.startswith("N") or re.fullmatch(r"b\d+", ref)
+                else f"b{position[ref]}"
+                for ref in self.links.get(text, [])
+                if ref.startswith("N") or re.fullmatch(r"b\d+", ref) or ref in position
+            ]
+            rows.append(_sb(f"M{k}", text, after=after or None))
+        return "ANALYSIS: test\nJSON:\n" + json.dumps(rows, ensure_ascii=False) + \
+            f"\nSTOP: M{len(messages)}"
+
+
+def runtime(tmp_path: Path, backend, **kw) -> MemoryRuntime:
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 100, "hard": 200},
+        scene="chat",
+        **kw,
+    )
+    return MemoryRuntime(config, compiler=SemanticCompiler(backend, scene="chat"))
+
+
+def add(rt, rid, session, *texts, start_minute=0):
+    messages = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": t,
+         "timestamp": 1_690_000_000_000 + (start_minute + i) * 60_000}
+        for i, t in enumerate(texts)
+    ]
+    return rt.add({"request_id": rid, "user_id": "u1", "session_id": session,
+                   "messages": messages})
+
+
+def graph(tmp_path: Path):
+    """block content -> (parents' contents, children's contents), by the stored edges."""
+    path = next((tmp_path / "data" / "lce_tree").rglob("lines.sqlite"))
+    db = sqlite3.connect(path)
+    content = {
+        m: json.loads(p)["content"].split(" [")[0]
+        for m, p in sqlite3.connect(tmp_path / "data" / "memory.sqlite")
+        .execute("SELECT memory_id, payload FROM canonical_memory")
+    }
+    block_of_node = dict(db.execute("SELECT node_id, block_id FROM line_nodes"))
+    parents, children = {}, {}
+    for parent, child in db.execute("SELECT parent_node_id, child_node_id FROM line_edges"):
+        p, c = content[block_of_node[parent]], content[block_of_node[child]]
+        parents.setdefault(c, []).append(p)
+        children.setdefault(p, []).append(c)
+    db.close()
+    return content, parents, children
+
+
+def test_written_links_are_on_the_graph_and_unwritten_ones_are_not(tmp_path):
+    # two courses fork from the first step and meet again at the last one (multi-parent)
+    backend = LinkBackend(
+        links={
+            "继续做登录页": ["先把登录页做了"],
+            "顺手修了导出": ["先把登录页做了"],
+            "两件事都做完了": ["继续做登录页", "顺手修了导出"],
+        }
+    )
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "先把登录页做了", "好的", "继续做登录页", "顺手修了导出",
+            "两件事都做完了", "收到")
+        rt.flush()
+        content, parents, children = graph(tmp_path)
+        assert set(content.values()) == {"先把登录页做了", "好的", "继续做登录页", "顺手修了导出",
+                                         "两件事都做完了", "收到"}
+        assert parents.get("继续做登录页") == ["先把登录页做了"]
+        assert parents.get("顺手修了导出") == ["先把登录页做了"]
+        assert sorted(parents.get("两件事都做完了", [])) == ["继续做登录页", "顺手修了导出"]
+        # the assistant's answers and the last word were given no links: they stand alone
+        assert "好的" not in parents and "收到" not in parents
+        assert "先把登录页做了" not in parents
+        # two calls per window, no third one for linking
+        assert len(backend.prompts) == 2
+    finally:
+        rt.close()
+
+
+def test_the_stretch_order_is_not_a_link(tmp_path):
+    # one stretch over all SBs, as the old code chained them; none has links written
+    backend = LinkBackend()
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "甲", "乙", "丙", "丁")
+        rt.flush()
+        _, parents, _ = graph(tmp_path)
+        assert parents == {}  # the old default joined each SB to the one before it
+    finally:
+        rt.close()
+
+
+def test_an_unrelated_aside_is_not_linked_and_does_not_cut_the_course(tmp_path):
+    backend = LinkBackend(
+        links={"接着把编译做完": ["开始做编译"], "编译做完了": ["接着把编译做完"]},
+        stretches={
+            "stretches": [
+                {"sbs": "s1-s2,s4-s5", "from": None, "closed": True,
+                 "summary": "前因无，人和助手，何时略，做了编译，后果完成"},
+            ],
+            "settles": {},
+        },
+    )
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "开始做编译", "好", "接着把编译做完", "晚上吃了包子，肉馅的",
+            "编译做完了", "收到")
+        rt.flush()
+        _, parents, _ = graph(tmp_path)
+        assert parents.get("接着把编译做完") == ["开始做编译"]
+        assert parents.get("编译做完了") == ["接着把编译做完"]
+        assert "晚上吃了包子，肉馅的" not in parents  # the aside stands alone
+        # the aside did not cut the course: one stretch holds the development SBs
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows"
+        ).fetchall()
+        placement = json.loads(rows[0][0])["placement"]
+        members = [t for t in placement["threads"] if t]
+        assert len(set(members)) == 1
+    finally:
+        rt.close()
+
+
+def test_invalid_refs_are_dropped_and_journaled(tmp_path):
+    backend = LinkBackend(links={"乙": ["b9", "N7", "甲"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "甲", "乙")
+        rt.flush()
+        _, parents, _ = graph(tmp_path)
+        assert parents.get("乙") == ["甲"]  # b1 kept; b9 and N7 do not exist
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows"
+        ).fetchall()
+        assembly = json.loads(rows[0][0])["assembly"]
+        assert set(assembly["invalid_refs"]) == {"b9", "N7"}
+    finally:
+        rt.close()
+
+
+def test_candidates_come_from_earlier_windows_and_other_sessions(tmp_path):
+    backend = LinkBackend(links={"接着做登录页": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "先做登录页", "好")
+        rt.flush()
+        add(rt, "r2", "s2", "接着做登录页", "在做", start_minute=10)
+        rt.flush()
+        _, parents, _ = graph(tmp_path)
+        assert parents.get("接着做登录页") == ["先做登录页"]  # across sessions
+        # the second window's prompt showed the earlier step with its N id
+        second = [p for p in backend.prompts if "接着做登录页" in p and "STEPS" in p]
+        assert second and re.search(r"N1 \[[^\]]*其他会话[^\]]*\] 先做登录页", second[0])
+        # the N -> node mapping is journaled, so the compile can be replayed
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows ORDER BY first_seq"
+        ).fetchall()
+        known = json.loads(rows[1][0])["assembly"]["known"]
+        assert "N1" in known
+    finally:
+        rt.close()
+
+
+def test_fork_copies_are_not_candidates_and_not_linked(tmp_path):
+    # s2 repeats s1's messages with the same times (a fork), then goes on; the copy must not
+    # be a candidate for the new step, nor linked to it
+    backend = LinkBackend(links={"新的想法": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "共享的消息一", "共享的回答一")
+        rt.flush()
+        add(rt, "r2", "s2", "共享的消息一", "共享的回答一", "新的想法", "好")  # same timestamps
+        rt.flush()
+        content, parents, _ = graph(tmp_path)
+        copies = [c for c in content.values() if c == "共享的消息一"]
+        assert len(copies) == 2  # both compiled, but never linked to each other
+        assert "共享的消息一" not in parents
+        # the fork copy was no candidate: the second window's STEPS hold no copy of its messages
+        second = [p for p in backend.prompts if "新的想法" in p and "STEPS" in p]
+        assert second
+        steps_section = second[0].split("STEPS（", 1)[1].split("CONTEXT", 1)[0]
+        assert "共享的消息一" not in steps_section
+        # no N was offered, so the model's N1 is invalid: dropped and journaled, nothing linked
+        assert "新的想法" not in parents
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows ORDER BY first_seq"
+        ).fetchall()
+        assert "N1" in json.loads(rows[1][0])["assembly"].get("invalid_refs", [])
+    finally:
+        rt.close()
+
+
+def test_only_earlier_steps_are_candidates(tmp_path):
+    backend = LinkBackend()
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "早先的话", "早先的回答")
+        rt.flush()
+        add(rt, "r2", "s1", "后来的话", "后来的回答", start_minute=10)
+        rt.flush()
+        second = [p for p in backend.prompts if "后来的话" in p and "STEPS" in p][0]
+        steps_section = second.split("STEPS", 1)[1].split("CONTEXT", 1)[0]
+        assert "早先的话" in steps_section
+        assert "后来的话" not in steps_section  # nothing of this window or later
+    finally:
+        rt.close()
+
+
+def test_a_journaled_compile_replays_its_links_without_a_model_call(tmp_path):
+    backend = LinkBackend(links={"乙": ["b1"]})
+    rt = runtime(tmp_path / "a", backend)
+    try:
+        add(rt, "r1", "s1", "甲", "乙")
+        rt.flush()
+        rows = sqlite3.connect(tmp_path / "a" / "data" / "aml_source.sqlite").execute(
+            "SELECT window_id,user_id,first_seq,last_seq,compiled FROM windows"
+        ).fetchall()
+    finally:
+        rt.close()
+    replay = LinkBackend()
+    rt = runtime(tmp_path / "b", replay)
+    try:
+        for r in rows:
+            rt.source.put_window(r[0], r[1], r[2], r[3], json.loads(r[4]))
+        add(rt, "r1", "s1", "甲", "乙")
+        rt.flush()
+        assert replay.prompts == []  # the journal answered both steps
+        _, parents, _ = graph(tmp_path / "b")
+        assert parents.get("乙") == ["甲"]
+    finally:
+        rt.close()
+
+
+def test_an_older_journal_keeps_its_placement_links(tmp_path):
+    """Compiled before 11-11: the blocks carry no links, placement's "after" still applies."""
+    backend = LinkBackend()
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "甲", "乙")
+        rt.flush()
+        row = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT window_id, compiled FROM windows"
+        ).fetchone()
+        compiled = json.loads(row[1])
+        for b in compiled["blocks"]:
+            b.pop("after", None)
+        placement = compiled["placement"]
+        placement.pop("links", None)
+        placement["after"] = [[], ["b1"]]
+        # re-apply the edited journal in a fresh store
+    finally:
+        rt.close()
+    replay = LinkBackend()
+    rt = runtime(tmp_path / "old", replay)
+    try:
+        rt.source.put_window(row[0], "u1", 1, 2, compiled)
+        add(rt, "r1", "s1", "甲", "乙")
+        rt.flush()
+        _, parents, _ = graph(tmp_path / "old")
+        assert parents.get("乙") == ["甲"]  # the old placement chain still reads
+    finally:
+        rt.close()
+
+
+def test_blocks_round_trip_their_links():
+    from mr_mem_aml.compiler import CompiledBlock
+
+    blocks = (
+        CompiledBlock(content="甲", source_record_ids=("r:0",), after=("N1", "b1")),
+        CompiledBlock(content="乙", source_record_ids=("r:1",)),
+    )
+    back = blocks_from_json(blocks_to_json(blocks))
+    assert back[0].after == ("N1", "b1")
+    assert back[1].after == ()
