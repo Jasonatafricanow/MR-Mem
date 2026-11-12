@@ -942,10 +942,6 @@ class MemoryRuntime:
             }
         return {
             "pool": pool,
-            "window_keys": {
-                (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
-                for m in messages
-            },
             "sessions": sessions,
             "queries": [
                 m.content
@@ -961,22 +957,19 @@ class MemoryRuntime:
         session's most recent steps; the steps still in progress (the latest 6, plus 4 older
         ones nearest what this window is about); and steps woken by this window's words - from
         other sessions and other agents too when the history holds them (backfill). Fork copies
-        of one step are shown once, and a copy of this window's own messages is no candidate.
+        of one step are shown once. A step whose messages this window repeats (the shared start
+        of a forked session) stays a candidate: what the fork goes on to say builds on it, and
+        the copy compiled here is kept from linking to it when the tree is grown (_grow_moves).
         The code assigns the N ids; the mapping to node ids is journaled with the window
         (assembly.known), so a compile can be replayed."""
         pool, sessions = info["pool"], info["sessions"]
         if not pool:
             return {"steps": [], "known": {}}
-        window_keys = info["window_keys"]
-
-        def is_copy(entry: dict) -> bool:  # a fork copy of this window's own messages
-            n = len(entry["keys"] & window_keys)
-            return n > 0 and n >= 0.5 * min(len(entry["keys"]), len(window_keys))
 
         chosen: dict[str, dict] = {}
 
         def take(entry: dict) -> None:
-            if entry["id"] in chosen or is_copy(entry):
+            if entry["id"] in chosen:
                 return
             if any(self._same_step(entry, other) for other in chosen.values()):
                 return  # one copy of a step compiled in forked sessions
