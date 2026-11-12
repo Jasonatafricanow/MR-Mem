@@ -493,3 +493,28 @@ def test_the_paragraph_mode_prompt_keeps_the_link_rule(lang):
     assert TOPIC_BLOCKS_RULE[lang].strip() in p
     assert ("9. after 写" if lang == "zh" else "9. after:") in p
     assert "N1 [t] y" in p
+
+
+def test_a_window_holding_a_session_that_started_with_the_first_still_has_candidates(tmp_path):
+    # backfill: s2 began as early as s1 (sessions opened together, or a fork); one window holds
+    # s1's next part and s2's start, so its first message is older than s1's steps. The cut
+    # used to be that first message: no earlier step was ever a candidate.
+    backend = LinkBackend(links={"登录页做完了": ["N1"], "另一件事": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "先做登录页", "好", start_minute=1)
+        rt.flush()
+        add(rt, "r2", "s1", "登录页做完了", "嗯", start_minute=5)
+        add(rt, "r3", "s2", "另一件事", "行")  # s2 starts at minute 0
+        rt.flush()
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows ORDER BY first_seq"
+        ).fetchall()
+        assert len(rows) == 2  # s1's next part and s2's start in one window
+        assert json.loads(rows[1][0])["assembly"].get("known")  # candidates were offered
+        _, parents, _ = graph(tmp_path)
+        assert parents.get("登录页做完了") == ["先做登录页"]
+        # s2's step at minute 0 linked to a step said at minute 1, after it: dropped
+        assert "另一件事" not in parents
+    finally:
+        rt.close()
