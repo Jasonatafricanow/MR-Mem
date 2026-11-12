@@ -442,6 +442,22 @@ class AmlSourceStore:
             "WHERE user_id=? AND seq BETWEEN ? AND ? ORDER BY seq", (user_id, first_seq, last_seq)
         )
 
+    def seqs_of(self, record_ids) -> list[int]:
+        """The seqs of these records (those stored), in no particular order."""
+        ids = list(dict.fromkeys(record_ids))
+        out: list[int] = []
+        with self._lock:
+            for k in range(0, len(ids), 500):
+                part = ids[k : k + 500]
+                out += [
+                    r[0]
+                    for r in self._conn.execute(
+                        f"SELECT seq FROM messages WHERE record_id IN ({','.join('?' * len(part))})",
+                        part,
+                    )
+                ]
+        return out
+
     def window_containing(
         self, user_id: str, first_seq: int, last_seq: int
     ) -> tuple[RawMessage, ...]:

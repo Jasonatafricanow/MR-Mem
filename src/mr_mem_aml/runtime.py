@@ -241,6 +241,8 @@ class MemoryRuntime:
             self.core.canonical.projection_queue().register_projection_target(self.index.target)
         self._language: dict[str, str] = {}  # decided once per user
         self._keys_cache: dict[str, frozenset] = {}  # memory id -> its source messages' keys
+        self._fork_cache: dict[str, frozenset] = {}  # memory id -> the keys fork copies use
+        self._at_cache: dict[str, datetime] = {}  # memory id -> when its words were first said
         self._bm25: tuple[int, BM25RetrievalProvider] | None = None
         self._generation = 0
         self._vectors: dict[str, tuple[float, ...]] = {}
@@ -867,20 +869,27 @@ class MemoryRuntime:
         """The keys a step is compared by for fork copies: its own sources, or its whole
         compile window's messages when its sources are most of that window (a forked history
         is compiled window by window, so each copy's SBs together hold the shared messages)."""
+        # a compiled step's window is journaled once and never changes: computed once per step
+        # (every window of a backfill looks at all earlier steps)
+        cached = self._fork_cache.get(memory.memory_id)
+        if cached is not None:
+            return cached
         own = self._step_keys(memory)
-        refs = memory.provenance.source_refs
-        places = self.source.places(memory.scope.user_id or "")
-        seqs = [places[r.record_id][1] for r in refs if r.record_id in places]
+        seqs = self.source.seqs_of(r.record_id for r in memory.provenance.source_refs)
         if not seqs:
             return own
         window = self.source.window_containing(memory.scope.user_id or "", min(seqs), max(seqs))
         if not window:
-            return own
-        keys = {
+            return own  # not journaled yet: not cached, asked again once it is
+        keys = frozenset(
             (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
             for m in window
-        }
-        return keys if len(own) >= 0.5 * len(keys) else own
+        )
+        out = keys if len(own) >= 0.5 * len(keys) else own
+        if len(self._fork_cache) > 50_000:
+            self._fork_cache.clear()
+        self._fork_cache[memory.memory_id] = out
+        return out
 
     def _link_pool(self, user_id: str, scope, messages) -> dict:
         """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
@@ -899,12 +908,14 @@ class MemoryRuntime:
         for memory in self.core.canonical.load_all():
             if memory.scope != scope or memory.memory_id not in node_of:
                 continue
-            times = [
-                r.occurred_at
-                for r in memory.provenance.source_refs
-                if self.source.time_given(r.record_id)
-            ]
-            at = min(times) if times else memory.occurred_at
+            at = self._at_cache.get(memory.memory_id)
+            if at is None:  # fixed once compiled; every window of a backfill asks again
+                times = [
+                    r.occurred_at
+                    for r in memory.provenance.source_refs
+                    if self.source.time_given(r.record_id)
+                ]
+                at = self._at_cache[memory.memory_id] = min(times) if times else memory.occurred_at
             if at >= first:  # only what was said before this window (no later step, no cycle)
                 continue
             keys = self._fork_keys(memory)
@@ -1106,9 +1117,13 @@ class MemoryRuntime:
             raise CompileFailed(f"stretches: {exc}") from exc
 
         refs: dict[str, str] = {}
+        # step 1's candidates already hold N1..N<k> (assembly.known); settles' refs are
+        # numbered after them, so the two never name different steps by one id
+        known = (compiled.get("assembly") or {}).get("known", {})
+        base = len(known)
 
         def ref(block: str) -> str:  # an earlier step, numbered for the tree as settles' N<k>
-            key = f"N{len(refs) + 1}"
+            key = f"N{base + len(refs) + 1}"
             refs[key] = node_of[block]
             return key
 

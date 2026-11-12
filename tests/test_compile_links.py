@@ -437,3 +437,47 @@ def test_blocks_round_trip_their_links():
     back = blocks_from_json(blocks_to_json(blocks))
     assert back[0].after == ("N1", "b1")
     assert back[1].after == ()
+
+
+def test_settles_and_links_in_one_window_name_their_own_steps(tmp_path):
+    """Step 1's candidates and the stretch layer's settles were both numbered N1.. and merged
+    into one map: a report settled whatever step 1 had called N1 (here a done step), and the
+    plan it reported on stayed open."""
+
+    class Backend(LinkBackend):
+        def complete(self, prompt):
+            if re.search(r"\nSBS[:：]\n", prompt) and "体检做完了" in prompt:
+                self.prompts.append(prompt)
+                body = re.split(r"\nSBS[:：]\n", prompt, maxsplit=1)[1]
+                sbs = len(re.findall(r"^s\d+\b", body, re.M))
+                opened = len(re.findall(r"^o\d+\b", body, re.M))
+                first = "o1" if opened else "s1"
+                s = next(int(m) for m in re.findall(r"^s(\d+)\b.*体检做完了", body, re.M))
+                return json.dumps({"stretches": [{"sbs": f"{first}-s{sbs}", "from": None,
+                                                  "closed": False}],
+                                   "settles": {f"s{s}": ["N1"]}})  # IN PROGRESS N1: the plan
+            out = super().complete(prompt)
+            if "JSON:\n" in out:  # the plan is said as ahead
+                out = out.replace('"text": "明天去体检", "when": "before"',
+                                  '"text": "明天去体检", "when": "after"')
+            return out
+
+    backend = Backend(links={"接着做登录页": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "先做登录页", "好", "明天去体检", "嗯")
+        rt.flush()
+        add(rt, "r2", "s1", "体检做完了", "好的", "接着做登录页", "嗯", start_minute=30)
+        rt.flush()
+        content, parents, _ = graph(tmp_path)
+        assert parents.get("接着做登录页") == ["先做登录页"]  # step 1's N1
+        memory = {v: k for k, v in content.items()}
+        from datetime import UTC, datetime
+
+        from mr_mem_aml.source_store import user_scope
+
+        tense = rt.tree_for(user_scope("u1")).tense
+        far = datetime(9999, 1, 1, tzinfo=UTC)
+        assert tense.confirmed(memory["明天去体检"], far) is True  # the stretch layer's N1
+    finally:
+        rt.close()
