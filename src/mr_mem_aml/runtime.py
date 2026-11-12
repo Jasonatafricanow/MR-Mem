@@ -891,6 +891,19 @@ class MemoryRuntime:
         self._fork_cache[memory.memory_id] = out
         return out
 
+    def _said_at(self, memory) -> datetime:
+        """When a step's words were first said (the source's times only); fixed once compiled,
+        cached, for every window of a backfill asks again."""
+        at = self._at_cache.get(memory.memory_id)
+        if at is None:
+            times = [
+                r.occurred_at
+                for r in memory.provenance.source_refs
+                if self.source.time_given(r.record_id)
+            ]
+            at = self._at_cache[memory.memory_id] = min(times) if times else memory.occurred_at
+        return at
+
     def _link_pool(self, user_id: str, scope, messages) -> dict:
         """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
         this window's own words to wake older ones with. Only steps said before this window;
@@ -899,7 +912,11 @@ class MemoryRuntime:
 
         tree = self.tree_for(scope)
         far = datetime(9999, 1, 1, tzinfo=UTC)
-        first = min(m.occurred_at for m in messages)
+        # a window can hold the end of one session and the start of a session forked from it,
+        # which starts at the same time as the first: cut at the window's last message, and
+        # drop a link to a step said after the SB itself when the tree is grown (_grow_moves)
+        first = min(m.occurred_at for m in messages)  # still in progress as of this window
+        last = max(m.occurred_at for m in messages)
         sessions = {m.session_id for m in messages}
         node_of: dict[str, str] = {}
         for _, node_id, state in tree.nodes(far):
@@ -908,15 +925,8 @@ class MemoryRuntime:
         for memory in self.core.canonical.load_all():
             if memory.scope != scope or memory.memory_id not in node_of:
                 continue
-            at = self._at_cache.get(memory.memory_id)
-            if at is None:  # fixed once compiled; every window of a backfill asks again
-                times = [
-                    r.occurred_at
-                    for r in memory.provenance.source_refs
-                    if self.source.time_given(r.record_id)
-                ]
-                at = self._at_cache[memory.memory_id] = min(times) if times else memory.occurred_at
-            if at >= first:  # only what was said before this window (no later step, no cycle)
+            at = self._said_at(memory)
+            if at >= last:  # only what was said before this window's end
                 continue
             keys = self._fork_keys(memory)
             if not keys:
@@ -1210,6 +1220,13 @@ class MemoryRuntime:
                         log.info(
                             "link dropped, fork copies of one step: %s -> %s", memory.memory_id, r
                         )
+                        continue
+                    if (
+                        target is not None
+                        and not r.startswith("b")
+                        and self._said_at(target) > self._said_at(memory)
+                    ):  # a candidate said after this SB (the window spans a fork's start)
+                        log.info("link dropped, step said later: %s -> %s", memory.memory_id, r)
                         continue
                     kept.append(r)
                 refs = kept
