@@ -481,3 +481,15 @@ def test_settles_and_links_in_one_window_name_their_own_steps(tmp_path):
         assert tense.confirmed(memory["明天去体检"], far) is True  # the stretch layer's N1
     finally:
         rt.close()
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_the_paragraph_mode_prompt_keeps_the_link_rule(lang):
+    # with numbered paragraphs rule 8 is swapped for its block form; the swap once ran to the
+    # next heading and took rule 9 with it, so no SB was ever linked in that mode
+    from mr_mem_aml.moves import TOPIC_BLOCKS_RULE, step1_prompt_topic
+
+    p = step1_prompt_topic(lang, [{"role": "user", "text": "x", "time": ""}], [], True, ["N1 [t] y"])
+    assert TOPIC_BLOCKS_RULE[lang].strip() in p
+    assert ("9. after 写" if lang == "zh" else "9. after:") in p
+    assert "N1 [t] y" in p

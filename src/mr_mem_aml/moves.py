@@ -692,7 +692,8 @@ TOPIC_BLOCKS_RULE = {
         "paragraph may show only its beginning: judge what it is about from that.\n"
     ),
 }
-_TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=\n## )", re.S)
+# rule 8 only: rule 9 (the links, user 11-11) follows it and stays
+_TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=9\. |\n## )", re.S)
 
 
 def step1_prompt_topic(
