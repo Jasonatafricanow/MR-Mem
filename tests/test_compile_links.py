@@ -510,3 +510,24 @@ def test_a_window_holding_a_session_that_started_with_the_first_still_has_candid
         assert "另一件事" not in parents
     finally:
         rt.close()
+
+
+def test_two_sbs_cut_from_one_message_can_be_linked(tmp_path):
+    # paragraphs of one message go to different SBs; by messages they look like fork copies,
+    # but copies only come from forked sessions: within one session the link stands
+    class Backend(LinkBackend):
+        def complete(self, prompt):
+            if re.search(r"\nSBS[:：]\n", prompt):
+                return super().complete(prompt)
+            self.prompts.append(prompt)
+            rows = [_sb("M1", "先定方案"), _sb("M1", "按方案改代码", after=["b1"])]
+            return "ANALYSIS: test\nJSON:\n" + json.dumps(rows, ensure_ascii=False) + "\nSTOP: M1"
+
+    rt = runtime(tmp_path, Backend())
+    try:
+        add(rt, "r1", "s1", "先定方案，然后按方案改代码")
+        rt.flush()
+        _, parents, _ = graph(tmp_path)
+        assert parents.get("按方案改代码") == ["先定方案"]
+    finally:
+        rt.close()

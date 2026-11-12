@@ -1209,7 +1209,14 @@ class MemoryRuntime:
                         a, b = self._fork_keys(memory), (
                             None if target is None else self._fork_keys(target)
                         )
-                    if target is not None and self._same_step({"keys": a}, {"keys": b}):
+                    if (
+                        target is not None
+                        # copies come from forked sessions: two SBs of one session (paragraphs
+                        # of one message can go to different SBs) are never one step
+                        and target.provenance.source_refs[0].session_id
+                        != memory.provenance.source_refs[0].session_id
+                        and self._same_step({"keys": a}, {"keys": b})
+                    ):
                         log.info(
                             "link dropped, fork copies of one step: %s -> %s", memory.memory_id, r
                         )
