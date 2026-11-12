@@ -326,10 +326,11 @@ def test_candidates_come_from_earlier_windows_and_other_sessions(tmp_path):
         rt.close()
 
 
-def test_fork_copies_are_not_candidates_and_not_linked(tmp_path):
-    # s2 repeats s1's messages with the same times (a fork), then goes on; the copy must not
-    # be a candidate for the new step, nor linked to it
-    backend = LinkBackend(links={"新的想法": ["N1"]})
+def test_a_fork_goes_on_from_the_shared_step_and_its_copy_is_not_linked_to_it(tmp_path):
+    # s2 repeats s1's messages with the same times (a fork), then goes on. What the fork goes
+    # on to say builds on the shared step, so that step stays a candidate; the copy compiled
+    # in s2 is the same step and is never linked to it.
+    backend = LinkBackend(links={"共享的消息一": ["N1"], "新的想法": ["N1"]})
     rt = runtime(tmp_path, backend)
     try:
         add(rt, "r1", "s1", "共享的消息一", "共享的回答一")
@@ -337,20 +338,11 @@ def test_fork_copies_are_not_candidates_and_not_linked(tmp_path):
         add(rt, "r2", "s2", "共享的消息一", "共享的回答一", "新的想法", "好")  # same timestamps
         rt.flush()
         content, parents, _ = graph(tmp_path)
-        copies = [c for c in content.values() if c == "共享的消息一"]
-        assert len(copies) == 2  # both compiled, but never linked to each other
-        assert "共享的消息一" not in parents
-        # the fork copy was no candidate: the second window's STEPS hold no copy of its messages
-        second = [p for p in backend.prompts if "新的想法" in p and "STEPS" in p]
-        assert second
-        steps_section = second[0].split("STEPS（", 1)[1].split("CONTEXT", 1)[0]
-        assert "共享的消息一" not in steps_section
-        # no N was offered, so the model's N1 is invalid: dropped and journaled, nothing linked
-        assert "新的想法" not in parents
-        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
-            "SELECT compiled FROM windows ORDER BY first_seq"
-        ).fetchall()
-        assert "N1" in json.loads(rows[1][0])["assembly"].get("invalid_refs", [])
+        assert [c for c in content.values() if c == "共享的消息一"] == ["共享的消息一"] * 2
+        second = [p for p in backend.prompts if "新的想法" in p and "STEPS" in p][0]
+        assert re.search(r"N1 \[[^\]]*\] 共享的消息一", second)  # the original is offered
+        assert parents.get("新的想法") == ["共享的消息一"]  # the fork goes on from it
+        assert "共享的消息一" not in parents  # the copy is not linked to the original
     finally:
         rt.close()
 
