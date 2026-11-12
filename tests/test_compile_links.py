@@ -54,20 +54,32 @@ def _sb(turns, text, after=None, **kw):
     return row
 
 
-def test_parse_links_name_earlier_sbs_in_the_compiled_order():
-    # the answer lists the later SB first; b numbers name the compiled (sorted) order:
-    # b1 = "first thing", b2 = "second thing". The first SB can only use N refs; the second
-    # links to b1; a ref to itself or later is dropped.
+def test_b_refs_name_the_json_order_and_are_renumbered_to_the_compiled_order():
+    # the prompt numbers b by the JSON as written, and the model does (real run: 24 of 57 SBs
+    # sat elsewhere once sorted, so reading b in the sorted order linked the wrong SBs).
+    # JSON: b1 = X (M5), b2 = Y (M2-M3), Z (M6) links to b2 = Y. Sorted: Y, X, Z.
     data = [
-        _sb("M3", "second thing", after=["b1", "N1", "b2", "b3"]),
-        _sb("M1", "first thing", after=["N2"]),
+        _sb("M5", "X"),
+        _sb("M2-M3", "Y"),
+        _sb("M6", "Z", after=["b2", "N1", "b3", "b9"]),
     ]
+    roles = ["user", "assistant", "user", "assistant", "user", "assistant"]
     invalid = []
-    out = parse_step1_chat(data, ["user", "assistant", "user"], n_steps=2, invalid=invalid)
-    assert [b["situation"].split(" [")[0] for b in out] == ["first thing", "second thing"]
-    assert out[0]["after"] == ["N2"]  # nothing earlier in the output: only the N ref
-    assert out[1]["after"] == ["b1", "N1"]
-    assert invalid == ["b2", "b3"]
+    out = parse_step1_chat(data, roles, n_steps=1, invalid=invalid)
+    assert [b["situation"].split(" [")[0] for b in out] == ["Y", "X", "Z"]
+    assert out[2]["after"] == ["b1", "N1"]  # Y, renumbered
+    assert invalid == ["b3", "b9"]  # itself; not in the output
+
+
+def test_a_b_ref_that_sorts_after_its_sb_is_dropped():
+    # JSON: b1 = A (M1-M9, sorted last), B (M3) links to A: earlier in the JSON, later once
+    # sorted - the tree takes links to earlier places only
+    data = [_sb("M1-M9", "A"), _sb("M3", "B", after=["b1"])]
+    invalid = []
+    out = parse_step1_chat(data, ["user", "assistant"] * 5, n_steps=0, invalid=invalid)
+    assert [b["situation"].split(" [")[0] for b in out] == ["B", "A"]
+    assert out[0]["after"] == []
+    assert invalid == ["b1"]
 
 
 def test_a_link_to_a_dropped_sb_is_dropped():

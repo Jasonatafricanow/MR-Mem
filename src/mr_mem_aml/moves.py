@@ -846,7 +846,7 @@ def parse_step1_chat(
     builds on (after sorting), None for none. Sources: its turns; "pointers": the fragment of the
     words of each message it comes from (character spans when texts are given), None for whole.
     "after": the earlier steps it links to (design 4.2, user 11-11): N refs of STEPS and b refs
-    naming an earlier SB of this output in the compiled order; an SB with no links has none -
+    naming an earlier SB of the JSON as written (renumbered to the compiled order); an SB with no links has none -
     nothing is joined to its neighbour by default."""
     if isinstance(data, dict):
         data = next((v for v in data.values() if isinstance(v, list)), None)
@@ -909,9 +909,24 @@ def parse_step1_chat(
         while parent is not None and parent not in kept:  # an SB dropped: the one it built on
             parent = flat[parent][1]
         sb["under"] = None if parent is None else index[id(kept[parent])]
-        # b<k> names the k-th SB of this output in the compiled order (design 4.2: an earlier
-        # place); only those are kept, everything else is dropped and recorded
-        sb["after"] = parse_after(sb["after"], n_steps, index[id(sb)] + 1, invalid)
+        # b<k> names the k-th SB of the JSON as the model wrote it (the prompt says so, and the
+        # model numbers that way); it is renumbered to the compiled order, where it must still
+        # be an earlier place (design 4.2). Everything else is dropped and recorded.
+        own = index[id(sb)]
+        raw = sb["after"] if isinstance(sb["after"], list) else [sb["after"]] if sb["after"] else []
+        refs = []
+        for item in raw:
+            ref = str(item).strip()
+            if ref[:1] == "b" and ref[1:].isdigit():
+                j = int(ref[1:]) - 1
+                target = index[id(kept[j])] if 0 <= j < at and j in kept else None
+                if target is None or target >= own:
+                    if invalid is not None:
+                        invalid.append(ref)
+                    continue
+                ref = f"b{target + 1}"
+            refs.append(ref)
+        sb["after"] = parse_after(refs, n_steps, own + 1, invalid)
     if texts:  # an SB's own words: its fragment without the words of what branches from it there
         for sb in out:
             for kid in (k for k in out if k.get("under") is not None and out[k["under"]] is sb):
