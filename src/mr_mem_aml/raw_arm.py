@@ -61,6 +61,10 @@ class RawUnit:
     record_id: str
     occurred_at: datetime
     paras: tuple[int, ...] | None = None  # the paragraphs (1-based) a part of a message holds
+    # a piece of a compiled message (design 5.5): the SBs it belongs to and where it sits in
+    # the message (character spans; None: the whole message)
+    blocks: tuple[str, ...] = ()
+    spans: tuple[tuple[int, int], ...] | None = None
 
 
 RAW_PART_CHARS = 300  # a part of a long message: its paragraphs joined until this long
@@ -161,6 +165,7 @@ class RawArm:
         self._lock = threading.RLock()
         self._users: dict[str, _UserIndex] = defaultdict(_UserIndex)
         self._by_id: dict[str, RawUnit] = {}
+        self._of_record: dict[str, set[str]] = defaultdict(set)  # message -> its units
         arms = [RetrievalArm("bm25", _Arm(self, self._bm25))]
         if embedding is not None:
             arms.append(RetrievalArm("dense", _Arm(self, self._dense)))
@@ -201,6 +206,7 @@ class RawArm:
                 freqs = Counter(lexical_tokens(unit.text))
                 index.units[unit.unit_id] = unit
                 self._by_id[unit.unit_id] = unit
+                self._of_record[unit.record_id].add(unit.unit_id)
                 length = sum(freqs.values())
                 if length:
                     index.lengths[unit.unit_id] = length
@@ -215,6 +221,31 @@ class RawArm:
                 index.vectors = (
                     block if index.vectors is None else np.vstack([index.vectors, block])
                 )
+
+    def remove_record(self, record_id: str) -> None:
+        """Take a message's units out (its pieces replace them once it is compiled)."""
+        with self._lock:
+            gone = self._of_record.pop(record_id, set())
+            for user_id in {self._by_id[u].user_id for u in gone if u in self._by_id}:
+                index = self._users[user_id]
+                for unit_id in gone:
+                    unit = index.units.pop(unit_id, None)
+                    if unit is None:
+                        continue
+                    index.lengths.pop(unit_id, None)
+                    for term in set(lexical_tokens(unit.text)):
+                        posting = index.postings.get(term)
+                        if posting is not None:
+                            posting.pop(unit_id, None)
+                            if not posting:
+                                del index.postings[term]
+                if index.vectors is not None and index.ids:
+                    keep = [n for n, u in enumerate(index.ids) if u not in gone]
+                    if len(keep) != len(index.ids):
+                        index.vectors = index.vectors[keep] if keep else None
+                        index.ids = [index.ids[n] for n in keep]
+            for unit_id in gone:
+                self._by_id.pop(unit_id, None)
 
     # -- read -------------------------------------------------------------
 

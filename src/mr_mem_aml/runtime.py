@@ -275,15 +275,20 @@ class MemoryRuntime:
         # Block -> {"own": {record: items | None}, "parts": [...]}: what its turns and each part
         # point to
         self._pointers: dict[str, dict] = {}
+        # design 5.5: a message that is one piece keeps its unit, its SBs are these; a message
+        # cut into pieces has its units replaced by them (RawUnit.blocks)
+        self._whole_owners: dict[str, tuple[str, ...]] = {}
+        self._pieced: set[str] = set()
+        self.raw = None
         for memory in self.core.canonical.load_all():
             self._link_blocks(memory)
-        self.raw = None
         if config.raw_base:
             from mr_mem_aml.raw_arm import RawArm, units_for
 
             self.raw = RawArm(self.embedding)
             for rid, messages in self.source.all_request_messages().items():
                 self.raw.add(units_for(rid, messages, config.raw_split))
+            self._index_pieces(list(self._blocks_by_record))
 
     def raw_record(self, unit_id: str) -> str | None:
         """Source record (message) of a raw hit, for evaluation mapping."""
@@ -385,6 +390,99 @@ class MemoryRuntime:
                 r: tuple(tuple(x) if isinstance(x, list) else x for x in p)
                 for r, p in json.loads(spans).items()
             }
+
+    def _index_pieces(self, records) -> None:
+        """Design 5.5 (user 11-13): cutting the SBs cuts the raw text. A compiled message is
+        indexed by the pieces its SBs point to, each piece knowing its SBs, so a hit brings its
+        SB by lookup (and an SB its pieces): no choosing among the SBs of a message. A message
+        its SBs all take whole keeps its unit; what no SB points to stays searchable, ownerless."""
+        if self.raw is None or not self.config.raw_pieces:
+            return
+        from mr_mem_aml import line_read
+        from mr_mem_aml.moves import _without
+        from mr_mem_aml.raw_arm import RawUnit, split_content
+
+        units = []
+        for record in dict.fromkeys(records):
+            m = self.source.message_by_record(record)
+            blocks = [
+                b
+                for b in self._blocks_by_record.get(record, ())
+                if self.core.canonical.get(b) is not None
+            ]
+            if m is None or not blocks:
+                continue
+            pieces: dict[tuple | None, list[str]] = {}
+            for b in blocks:
+                ptr = self._pointers.get(b) or {}
+                got, whole, seen = [], False, False
+                for d in [ptr.get("own") or {}, *(ptr.get("parts") or ())]:
+                    if record in d:
+                        seen = True
+                        if d[record] is None:
+                            whole = True
+                        else:
+                            got += [tuple(x) for x in d[record]]
+                spans = (
+                    tuple(sorted(set(got)))
+                    if ptr.get("chars") and seen and got and not whole
+                    else None
+                )
+                pieces.setdefault(spans, []).append(b)
+            if record in self._pieced:
+                self.raw.remove_record(record)
+                self._pieced.discard(record)
+                units += [
+                    RawUnit(f"raw:{record}:{k}", m.user_id, piece, record, m.occurred_at)
+                    for k, piece in enumerate(
+                        split_content(f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}")
+                    )
+                ]
+            if set(pieces) == {None}:
+                self._whole_owners[record] = tuple(blocks)
+                continue
+            self._whole_owners.pop(record, None)
+            self.raw.remove_record(record)
+            units = [u for u in units if u.record_id != record]
+            self._pieced.add(record)
+            label = "User" if m.role == "user" else "Assistant"
+            taken = [s for spans in pieces if spans is not None for s in spans]
+            if None not in pieces:  # what no SB points to: still raw evidence, with no SB
+                left = _without([[0, len(m.content)]], [list(s) for s in taken], m.content)
+                if left:
+                    pieces[tuple(tuple(x) for x in left)] = []
+            for k, (spans, owners) in enumerate(pieces.items()):
+                text = m.content if spans is None else line_read.cut_chars(m.content, spans)
+                for j, piece in enumerate(split_content(f"{label}: {text}")):
+                    units.append(
+                        RawUnit(
+                            f"piece:{record}:{k}:{j}",
+                            m.user_id,
+                            piece,
+                            record,
+                            m.occurred_at,
+                            blocks=tuple(owners),
+                            spans=spans,
+                        )
+                    )
+        if units:
+            self.raw.add(units)
+
+    def _owners(self, unit) -> list[str]:
+        """The SBs a raw hit belongs to, by the index."""
+        blocks = unit.blocks if unit.unit_id.startswith("piece:") else self._whole_owners.get(
+            unit.record_id, ()
+        )
+        return [b for b in blocks if self.core.canonical.get(b) is not None]
+
+    def _pasted(self, record: str) -> list:
+        """Where the pasted text sits in a message, as its SBs' compile said."""
+        out = []
+        for b in self._blocks_by_record.get(record, ()):
+            got = ((self._pointers.get(b) or {}).get("pasted") or {}).get(record)
+            if got:
+                out += [tuple(x) for x in got]
+        return out
 
     def _embed_cached(self, text: str) -> tuple[float, ...]:
         """Projection texts are re-ranked per query; embed each text once."""
@@ -841,6 +939,9 @@ class MemoryRuntime:
                 )
             )
             self._link_blocks(committed[-1])
+            self._index_pieces(
+                [ref.record_id for ref in committed[-1].provenance.source_refs]
+            )
         return committed
 
     def _project(self) -> None:
@@ -1651,7 +1752,92 @@ class MemoryRuntime:
             "threads": lambda: self.source.threads(user_id),
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
             "successors": lambda block: tree.tense.settled_by(block, now),
+            "pasted": self._pasted,
         }
+
+    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
+        """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
+        brings its SB by the index. Down: an SB that was found brings the person's own words it
+        points to. By the message's nature: the assistant's words are not given, its SB says
+        what it said; pasted text is left out. The stretch summaries nearest the question lift
+        their SBs (where in the history to look)."""
+        from mr_mem.memory.retrieval import MemoryRetrievalQuery
+        from mr_mem_aml import line_read
+
+        records: list[str] = []
+        owners: dict[str, list[str]] = {}
+        chars: dict[str, list | None] = {}
+        # the hits are pieces: raw_k counts them, a message's other pieces are not brought along
+        for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
+            r = unit.record_id
+            if r not in owners:
+                records.append(r)
+                owners[r], chars[r] = [], []
+            for b in self._owners(unit):
+                if b not in owners[r]:
+                    owners[r].append(b)
+            if chars[r] is not None:
+                chars[r] = None if unit.spans is None else chars[r] + list(unit.spans)
+        sb_search = None if self.index is None else self.index.retrieval()
+        sb_hits = (
+            []
+            if sb_search is None
+            else [
+                c.memory_id
+                for c in sb_search.search(
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
+                )
+            ]
+        )
+        stretch_hits: list[list[str]] = []
+        if policy.thread_locate:
+            known = {t: x for t, x in self.source.threads(user_id).items() if x.get("summary")}
+            if self.embedding is not None and known:
+                import numpy as np
+
+                q = np.array(self._embed_cached(text))
+
+                def near(t: str) -> float:
+                    v = np.array(self._embed_cached(known[t]["summary"]))
+                    return float(q @ v) / (float(np.linalg.norm(q) * np.linalg.norm(v)) or 1.0)
+
+                best = sorted(known, key=lambda t: (-near(t), t))
+            else:
+                terms = set(lexical_tokens(text))
+                best = sorted(
+                    known,
+                    key=lambda t: (-len(terms & set(lexical_tokens(known[t]["summary"]))), t),
+                )
+            stretch_hits = [list(known[t]["members"]) for t in best[: policy.thread_locate]]
+        fns = self._read_fns(scope, user_id, text)
+        ranked = [
+            b
+            for b in line_read.rank_blocks(
+                records,
+                lambda r: owners.get(r, ()),
+                sb_hits,
+                policy.rrf_k,
+                stretch_hits=stretch_hits,
+            )
+            if self.core.canonical.get(b) is not None
+        ]
+        person = {
+            r for r in records if (m := self.source.message_by_record(r)) and m.role == "user"
+        }
+        ownerless = [r for r in records if not owners[r]]
+        given = [r for r in records if r in person or r in ownerless]
+        return line_read.compose_within(
+            text,
+            ranked,
+            given,
+            fill_records=given,
+            hit_chars={r: chars[r] for r in given},
+            uncompiled_records=ownerless,
+            lang=self.language_of(user_id),
+            policy=policy,
+            hit_blocks=[b for r in records for b in owners[r]] if policy.hit_anchors else [],
+            **{**fns, "blocks_of": lambda r: owners.get(r) or self._blocks_by_record.get(r, ())},
+        )
 
     def _line_read(self, scope, user_id: str, text: str) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
@@ -1660,6 +1846,8 @@ class MemoryRuntime:
         from mr_mem_aml import line_read
 
         policy = self._read_policy()
+        if self.config.raw_pieces:
+            return self._line_read_pieces(scope, user_id, text, policy)
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
         # (LCE shares P1's evidence: what the Lines do not cover is still given, as P1 gives it)
         pool = self._raw_records(user_id, text, policy)
