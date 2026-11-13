@@ -447,7 +447,9 @@ STEP1_TOPIC = {
         "报告，报告讲……」；原文标着「[用户转贴]」的就是转贴。不为它的内容另立 SB，人对它的回应和"
         "决定照常写。但稿子里写的是人自己"
         "的事（人自己写的邮件、帖子里的本人经历、身体状况、计划），那是人的讲述，要在 SB 里写出"
-        "这件事，不论它出现在人的消息里，还是出现在助手复述的原稿里。没有内容的寒暄不成 SB。\n"
+        "这件事，不论它出现在人的消息里，还是出现在助手复述的原稿里。没有内容的寒暄不成 SB。"
+        "人的消息里哪几段是贴进来的文字，写在这个 SB 的 pasted 里（写法同 turns），好和人自己"
+        "的话分开；没有就不写。\n"
         "\n"
         "## 怎么写\n"
         '5. text：一到两句话，按第 2 条的主干写。主语：人和助手的对话写"人""助手"，不用人设或'
@@ -498,7 +500,8 @@ STEP1_TOPIC = {
         '"standing":false,"after":["b1"]}},\n'
         ' {{"turns":"M15","text":"……","when":"before","status":"confirmed",'
         '"standing":false}}]\n'
-        "（第三个 SB 与前面的步骤无关，没有 after，单独放着。）\n"
+        "（第三个 SB 与前面的步骤无关，没有 after，单独放着。人的消息里有贴进来的文字时，"
+        '这个 SB 加上 "pasted":"M3.2-M3.4"。）\n'
         "JSON 之后另起一行写 STOP: M<k>，k 是你编到的最后一条消息。\n"
         "\n"
         "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n"
@@ -553,7 +556,9 @@ STEP1_TOPIC = {
         "themselves (their own email or post telling their own experience, health, plans), that "
         "is the person's account: write that matter in the SB, whether it is in the person's "
         "message or in the original the assistant repeats back. Small talk with nothing in it is "
-        "no SB.\n"
+        "no SB. Which paragraphs of the person's message are pasted text goes into this SB's "
+        "pasted (written like turns), so that the person's own words can be told from them; "
+        "none: leave it out.\n"
         "\n"
         "## Writing an SB\n"
         "5. text: one or two sentences with the core of rule 2. Subject: in a chat with an ass"
@@ -620,7 +625,8 @@ STEP1_TOPIC = {
         '"standing":false,"after":["b1"]}},\n'
         ' {{"turns":"M15","text":"...","when":"before","status":"confirmed",'
         '"standing":false}}]\n'
-        "(The third SB has nothing to do with the earlier steps: no after, it stands alone.)\n"
+        "(The third SB has nothing to do with the earlier steps: no after, it stands alone. An SB "
+        'whose message holds pasted text adds "pasted":"M3.2-M3.4".)\n'
         "After the JSON write a line STOP: M<k>, the last message you compiled.\n"
         "\n"
         "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
@@ -875,6 +881,17 @@ def parse_step1_chat(
             mine, missed = _fragments(texts, sources, own, b.get("from"), b.get("to"))
         else:
             mine = {i: sorted(own[i], key=span_key) if i in own else None for i in sources}
+        # the paragraphs of its messages that are pasted text, not the person's own words (rule 4;
+        # user 11-13: told apart before deciding what the readout is given)
+        p_sources, p_own = _turns(str(b.get("pasted") or ""), n, paras)
+        pasted = {
+            i: (
+                (item_spans(texts[i], p_own[i]) if i in p_own else [[0, len(texts[i])]])
+                if texts
+                else (sorted(p_own[i], key=span_key) if i in p_own else None)
+            )
+            for i in sorted(p_sources & sources)
+        }
         status = str(b.get("status") or "").strip().lower()
         when = str(b.get("when") or "").strip().lower()
         if status == "confirmed" and not when.startswith("before") and all(
@@ -894,6 +911,7 @@ def parse_step1_chat(
                     "own": mine,
                     "parts": [],
                     **({"chars": True, "missed": missed} if texts else {}),
+                    **({"pasted": pasted} if pasted else {}),
                 },
                 "happened": past_as_said(when, status),
                 "standing": b.get("standing") is True or str(b.get("standing")).lower() == "true",
@@ -939,7 +957,31 @@ def parse_step1_chat(
                     if left:
                         mine[i] = left
         _own_code(out, roles, texts)
+        _cut_clean(out, texts)
     return out
+
+
+def _cut_clean(sbs: list[dict], texts: list[str]) -> None:
+    """Cutting the SBs cuts the raw text (design 5.5, user 11-13): of a message several SBs come
+    from, an SB that names it whole keeps what the others do not point to, so each piece of the
+    message has its own SB. Where nothing is left for it (the others cover the message), it
+    stays on the whole message: that piece is truly shared."""
+    for i, text in enumerate(texts):
+        mine = [b for b in sbs if i in b["pointers"]["own"]]
+        # an SB whose copied words were not found (missed) is on the whole message because its
+        # place in it is unknown: the rest is not its piece
+        whole = [
+            b
+            for b in mine
+            if b["pointers"]["own"][i] is None and not b["pointers"].get("missed")
+        ]
+        parts = [s for b in mine for s in (b["pointers"]["own"][i] or ())]
+        if not whole or not parts:
+            continue
+        left = _without([[0, len(text)]], parts, text)
+        if left:
+            for b in whole:
+                b["pointers"]["own"][i] = [list(x) for x in left]
 
 
 def _own_code(sbs: list[dict], roles: list[str], texts: list[str]) -> None:
