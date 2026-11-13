@@ -258,6 +258,8 @@ class MemoryRuntime:
         # compile_window.max_chars_per_user: users past it, and their windows kept raw only
         self._capped: set[str] = set()
         self._capped_windows: set[str] = set()
+        self._copy_windows: set[str] = set()  # windows of a fork's repeated messages
+        self.compile_copies = 0
         self.compile_capped = 0
         self.window_failures = 0
         # upward link raw record -> Blocks compiled from it
@@ -551,6 +553,27 @@ class MemoryRuntime:
                 return None
             return AddJob(request, messages, (), {}, compiled, (wid, seqs, False))
         pending = self.source.pending(user_id)
+        # a forked session repeats its parent's messages (same role, words and time): those
+        # were compiled where they were first stored, so a run of them is a window of raw
+        # text only; what the fork goes on to say is compiled with them as CONTEXT and links
+        # to the parent's steps (user 11-13: the fork joins the one trunk)
+        repeated = self.source.repeated(user_id, (seq for seq, _ in pending))
+        if pending and pending[0][0] in repeated:
+            run = next((i for i, (s, _) in enumerate(pending) if s not in repeated), len(pending))
+            seqs = tuple(seq for seq, _ in pending[:run])
+            self._copy_windows.add(f"{user_id}:w{seqs[0]}")
+            return AddJob(
+                request,
+                tuple(m for _, m in pending[:run]),
+                (),
+                {},
+                None,
+                (f"{user_id}:w{seqs[0]}", seqs, False),
+            )
+        cut = next((i for i, (s, _) in enumerate(pending) if s in repeated), None)
+        if cut is not None:  # copies come next: what is before them is a window of its own
+            pending = pending[:cut]
+            final = True
         end = self._window_end(pending, final)
         if end is None:
             return None
@@ -616,6 +639,9 @@ class MemoryRuntime:
         """Any thread: the model call. Touches no store."""
         if job.compiled is not None:
             return job.compiled
+        if job.window is not None and job.window[0] in self._copy_windows:
+            self.compile_copies += 1  # a fork's repeat of messages compiled elsewhere: raw only
+            return self._journal(job, (), len(job.messages))
         if job.window is not None and job.window[0] in self._capped_windows:
             self.compile_capped += 1  # past the user's cap: raw only, no model call
             return self._journal(job, (), len(job.messages))
@@ -921,6 +947,10 @@ class MemoryRuntime:
         node_of: dict[str, str] = {}
         for _, node_id, state in tree.nodes(far):
             node_of.setdefault(state.state_id, node_id)
+        # what these sessions already hold, a fork's repeat of its parent's start included: the
+        # steps compiled from it are this session's own earlier steps (user 11-13, one trunk)
+        start = min(self.source.seqs_of(m.record_id for m in messages) or [0])
+        held = self.source.session_keys(user_id, sessions, start)
         pool: dict[str, dict] = {}
         for memory in self.core.canonical.load_all():
             if memory.scope != scope or memory.memory_id not in node_of:
@@ -938,6 +968,8 @@ class MemoryRuntime:
                 "at": at,
                 "keys": keys,
                 "session": memory.provenance.source_refs[0].session_id,
+                "mine": memory.provenance.source_refs[0].session_id in sessions
+                or bool(self._step_keys(memory) & held),
                 "open": tree.confirmed(node_of[memory.memory_id], first) is False,
             }
         return {
@@ -976,7 +1008,7 @@ class MemoryRuntime:
             chosen[entry["id"]] = entry
 
         recent = sorted(
-            (e for e in pool.values() if e["session"] in sessions), key=lambda e: e["at"]
+            (e for e in pool.values() if e["mine"]), key=lambda e: e["at"]
         )
         for entry in recent[-12:]:  # this session's latest steps
             take(entry)
@@ -1026,7 +1058,7 @@ class MemoryRuntime:
         for n, entry in enumerate(steps, 1):
             ref = f"N{n}"
             known[ref] = entry["node"]
-            where = here if entry["session"] in sessions else elsewhere
+            where = here if entry["mine"] else elsewhere
             lines.append(
                 f"{ref} [{(entry['at'] + tz).strftime('%Y-%m-%d %H:%M')} {where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
