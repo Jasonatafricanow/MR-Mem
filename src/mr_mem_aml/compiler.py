@@ -514,6 +514,11 @@ class SemanticCompiler:
                         "parts": [
                             {new[use[i]].record_id: p for i, p in d.items()} for d in ptr["parts"]
                         ],
+                        **(
+                            {"pasted": {new[use[i]].record_id: p for i, p in ptr["pasted"].items()}}
+                            if ptr.get("pasted")
+                            else {}
+                        ),
                     }
                 )
                 if ptr
