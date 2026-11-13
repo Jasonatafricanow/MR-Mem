@@ -50,6 +50,9 @@ from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
 
 log = logging.getLogger("mr_mem_aml")
+# earlier steps shown to step 1 as candidates for its links (design 4.6): this session's
+# recent ones, those in progress, and each of the person's messages' nearest ones
+MAX_CANDIDATES = 60
 ORIGIN = "mr-mem-aml"
 
 
@@ -975,11 +978,14 @@ class MemoryRuntime:
         return {
             "pool": pool,
             "sessions": sessions,
+            # each of the person's messages wakes its own steps (design 4.6: by this batch's
+            # content); one mean of the last few lost what a window said earlier on, e.g. a
+            # report pasted from another agent in a window that ends on something else
             "queries": [
-                m.content
+                m.content[:2000]
                 for m in messages
                 if m.role == "user" and not is_noise(m.role, m.content)
-            ][-6:],
+            ][-40:],
             "tz": self.config.tz_minutes,
             "lang": self.language_of(user_id),
         }
@@ -1028,19 +1034,27 @@ class MemoryRuntime:
             if missing:
                 got = self._embed_texts(missing)
                 self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[t]) for t in queries if t], axis=0)
-            qn = float(np.linalg.norm(q)) or 1.0
+            def unit(rows):
+                m = np.array(rows, dtype=float)
+                return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
 
-            def close(entry: dict) -> float:
-                v = np.array(self._vectors[entry["text"]])
-                return float(v @ q) / (float(np.linalg.norm(v)) * qn or 1.0)
+            q = unit([self._vectors[t] for t in queries if t])
 
-            ranked = sorted(older, key=lambda e: -close(e))
-            wake_old = {e["id"] for e in sorted(day[:-6], key=lambda e: -close(e))[:4]}
-            for entry in day[:-6]:  # in-progress intentions woken by this window (design 4.6)
-                if entry["id"] in wake_old:
-                    take(entry)
-            for entry in ranked[:12]:  # any earlier step woken, other sessions included
+            def near(entries: list[dict]) -> list[dict]:
+                """Each message's nearest, then each one's second, ...: a step near only one
+                of the person's messages (a pasted report) is not crowded out by the rest."""
+                if not entries:
+                    return []
+                sims = q @ unit([self._vectors[e["text"]] for e in entries]).T
+                order = [np.argsort(-row)[:3] for row in sims]
+                return list({id(entries[j]): entries[j] for rank in range(3) for row in order
+                             if rank < len(row) for j in [row[rank]]}.values())
+
+            for entry in near(day[:-6])[:4]:  # in-progress intentions woken (design 4.6)
+                take(entry)
+            for entry in near(older):  # any earlier step woken, other sessions included
+                if len(chosen) >= MAX_CANDIDATES:
+                    break
                 take(entry)
         elif queries and older:
             terms = set().union(*(set(lexical_tokens(t)) for t in queries))
@@ -1049,7 +1063,7 @@ class MemoryRuntime:
             )
             for entry in [e for e in scored if terms & set(lexical_tokens(e["text"]))][:12]:
                 take(entry)
-        steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:40]
+        steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
         tz = timedelta(minutes=info["tz"])
         lang = info["lang"]
         here = {"zh": "本会话", "en": "this session"}[lang]

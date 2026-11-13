@@ -584,3 +584,24 @@ def test_candidates_with_vectors_and_many_steps_in_progress(tmp_path):
         assert json.loads(rows[-1][0])["assembly"].get("known")  # candidates were built
     finally:
         rt.close()
+
+
+def test_each_message_of_the_window_wakes_its_own_steps(tmp_path):
+    # a report pasted early in a window that goes on to other things: the step it is about
+    # (another session, another agent) must be a candidate; one mean of the last few messages
+    # lost it (real run: the Codex review of a Claude commit)
+    others = [f"另一件不相干的事{i}" for i in range(30)]
+    backend = LinkBackend()
+    rt = runtime(tmp_path, backend)
+    rt.embedding = FakeEmbedding()
+    try:
+        add(rt, "r0", "claude", "提交了兜底默认打开", *others)
+        rt.flush()
+        tail = [x for i in range(8) for x in (f"后来的话{i}", "好")]
+        add(rt, "r1", "codex", "提交了兜底默认打开", "我核对一下", *tail, start_minute=100)
+        rt.flush()
+        last = [p for p in backend.prompts if "我核对一下" in p and "STEPS" in p][-1]
+        steps = last.split("STEPS", 1)[1].split("CONTEXT", 1)[0]
+        assert re.search(r"N\d+ \[[^\]]*其他会话[^\]]*\] 提交了兜底默认打开", steps)
+    finally:
+        rt.close()
