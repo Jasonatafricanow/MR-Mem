@@ -1022,8 +1022,9 @@ class MemoryRuntime:
         if self.embedding is not None and queries and older:
             import numpy as np
 
-            missing = [t for t in dict.fromkeys([*queries, *(e["text"] for e in older)])
-                       if t and t not in self._vectors]
+            # the older in-progress steps are ranked too, and some of them may be chosen already
+            texts = [*queries, *(e["text"] for e in older), *(e["text"] for e in day[:-6])]
+            missing = [t for t in dict.fromkeys(texts) if t and t not in self._vectors]
             if missing:
                 got = self._embed_texts(missing)
                 self._vectors.update(zip(missing, got, strict=True))
