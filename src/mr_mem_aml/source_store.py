@@ -98,6 +98,8 @@ class AmlSourceStore:
             );
             CREATE INDEX IF NOT EXISTS messages_session
                 ON messages(user_id, session_id, seq);
+            CREATE INDEX IF NOT EXISTS messages_said
+                ON messages(user_id, occurred_at);
             CREATE TABLE IF NOT EXISTS windows (
                 window_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
@@ -441,6 +443,45 @@ class AmlSourceStore:
         return self._select(
             "WHERE user_id=? AND seq BETWEEN ? AND ? ORDER BY seq", (user_id, first_seq, last_seq)
         )
+
+    def repeated(self, user_id: str, seqs) -> set[int]:
+        """Of these seqs, the messages another session already holds (same role, words and given
+        time, stored earlier): a forked session's shared start. They are compiled once, where
+        they were first stored; the fork goes on from those steps."""
+        seqs = list(seqs)
+        out: set[int] = set()
+        with self._lock:
+            for k in range(0, len(seqs), 500):
+                part = seqs[k : k + 500]
+                out.update(
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT m.seq FROM messages m WHERE m.user_id=? AND m.time_given=1 AND "
+                        f"m.seq IN ({','.join('?' * len(part))}) AND EXISTS (SELECT 1 FROM "
+                        "messages o WHERE o.user_id=m.user_id AND o.session_id<>m.session_id "
+                        "AND o.seq<m.seq AND o.occurred_at=m.occurred_at AND o.role=m.role "
+                        "AND o.content=m.content)",
+                        [user_id, *part],
+                    )
+                )
+        return out
+
+    def session_keys(self, user_id: str, sessions, before_seq: int) -> set[tuple]:
+        """(role, words, given time) of these sessions' messages stored before ``before_seq``:
+        what a session holds, its repeat of a parent's start included."""
+        sessions = list(sessions)
+        if not sessions:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role, content, occurred_at, time_given FROM messages WHERE user_id=? AND "
+                f"seq<? AND session_id IN ({','.join('?' * len(sessions))})",
+                [user_id, before_seq, *sessions],
+            ).fetchall()
+        return {
+            (r, c, datetime.fromisoformat(t).isoformat() if g is None or g else None)
+            for r, c, t, g in rows
+        }
 
     def seqs_of(self, record_ids) -> list[int]:
         """The seqs of these records (those stored), in no particular order."""

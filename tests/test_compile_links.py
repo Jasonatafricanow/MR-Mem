@@ -338,27 +338,6 @@ def test_candidates_come_from_earlier_windows_and_other_sessions(tmp_path):
         rt.close()
 
 
-def test_a_fork_goes_on_from_the_shared_step_and_its_copy_is_not_linked_to_it(tmp_path):
-    # s2 repeats s1's messages with the same times (a fork), then goes on. What the fork goes
-    # on to say builds on the shared step, so that step stays a candidate; the copy compiled
-    # in s2 is the same step and is never linked to it.
-    backend = LinkBackend(links={"共享的消息一": ["N1"], "新的想法": ["N1"]})
-    rt = runtime(tmp_path, backend)
-    try:
-        add(rt, "r1", "s1", "共享的消息一", "共享的回答一")
-        rt.flush()
-        add(rt, "r2", "s2", "共享的消息一", "共享的回答一", "新的想法", "好")  # same timestamps
-        rt.flush()
-        content, parents, _ = graph(tmp_path)
-        assert [c for c in content.values() if c == "共享的消息一"] == ["共享的消息一"] * 2
-        second = [p for p in backend.prompts if "新的想法" in p and "STEPS" in p][0]
-        assert re.search(r"N1 \[[^\]]*\] 共享的消息一", second)  # the original is offered
-        assert parents.get("新的想法") == ["共享的消息一"]  # the fork goes on from it
-        assert "共享的消息一" not in parents  # the copy is not linked to the original
-    finally:
-        rt.close()
-
-
 def test_only_earlier_steps_are_candidates(tmp_path):
     backend = LinkBackend()
     rt = runtime(tmp_path, backend)
@@ -541,5 +520,26 @@ def test_two_sbs_cut_from_one_message_can_be_linked(tmp_path):
         rt.flush()
         _, parents, _ = graph(tmp_path)
         assert parents.get("按方案改代码") == ["先定方案"]
+    finally:
+        rt.close()
+
+
+def test_a_forks_shared_start_is_compiled_once_and_the_fork_joins_the_trunk(tmp_path):
+    # user 11-13: s2 repeats s1's start (same role, words, time); those messages were compiled
+    # in s1, so s2 compiles only what it goes on to say, which links to s1's step - one trunk
+    backend = LinkBackend(links={"新的想法": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    try:
+        add(rt, "r1", "s1", "共享的消息一", "共享的回答一")
+        rt.flush()
+        add(rt, "r2", "s2", "共享的消息一", "共享的回答一", "新的想法", "好")  # same timestamps
+        rt.flush()
+        content, parents, _ = graph(tmp_path)
+        assert [c for c in content.values() if c == "共享的消息一"] == ["共享的消息一"]  # once
+        step1 = [p for p in backend.prompts if not re.search(r"\nSBS[:：]\n", p)]
+        new = [p.split("\nNEW", 1)[1] for p in step1]
+        assert sum("共享的消息一" in n for n in new) == 1  # the copy was not sent to the model
+        assert parents.get("新的想法") == ["共享的消息一"]  # the fork goes on from s1's step
+        assert rt.compile_copies == 1
     finally:
         rt.close()
