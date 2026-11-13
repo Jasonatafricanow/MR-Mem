@@ -543,3 +543,44 @@ def test_a_forks_shared_start_is_compiled_once_and_the_fork_joins_the_trunk(tmp_
         assert rt.compile_copies == 1
     finally:
         rt.close()
+
+
+class FakeEmbedding:
+    """Deterministic vectors, so the retrieval path of the candidates runs without a provider."""
+
+    def embed(self, text):
+        import hashlib
+
+        h = hashlib.sha256(text.encode("utf-8")).digest()
+        return [b / 255 for b in h[:16]]
+
+
+def test_candidates_with_vectors_and_many_steps_in_progress(tmp_path):
+    # more than 6 steps in progress, all of them this session's recent steps: the older ones
+    # are ranked by their vectors though already chosen (real run: KeyError, no candidates)
+    plans = [f"计划第{i}件事" for i in range(8)]
+
+    class Backend(LinkBackend):
+        def complete(self, prompt):
+            out = super().complete(prompt)
+            for p in plans:
+                out = out.replace(f'"text": "{p}", "when": "before", "status": "confirmed"',
+                                  f'"text": "{p}", "when": "after", "status": "likely"')
+            return out
+
+    backend = Backend(links={"做完第一件": ["N1"]})
+    rt = runtime(tmp_path, backend)
+    rt.embedding = FakeEmbedding()
+    try:
+        add(rt, "r0", "s0", "别的会话的一件事", "好")  # not this session's: ranked by vectors
+        rt.flush()
+        add(rt, "r1", "s1", *plans, start_minute=5)
+        rt.flush()
+        add(rt, "r2", "s1", "做完第一件", "好", start_minute=60)
+        rt.flush()
+        rows = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite").execute(
+            "SELECT compiled FROM windows ORDER BY first_seq"
+        ).fetchall()
+        assert json.loads(rows[-1][0])["assembly"].get("known")  # candidates were built
+    finally:
+        rt.close()
