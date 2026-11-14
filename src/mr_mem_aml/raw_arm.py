@@ -106,6 +106,36 @@ def _parts(content: str, split: int) -> list[tuple[str, tuple[int, ...] | None]]
     return out
 
 
+def reply_parts(content: str, regions) -> list[tuple[tuple[int, int], ...]]:
+    """A long reply inside ``regions`` (character spans) as its paragraphs, joined in order until
+    each part reaches RAW_PART_CHARS: the spans of each part. So a hit is the paragraphs the
+    question is on, not the whole reply (design 3, 11-09: only the paragraphs hit are given)."""
+    import re
+
+    paras: list[tuple[int, int]] = []
+    for a, z in regions:
+        at = a
+        for gap in re.finditer(r"\n[ \t]*\n\s*", content[a:z]):
+            if content[at : a + gap.start()].strip():
+                paras.append((at, a + gap.start()))
+            at = a + gap.end()
+        if content[at:z].strip():
+            paras.append((at, z))
+    out: list[list[tuple[int, int]]] = []
+    cur: list[tuple[int, int]] = []
+    for p in paras:
+        cur.append(p)
+        if sum(e - b for b, e in cur) >= RAW_PART_CHARS:
+            out.append(cur)
+            cur = []
+    if cur:  # a short tail joins the part before it
+        if out:
+            out[-1] += cur
+        else:
+            out.append(cur)
+    return [tuple(x) for x in out]
+
+
 def units_for(request_id: str, messages, split: int = 0) -> list[RawUnit]:
     """P1 unit construction for one Add request (messages in request order); with ``split``, a
     long message as its parts (_parts)."""
