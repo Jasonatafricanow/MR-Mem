@@ -115,6 +115,9 @@ class LineReadPolicy:
     # are in; no step is added by walking the Line (reach, extend, gap do nothing), and the SBs
     # found are counted once (``sbs``), whatever search found them
     by_stretch: bool = False
+    # off: where pieces are indexed, a hit on the assistant's words finds no SB (the person's
+    # words, the SB texts and the summaries do); its paragraphs hit are hung under an SB found
+    told_finds: bool = True
     # each SB shown carries the words it projects (its pointers' paragraphs or characters) inside
     # its own item, beside the raw hits: an SB is a projection, not a record, and the details a
     # question asks for stay in the words (BEAM holdout 11-02: 91% of the gold messages reached an
