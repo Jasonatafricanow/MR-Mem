@@ -44,6 +44,11 @@ THREAD = {
     "zh": "【问题所在的一段：总结，以及其中和问题最相关的步骤】",
     "en": "[The stretch the question is on: its summary, and its steps nearest the question]",
 }
+PART = {
+    "zh": "【一条线上的一截：先是这一截的概述（帮助理解，不是证据），然后是检索到的步骤和人的原话（原话才是证据）】",
+    "en": "[A part of a line: first what happened in it in short (to understand, not evidence), "
+    "then the steps found and the person's own words (the words are the evidence)]",
+}
 FILL = {
     "zh": "【检索到、上面没有覆盖的其他原文】",
     "en": "[Other raw messages the search found, not covered above]",
@@ -105,6 +110,11 @@ class LineReadPolicy:
     # >0: the stretches whose summaries are nearest the question lift their SBs (design: the
     # summary is for finding where in the history to look); this many stretches
     thread_locate: int = 0
+    # the scale of the readout is held by the line's local projection (design 5.5, user 11-14):
+    # the SBs found are given with their words under the summary of the part of the line they
+    # are in; no step is added by walking the Line (reach, extend, gap do nothing), and the SBs
+    # found are counted once (``sbs``), whatever search found them
+    by_stretch: bool = False
     # each SB shown carries the words it projects (its pointers' paragraphs or characters) inside
     # its own item, beside the raw hits: an SB is a projection, not a record, and the details a
     # question asks for stay in the words (BEAM holdout 11-02: 91% of the gold messages reached an
@@ -525,9 +535,9 @@ def compose(
         near(top, parents, children, policy.reach) - seen, key=lambda b: (-relevance(b), b)
     )
     found = set(top)  # what the search found; the Line adds the rest
-    top = [*top, *around[: policy.extend]]
+    top = [*top, *([] if policy.by_stretch else around[: policy.extend])]
     if (
-        policy.thread_k
+        policy.thread_k and not policy.by_stretch
     ):  # the stretches the anchors are in: each with its steps nearest the question
         known = threads()
         of_block = {b: t for t, x in known.items() for b in x["members"]}
@@ -776,17 +786,35 @@ def compose(
                 out.append(line)
         return ("\n" + CARRIED[lang] + "\n" + "\n".join(out)) if out else ""
 
+    def part_summary(t: str) -> str:  # where the part sits, and what happened in it
+        here = sorted(
+            (b for b in known_parts[t]["members"] if step(b).text),
+            key=lambda b: (*_order(step(b)), b),
+        )
+        a, z = (at_b(here[0]), at_b(here[-1])) if here else ("", "")
+        at_span = f"[{a}{' - ' + z if z != a else ''}] " if a else ""
+        return at_span + (known_parts[t].get("summary") or "")
+
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
-    shown = (set(hits) | between(set(hits), parents, policy.gap)) - seen
+    shown = (
+        set(hits) | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
+    ) - seen
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
             if hang([b for b in blocks_of(record) if b in shown], m, text):
                 under_sb.add(record)
-    for group in sorted(
-        pieces(shown, parents), key=lambda g: min(rank.get(b, len(hits)) for b in g)
-    ):
+    part_of: dict[str, str] = {}
+    known_parts: dict[str, dict] = {}
+    if policy.by_stretch:  # the SBs found, by the part of the line they are in
+        known_parts = threads()
+        part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in shown}
+        groups = [{b for b in shown if part_of.get(b) == t} for t in set(part_of.values())]
+        groups += [{b} for b in shown if b not in part_of]
+    else:
+        groups = pieces(shown, parents)
+    for group in sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g)):
         chain = sorted(group, key=lambda b: (*_order(step(b)), b))
         best = min(rank.get(b, len(hits)) for b in group)
         head = (
@@ -799,7 +827,14 @@ def compose(
             {
                 "id": f"line:{head}",
                 "kind": "line",
-                "content": line_head + "\n" + show(chain, lambda b: b in rank, hung_under) + listed,
+                "content": (
+                    PART[lang] + "\n" + part_summary(part_of[chain[0]])
+                    if chain[0] in part_of
+                    else line_head
+                )
+                + "\n"
+                + show(chain, lambda b: b in rank, hung_under)
+                + listed,
                 "score": float(len(top) - best),
                 "occurred_at": step(head).time,
             }
