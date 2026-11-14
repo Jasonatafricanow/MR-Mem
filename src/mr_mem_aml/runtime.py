@@ -400,7 +400,7 @@ class MemoryRuntime:
             return
         from mr_mem_aml import line_read
         from mr_mem_aml.moves import _without
-        from mr_mem_aml.raw_arm import RawUnit, split_content
+        from mr_mem_aml.raw_arm import RawUnit, reply_parts, split_content
 
         units = []
         for record in dict.fromkeys(records):
@@ -438,7 +438,17 @@ class MemoryRuntime:
                         split_content(f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}")
                     )
                 ]
-            if set(pieces) == {None}:
+            # a long reply is indexed by its paragraphs, still under its SBs: a hit is then the
+            # paragraphs the question is on, which is all of the assistant's words the readout gives
+            reply = (
+                {
+                    spans: reply_parts(m.content, [(0, len(m.content))] if spans is None else spans)
+                    for spans in pieces
+                }
+                if m.role != "user"
+                else {}
+            )
+            if set(pieces) == {None} and len(reply.get(None, ())) < 2:
                 self._whole_owners[record] = tuple(blocks)
                 continue
             self._whole_owners.pop(record, None)
@@ -452,19 +462,22 @@ class MemoryRuntime:
                 if left:
                     pieces[tuple(tuple(x) for x in left)] = []
             for k, (spans, owners) in enumerate(pieces.items()):
-                text = m.content if spans is None else line_read.cut_chars(m.content, spans)
-                for j, piece in enumerate(split_content(f"{label}: {text}")):
-                    units.append(
-                        RawUnit(
-                            f"piece:{record}:{k}:{j}",
-                            m.user_id,
-                            piece,
-                            record,
-                            m.occurred_at,
-                            blocks=tuple(owners),
-                            spans=spans,
+                parts = reply.get(spans) or ()
+                for n, part in enumerate(parts if len(parts) > 1 else [spans]):
+                    text = m.content if part is None else line_read.cut_chars(m.content, part)
+                    for j, piece in enumerate(split_content(f"{label}: {text}")):
+                        units.append(
+                            RawUnit(
+                                f"piece:{record}:{k}:{n}.{j}" if len(parts) > 1
+                                else f"piece:{record}:{k}:{j}",
+                                m.user_id,
+                                piece,
+                                record,
+                                m.occurred_at,
+                                blocks=tuple(owners),
+                                spans=part,
+                            )
                         )
-                    )
         if units:
             self.raw.add(units)
 
@@ -1825,7 +1838,9 @@ class MemoryRuntime:
             r for r in records if (m := self.source.message_by_record(r)) and m.role == "user"
         }
         ownerless = [r for r in records if not owners[r]]
-        given = [r for r in records if r in person or r in ownerless]
+        # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)
+        told = {r for r in records if r not in person and owners[r]}
+        given = [r for r in records if r in person or r in ownerless or r in told]
         hit_blocks = [b for r in records for b in owners[r]] if policy.hit_anchors else []
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
             found = set(ranked[: policy.sbs])

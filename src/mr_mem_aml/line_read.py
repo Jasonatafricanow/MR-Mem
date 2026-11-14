@@ -524,10 +524,10 @@ def compose(
                 out += [
                     line(b, whole(b)),
                     *hung(b),
-                    *(told(a, "  - ") for a in under.get(b, ())),
+                    *(x for a in under.get(b, ()) for x in (told(a, "  - "), *hung(a))),
                 ]
             elif b in under.get(None, ()):
-                out.append(told(b, ""))
+                out += [told(b, ""), *hung(b)]
         return "\n".join(out)
 
     # the fused search finds anchors; the Line around them finds the rest
@@ -605,6 +605,10 @@ def compose(
             if policy.assistant == "told" and not said(
                 block
             ):  # what the person was told: by its index only
+                # where pieces are indexed, the paragraphs of it the question hit are given too
+                for record in sources(block) if hit_chars else ():
+                    if record in hit_chars and record in set(raw_records):
+                        take_hit(record)
                 continue
             # a message the raw search hit is given whole: the search matched the message, not the
             # part of it this SB points to, and a message cut into several SBs would otherwise show
@@ -712,7 +716,11 @@ def compose(
     def hang(blocks: Sequence[str], m: RawMessage, text: str) -> bool:
         """Under the closest of ``blocks`` (the SB a hit's rank goes to, rank_blocks); under "told"
         an assistant's step gives its first line only, so a person's step holds it."""
-        at = [b for b in blocks if policy.assistant != "told" or said(b)]
+        at = [
+            b
+            for b in blocks
+            if policy.assistant != "told" or said(b) or (hit_chars is not None and m.role != "user")
+        ]
         if at:
             hanging.setdefault(max(at, key=relevance), []).append((m, text))
         return bool(at)

@@ -129,7 +129,8 @@ def test_a_hit_piece_brings_its_own_sb_and_the_readout_follows_the_messages_natu
         assert "Leave the quarterly report" not in database
         steps = read("dump the schema load")
         assert "lists the migration steps" in steps  # the assistant: its SB says what it said
-        assert "Step one: dump the schema" not in steps  # its words are not given
+        assert "Step one: dump the schema" in steps  # the words the question hit, as said
+        assert "Step one: dump the schema" not in database  # not hit: its SB's line only
     finally:
         rt.close()
 
@@ -160,5 +161,38 @@ def test_the_sbs_found_are_counted_once_and_no_step_is_walked_to(tmp_path: Path)
         # five pieces were searched, one SB is given: not the other SB, nor its words
         assert "puts the quarterly report off" not in text
         assert "Leave the quarterly report" not in text
+    finally:
+        rt.close()
+
+
+def test_of_a_long_reply_only_the_paragraphs_hit_are_given_under_its_sb(tmp_path: Path):
+    reply = (
+        "Step one: dump the schema with pg_dump and keep the file under version control. " * 5
+        + "\n\n"
+        + "Step two: load it into the new cluster and compare the row counts table by table. " * 5
+        + "\n\n"
+        + "Aside: the zebra enclosure at the city zoo reopens in spring after the renovation. " * 5
+    )
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 2, "hard": 4},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={"raw_k": 1, "sb_k": 1, "sbs": 2, "by_stretch": True, "assistant": "told",
+                   "raw_of_sb": "hits", "raw_under_sb": True, "sb_raw": True, "marks": False},
+    )
+    rt = MemoryRuntime(config, compiler=SemanticCompiler(TwoThings(), scene="chat", blocks=True))
+    try:
+        rt.add({"request_id": "r1", "user_id": "u1", "session_id": "s1", "messages": [
+            {"role": "user", "content": SAID, "timestamp": 1_690_000_000_000},
+            {"role": "assistant", "content": reply, "timestamp": 1_690_000_060_000},
+        ]})
+        rt.flush()
+        found = rt.search({"user_id": "u1", "query": "zebra enclosure zoo", "top_k": 20})
+        text = "\n".join(i["content"] for i in found["data"])
+        assert "zebra enclosure" in text  # the paragraph hit, in the assistant's words
+        assert "pg_dump" not in text  # not the rest of the reply
     finally:
         rt.close()
