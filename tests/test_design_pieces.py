@@ -223,3 +223,12 @@ def test_the_assistants_words_can_be_kept_from_finding_sbs(tmp_path: Path):
         assert "lists the migration steps" not in text  # its words alone find no SB
     finally:
         rt.close()
+
+
+def test_a_question_is_placed_on_parts_and_the_parts_converging_on_them_come_along():
+    # user 11-15: the parts found first, then the parts joined to them by "takes up again"
+    # (either way); a part no search found and nothing joins stays out
+    lists = [["t3", "t3", "sb9"], ["t3", "t7"], ["t7", "t5"]]
+    taken_up_from = {"t3": "t1", "t8": "t3", "t6": "t5"}
+    assert lr.converging_parts(lists, taken_up_from, locate=2) == ["t3", "t1", "t8", "t7"]
+    assert lr.converging_parts(lists, taken_up_from, locate=1) == ["t3", "t1", "t8"]

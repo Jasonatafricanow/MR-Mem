@@ -115,6 +115,12 @@ class LineReadPolicy:
     # are in; no step is added by walking the Line (reach, extend, gap do nothing), and the SBs
     # found are counted once (``sbs``), whatever search found them
     by_stretch: bool = False
+    # with by_stretch: the question is placed on parts of the line, not on SBs (user 11-15). The
+    # three searches rank the parts (a hit on an SB or on its words counts for its part, a
+    # summary for itself); the first ``thread_locate`` parts bring the parts they take up again
+    # and the parts that take them up (the parts converging on one matter), and the SBs of all
+    # of those are the readout: ``sbs`` does not cut it
+    converge: bool = False
     # off: where pieces are indexed, a hit on the assistant's words finds no SB (the person's
     # words, the SB texts and the summaries do); its paragraphs hit are hung under an SB found
     told_finds: bool = True
@@ -241,6 +247,36 @@ def rank_blocks(
         )
     }
     return sorted(score, key=lambda b: (-score[b], first[b]))
+
+
+def converging_parts(
+    lists: Sequence[Sequence[str]],
+    taken_up_from: dict[str, str],
+    locate: int,
+    rrf_k: int = 60,
+) -> list[str]:
+    """The parts of the line a question is placed on. ``lists``: parts in the order each search
+    found them (a part may repeat; its first place counts). The first ``locate`` by reciprocal
+    rank, each followed by the parts joined to it by "takes up again" (either way, any depth)."""
+    score: dict[str, float] = {}
+    first: dict[str, int] = {}
+    for found in lists:
+        for rank, part in enumerate(dict.fromkeys(found), 1):
+            score[part] = score.get(part, 0.0) + 1 / (rrf_k + rank)
+            first.setdefault(part, len(first))
+    joined: dict[str, set[str]] = {}
+    for later, earlier in taken_up_from.items():
+        joined.setdefault(later, set()).add(earlier)
+        joined.setdefault(earlier, set()).add(later)
+    out: list[str] = []
+    for seed in sorted(score, key=lambda t: (-score[t], first[t]))[:locate]:
+        frontier = [seed]
+        while frontier:
+            part = frontier.pop(0)
+            if part not in out:
+                out.append(part)
+                frontier.extend(sorted(joined.get(part, ())))
+    return out
 
 
 def between(hits: set[str], parents: Callable[[str], Sequence[str]], gap: int) -> set[str]:
