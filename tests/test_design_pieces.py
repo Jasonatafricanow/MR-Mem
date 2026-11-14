@@ -196,3 +196,30 @@ def test_of_a_long_reply_only_the_paragraphs_hit_are_given_under_its_sb(tmp_path
         assert "pg_dump" not in text  # not the rest of the reply
     finally:
         rt.close()
+
+
+def test_the_assistants_words_can_be_kept_from_finding_sbs(tmp_path: Path):
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 2, "hard": 4},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={"raw_k": 1, "sb_k": 1, "sbs": 1, "by_stretch": True, "told_finds": False,
+                   "assistant": "told", "raw_of_sb": "hits", "raw_under_sb": True,
+                   "sb_raw": True, "marks": False},
+    )
+    rt = MemoryRuntime(config, compiler=SemanticCompiler(TwoThings(), scene="chat", blocks=True))
+    try:
+        rt.add({"request_id": "r1", "user_id": "u1", "session_id": "s1", "messages": [
+            {"role": "user", "content": SAID, "timestamp": 1_690_000_000_000},
+            {"role": "assistant", "content": "Step one: dump the schema. Step two: load it.",
+             "timestamp": 1_690_000_060_000},
+        ]})
+        rt.flush()
+        found = rt.search({"user_id": "u1", "query": "dump the schema load", "top_k": 20})
+        text = "\n".join(i["content"] for i in found["data"])
+        assert "lists the migration steps" not in text  # its words alone find no SB
+    finally:
+        rt.close()

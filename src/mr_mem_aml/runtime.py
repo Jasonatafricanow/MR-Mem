@@ -1781,8 +1781,23 @@ class MemoryRuntime:
         owners: dict[str, list[str]] = {}
         chars: dict[str, list | None] = {}
         # the hits are pieces: raw_k counts them, a message's other pieces are not brought along
-        for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
+        # told_finds off: the assistant's words find no SB. raw_k counts the other pieces; the
+        # assistant's pieces met on the way (as near the question as those) are only hung under
+        # an SB found otherwise
+        finders: list[str] = []
+        left = policy.raw_k
+        for unit, _ in self.raw.search(
+            user_id, text, min(policy.raw_k, 100) if policy.told_finds else 100
+        ):
             r = unit.record_id
+            if not policy.told_finds:
+                if left <= 0:
+                    break
+                m = self.source.message_by_record(r)
+                if m is None or m.role == "user" or not self._owners(unit):
+                    left -= 1
+                    if r not in finders:
+                        finders.append(r)
             if r not in owners:
                 records.append(r)
                 owners[r], chars[r] = [], []
@@ -1826,7 +1841,7 @@ class MemoryRuntime:
         ranked = [
             b
             for b in line_read.rank_blocks(
-                records,
+                records if policy.told_finds else finders,
                 lambda r: owners.get(r, ()),
                 sb_hits,
                 policy.rrf_k,
