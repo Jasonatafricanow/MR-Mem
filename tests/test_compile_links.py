@@ -605,3 +605,22 @@ def test_each_message_of_the_window_wakes_its_own_steps(tmp_path):
         assert re.search(r"N\d+ \[[^\]]*其他会话[^\]]*\] 提交了兜底默认打开", steps)
     finally:
         rt.close()
+
+
+def test_steps_show_no_time_where_the_source_gave_none(tmp_path):
+    # real run (BEAM, messages without times): STEPS showed the day the message was taken in,
+    # and step 1 worked "next week" out from it
+    backend = LinkBackend()
+    rt = runtime(tmp_path, backend)
+    try:
+        for rid, texts in (("r1", ("先定方案", "好")), ("r2", ("按方案改代码", "改完了"))):
+            rt.add({"request_id": rid, "user_id": "u1", "session_id": "s1", "messages": [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": t}
+                for i, t in enumerate(texts)]})
+            rt.flush()
+        steps = [p.split("STEPS", 1)[1].split("NEW", 1)[0] for p in backend.prompts
+                 if "按方案改代码" in p and "STEPS" in p]
+        assert steps and "N1 [" in steps[-1]
+        assert not re.search(r"N1 \[\d{4}-", steps[-1])
+    finally:
+        rt.close()

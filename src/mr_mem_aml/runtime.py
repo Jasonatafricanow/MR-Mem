@@ -1083,6 +1083,10 @@ class MemoryRuntime:
                 "node": node_of[memory.memory_id],
                 "text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
                 "at": at,
+                # the source gave no time: "at" is only the order (when it was taken in)
+                "timed": any(
+                    self.source.time_given(r.record_id) for r in memory.provenance.source_refs
+                ),
                 "keys": keys,
                 "session": memory.provenance.source_refs[0].session_id,
                 "mine": memory.provenance.source_refs[0].session_id in sessions
@@ -1189,7 +1193,9 @@ class MemoryRuntime:
             known[ref] = entry["node"]
             where = here if entry["mine"] else elsewhere
             lines.append(
-                f"{ref} [{(entry['at'] + tz).strftime('%Y-%m-%d %H:%M')} {where}"
+                # no time shown where the source gave none: the model would work out
+                # "next week" from the day the message was taken in
+                f"{ref} [{(entry['at'] + tz).strftime('%Y-%m-%d %H:%M ') if entry['timed'] else ''}{where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
             )
         return {"steps": lines, "known": known}
