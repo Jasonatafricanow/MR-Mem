@@ -1826,6 +1826,11 @@ class MemoryRuntime:
         }
         ownerless = [r for r in records if not owners[r]]
         given = [r for r in records if r in person or r in ownerless]
+        hit_blocks = [b for r in records for b in owners[r]] if policy.hit_anchors else []
+        if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
+            found = set(ranked[: policy.sbs])
+            given = [r for r in given if r in ownerless or found & set(owners[r])]
+            hit_blocks = []
         return line_read.compose_within(
             text,
             ranked,
@@ -1835,7 +1840,7 @@ class MemoryRuntime:
             uncompiled_records=ownerless,
             lang=self.language_of(user_id),
             policy=policy,
-            hit_blocks=[b for r in records for b in owners[r]] if policy.hit_anchors else [],
+            hit_blocks=hit_blocks,
             **{**fns, "blocks_of": lambda r: owners.get(r) or self._blocks_by_record.get(r, ())},
         )
 

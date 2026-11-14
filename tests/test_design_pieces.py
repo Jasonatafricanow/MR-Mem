@@ -132,3 +132,33 @@ def test_a_hit_piece_brings_its_own_sb_and_the_readout_follows_the_messages_natu
         assert "Step one: dump the schema" not in steps  # its words are not given
     finally:
         rt.close()
+
+
+def test_the_sbs_found_are_counted_once_and_no_step_is_walked_to(tmp_path: Path):
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 2, "hard": 4},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={"raw_k": 5, "sb_k": 5, "sbs": 1, "by_stretch": True, "assistant": "told",
+                   "raw_of_sb": "hits", "raw_under_sb": True, "sb_raw": True, "marks": False},
+    )
+    rt = MemoryRuntime(config, compiler=SemanticCompiler(TwoThings(), scene="chat", blocks=True))
+    try:
+        rt.add({"request_id": "r1", "user_id": "u1", "session_id": "s1", "messages": [
+            {"role": "user", "content": SAID, "timestamp": 1_690_000_000_000},
+            {"role": "assistant", "content": "Step one: dump the schema. Step two: load it.",
+             "timestamp": 1_690_000_060_000},
+        ]})
+        rt.flush()
+        found = rt.search({"user_id": "u1", "query": "which database PostgreSQL", "top_k": 20})
+        text = "\n".join(i["content"] for i in found["data"])
+        assert "decides to move the database" in text
+        assert "We will move the database to PostgreSQL." in text  # the SB brings its words
+        # five pieces were searched, one SB is given: not the other SB, nor its words
+        assert "puts the quarterly report off" not in text
+        assert "Leave the quarterly report" not in text
+    finally:
+        rt.close()
