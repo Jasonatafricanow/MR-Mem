@@ -1824,6 +1824,7 @@ class MemoryRuntime:
             ]
         )
         stretch_hits: list[list[str]] = []
+        best: list[str] = []
         if policy.thread_locate:
             known = {t: x for t, x in self.source.threads(user_id).items() if x.get("summary")}
             if self.embedding is not None and known:
@@ -1855,6 +1856,32 @@ class MemoryRuntime:
             )
             if self.core.canonical.get(b) is not None
         ]
+        if policy.by_stretch and policy.converge:
+            # the question is placed on parts of the line; an SB in no part stands for itself
+            parts = self.source.threads(user_id)
+            part_of = {b: t for t, x in parts.items() for b in x["members"]}
+            located = line_read.converging_parts(
+                [
+                    [
+                        part_of.get(b, b)
+                        for r in (records if policy.told_finds else finders)
+                        for b in owners.get(r, ())
+                    ],
+                    [part_of.get(b, b) for b in sb_hits],
+                    best[: policy.thread_locate],
+                ],
+                {t: x["origin"]["thread"] for t, x in parts.items() if x.get("origin")},
+                policy.thread_locate,
+                policy.rrf_k,
+            )
+            ranked = [
+                b
+                for b in dict.fromkeys(
+                    m for t in located for m in (parts[t]["members"] if t in parts else [t])
+                )
+                if self.core.canonical.get(b) is not None
+            ]
+            policy = replace(policy, sbs=max(1, len(ranked)))
         person = {
             r for r in records if (m := self.source.message_by_record(r)) and m.role == "user"
         }
