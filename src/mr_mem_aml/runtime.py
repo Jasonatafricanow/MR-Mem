@@ -900,7 +900,14 @@ class MemoryRuntime:
                 user_id,
                 wid,
                 seqs[min(kept, len(seqs)) - 1],
-                {m.memory_id: t for m, t in zip(committed, placement["threads"], strict=True) if t},
+                {
+                    **placement.get("taken_in", {}),
+                    **{
+                        m.memory_id: t
+                        for m, t in zip(committed, placement["threads"], strict=True)
+                        if t
+                    },
+                },
                 placement.get("summaries", {}),
                 placement.get("origins", {}),
             )
@@ -1231,20 +1238,42 @@ class MemoryRuntime:
             if (m := self.core.canonical.get(b)) is not None
         ]
         closed = [t for t, x in live.items() if x["summary"]]
-        earlier = sorted(closed, key=lambda t: -live[t]["last_seq"])[:8]
-        if self.embedding is not None and len(closed) > len(earlier):
+        # what a stretch here may take up again (user 11-15): the closed stretches, and the SBs
+        # standing alone (a course of one SB is no stretch and has no summary: the SB is its own
+        # summary; it joins the stretch that takes it up). Offered per SB: each SB of the window
+        # wakes the earlier SBs nearest it, and what they are in is offered; one pooled list for
+        # the window left most of a window of unrelated things without their earlier course
+        in_a_stretch = {m for x in known.values() for m in x["members"]}
+        unit_of: dict[str, tuple[str, str]] = {
+            m: ("t", t) for t in closed for m in live[t]["members"] if m in node_of
+        }
+        for b in node_of:
+            if b not in in_a_stretch:
+                unit_of[b] = ("b", b)
+        old_text = {
+            b: text(m) for b in unit_of if (m := self.core.canonical.get(b)) is not None
+        }
+        latest = [("t", t) for t in sorted(closed, key=lambda t: -live[t]["last_seq"])]
+        earlier: list[tuple[str, str]] = latest[:8]
+        if self.embedding is not None and old_text:
             import numpy as np
 
             texts = [text(m) for m in committed]
-            missing = [x for x in [*texts, *(live[t]["summary"] for t in closed)]]
-            missing = [x for x in dict.fromkeys(missing) if x not in self._vectors]
+            missing = [
+                x for x in dict.fromkeys([*texts, *old_text.values()]) if x not in self._vectors
+            ]
             if missing:
                 got = yield (self._embed_texts, missing)
                 self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[x]) for x in texts], axis=0)
-            vecs = np.array([self._vectors[live[t]["summary"]] for t in closed])
-            near = vecs @ q / (np.linalg.norm(vecs, axis=1) * np.linalg.norm(q) + 1e-9)
-            earlier = list(dict.fromkeys(earlier[:3] + [closed[i] for i in np.argsort(-near)]))[:8]
+            olds = list(old_text)
+            vecs = np.array([self._vectors[old_text[b]] for b in olds])
+            vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9)
+            woken = [
+                unit_of[olds[j]]
+                for x in texts
+                for j in np.argsort(-(vecs @ np.array(self._vectors[x])))[:2]
+            ]
+            earlier = list(dict.fromkeys([*woken, *latest[:3]]))
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
         day = [
             b
@@ -1280,7 +1309,7 @@ class MemoryRuntime:
                 lang,
                 sbs,
                 open_sbs,
-                [live[t]["summary"] for t in earlier],
+                [live[u]["summary"] if kind == "t" else old_text[u] for kind, u in earlier],
                 [text(m) for b in progress if (m := self.core.canonical.get(b)) is not None],
             )
         except CompileError as exc:
@@ -1300,6 +1329,7 @@ class MemoryRuntime:
         threads: list[str | None] = [None] * len(committed)
         summaries: dict[str, str] = {}
         origins: dict[str, dict] = {}
+        taken_in: dict[str, str] = {}
         for s in got["stretches"]:
             first = s["sbs"][0]
             if s["joins_open"] and open_t:
@@ -1307,10 +1337,13 @@ class MemoryRuntime:
             else:
                 t = f"t:{committed[first].memory_id}"
                 if s["from"] is not None:
-                    frm = earlier[s["from"]]
-                    last = [b for b in live[frm]["members"] if b in node_of][-1:]
-                    if last:
-                        origins[t] = {"thread": frm, "step": last[0], "why": ""}
+                    kind, frm = earlier[s["from"]]
+                    if kind == "b":  # an SB standing alone is taken up: it joins this stretch
+                        taken_in[frm] = t
+                    else:
+                        last = [b for b in live[frm]["members"] if b in node_of][-1:]
+                        if last:
+                            origins[t] = {"thread": frm, "step": last[0], "why": ""}
             # no links here (user 11-11): step 1 wrote each SB's links; the order inside a
             # stretch is not a link, and "from" is provenance of the summary, not an edge
             for i in s["sbs"]:
@@ -1318,6 +1351,11 @@ class MemoryRuntime:
             summaries[t] = s["summary"]  # "" while the stretch is still open
         if open_t and got.get("open_summary"):  # cut as one with the window: it closed there
             summaries[open_t] = got["open_summary"]
+        # a course of one SB that closed and takes nothing up: no stretch, no summary
+        for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
+            if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
+                threads[threads.index(t)] = None
+                del summaries[t]
         settles = [
             [ref(progress[k]) for k in got["settles"].get(i, [])] for i in range(len(committed))
         ]
@@ -1325,6 +1363,7 @@ class MemoryRuntime:
             "threads": threads,
             "summaries": summaries,
             "origins": origins,
+            "taken_in": taken_in,
             "language": lang,
             "refs": refs,
             # the links are step 1's, journaled on the blocks; known maps its N ids to nodes

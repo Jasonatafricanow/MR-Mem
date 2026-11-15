@@ -624,3 +624,39 @@ def test_steps_show_no_time_where_the_source_gave_none(tmp_path):
         assert not re.search(r"N1 \[\d{4}-", steps[-1])
     finally:
         rt.close()
+
+
+def test_a_course_of_one_sb_stands_alone_until_a_stretch_takes_it_up(tmp_path):
+    # user 11-15: a closed course of one SB is no stretch and gets no summary (the SB is its
+    # own); offered to later windows by its own sentence, it joins the stretch that takes it up
+    class Backend(LinkBackend):
+        def complete(self, prompt):
+            if not re.search(r"\nSBS[:：]\n", prompt):
+                return super().complete(prompt)
+            self.prompts.append(prompt)
+            if "端口又坏了" not in prompt:  # window 1: two courses of one SB, both closed
+                rows = [{"sbs": "s1", "from": None, "closed": True, "summary": "修了端口"},
+                        {"sbs": "s2", "from": None, "closed": True, "summary": "聊了午饭"}]
+            else:  # window 2 takes up the SB standing alone
+                t = re.search(r"^(T\d+): 修端口", prompt, re.M).group(1)
+                rows = [{"sbs": "s1-s2", "from": t, "closed": True, "summary": "端口又修了一次"}]
+            return json.dumps({"stretches": rows, "settles": {}}, ensure_ascii=False)
+
+    rt = runtime(tmp_path, Backend())
+    rt.embedding = FakeEmbedding()
+    try:
+        add(rt, "r1", "s1", "修端口", "聊午饭")
+        rt.flush()
+        db = sqlite3.connect(tmp_path / "data" / "aml_source.sqlite")
+        assert db.execute("SELECT COUNT(*) FROM thread_members").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM threads WHERE summary!=''").fetchone()[0] == 0
+        add(rt, "r2", "s1", "端口又坏了", "再查端口", start_minute=30)
+        rt.flush()
+        content, _, _ = graph(tmp_path)
+        members = {content[m] for (m,) in db.execute("SELECT memory_id FROM thread_members")}
+        assert members == {"修端口", "端口又坏了", "再查端口"}  # one stretch; lunch stays alone
+        assert [s for (s,) in db.execute("SELECT summary FROM threads WHERE summary!=''")] == [
+            "端口又修了一次"
+        ]
+    finally:
+        rt.close()
