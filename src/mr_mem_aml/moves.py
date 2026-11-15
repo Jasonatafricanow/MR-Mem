@@ -1135,7 +1135,8 @@ STRETCH = {
         "时再写摘要；其余的段都填 true 并写摘要。\n"
         "5. summary 只给 closed 的段写（含 o 的段，摘要连 o 一起写），一到三句"
         "话，按顺序写：前因（因为什么聊起来的；对话是突然开始的就写无）、谁、何时（这一段消息的"
-        "时间范围）、做了什么、后果（结果怎样，话题因此转到了哪里）。这是比 SB 高一层的结构性总"
+        "时间范围）、做了什么、后果（这一段自己得到的结果：做成了什么、定了什么、停在哪里；之后"
+        "聊了什么不写，那是下一段的前因）。这是比 SB 高一层的结构性总"
         "结，讲这一段怎么变过来的：不写具体内容和单纯的数据（吃了什么、起点、目标、参数、测量值、"
         "版本、步骤、代码、清单）。只有一种数值要写：它就是结果本身（分数提升了 30%、覆盖率提到 "
         "78%），写最后的结果，不写起点和目标。时间照 SB 里的写法，不往下推算。\n"
@@ -1187,8 +1188,10 @@ STRETCH = {
         "true and has a summary.\n"
         "5. summary, only for a closed stretch (one with o's covers the o's too): one "
         "to three sentences, in this order: cause (what started it; none when the talk just "
-        "began), who, when (the time range of its messages), what they did, consequence (what "
-        "came of it, and where the talk went because of it). A structural summary one level "
+        "began), who, when (the time range of its messages), what they did, result (what this "
+        "stretch itself came to: what got done, what was settled, or where it was left; what "
+        "the talk went on to afterwards is not written, that is the cause of the next "
+        "stretch). A structural summary one level "
         "above the SBs, of how this stretch changed things: no contents and no mere data (what "
         "was eaten, starting points, targets, parameters, measurements, versions, steps, code, "
         "lists). One kind of figure is written: one that is the result itself (the score rose "
@@ -1205,7 +1208,7 @@ STRETCH = {
         "\n"
         "Output only JSON:\n"
         '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
-        '"summary":"Cause ..., who ..., when ..., what ..., consequence ..."}},'
+        '"summary":"Cause ..., who ..., when ..., what ..., result ..."}},'
         '{{"sbs":"s5-s7","from":"T2","closed":false,"summary":""}}],'
         '"settles":{{"s6":["N1"]}}}}\n'
         "\n"
