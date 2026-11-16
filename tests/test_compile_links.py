@@ -133,7 +133,7 @@ def test_the_prompt_shows_the_steps_and_asks_for_links():
         steps=["N1 [2026-11-01 10:00 其他会话] 人决定先做登录页"],
     )
     assert "STEPS" in prompt and "N1 [2026-11-01 10:00 其他会话]" in prompt
-    assert "after" in prompt and "单独放着" in prompt
+    assert "after" in prompt and "不接是正常的" in prompt
     empty = step1_prompt_topic("zh", [{"role": "user", "text": "hi"}], [])
     assert "STEPS（更早的步骤" in empty and "：\n-\n" in empty  # the section is there, empty
 
