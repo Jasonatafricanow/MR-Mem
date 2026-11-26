@@ -323,6 +323,7 @@ class SemanticCompiler:
         assistant_head: int = 0,
         blocks: bool = False,
         tz_minutes: int = 0,
+        agent_steps: bool = False,
     ) -> None:
         if scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
@@ -339,11 +340,17 @@ class SemanticCompiler:
         self.blocks = bool(blocks)
         # message times are shown on the person's clock (config tz_minutes)
         self.tz = timedelta(minutes=tz_minutes)
+        # an agent's turn written as many messages (its notes between tool calls, Hermes): step 1
+        # reads only the last one before the person speaks again, what the agent ended on; the
+        # steps stay in the raw text for search and the readout (compile_input.agent_steps)
+        self.agent_steps = bool(agent_steps)
         self.version = MOVES_PROMPT_VERSION + ("-topic" if scene == "chat" else "")
         if self.assistant_head:
             self.version += f"-ah{self.assistant_head}"
         if self.blocks:
             self.version += "-blocks"
+        if self.agent_steps:
+            self.version += "-turns"
 
     def compile(
         self,
@@ -428,6 +435,9 @@ class SemanticCompiler:
         kept = start if carry else len(new)
         # background notices and other noise are not the person's or the agent's words
         use = [i for i in range(kept) if not move_mode.is_noise(new[i].role, new[i].content)]
+        if self.agent_steps:
+            use = [i for i, j in zip(use, use[1:] + [None])
+                   if not (roles[i] == "assistant" and j is not None and roles[j] == "assistant")]
         if not use:
             return ((), kept) if window else ()
         material = [
