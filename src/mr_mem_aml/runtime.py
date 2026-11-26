@@ -223,6 +223,7 @@ class MemoryRuntime:
             self.backend,
             scene=config.scene,
             assistant_head=(config.compile_input or {}).get("assistant_head", 0),
+            agent_steps=bool((config.compile_input or {}).get("agent_steps", False)),
             # on by default in the chat scene, whose step 1 writes them
             blocks=bool((config.compile_input or {}).get("blocks", config.scene == "chat")),
             tz_minutes=config.tz_minutes,
