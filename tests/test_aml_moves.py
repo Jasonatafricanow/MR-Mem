@@ -656,3 +656,32 @@ def test_a_stretch_may_skip_what_is_not_on_its_course():
         raise AssertionError("the earlier one needs its summary")
     except ValueError:
         pass
+
+
+def test_an_agent_turn_of_many_messages_is_read_as_its_last_one():
+    # Hermes writes a note between tool calls as its own message: step 1 reads only what the turn
+    # ended on, so each step does not become an SB of its own (11-23); the steps stay in the raw text
+    from types import SimpleNamespace
+
+    from mr_mem_aml.compiler import SemanticCompiler
+
+    seen = {}
+
+    class Backend:
+        def complete(self, prompt):
+            seen["prompt"] = prompt
+            return ('JSON:\n[{"turns":"M1-M2","text":"The person asks why it is stuck; the assistant '
+                    'finds no live deployment","when":"before","status":"confirmed","standing":false}]\nSTOP: M2')
+
+    def message(role, text, n):
+        return SimpleNamespace(role=role, content=text, session_id="s", record_id=f"r{n}",
+                               occurred_at=None, time_given=False)
+
+    msgs = [message("user", "Why is the simulation stuck?", 1),
+            message("assistant", "Checking the containers first.", 2),
+            message("assistant", "The service runs in docker.", 3),
+            message("assistant", "Found it: there is no live deployment.", 4)]
+    compiler = SemanticCompiler(Backend(), assistant_head=600, blocks=True, agent_steps=True)
+    blocks = compiler._compile_moves(msgs, (), {"language": "en"}, False, None)
+    assert "no live deployment" in seen["prompt"] and "Checking the containers" not in seen["prompt"]
+    assert len(blocks) == 1
