@@ -1928,11 +1928,14 @@ class MemoryRuntime:
         # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)
         told = {r for r in records if r not in person and owners[r]}
         given = [r for r in records if r in person or r in ownerless or r in told]
-        hit_blocks = [b for r in records for b in owners[r]] if policy.hit_anchors else []
+        hits = records if policy.told_finds else finders
+        hit_blocks = [b for r in hits for b in owners[r]] if policy.hit_anchors else []
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
-            found = set(ranked[: policy.sbs])
+            # hit_anchors: words the raw search found are given under their SB whatever the
+            # ranking makes of that SB. The SB is how the words are found and read, not a gate on
+            # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
+            found = set(ranked[: policy.sbs]) | set(hit_blocks)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
-            hit_blocks = []
         return line_read.compose_within(
             text,
             ranked,
