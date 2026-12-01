@@ -21,6 +21,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
@@ -43,6 +44,7 @@ from mr_mem_aml.compiler import (
     SemanticCompiler,
     blocks_from_json,
     blocks_to_json,
+    has_natural_breakpoint,
 )
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.moves import is_noise
@@ -223,7 +225,7 @@ class MemoryRuntime:
             self.backend,
             scene=config.scene,
             assistant_head=(config.compile_input or {}).get("assistant_head", 0),
-            agent_steps=bool((config.compile_input or {}).get("agent_steps", False)),
+            agent_steps=bool((config.compile_input or {}).get("agent_steps", True)),
             # on by default in the chat scene, whose step 1 writes them
             blocks=bool((config.compile_input or {}).get("blocks", config.scene == "chat")),
             tz_minutes=config.tz_minutes,
@@ -266,6 +268,8 @@ class MemoryRuntime:
         self.compile_copies = 0
         self.compile_capped = 0
         self.window_failures = 0
+        self.stretch_calls = 0
+        self.stretch_skipped_no_bp = 0
         # upward link raw record -> Blocks compiled from it
         self._blocks_by_record: dict[str, list[str]] = {}
         self._standing: dict[
@@ -361,6 +365,8 @@ class MemoryRuntime:
                     "threads": matters,
                     "lone_blocks": lone,
                     "relations_refused": list(self.tree_failures),
+                    "stretch_calls": self.stretch_calls,
+                    "stretch_skipped_no_bp": self.stretch_skipped_no_bp,
                 }
             )
         return out
@@ -424,12 +430,18 @@ class MemoryRuntime:
                             whole = True
                         else:
                             got += [tuple(x) for x in d[record]]
+                if seen and not whole and not got:
+                    # Guard B: shared unscoped multi-paragraph reply is not exclusive to this sub-SB
+                    continue
                 spans = (
                     tuple(sorted(set(got)))
                     if ptr.get("chars") and seen and got and not whole
                     else None
                 )
                 pieces.setdefault(spans, []).append(b)
+            if not pieces:
+                self._whole_owners.pop(record, None)
+                continue
             if record in self._pieced:
                 self.raw.remove_record(record)
                 self._pieced.discard(record)
@@ -854,7 +866,7 @@ class MemoryRuntime:
         return (yield from self._finish_window(job, compiled))
 
     def _finish_window(self, job: AddJob, compiled: dict) -> dict:
-        wid, seqs, _ = job.window
+        wid, seqs, tail_flag = job.window
         user_id = job.request["user_id"]
         kept = compiled.get("kept", len(job.messages))
         self.source.put_window(wid, user_id, seqs[0], seqs[kept - 1], compiled)
@@ -887,7 +899,9 @@ class MemoryRuntime:
             self.source.add_to_window(wid, "placement", placement)
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
             try:
-                placement = yield from self._stretch(user_id, scope, compiled, committed, at)
+                placement = yield from self._stretch(
+                    user_id, scope, compiled, committed, at, tail=tail_flag
+                )
             except CompileFailed as exc:
                 if not self.config.keep_raw_on_compile_failure:
                     raise
@@ -1208,7 +1222,16 @@ class MemoryRuntime:
             )
         return {"steps": lines, "known": known}
 
-    def _stretch(self, user_id: str, scope, compiled: dict, committed, at: datetime):
+    def _stretch(
+        self,
+        user_id: str,
+        scope,
+        compiled: dict,
+        committed,
+        at: datetime,
+        *,
+        tail: bool = True,
+    ):
         """layer2 "stretches" (docs/LCE_FROZEN.md): one call cuts the window's SBs into
         stretches, summarizes the closed ones once, says which earlier stretch one takes up
         again and which steps in progress the person's reports settle. A generator: yields
@@ -1233,11 +1256,49 @@ class MemoryRuntime:
         live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
         open_ = [t for t, x in live.items() if not x["summary"]]
         open_t = max(open_, key=lambda t: live[t]["last_seq"]) if open_ else None
-        open_sbs = [  # o1 ...: cut with the window's SBs as one sequence
-            {"text": text(m), "time": self._span_of(m, user_id)}
+        open_mems = [
+            m
             for b in (live[open_t]["members"] if open_t else [])
             if (m := self.core.canonical.get(b)) is not None
         ]
+        open_sbs = [  # o1 ...: cut with the window's SBs as one sequence
+            {"text": text(m), "time": self._span_of(m, user_id)} for m in open_mems
+        ]
+
+        raw_blocks = compiled.get("blocks") or []
+        sbs_breaks = [
+            bool(raw_blocks[i].get("break")) if i < len(raw_blocks) else False
+            for i in range(len(committed))
+        ]
+        # Explicit session boundary natural breakpoint (LCE_FROZEN §2 / STRETCH rule 1)
+        if open_mems and committed:
+            last_open_refs = open_mems[-1].provenance.source_refs
+            first_new_refs = committed[0].provenance.source_refs
+            if last_open_refs and first_new_refs:
+                open_msg = self.source.message_by_record(last_open_refs[-1].record_id)
+                new_msg = self.source.message_by_record(first_new_refs[0].record_id)
+                if open_msg is not None and new_msg is not None and open_msg.session_id != new_msg.session_id:
+                    sbs_breaks[0] = True
+
+        flush_closed = not tail
+        if not has_natural_breakpoint(sbs_breaks, len(open_sbs), flush_closed=flush_closed):
+            self.stretch_skipped_no_bp += 1
+            t = open_t if open_t else f"t:{committed[0].memory_id}"
+            return {
+                "threads": [t] * len(committed),
+                "summaries": {t: ""},
+                "origins": {},
+                "taken_in": {},
+                "language": lang,
+                "refs": {},
+                "links": "step1",
+                "known": (compiled.get("assembly") or {}).get("known", {}),
+                "after": [[] for _ in committed],
+                "why": [[] for _ in committed],
+                "settles": [[] for _ in committed],
+                "candidates": [[] for _ in committed],
+                "raw": {},
+            }
         closed = [t for t, x in live.items() if x["summary"]]
         # what a stretch here may take up again (user 11-15): the closed stretches, and the SBs
         # standing alone (a course of one SB is no stretch and has no summary: the SB is its own
@@ -1304,9 +1365,14 @@ class MemoryRuntime:
             woken = set(sorted(old, key=lambda b: -close(b))[:4])
             progress = [b for b in day if b in woken or b in day[-6:]]
         sbs = [{"text": text(m), "time": self._span_of(m, user_id)} for m in committed]
+        self.stretch_calls += 1
         try:
             got = yield (
-                self.compiler.stretches,
+                partial(
+                    self.compiler.stretches,
+                    sbs_breaks=sbs_breaks,
+                    flush_closed=flush_closed,
+                ),
                 lang,
                 sbs,
                 open_sbs,

@@ -348,6 +348,8 @@ class RuntimeHost:
             "compile_failed_kept_raw": runtime.compile_failed_kept_raw,
             "compile_rejected": runtime.compile_rejected,
             "compile_capped": runtime.compile_capped,
+            "stretch_calls": runtime.stretch_calls,
+            "stretch_skipped_no_bp": runtime.stretch_skipped_no_bp,
             "decision": runtime.decision.health() if runtime.decision else {"configured": False},
             "background_compile": (
                 {
