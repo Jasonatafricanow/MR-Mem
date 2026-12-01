@@ -154,7 +154,11 @@ def test_step1_and_the_stretch_layer_link_on_the_graph_and_journal(tmp_path):
     try:
         add(rt, "r1", "报告一", "好，继续", "报告二", "改一下格式", "报告三", "可以")
         rt.flush()
-        assert backend.calls["step1"] == backend.calls["stretches"] >= 1
+        assert (
+            backend.calls["step1"] == 2
+            and backend.calls["stretches"] == 1
+            and rt.stretch_skipped_no_bp == 1
+        )
         assert len(rt.core.load_all()) == 3  # one SB per point of the person
         assert all("→ 人：move" in m.content for m in rt.core.load_all())  # Chinese prompt
         # user 11-11: the stretch order is not a link; step 1 wrote none, so the SBs stand alone
