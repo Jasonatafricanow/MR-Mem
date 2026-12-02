@@ -34,9 +34,20 @@ SIDE = {
 WHO = {"zh": {"user": "用户", "assistant": "助手"}, "en": {"user": "Person", "assistant": "Agent"}}
 HEAD = {"zh": ("【一段】", "【原文片段】"), "en": ("[A line]", "[Raw excerpts]")}
 CARRIED = {"zh": "【这些步骤的原话】", "en": "[The words of these steps]"}
+# pasted text in a person's message is not their own words: it is left out of the readout, the
+# SB above it says what it is about (user 11-13)
+PASTED = {
+    "zh": "〔这里有贴进来的文字 {} 字，没有带出〕",
+    "en": "[pasted text here, {} characters, left out]",
+}
 THREAD = {
     "zh": "【问题所在的一段：总结，以及其中和问题最相关的步骤】",
     "en": "[The stretch the question is on: its summary, and its steps nearest the question]",
+}
+PART = {
+    "zh": "【一条线上的一截：先是这一截的概述（帮助理解，不是证据），然后是检索到的步骤和人的原话（原话才是证据）】",
+    "en": "[A part of a line: first what happened in it in short (to understand, not evidence), "
+    "then the steps found and the person's own words (the words are the evidence)]",
 }
 FILL = {
     "zh": "【检索到、上面没有覆盖的其他原文】",
@@ -96,6 +107,23 @@ class LineReadPolicy:
     # past ``sbs``: without a fill a hit whose SB ranks below ``sbs`` was lost (2026-10-31, BEAM:
     # 128 of the person's 1800 top-30 hits, 12 in the top 10)
     hit_anchors: bool = False
+    # >0: the stretches whose summaries are nearest the question lift their SBs (design: the
+    # summary is for finding where in the history to look); this many stretches
+    thread_locate: int = 0
+    # the scale of the readout is held by the line's local projection (design 5.5, user 11-14):
+    # the SBs found are given with their words under the summary of the part of the line they
+    # are in; no step is added by walking the Line (reach, extend, gap do nothing), and the SBs
+    # found are counted once (``sbs``), whatever search found them
+    by_stretch: bool = False
+    # with by_stretch: the question is placed on parts of the line, not on SBs (user 11-15). The
+    # three searches rank the parts (a hit on an SB or on its words counts for its part, a
+    # summary for itself); the first ``thread_locate`` parts bring the parts they take up again
+    # and the parts that take them up (the parts converging on one matter), and the SBs of all
+    # of those are the readout: ``sbs`` does not cut it
+    converge: bool = False
+    # off: where pieces are indexed, a hit on the assistant's words finds no SB (the person's
+    # words, the SB texts and the summaries do); its paragraphs hit are hung under an SB found
+    told_finds: bool = True
     # each SB shown carries the words it projects (its pointers' paragraphs or characters) inside
     # its own item, beside the raw hits: an SB is a projection, not a record, and the details a
     # question asks for stay in the words (BEAM holdout 11-02: 91% of the gold messages reached an
@@ -189,6 +217,7 @@ def rank_blocks(
     sb_hits: Sequence[str],
     rrf_k: int = 60,
     closest: Callable[[Sequence[str]], str] | None = None,
+    stretch_hits: Sequence[Sequence[str]] = (),
 ) -> list[str]:
     """SB ids by reciprocal rank over route 1 (raw hit -> its SBs) and route 2 (SB search).
     ``closest(blocks)``: of a hit message's SBs, the one the question is about; the hit's rank
@@ -201,13 +230,53 @@ def rank_blocks(
             score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
     for rank, block in enumerate(sb_hits, 1):
         score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
+    # route 3: the stretches the question points to, each lifting its SBs by its own rank
+    for rank, members in enumerate(stretch_hits, 1):
+        for block in members:
+            score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
     first = {
         b: i
         for i, b in enumerate(
-            dict.fromkeys([*(b for r in raw_records for b in blocks_for_record(r)), *sb_hits])
+            dict.fromkeys(
+                [
+                    *(b for r in raw_records for b in blocks_for_record(r)),
+                    *sb_hits,
+                    *(b for members in stretch_hits for b in members),
+                ]
+            )
         )
     }
     return sorted(score, key=lambda b: (-score[b], first[b]))
+
+
+def converging_parts(
+    lists: Sequence[Sequence[str]],
+    taken_up_from: dict[str, str],
+    locate: int,
+    rrf_k: int = 60,
+) -> list[str]:
+    """The parts of the line a question is placed on. ``lists``: parts in the order each search
+    found them (a part may repeat; its first place counts). The first ``locate`` by reciprocal
+    rank, each followed by the parts joined to it by "takes up again" (either way, any depth)."""
+    score: dict[str, float] = {}
+    first: dict[str, int] = {}
+    for found in lists:
+        for rank, part in enumerate(dict.fromkeys(found), 1):
+            score[part] = score.get(part, 0.0) + 1 / (rrf_k + rank)
+            first.setdefault(part, len(first))
+    joined: dict[str, set[str]] = {}
+    for later, earlier in taken_up_from.items():
+        joined.setdefault(later, set()).add(earlier)
+        joined.setdefault(earlier, set()).add(later)
+    out: list[str] = []
+    for seed in sorted(score, key=lambda t: (-score[t], first[t]))[:locate]:
+        frontier = [seed]
+        while frontier:
+            part = frontier.pop(0)
+            if part not in out:
+                out.append(part)
+                frontier.extend(sorted(joined.get(part, ())))
+    return out
 
 
 def between(hits: set[str], parents: Callable[[str], Sequence[str]], gap: int) -> set[str]:
@@ -272,6 +341,32 @@ def cut_chars(text: str, spans) -> str:
             out.append(piece)
             last = e
     return "\n".join(out) or text.strip()
+
+
+def own_words(text: str, spans, pasted_spans, lang: str) -> str:
+    """The spans of a person's message without the pasted text in them; a fixed note says how
+    much was left out (the SB it hangs under says what the pasted text is about)."""
+    spans = [(0, len(text))] if spans is None else sorted({tuple(x) for x in spans})
+    cut_out = sorted(tuple(x) for x in (pasted_spans or ()))
+    if not cut_out:
+        return cut_chars(text, spans)
+    left, gone = [], 0
+    for s, e in spans:
+        pieces = [(s, e)]
+        for c, d in cut_out:
+            nxt = []
+            for a, b in pieces:
+                gone += max(0, min(b, d) - max(a, c))
+                if a < c:
+                    nxt.append((a, min(b, c)))
+                if b > d:
+                    nxt.append((max(a, d), b))
+            pieces = nxt
+        left += [p for p in pieces if text[p[0] : p[1]].strip()]
+    if not gone:
+        return cut_chars(text, spans)
+    note = PASTED[lang].format(gone)
+    return (cut_chars(text, left) + "\n" + note) if left else note
 
 
 def cut(text: str, keep: set | None) -> str:
@@ -354,6 +449,8 @@ def compose(
     blocks_of: Callable[[str], Sequence[str]] = lambda record: (),
     hit_parts: dict[str, set[int] | None] | None = None,
     successors: Callable[[str], Sequence[str]] = lambda block: (),
+    hit_chars: dict[str, list | None] | None = None,
+    pasted: Callable[[str], Sequence] = lambda record: (),
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -466,10 +563,10 @@ def compose(
                 out += [
                     line(b, whole(b)),
                     *hung(b),
-                    *(told(a, "  - ") for a in under.get(b, ())),
+                    *(x for a in under.get(b, ()) for x in (told(a, "  - "), *hung(a))),
                 ]
             elif b in under.get(None, ()):
-                out.append(told(b, ""))
+                out += [told(b, ""), *hung(b)]
         return "\n".join(out)
 
     # the fused search finds anchors; the Line around them finds the rest
@@ -477,9 +574,9 @@ def compose(
         near(top, parents, children, policy.reach) - seen, key=lambda b: (-relevance(b), b)
     )
     found = set(top)  # what the search found; the Line adds the rest
-    top = [*top, *around[: policy.extend]]
+    top = [*top, *([] if policy.by_stretch else around[: policy.extend])]
     if (
-        policy.thread_k
+        policy.thread_k and not policy.by_stretch
     ):  # the stretches the anchors are in: each with its steps nearest the question
         known = threads()
         of_block = {b: t for t, x in known.items() for b in x["members"]}
@@ -537,18 +634,30 @@ def compose(
         def hit_keep(record: str) -> set[int] | None:  # what of a hit the search hit (raw_split)
             return (hit_parts or {}).get(record)
 
+        def take_hit(record: str) -> None:  # the piece that was hit, where pieces are indexed
+            if hit_chars is not None and record in hit_chars:
+                merge_chars(record, hit_chars[record])
+            else:
+                merge(record, hit_keep(record))
+
         for block in top:
             if policy.assistant == "told" and not said(
                 block
             ):  # what the person was told: by its index only
+                # where pieces are indexed, the paragraphs of it the question hit are given too
+                for record in sources(block) if hit_chars else ():
+                    if record in hit_chars and record in set(raw_records):
+                        take_hit(record)
                 continue
             # a message the raw search hit is given whole: the search matched the message, not the
             # part of it this SB points to, and a message cut into several SBs would otherwise show
             # only the part of the SB chosen for it
             if (ptr := pointers(block)) is None:
                 for record in sources(block):
-                    if hit is None or record in hit:
-                        merge(record, hit_keep(record) if hit is not None else span(block, record))
+                    if hit is None:
+                        merge(record, span(block, record))
+                    elif record in hit:
+                        take_hit(record)
                 continue
             own = {
                 r: p for r, p in ptr["own"].items() if not any(r in d for d in ptr["parts"])
@@ -558,7 +667,7 @@ def compose(
                     if hit is not None and record not in hit:
                         continue
                     if hit is not None:
-                        merge(record, hit_keep(record))
+                        take_hit(record)
                     elif ptr.get("chars"):
                         merge_chars(record, p)
                     else:
@@ -570,7 +679,7 @@ def compose(
                         )
         # A raw hit without a usable SB must survive even when optional fill is off.
         for record in uncompiled_records:
-            merge(record, hit_keep(record))
+            take_hit(record)
         # by the structure (fuse_near) under "told": an SB brings the person's words it points
         # to; of the assistant's only the parts the question hit inside the chosen SBs (the
         # person's own text can sit only there, e.g. their email repeated before it is polished;
@@ -622,9 +731,14 @@ def compose(
 
         given_ = []
         for record, m in found:
-            text = (
-                cut_chars(m.text, chars[record]) if record in chars else cut(m.text, keep[record])
-            )
+            if record in chars:
+                text = (
+                    own_words(m.text, chars[record], pasted(record), lang)
+                    if m.role == "user"
+                    else cut_chars(m.text, chars[record])
+                )
+            else:
+                text = cut(m.text, keep[record])
             if policy.code_diff:
                 text = changes(text, _when(None, 0, m.place) or record)
             given_.append(
@@ -641,7 +755,11 @@ def compose(
     def hang(blocks: Sequence[str], m: RawMessage, text: str) -> bool:
         """Under the closest of ``blocks`` (the SB a hit's rank goes to, rank_blocks); under "told"
         an assistant's step gives its first line only, so a person's step holds it."""
-        at = [b for b in blocks if policy.assistant != "told" or said(b)]
+        at = [
+            b
+            for b in blocks
+            if policy.assistant != "told" or said(b) or (hit_chars is not None and m.role != "user")
+        ]
         if at:
             hanging.setdefault(max(at, key=relevance), []).append((m, text))
         return bool(at)
@@ -689,7 +807,9 @@ def compose(
             if any(p is None for _, p in ps):
                 given = m.text.strip()
             elif all(kind == "chars" for kind, _ in ps):
-                given = cut_chars(m.text, [tuple(x) for _, p in ps for x in p])
+                given = own_words(
+                    m.text, [tuple(x) for _, p in ps for x in p], pasted(record), lang
+                )
             else:
                 given = cut(
                     m.text,
@@ -713,17 +833,35 @@ def compose(
                 out.append(line)
         return ("\n" + CARRIED[lang] + "\n" + "\n".join(out)) if out else ""
 
+    def part_summary(t: str) -> str:  # where the part sits, and what happened in it
+        here = sorted(
+            (b for b in known_parts[t]["members"] if step(b).text),
+            key=lambda b: (*_order(step(b)), b),
+        )
+        a, z = (at_b(here[0]), at_b(here[-1])) if here else ("", "")
+        at_span = f"[{a}{' - ' + z if z != a else ''}] " if a else ""
+        return at_span + (known_parts[t].get("summary") or "")
+
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
-    shown = (set(hits) | between(set(hits), parents, policy.gap)) - seen
+    shown = (
+        set(hits) | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
+    ) - seen
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
             if hang([b for b in blocks_of(record) if b in shown], m, text):
                 under_sb.add(record)
-    for group in sorted(
-        pieces(shown, parents), key=lambda g: min(rank.get(b, len(hits)) for b in g)
-    ):
+    part_of: dict[str, str] = {}
+    known_parts: dict[str, dict] = {}
+    if policy.by_stretch:  # the SBs found, by the part of the line they are in
+        known_parts = threads()
+        part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in shown}
+        groups = [{b for b in shown if part_of.get(b) == t} for t in set(part_of.values())]
+        groups += [{b} for b in shown if b not in part_of]
+    else:
+        groups = pieces(shown, parents)
+    for group in sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g)):
         chain = sorted(group, key=lambda b: (*_order(step(b)), b))
         best = min(rank.get(b, len(hits)) for b in group)
         head = (
@@ -736,7 +874,14 @@ def compose(
             {
                 "id": f"line:{head}",
                 "kind": "line",
-                "content": line_head + "\n" + show(chain, lambda b: b in rank, hung_under) + listed,
+                "content": (
+                    PART[lang] + "\n" + part_summary(part_of[chain[0]])
+                    if chain[0] in part_of
+                    else line_head
+                )
+                + "\n"
+                + show(chain, lambda b: b in rank, hung_under)
+                + listed,
                 "score": float(len(top) - best),
                 "occurred_at": step(head).time,
             }

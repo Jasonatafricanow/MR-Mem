@@ -93,9 +93,9 @@ def test_prompts_follow_the_language():
 
 
 class TwoStepBackend:
-    """Step 1: one SB per message of the person, about the agent message before it.
-    The stretch layer: one closed stretch over the window's SBs, so they go on one after another
-    on the Line."""
+    """Step 1: one SB per message of the person, about the agent message before it, no links
+    written (the work scene's step 1 does not link; user 11-11). The stretch layer: one open
+    stretch over the window's SBs - it closes the course, it no longer chains the SBs."""
 
     def __init__(self):
         self.calls = {"step1": 0, "stretches": 0}
@@ -154,10 +154,15 @@ def test_step1_and_the_stretch_layer_link_on_the_graph_and_journal(tmp_path):
     try:
         add(rt, "r1", "报告一", "好，继续", "报告二", "改一下格式", "报告三", "可以")
         rt.flush()
-        assert backend.calls["step1"] == backend.calls["stretches"] >= 1
+        assert (
+            backend.calls["step1"] == 2
+            and backend.calls["stretches"] == 1
+            and rt.stretch_skipped_no_bp == 1
+        )
         assert len(rt.core.load_all()) == 3  # one SB per point of the person
         assert all("→ 人：move" in m.content for m in rt.core.load_all())  # Chinese prompt
-        assert edges(tmp_path) >= 2
+        # user 11-11: the stretch order is not a link; step 1 wrote none, so the SBs stand alone
+        assert edges(tmp_path) == 0
         rows = (
             sqlite3.connect(tmp_path / "data" / "aml_source.sqlite")
             .execute("SELECT compiled FROM windows")

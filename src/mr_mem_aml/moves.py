@@ -418,8 +418,7 @@ def tail_start(roles: list[str], scene: str = "work") -> int | None:
 # from the words. The JSON is the chat step 1's, read by parse_step1_chat.
 STEP1_TOPIC = {
     "zh": (
-        "你是 SemanticBlock（SB）编译器。把下面这段对话编译成 SB。"
-        "\n"
+        "你是 SemanticBlock（SB）编译器。把下面这段对话编译成 SB。\n"
         "\n"
         "先看清这段对话：是谁在说（人和助手，还是几个人之间；原文里有名字就用名字），每条消息是"
         "什么——某人自己的话，贴进来的材料（文档、规则、代码、日志、数据、别人的聊天记录），还是"
@@ -432,64 +431,83 @@ STEP1_TOPIC = {
         "或提出要求（哪怕没有写成 1、2、3），每件事各成一个 SB，或者归进它所回应的那件事的 SB，"
         "不要合成一个；同一条消息可以出现在几个 SB 的 turns 里。例：「报表先不改，下周再说。"
         "数据库就用 PostgreSQL 了。你接着把登录页做完」是三件事：报表暂缓、选定数据库、"
-        "继续做登录页。\n"
-        "2. SB 写的是理解，用句子主干写：主语（谁）+ 谓语（做了什么：询问、讲述、解释、建议、决"
-        "定、给出……）+ 宾语（哪件事）。宾语写到能认出是哪一件事为止：「吃了拉面」「改用 "
-        "PostgreSQL」「去京都」，不写成「吃了东西」「改了方案」「出行」，让问到这件事的问题能"
-        "找到它。这件事里面再展开的内容不写：拉面什么口味、为什么选它、数字、步骤、代码、原文"
-        "里写着的日期，都留在原文里，靠索引取。\n"
-        "3. 人给出的、从此以后都要遵守的指令或长期偏好（以后都……、每次……、我更喜欢……），单独"
-        "成一个 SB，standing 填 true。一次性的决定（这次用哪个、先不做什么、接着做什么）不是长期"
-        "指令，standing 填 false；做出的决定本身已经成立，填 before、confirmed。\n"
-        "4. 贴进来、转发或交给助手改写的文字（文档、规则、代码、日志、数据、别人的话、别的 AI 或 "
-        "Agent 的报告和意见、待润色的稿子）不是人自己的阐述，人不一定认可：在它所为的那件事的 SB "
-        "里写明是转述，并用一句话概括它讲的是什么（只写主旨，不抄细节），如「人转贴 Agent 的交接"
-        "报告，报告讲……」；原文标着「[用户转贴]」的就是转贴。不为它的内容另立 SB，人对它的回应和"
-        "决定照常写。但稿子里写的是人自己"
-        "的事（人自己写的邮件、帖子里的本人经历、身体状况、计划），那是人的讲述，要在 SB 里写出"
-        "这件事，不论它出现在人的消息里，还是出现在助手复述的原稿里。没有内容的寒暄不成 SB。\n"
+        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。没有内容的寒暄不成 "
+        "SB。\n"
+        "2. SB 写的是理解，不是记录。用一句话的主干写：主语（谁）+ 谓语（做了什么：询问、讲述、"
+        "解释、建议、决定、纠正、拒绝、给出……）+ 宾语（哪件事）。宾语写到能认出是哪一件事为止："
+        "「吃了拉面」「改用 PostgreSQL」「去京都」，不写成「吃了东西」「改了方案」「出行」，让"
+        "问到这件事的问题能找到它；到此为止。一道题、一个报错、一段代码、一份文档，用它是哪一类"
+        "来说（「怎么把菜谱换算到大一号的烤盘」「装打印机驱动时报错」），不抄它的文字：算式、数值、"
+        "代码、原话一概不写，哪怕是为了区分两件事——同一类的两道题写成 SB 可以很像，靠原文区"
+        "分。这件事里"
+        "面的内容一律不写：拉面什么口味、为什么选它、数值、算式、代码、报错原文、参数和配置的名"
+        "字、清单、步骤、原文里写着的日期，都在原文里，靠索引取，编一遍没有用。\n"
+        "3. 人在一件事里说的每一点（决定、纠正、要求、提问、理由、判断、对自己情况的讲述）都要写"
+        "到，每一点写它的主干（定了什么、否定了什么、要什么、问什么），里面展开的内容留在原文；"
+        "人说的话和助手随后对它的回答、所做的事在同一个 SB 里：先写人的每一点，再写助手。助手只"
+        "写它给了哪一类东西（一个解释、一段代码、一份计划、一个算出的结"
+        "果），不写给的内容。人对助手或对事情的评价（批评、不满、肯定）照原意写，不改成中性的说"
+        "法。人在问的写成询问，不写成确认。原文没说的不加：不拿它和以前的话比较，不下「矛盾」"
+        "「重复」这类判断，不写后来才发生的事。\n"
+        "4. 人给出的、从此以后都要遵守的指令或长期偏好（以后都……、每次……、我更喜欢……），单独"
+        "成一个 SB，standing 填 true；这一个 SB 要写出指令本身说的是什么。一次性的决定（这次用哪"
+        "个、先不做什么）不是长期指令，standing 填 false。\n"
+        "5. 贴进来、转发或交给助手改写的文字（文档、规则、代码、日志、数据、别人的话、别的 AI 或 "
+        "Agent 的报告、待润色的稿子）不是人自己的阐述，人不一定认可：在它所为的那件事的 SB 里写"
+        "明是转贴，并用一句话概括它讲的是什么（只写主旨，不抄细节），如「人转贴 Agent 的交接报告，"
+        "报告讲……」；原文标"
+        "着「[用户转贴]」的就是转贴。不为它的内容另立 SB，人对它的回应和决定照常写。但稿子里写"
+        "的是人自己的事（本人的经历、身体状况、计划），那是人的讲述，照第 2 条写，不论它出现在人的消息"
+        "里，还是出现在助手复述的原稿里。人的消息里哪几"
+        "段是贴进来的，写在这个 SB 的 pasted 里（写法同 turns）；没有就不写。\n"
         "\n"
-        "## 怎么写\n"
-        '5. text：一到两句话，按第 2 条的主干写。主语：人和助手的对话写"人""助手"，不用人设或'
-        "系统提示里的名字；几个人之间写他们的名字（没有名字写说话者 A／B）。原文说了的写清，没说"
-        "的不补，不写后来才发生的事。人在一件事里说的每一点（决定、纠正、要求、提问、理由、判断、"
-        "对自己情况的讲述）都要写到，每一点写它的主干（定了什么、否定了什么、要什么、问什么），"
-        "里面展开的内容留在原文；人的话和助手随后做的事在同一个 SB 里时，先写人的每一点，再写"
-        "助手做了什么，不要让助手的汇报挤掉人的话；写不下就拆成几个 SB。人对助手或对事情的评价"
-        "（批评、不满、肯定、「又走弯路了」「这个没用」）照原意写出来，不要改写成中性的说法。"
-        "人在问的写成询问，不写成确认。助手一连几条汇报讲的是几件不同的事（出分、排查、修复、"
-        "重启），各成 SB，不要把一整段工作打成一包。\n"
-        "6. 时间只解析一层：消息带着它说出口的时间（消息时间）。这件事本身说是在相对的时间发生或"
-        "要发生（昨天、上周五、上周、下个月、三年之前），就以消息时间为基准，在这几个字旁边写上它"
-        '对应的日期或月份："昨天（2022-08-21）赢了比赛""上周（2022-08-07 那周）收到一封信""约 '
-        '2023 年（三年之前）我说过十年前去过冰岛"。只写这一个时间，即这件事本身的；这件事内容里'
-        "再套着的时间（十年前）原样留着，不往下推算。\n"
+        "## 每个 SB 的字段\n"
+        '6. text：按第 2、3 条写，能说清就尽量短，通常一到两句话。主语：人和助手的对话写"人""助手"，不用人设或系统'
+        "提示里的名字；几个人之间写他们的名字（没有名字写说话者 A／B）。时间只解析一层：这件事"
+        "本身说是在相对的时间发生或要发生（昨天、上周、下个月、三年之前），而那条消息带着消息时"
+        '间，就在这几个字旁边写上它对应的日期或月份："昨天（2022-08-21）赢了比赛""约 2023 年'
+        '（三年之前）我说过十年前去过冰岛"；内容里再套着的时间（十年前）原样留着，不往下推算。'
+        "\n"
         "7. when 和 status 说这件事到这个 SB 结束时的状态：已经发生或成立填 before、confirmed；"
         "没发生 before、negated；安排好了的 after、likely（有日期写上，如 after 2024-03-31）；只"
         "是提议或推荐、没被接受的 after、unknown；取消或不做的 after、negated。助手说了不等于那件"
-        "事发生了。助手汇报它已经做完的事、查到的结果，是 before、confirmed；汇报里附带的建议不改"
-        "变这个状态，在 text 里写「建议……」即可。when 说的是那件事，不是"
-        "「决定」这个动作：约定、改期、重新安排定下的是一件还没发生的事（「约好周日见面」「改到"
-        "下周交」），按那件事写 after、likely 和它的日期，不因为决定已经做出就写成 before，也"
-        "不为「尚未发生」另立一个 SB。\n"
+        "事发生了；助手汇报它已经做完的事、查到的结果，是 before、confirmed，汇报里附带的建议不改"
+        "变这个状态（在 text 里写「建议……」）。when 说的是那件事，"
+        "不是「决定」这个动作：约定、改期定下的是一件还没发生的事，按那件事写 after、likely 和"
+        "它的日期，也不为「尚未发生」另立一个 SB。做出的一次性决定本身填 before、confirmed。\n"
         '8. turns 写这件事所在的消息范围（"M3-M20"，只有一条写 "M3"）。只有这件事从某条消息中'
         "途开始或在中途结束时，才写 from（照原文抄下它开头的几个词）或 to（结尾的几个词），"
         "否则不写。\n"
+        "9. after 写这一步是在哪些更早的步骤的基础上推进的：执行那一步定下的事、汇报那件事的结"
+        "果、回头改那一步的决定、把那一步的想法接着往下想、中间隔了别的轮次之后回到同一件事（即「回」的那些行；紧接着的追问标「同」合并在同一 SB 里）。可以接几步、一步，"
+        "或者一步都不接；不接是正常的，不要硬连。方向改了、换了做法仍是同一件事，接回去。话头相接、时间重合、字面相近、同一类事又发生一"
+        "次、同属一个大项目，都不是接的理由。只写它直接接的那一步，更早的前因由那一步自己往回接。编号只能用 STEPS 里的 N 编号，"
+        "或本次 JSON 里排在它前面的 SB 的序号（第一个是 b1）；没有可接的就不写 after。\n"
         "\n"
         "## 在哪里停\n"
         "一次回答最多大约 {cap} 个 SB。按顺序编；下一件事会让你超出这个数时，就停在它前面；后面"
         "的消息在下一次回答里编。\n"
         "\n"
         "## 输出\n"
-        "先写 ANALYSIS：一行说是谁在说、有哪几类消息；然后按顺序一行一件事，写成「M3-M9：在聊什"
-        "么」（不加方括号，不要逐条复述消息）。然后另起一行写 JSON:，后面只跟合法 JSON 数组，"
-        "字符串里不要用"
-        "英文双引号（引用用「」）：\n"
-        '[{{"turns":"M1-M9","text":"人询问……，助手给出……","when":"before",'
-        '"status":"confirmed","standing":false}},\n'
-        ' {{"turns":"M10-M14","text":"……","when":"after","status":"likely",'
-        '"standing":false}}]\n'
+        "先写 ANALYSIS：第一行写是谁在说、有哪几类消息；然后为人的每一条消息按顺序写一行，说明它在哪件事上，以及话题是否出现自然断点：\n"
+        "- 「M1：新：这件事的简短名称」——紧挨着它之前没在聊的事（顺着当前大脉络引出的另一件事，未离开当前话题段）；\n"
+        "- 「M5：新（断）：这件事的简短名称」——自然断点：话题彻底离开前一条脉络，转到不相近的另一件事、突然插入题外话、或开启新会话／隔了很久；\n"
+        "- 「M5：同 M3」——中间没插进别的事，还在 M3 那一行写的那件事本身上（追问、就助手刚给的回答接着问或要求调整、补充、反应、纠正）；\n"
+        "- 「M5：回 M3」——中间隔了别的事之后，又回到从 M3 开始的那件事；\n"
+        "- 「M5：拆：报表先不改——新（断）：报表暂缓；数据库就用 PostgreSQL——回 M2；登录页——同 M3」——一条消息里讲了几件事时，每部分写开头的几个词并标明类别（多点消息里顺嘴带过的一句插话不标「（断）」，不切断前后脉络）。\n"
+        "注意：只要还在围绕 M3 那件事或它刚给出的回答追问、调整、补充，就是「同 M3」；只有转到了从它引出来的另一件独立问题或别的任务，才算「新」（可用 after 连回去）；只要中间隔了别的事再回来，一律写「回 M3」，绝不跨着别的事合并。助手的消息跟着它回答的那条人的消息。不加方括号。\n"
+        "然后另起一行写 JSON:，后面只跟合法 JSON 数组（字符串里不用英文双引号，引用用「」）。ANALYSIS 里的每一件事正好对应一个 SB：\n"
+        "- 一行「新」或「新（断）」连同紧随其后属于它的各行「同」合并为一个 SB，turns 覆盖它们全部，text 像阶段交接一样写出这件事的整体主干理解（绝不按轮次记流水账）；标了「新（断）」的 SB 加上 \"break\":true；\n"
+        "- 每一行「回 M3」（含拆行里标「回 M3」的子项）都单独另起一个新 SB（保证每个 SB 的消息范围连续，绝不并回旧 SB），after 指回 M3 所在的 SB；\n"
+        "- 拆开的消息各部分分别归入它那件事的 SB，未分段消息被拆开时用独立的 \"from\" 和 \"to\" 字段指明起止词：\n"
+        '[{{"turns":"M1-M6","text":"人询问……并补充……，助手给出……","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
+        ' {{"turns":"M7,M8.1-M8.4","from":"报表先不改","to":"下周再看","text":"人决定……，助手确认。","when":"before","status":"confirmed","standing":false,"break":true}},\n'
+        ' {{"turns":"M9-M10","text":"人回到……，助手汇报……","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
+        "（没有 after 的不写 after；不是自然断点的不写 break；人的消息里有贴进来的文字时加上 \"pasted\":\"M3.2-M3.4\"。）\n"
         "JSON 之后另起一行写 STOP: M<k>，k 是你编到的最后一条消息。\n"
+        "\n"
+        "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n"
+        "{steps}\n"
         "\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
         "{context}\n"
@@ -498,104 +516,129 @@ STEP1_TOPIC = {
         "{new}"
     ),
     "en": (
-        "You are a SemanticBlock (SB) compiler. Compile the conversation below into SBs."
+        "You are a SemanticBlock (SB) compiler. Compile the conversation below into SBs.\n"
         "\n"
-        "\n"
-        "First see what the conversation is: who is talking (a person and an assistant, or seve"
-        "ral people; use their names when the words give them), and what each message is: some"
-        "one's own words, material pasted in (a document, rules, code, a log, data, a transcrip"
-        "t of other people's talk), or small talk with nothing in it.\n"
+        "First see what the conversation is: who is talking (a person and an assistant, or "
+        "several people; use their names when the words give them), and what each message is: "
+        "someone's own words, material pasted in (a document, rules, code, a log, data, a "
+        "transcript of other people's talk), or small talk with nothing in it.\n"
         "\n"
         "## What an SB is\n"
-        "1. An SB is one thing being talked about: someone brings up a matter, and the back-and"
-        "-forth on it (questions, answers, further details, reactions), for as long as the talk"
-        " stays on it, over a few messages or a hundred, is this one SB. A new SB starts only w"
-        "hen the talk moves on to another thing; a message that turns to another thing midway s"
-        "tarts the new SB there. When one message of the person's decides, corrects, judges or "
-        "asks for several things (numbered or not), each of them is an SB of its own, or goes "
-        "into the SB of the matter it answers; do not merge them into one. One message can "
-        "appear in the turns of several SBs. E.g. 'Leave the report as it is until next week. "
-        "We'll use PostgreSQL. Go on and finish the login page' is three things: the report put "
-        "off, the database chosen, the login page continued.\n"
-        "2. An SB holds understanding, written as the core of a sentence: subject (who) + verb "
-        "(what they did: asks, tells, explains, suggests, decides, gives ...) + object (which m"
-        "atter). The object goes as far as telling which matter it is: 'had ramen', 'moved to "
-        "PostgreSQL', 'a trip to Kyoto', never 'ate something', 'changed the plan', 'a trip', "
-        "so that a question about it finds it. What the matter holds inside is left out: which "
-        "kind of ramen, why it was chosen, numbers, steps, code, dates written in the words "
-        "stay in the raw text, which the index reaches.\n"
-        "3. An instruction or lasting preference the person gives that is meant to hold from n"
-        'ow on ("always ...", "whenever ..., do ...", "I prefer ...") is an SB of its own, '
-        "standing true. A one-off decision (which to use this time, what to put off, what to do "
-        "next) is no lasting instruction: standing false; the decision itself has been made, "
-        "before and confirmed.\n"
-        "4. Text pasted in, forwarded, or handed to the assistant to rewrite (documents, rules, "
-        "code, logs, data, someone else's words, another AI's or agent's report or opinion, a "
-        "draft to polish) is not the person's own account, and the person may not agree with "
-        "it: the SB of the matter it is for says it was relayed and sums up in one sentence what "
-        "it is about (the gist, no details), e.g. 'The person pastes the agent's handoff "
-        "report, which covers ...' (text marked [用户转贴] or [pasted] is pasted); its contents "
-        "get no SBs of their own, and the person's "
+        "1. An SB is one thing being talked about: someone brings up a matter, and the "
+        "back-and-forth on it (questions, answers, further details, reactions), for as long as "
+        "the talk stays on it, over a few messages or a hundred, is this one SB. A new SB starts "
+        "only when the talk moves on to another thing; a message that turns to another thing "
+        "midway starts the new SB there. When one message of the person's decides, corrects, "
+        "judges or asks for several things (numbered or not), each of them is an SB of its own, "
+        "or goes into the SB of the matter it answers; do not merge them into one. One message "
+        "can appear in the turns of several SBs. E.g. 'Leave the report as it is until next "
+        "week. We'll use PostgreSQL. Go on and finish the login page' is three things: the "
+        "report put off, the database chosen, the login page continued. The assistant's reports "
+        "in a row on different things are several SBs too. Small talk with nothing in it is no "
+        "SB.\n"
+        "2. An SB holds understanding, not a record. It is written as the core of one sentence: "
+        "subject (who) + verb (what they did: asks, tells, explains, suggests, decides, corrects, "
+        "refuses, gives ...) + object (which matter). The object goes as far as telling which "
+        "matter it is: 'had ramen', 'moved to PostgreSQL', 'a trip to Kyoto', never 'ate "
+        "something', 'changed the plan', 'a trip', so that a question about it finds it; and no "
+        "further. A problem, an error, a piece of code or a document is named by what kind it "
+        "is ('how to scale a recipe to a larger pan', 'an error while installing a printer "
+        "driver'), not by its text: never a formula, a value, a line of code or quoted words, "
+        "not even to tell two matters apart - two problems of one kind may read alike as SBs, "
+        "the raw text tells them apart. Nothing of what the matter holds inside is written: which "
+        "kind of ramen, why it was chosen, values, formulas, code, the text of an error, names "
+        "of parameters and settings, lists, steps, dates written in the words all stay in the "
+        "raw text, which the index reaches; writing them again adds nothing.\n"
+        "3. Every point the person makes on a matter (a decision, correction, request, question, "
+        "reason, judgement, something about themselves) is written, each by its core (what was "
+        "decided, refused, asked for, asked), what it holds inside staying in the raw text. What "
+        "the person says and what the assistant then answers or does on it are the same SB: the "
+        "person's points first, then the assistant. Of the "
+        "assistant write only what kind of thing it gave (an explanation, a piece of code, a "
+        "plan, a worked result), not what was in it. The person's "
+        "judgement of the assistant or of things (criticism, displeasure, approval) is written "
+        "as meant, not turned neutral. What the person asks is written as a question, not as "
+        "something confirmed. Add nothing the raw text does not say: do not compare it with "
+        "what was said before, do not call it a contradiction or a repetition, and write nothing "
+        "that happened later.\n"
+        "4. An instruction or lasting preference the person gives that is meant to hold from now "
+        "on (\"always ...\", \"whenever ..., do ...\", \"I prefer ...\") is an SB of its own, "
+        "standing true; this one SB says what the instruction itself is. A one-off decision "
+        "(which to use this time, what to put off) is no lasting instruction: standing false.\n"
+        "5. Text pasted in, forwarded, or handed to the assistant to rewrite (documents, rules, "
+        "code, logs, data, someone else's words, another AI's or agent's report, a draft to "
+        "polish) is not the person's own account, and the person may not agree with it: the SB "
+        "of the matter it is for says it was pasted and sums up in one sentence what it is about "
+        "(the gist, no details), e.g. 'The person pastes the agent's handoff report, which "
+        "covers ...' (text marked "
+        "[用户转贴] or [pasted] is pasted). Its contents get no SBs of their own; the person's "
         "response or decision on it is written as usual. But where the text is about the person "
-        "themselves (their own email or post telling their own experience, health, plans), that "
-        "is the person's account: write that matter in the SB, whether it is in the person's "
-        "message or in the original the assistant repeats back. Small talk with nothing in it is "
-        "no SB.\n"
+        "themselves (their own experience, health, plans), that is the person's account: write "
+        "it by rule 2, whether it is in the person's message or in the original the assistant "
+        "repeats back. Which paragraphs of the person's message are pasted goes into this SB's "
+        "pasted (written like turns); none: leave it out.\n"
         "\n"
-        "## Writing an SB\n"
-        "5. text: one or two sentences with the core of rule 2. Subject: in a chat with an ass"
-        'istant write "The person" and "the assistant", never a name from a persona or a syste'
-        "m prompt; between people use their names (speaker A / B when the words give none). Wr"
-        "ite what the raw text says, add nothing it does not, nothing that happened later. Every "
-        "point the person makes on a matter (a decision, correction, request, question, reason, "
-        "judgement, something about themselves) is written, each by its core (what was decided, "
-        "refused, asked for, asked), what it holds inside staying in the raw text; when the "
-        "person's words and what the "
-        "assistant then does share an SB, write the person's points first and then what the "
-        "assistant did, never letting the assistant's report crowd out the person's words; if it "
-        "does not fit, split it into several SBs. The person's judgement of the assistant or of "
-        "things (criticism, displeasure, approval, 'going round in circles again', 'this is "
-        "useless') is written as meant, not turned neutral. What the person asks is written as a "
-        "question, not as something confirmed. When the assistant's reports in a row are about "
-        "different things (scores, a diagnosis, a fix, a restart), each is an SB of its own; do "
-        "not pack a whole stretch of work into one.\n"
-        "6. Time, one level only: each message carries when it was said (its message time). Wh"
-        "en the thing itself is said to have happened or to be coming at a relative time (yeste"
-        "rday, last Friday, last week, next month, three years ago), write the date or month it "
-        'works out to from the message time beside the words: "won a tournament yesterday (202'
-        '2-08-21)", "a letter last week (week of 2022-08-07)", "about 2023 (three years ago) I'
-        ' said I had been to Iceland ten years before". Only that one time, the time of the th'
-        "ing; a time inside the thing (ten years before) stays as said, not worked out further"
-        ".\n"
-        "7. when and status: where the thing stands when this SB ends: it happened or holds, be"
-        "fore and confirmed; it did not, before and negated; it is arranged, after and likely ("
-        'add its date, "after 2024-03-31"); only proposed or recommended and not taken up, af'
-        "ter and unknown; called off, after and negated. The assistant saying it does not make "
-        "it happen. The assistant reporting what it has done or found is before and confirmed; a "
-        "suggestion that comes with the report does not change that, the text says 'suggests "
-        "...'. when is about the thing, not about the act of deciding: an appointment, a new "
-        "date, a rearrangement sets something still to come ('agreed to meet on Sunday', 'moved "
-        "to next week'), so it is after and likely with its date, not before because the "
-        "decision has been made; and no SB of its own for 'has not happened yet'.\n"
-        '8. turns: the run of messages the thing is in ("M3-M20", or "M3" for one). Only when '
-        "it starts or ends midway through a message, from copies exactly the first few words of "
-        "it, to the last few; otherwise leave them out.\n"
+        "## The fields of an SB\n"
+        "6. text: by rules 2 and 3, as short as tells it, usually one or two sentences. Subject: in a chat with an assistant "
+        "write \"The person\" and \"the assistant\", never a name from a persona or a system "
+        "prompt; between people use their names (speaker A / B when the words give none). Time, "
+        "one level only: when the thing itself is said to have happened or to be coming at a "
+        "relative time (yesterday, last week, next month, three years ago) and its message "
+        "carries a message time, write the date or month it works out to beside the words: \"won "
+        "a tournament yesterday (2022-08-21)\", \"about 2023 (three years ago) I said I had been "
+        "to Iceland ten years before\"; a time inside the thing (ten years before) stays as said, "
+        "not worked out further.\n"
+        "7. when and status: where the thing stands when this SB ends: it happened or holds, "
+        "before and confirmed; it did not, before and negated; it is arranged, after and likely "
+        "(add its date, \"after 2024-03-31\"); only proposed or recommended and not taken up, "
+        "after and unknown; called off, after and negated. The assistant saying it does not make "
+        "it happen; the assistant reporting what it has done or found is before and confirmed, "
+        "and a suggestion that comes with the report does not change that (the text says "
+        "'suggests ...'). "
+        "when is about the thing, not about the act of deciding: an appointment or a new date "
+        "sets something still to come, so it is after and likely with its date, and there is no "
+        "SB of its own for 'has not happened yet'. A one-off decision that has been made is "
+        "before and confirmed.\n"
+        "8. turns: the run of messages the thing is in (\"M3-M20\", or \"M3\" for one). Only "
+        "when it starts or ends midway through a message, from copies exactly the first few "
+        "words of it, to the last few; otherwise leave them out.\n"
+        "9. after: which earlier steps this one builds on - carrying out what that step settled, "
+        "reporting how that matter came out, going back to change that step's decision, taking "
+        "its thought further, coming back to the same matter after other turns came between (the back lines; immediate follow-ups marked same stay in the one SB). It can build on several steps, "
+        "on one, or on none; building on none is normal, do not force a link. A changed "
+        "direction or another way is still the same matter: link back. Words following "
+        "words, times overlapping, similar wording, the same kind of thing happening again, "
+        "being part of one big project: none of these is building on. Write only the step it "
+        "builds on directly; earlier causes are reached through that step's own links. "
+        "Use only the N ids in STEPS, or the number of an SB earlier in this "
+        "JSON (the first is b1); nothing to build on: no after.\n"
         "\n"
         "## Where to stop\n"
         "One answer holds about {cap} SBs at most. Compile in order; when the next thing would "
-        "take you past that, stop before it; the messages after it are compiled in the next an"
-        "swer.\n"
+        "take you past that, stop before it; the messages after it are compiled in the next "
+        "answer.\n"
         "\n"
         "## Output\n"
-        "First write ANALYSIS: one line on who is talking and what kinds of messages there are;"
-        ' then in order one line per thing, as "M3-M9: what it is about" (no brackets; do not '
-        "restate the messages one by one). Then write a line JSON: followed by only a valid JSON "
-        "array, no double quotes inside strings:\n"
-        '[{{"turns":"M1-M9","text":"The person asks ..., the assistant gives ...",'
-        '"when":"before","status":"confirmed","standing":false}},\n'
-        ' {{"turns":"M10-M14","text":"...","when":"after","status":"likely",'
-        '"standing":false}}]\n'
+        "First write ANALYSIS: one line on who is talking and what kinds of messages there are; then one line for each message of the person's, in order, saying which matter it is on and whether the talk hit a natural topic breakpoint:\n"
+        "- 'M1: new: <short name of the matter>' — a matter not being talked about just before it, along the current course of talk (no topic break);\n"
+        "- 'M5: new (break): <short name of the matter>' — natural breakpoint: the talk leaves the previous course completely for an unrelated matter, an off-topic aside, a new session, or after a long pause;\n"
+        "- 'M5: same M3' — with no other matter in between, still on the matter named on the line of M3 where that matter began (a follow-up, asking further about or adjusting what the assistant just gave on it, more details, a reaction, a correction);\n"
+        "- 'M5: back M3' — comes back to the matter begun at M3 after other matters came between;\n"
+        "- 'M5: split: Leave the report - new (break): report put off; We will use PostgreSQL - back M2; and the login page - same M3' — when one message takes up several matters, name each part by its first few words (a brief aside inside a multi-part message is not marked '(break)').\n"
+        "Note: as long as the person is following up on, refining, or reacting to the matter of M3 or the answer just given on it, mark 'same M3'; mark 'new' (and link with after) only when moving on to a distinct new question or task that grew out of it; returning after other matters came between is always 'back', never merged across intervening matters. Assistant messages go with the person's message they answer. No brackets.\n"
+        "Then write a line JSON: followed by only a valid JSON array (no ASCII double quotes inside strings). Each matter in ANALYSIS is exactly one SB:\n"
+        "- A 'new' or 'new (break)' line and its contiguous 'same' lines form one single SB, its turns covering all of them and its text stating the unified trunk understanding of the whole matter (never a turn-by-turn chronicle); a 'new (break)' SB adds \"break\":true;\n"
+        "- Every 'back M3' line (including any 'back M3' part inside a split line) starts a new SB of its own (keeping each SB contiguous, never merged back into M3's earlier SB), with after naming M3's SB;\n"
+        "- Each part of a split message goes to the SB of its own matter, using separate \"from\" and \"to\" JSON fields when slicing an unnumbered message:\n"
+        '[{{"turns":"M1-M6","text":"The person asks ... and adds ..., the assistant gives ...","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
+        ' {{"turns":"M7,M8.1-M8.4","from":"Leave the report","to":"until next week","text":"The person decides ..., the assistant confirms.","when":"before","status":"confirmed","standing":false,"break":true}},\n'
+        ' {{"turns":"M9-M10","text":"The person returns to ..., the assistant gives ...","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
+        "(Omit after when none; omit break when false; an SB whose message holds pasted text adds \"pasted\":\"M3.2-M3.4\".)\n"
         "After the JSON write a line STOP: M<k>, the last message you compiled.\n"
+        "\n"
+        "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
+        "other agents):\n"
+        "{steps}\n"
         "\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
         "{context}\n"
@@ -621,11 +664,22 @@ def stop_at(text: str, n: int) -> int:
 
 def compiled_before(sbs: list[dict], done: int) -> list[dict]:
     """The SBs whose words all come before NEW message ``done`` (the answer stopped there); an SB
-    built on one left out builds on nothing here."""
+    built on one left out builds on nothing here. Its b links are renumbered to the kept order;
+    one pointing at an SB left out is dropped (N links to earlier steps stay)."""
     keep = [b for b in sbs if all(i < done for i in b["sources"])]
     index = {id(b): n for n, b in enumerate(keep)}
     return [
-        {**b, "under": index.get(id(sbs[b["under"]])) if b.get("under") is not None else None}
+        {
+            **b,
+            "under": index.get(id(sbs[b["under"]])) if b.get("under") is not None else None,
+            "after": [
+                ref
+                if ref[0] == "N"
+                else f"b{index[id(sbs[int(ref[1:]) - 1])] + 1}"
+                for ref in b.get("after", [])
+                if ref[0] == "N" or id(sbs[int(ref[1:]) - 1]) in index
+            ],
+        }
         for b in keep
     ]
 
@@ -639,7 +693,10 @@ TOPIC_BLOCKS_RULE = {
         '消息分成了编号的段（M3.1、M3.2……）的，只写和这件事有关的那几段（"M3.2-M3.5"，或者 '
         '"M3.1,M3.4"），可以和别的消息连着写（"M3.2-M3.5,M4,M5.1"）；代码段可以写到行'
         '（"M3.4:5-18"）。只有整条消息的每一段都和这件事有关，才写整条。同一条消息的不同段可以'
-        "属于不同的 SB。段的内容可能只显示了开头，按开头判断它讲什么。\n"
+        "属于不同的 SB。段的内容可能只显示了开头，按开头判断它讲什么。"
+        "若某条未分段的消息在中途拆成几件事（拆行），为该部分另加 JSON 字段 "
+        '"from"（照原文抄开头几个词）和 "to"（照原文抄结尾几个词），不要把 from/to 写进 turns 字符串里；'
+        "整条归同一件事或已用段号（M3.2）指明的，不写 from 和 to。\n"
     ),
     "en": (
         '8. turns: the blocks of the raw text the thing comes from. A message without numbered '
@@ -648,17 +705,23 @@ TOPIC_BLOCKS_RULE = {
         'can run on with other messages ("M3.2-M3.5,M4,M5.1"); a code paragraph can go down to '
         'its lines ("M3.4:5-18"). Write a message whole only when every paragraph of it is on '
         "this thing. Different paragraphs of one message can belong to different SBs. A "
-        "paragraph may show only its beginning: judge what it is about from that.\n"
+        "paragraph may show only its beginning: judge what it is about from that. "
+        "When an unnumbered message is split across several matters (a split line), add separate JSON fields "
+        '"from" (copying its exact first few words) and "to" (its last few words) — never inside the turns string; '
+        "omit from and to when taking the whole message or numbered paragraphs (M3.2).\n"
     ),
 }
-_TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=\n## )", re.S)
+# rule 8 only: rule 9 (the links, user 11-11) follows it and stays
+_TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=9\. |\n## )", re.S)
 
 
 def step1_prompt_topic(
-    lang: str, new: list[dict], context: list[dict], blocks: bool = False
+    lang: str, new: list[dict], context: list[dict], blocks: bool = False,
+    steps: list[str] | None = None,
 ) -> str:
     """The chat scene's step 1 (STEP1_TOPIC): NEW messages are M1, M2 ... in order. ``blocks``:
-    it asks for block numbers."""
+    it asks for block numbers. ``steps``: the earlier steps it may link to (STEPS, N1 ... in
+    order, one line each: id, where and when, the step's text), "" shown as none."""
     order = list(dict.fromkeys(m.get("session") for m in [*context, *new]))
     tag = (
         (lambda m: f" {SESSION[lang]}{chr(65 + order.index(m.get('session')) % 26)}")
@@ -670,6 +733,7 @@ def step1_prompt_topic(
         template = _TOPIC_RULE_8.sub(lambda _: TOPIC_BLOCKS_RULE[lang], template)
     return template.format(
         cap=ANSWER_SBS,
+        steps="\n".join(steps or []) or "-",
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
         or "-",
         new="\n".join(_numbered(lang, f"M{i + 1}", m, tag(m)) for i, m in enumerate(new)),
@@ -770,13 +834,115 @@ def _fragments(texts, idxs, items: dict, first, last) -> tuple[dict, int]:
     return out, int(bool(first) and not found)
 
 
+def parse_after(value, n_steps: int, at: int, invalid: list | None = None) -> list[str]:
+    """One SB's links as step 1 wrote them (design 4.2, user 11-11): only refs to an earlier
+    place - "N<k>" of STEPS (1 <= k <= n_steps) or "b<k>" of an SB earlier in this output
+    (1 <= k < at, its 1-based place in the compiled order). Everything else is dropped and
+    recorded in ``invalid`` (a later or unknown ref cannot make a cycle, and nothing is linked
+    by default)."""
+    out: list[str] = []
+    for item in value if isinstance(value, list) else ([value] if value else []):
+        ref = str(item).strip()
+        k = ref[1:]
+        if (
+            ref[:1] in ("N", "b")
+            and k.isdigit()
+            and (0 < int(k) <= n_steps if ref[0] == "N" else 0 < int(k) < at)
+        ):
+            if ref not in out:
+                out.append(ref)
+        elif invalid is not None:
+            invalid.append(ref)
+    return out
+
+
+_ANALYSIS_M_LINE = re.compile(r"^\s*M(\d+)\s*[：:]\s*(.*)$")
+_BREAK_TAG_RE = re.compile(r"(?:新\s*[（(]\s*断\s*[)）]|new\s*\(\s*break\s*\))", re.I)
+_SPLIT_TAG_RE = re.compile(r"^(?:拆|split)\s*[：:]?", re.I)
+
+
+def extract_analysis_break_ms(raw_answer: str) -> set[int]:
+    """0-based material message indexes marked `新（断）` / `new (break)` in ANALYSIS
+    (excluding split lines where each sub-SB carries its own JSON `break` flag)."""
+    j_pos = raw_answer.find("JSON:")
+    analysis = raw_answer[:j_pos] if j_pos >= 0 else raw_answer
+    out: set[int] = set()
+    for ln in analysis.splitlines():
+        m = _ANALYSIS_M_LINE.match(ln.strip().lstrip("-* "))
+        if m:
+            rest = m.group(2).strip()
+            if not _SPLIT_TAG_RE.match(rest) and _BREAK_TAG_RE.search(rest):
+                out.add(int(m.group(1)) - 1)
+    return out
+
+
+def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None = None) -> None:
+    """Guard A: trim out-of-turn spillover or non-contiguous cross-turn merges."""
+    n = len(roles)
+    for sb in sbs:
+        p_msgs = [i for i in sb["sources"] if 0 <= i < n and roles[i] == "user"]
+        if not p_msgs:
+            continue
+        other_users = {
+            i
+            for b in sbs
+            if b is not sb
+            for i in b["sources"]
+            if 0 <= i < n and roles[i] == "user"
+        }
+        cutoff: int | None = None
+        reason = ""
+        for u_prev, u_next in zip(p_msgs, p_msgs[1:], strict=False):
+            mid = next(
+                (m for m in range(u_prev + 1, u_next) if roles[m] == "user" and m in other_users),
+                None,
+            )
+            if mid is not None:
+                cutoff, reason = mid, "non_contiguous"
+                break
+        if cutoff is None:
+            next_u = next((k for k in range(p_msgs[-1] + 1, n) if roles[k] == "user"), None)
+            if next_u is not None and any(i >= next_u for i in sb["sources"]):
+                cutoff, reason = next_u, "outside_turn"
+        if cutoff is None:
+            continue
+        removed = [i for i in sb["sources"] if i >= cutoff]
+        kept_srcs = [i for i in sb["sources"] if i < cutoff]
+        if not removed or not kept_srcs:
+            continue
+        if trimmed is None:
+            raise ValueError("SB crosses another turn; split and rewrite it from its own sources")
+        sb["sources"] = kept_srcs
+        for i in removed:
+            sb["spans"].pop(i, None)
+            sb["pointers"]["own"].pop(i, None)
+            if "pasted" in sb["pointers"]:
+                sb["pointers"]["pasted"].pop(i, None)
+        if "pasted" in sb["pointers"] and not sb["pointers"]["pasted"]:
+            del sb["pointers"]["pasted"]
+        trimmed.append({
+            "trimmed": removed, "retained": kept_srcs, "reason": reason,
+            "text": sb["situation"].rsplit(" [", 1)[0],
+        })
+
+
 def parse_step1_chat(
-    data: object, roles: list[str], paras: list[int] | None = None, texts: list[str] | None = None
+    data: object,
+    roles: list[str],
+    paras: list[int] | None = None,
+    texts: list[str] | None = None,
+    n_steps: int = 0,
+    invalid: list | None = None,
+    analysis_breaks: set[int] | None = None,
+    trimmed: list[dict] | None = None,
 ) -> list[dict]:
     """SBs of the chat step 1 (STEP1_CHAT) as parse_step1_slim4 gives them, nested ones (next)
     unfolded: "situation" is the text and its [status; when]; "under" the SB of this window it
     builds on (after sorting), None for none. Sources: its turns; "pointers": the fragment of the
-    words of each message it comes from (character spans when texts are given), None for whole."""
+    words of each message it comes from (character spans when texts are given), None for whole.
+    "after": the earlier steps it links to (design 4.2, user 11-11): N refs of STEPS and b refs
+    naming an earlier SB of the JSON as written (renumbered to the compiled order); an SB with no links has none -
+    nothing is joined to its neighbour by default."""
     if isinstance(data, dict):
         data = next((v for v in data.values() if isinstance(v, list)), None)
     if not isinstance(data, list):
@@ -804,6 +970,17 @@ def parse_step1_chat(
             mine, missed = _fragments(texts, sources, own, b.get("from"), b.get("to"))
         else:
             mine = {i: sorted(own[i], key=span_key) if i in own else None for i in sources}
+        # the paragraphs of its messages that are pasted text, not the person's own words (rule 4;
+        # user 11-13: told apart before deciding what the readout is given)
+        p_sources, p_own = _turns(str(b.get("pasted") or ""), n, paras)
+        pasted = {
+            i: (
+                (item_spans(texts[i], p_own[i]) if i in p_own else [[0, len(texts[i])]])
+                if texts
+                else (sorted(p_own[i], key=span_key) if i in p_own else None)
+            )
+            for i in sorted(p_sources & sources)
+        }
         status = str(b.get("status") or "").strip().lower()
         when = str(b.get("when") or "").strip().lower()
         if status == "confirmed" and not when.startswith("before") and all(
@@ -813,9 +990,19 @@ def parse_step1_chat(
             # later words settle it. The assistant reporting what it has already done or found
             # (before) stays confirmed (user 11-09); readout still marks it as the agent's word
             b, status = {**b, "status": "unknown"}, "unknown"
+        sorted_sources = sorted(sources)
+        first_person_m = next(
+            (mi for mi in sorted_sources if roles[mi] == "user"),
+            sorted_sources[0],
+        )
+        is_brk = bool(
+            b.get("break") is True
+            or str(b.get("break")).lower() == "true"
+            or first_person_m in (analysis_breaks or set())
+        )
         out.append(
             {
-                "sources": sorted(sources),
+                "sources": sorted_sources,
                 "spans": {i: sorted(p, key=span_key) for i, p in own.items()},
                 "situation": f"{text} {_stamp(b)}",
                 "move": "",
@@ -823,13 +1010,17 @@ def parse_step1_chat(
                     "own": mine,
                     "parts": [],
                     **({"chars": True, "missed": missed} if texts else {}),
+                    **({"pasted": pasted} if pasted else {}),
                 },
                 "happened": past_as_said(when, status),
                 "standing": b.get("standing") is True or str(b.get("standing")).lower() == "true",
+                "break": is_brk,
                 "unresolved": None,
+                "after": b.get("after"),  # raw refs; checked once the order is settled
             }
         )
         kept[at] = out[-1]
+    _guard_sources(out, roles, trimmed)
     out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
     index = {id(b): i for i, b in enumerate(out)}
     for at, sb in kept.items():
@@ -837,6 +1028,24 @@ def parse_step1_chat(
         while parent is not None and parent not in kept:  # an SB dropped: the one it built on
             parent = flat[parent][1]
         sb["under"] = None if parent is None else index[id(kept[parent])]
+        # b<k> names the k-th SB of the JSON as the model wrote it (the prompt says so, and the
+        # model numbers that way); it is renumbered to the compiled order, where it must still
+        # be an earlier place (design 4.2). Everything else is dropped and recorded.
+        own = index[id(sb)]
+        raw = sb["after"] if isinstance(sb["after"], list) else [sb["after"]] if sb["after"] else []
+        refs = []
+        for item in raw:
+            ref = str(item).strip()
+            if ref[:1] == "b" and ref[1:].isdigit():
+                j = int(ref[1:]) - 1
+                target = index[id(kept[j])] if 0 <= j < at and j in kept else None
+                if target is None or target >= own:
+                    if invalid is not None:
+                        invalid.append(ref)
+                    continue
+                ref = f"b{target + 1}"
+            refs.append(ref)
+        sb["after"] = parse_after(refs, n_steps, own + 1, invalid)
     if texts:  # an SB's own words: its fragment without the words of what branches from it there
         for sb in out:
             for kid in (k for k in out if k.get("under") is not None and out[k["under"]] is sb):
@@ -849,7 +1058,55 @@ def parse_step1_chat(
                     if left:
                         mine[i] = left
         _own_code(out, roles, texts)
+        _cut_clean(out, texts, roles)
     return out
+
+
+def _cut_clean(sbs: list[dict], texts: list[str], roles: list[str] | None = None) -> None:
+    """Cutting the SBs cuts the raw text (design 5.5, user 11-13): of a message several SBs come
+    from, an SB that names it whole keeps what the others do not point to, so each piece of the
+    message has its own SB. Where nothing is left for it (the others cover the message), it
+    stays on the whole message: that piece is truly shared.
+
+    Guard B: when a person's message is split into >=2 sub-SBs and the immediately following
+    multi-paragraph assistant reply is pointed to whole (no paragraph numbers) by >=2 of those
+    sub-SBs, do not claim the whole shared reply as exclusive evidence for each sub-SB."""
+    for i, text in enumerate(texts):
+        mine = [b for b in sbs if i in b["pointers"]["own"]]
+        # an SB whose copied words were not found (missed) is on the whole message because its
+        # place in it is unknown: the rest is not its piece
+        whole = [
+            b
+            for b in mine
+            if b["pointers"]["own"][i] is None and not b["pointers"].get("missed")
+        ]
+        parts = [s for b in mine for s in (b["pointers"]["own"][i] or ())]
+        if not whole or not parts:
+            continue
+        left = _without([[0, len(text)]], parts, text)
+        if left:
+            for b in whole:
+                b["pointers"]["own"][i] = [list(x) for x in left]
+    if roles:
+        n = len(roles)
+        for m_user in range(n):
+            if roles[m_user] != "user":
+                continue
+            sub_sbs = [b for b in sbs if m_user in b["sources"]]
+            if len(sub_sbs) < 2:
+                continue
+            next_u = next((k for k in range(m_user + 1, n) if roles[k] == "user"), n)
+            for m_ast in range(m_user + 1, min(next_u, len(texts))):
+                if roles[m_ast] != "assistant" or len(paragraphs(texts[m_ast])) < 2:
+                    continue
+                shared_whole = [
+                    b
+                    for b in sub_sbs
+                    if m_ast in b["sources"] and b["pointers"]["own"].get(m_ast) is None
+                ]
+                if len(shared_whole) >= 2:
+                    for b in shared_whole:
+                        b["pointers"]["own"][m_ast] = []
 
 
 def _own_code(sbs: list[dict], roles: list[str], texts: list[str]) -> None:
@@ -893,32 +1150,44 @@ def _without(spans: list, cut: list, text: str) -> list[list[int]]:
     return out
 
 
-def uncovered(
-    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8
-) -> list[tuple[int, str]]:
-    """The stretches of the person's words that no SB fragment covers, of at least ``words``
-    words: (message, the words)."""
+def coverage_gaps(
+    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8, cjk_chars: int = 4
+) -> list[tuple[int, int, int]]:
+    """Unassigned whole utterances and substantive fragment gaps, in raw character offsets."""
     out = []
     for i, (role, text) in enumerate(zip(roles, texts, strict=False)):
         if role != "user":
             continue
         cov = [False] * len(text)
         for b in sbs:
-            if i not in b["pointers"]["own"]:
-                continue
-            p = b["pointers"]["own"][i]
-            for s, e in [[0, len(text)]] if p is None else p:
-                cov[s:e] = [True] * (max(0, min(e, len(text)) - s))
+            ptr = b["pointers"]
+            for spans in (ptr["own"], ptr.get("pasted", {})):
+                if i not in spans:
+                    continue
+                for s, e in [(0, len(text))] if spans[i] is None else spans[i]:
+                    cov[s:e] = [True] * (max(0, min(e, len(text)) - s))
+        whole = not any(cov)
         start = None
         for k, done in enumerate([*cov, True]):
             if not done and start is None:
                 start = k
             elif done and start is not None:
                 stretch = text[start:k].strip()
-                if len(stretch.split()) >= words:
-                    out.append((i, stretch))
+                if any(c.isalnum() for c in stretch) and (
+                    whole
+                    or len(re.findall(r"[\u3400-\u9fff\uf900-\ufaff]", stretch)) >= cjk_chars
+                    or len(stretch.split()) >= words
+                ):
+                    out.append((i, start, k))
                 start = None
     return out
+
+
+def uncovered(
+    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8, cjk_chars: int = 4
+) -> list[tuple[int, str]]:
+    gaps = coverage_gaps(sbs, roles, texts, words, cjk_chars)
+    return [(i, texts[i][s:e].strip()) for i, s, e in gaps]
 
 
 def check_step1_chat(
@@ -927,6 +1196,10 @@ def check_step1_chat(
     paras: list[int] | None = None,
     texts: list[str] | None = None,
     done: int | None = None,
+    required_sources: set[int] | None = None,
+    *,
+    sessions: list[str] | None = None,
+    rejected_claims: set[str] | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -934,9 +1207,46 @@ def check_step1_chat(
     rulebook or a thread, around their question) may have no SB while the question and the answer
     have one; an empty answer means nothing here to compile (a machine log): the raw text stays,
     nothing is asked again (2026-10-31, CL-Bench)."""
-    if data == []:
+    if data == [] and not required_sources:
         return
-    sbs = parse_step1_chat(data, roles, paras, texts)
+    trimmed: list[dict] = []
+    sbs = parse_step1_chat(data, roles, paras, texts, trimmed=trimmed)
+    if trimmed:
+        touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
+        if required_sources is not None:
+            required_sources.update(i for i in touched if roles[i] == "user")
+        if rejected_claims is not None:
+            rejected_claims.update(t["text"] for t in trimmed)
+        names = ", ".join(f"M{i + 1}" for i in sorted(touched))
+        raise ValueError(
+            f"Cross-turn SB at {names}. Split it and rewrite each SB only from its own "
+            "turn(s); give each affected user message its own evidence."
+        )
+    if done is not None and done < len(roles):
+        sbs = compiled_before(sbs, done)
+    if sessions is not None:
+        for sb in sbs:
+            if len({sessions[i] for i in sb["sources"]}) > 1:
+                if required_sources is not None:
+                    required_sources.update(i for i in sb["sources"] if roles[i] == "user")
+                if rejected_claims is not None:
+                    rejected_claims.add(sb["situation"].rsplit(" [", 1)[0])
+                raise ValueError("An SB crosses sessions. Compile each session's turns separately.")
+    if rejected_claims and any(
+        sb["situation"].rsplit(" [", 1)[0] in rejected_claims for sb in sbs
+    ):
+        raise ValueError("Earlier mixed SB text was reused. Rewrite it from the corrected sources.")
+    if required_sources and texts:
+        missing = {
+            i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=3, cjk_chars=4)
+            if i in required_sources
+        }
+        for sb in sbs:
+            if sb["pointers"].get("missed"):
+                missing.update(required_sources.intersection(sb["sources"]))
+        if missing:
+            names = ", ".join(f"M{i + 1}" for i in sorted(missing))
+            raise ValueError(f"Corrected SBs still lack source spans for {names}")
     people = [i for i, r in enumerate(roles[:done]) if r == "user"]
     covered = {i for b in sbs for i in b["sources"]}
     if (
@@ -978,10 +1288,11 @@ def extract_json_array(text: str) -> list:
 
 # --- the stretch layer (docs/LCE_FROZEN.md, 2026-10-31) ---------------------------------------
 # After a window's SBs, one call: the SBs in order cut into stretches (a stretch is the part of a
-# Line that has grown and settled: the semantic summary of a stretch of Path A), each closed one
-# summarized once - cause, who, when, what, consequence - which helps retrieval and the local
-# projection; where the talk took up an earlier stretch again; and which steps still in progress
+# Line cut where the talk leaves it), each closed one summarized once - cause, who, when, what,
+# consequence - which helps retrieval and the local projection; and which steps still in progress
 # these SBs settle (the terminator is the memory side's own: never shown to the answer model).
+# The links between SBs are step 1's (user 11-11): the order inside a stretch is not a link, and
+# "from" (an earlier stretch taken up again) is provenance of the summary, not an edge.
 STRETCH = {
     "zh": (
         "下面是一段对话按顺序编出的 SB，每个带着它所在消息的时间范围：开头的 o1、o2……是上次还没"
@@ -989,26 +1300,30 @@ STRETCH = {
         "要。\n"
         "\n"
         "## 段是什么\n"
-        "1. 段是讲同一个话题的几个 SB：话题在一条路上往前走，一件事引出下一件（聊早饭 → 饮食习惯"
-        " → 偏好 → 想吃蛋挞）。话题转到另一条路上（聊的领域变了，或做的事变了：从排进度到写代"
-        "码），或者开了新的会话、隔了很久，这一段就到此为止。\n"
+        "1. 段是话题在一件事上往前走的那几个 SB：一件事引出下一件（聊早饭 → 饮食习惯 → 偏好 → "
+        "想吃蛋挞），同一件事的追问、重问，几件相近的事接连着谈，都在同一段。话题离开了这件事，"
+        "这一段就收口：转到另一件不相近的事，或者开了新的会话、隔了很久。只是同属一个大的领域或"
+        "项目，不算相近。\n"
         "2. 段里的 SB 不必挨着：中间插进别的事，之后又回到原来的话题，前后是同一段（sbs 写 "
-        "s1-s3,s5-s6）。和前后哪个话题都没有关系的 SB（谈着工作随口说一句别的）不放进任何段，"
-        "不要为了凑齐硬塞。一个 SB 最多在一段里。\n"
-        "3. o1、o2……已经是同一段的开头，不拆开，都写在同一段里；照第 1 条看这一段到哪里为止，"
-        "话题接着往下走就把后面的 s 也写进这一段。\n"
-        "4. closed：话题已经离开这一段，填 true。只有到最后还在聊的那一段可以填 false，等它收口"
-        "时再写摘要；其余的段都填 true 并写摘要。\n"
-        "5. summary 只给 closed 的段写（含 o 的段，摘要连 o 一起写），一到三句"
-        "话，按顺序写：前因（因为什么聊起来的；对话是突然开始的就写无）、谁、何时（这一段消息的"
-        "时间范围）、做了什么、后果（结果怎样，话题因此转到了哪里）。这是比 SB 高一层的结构性总"
-        "结，讲这一段怎么变过来的：不写具体内容和单纯的数据（吃了什么、起点、目标、参数、测量值、"
-        "版本、步骤、代码、清单）。只有一种数值要写：它就是结果本身（分数提升了 30%、覆盖率提到 "
-        "78%），写最后的结果，不写起点和目标。时间照 SB 里的写法，不往下推算。\n"
-        "6. from：某一段重新聊起 EARLIER 里以前某一段的事，from 填那一段的编号（T2）；前因里用话"
-        "写明接着哪件事，摘要里不写 T、N、s、o 这些编号（读的人看不到它们）。\n"
+        "s1-s3,s5-s6）。和前后哪个话题都没有关系的 SB 不放进任何段，不要为了凑齐硬塞。一个 SB "
+        "最多在一段里。段里的先后不代表 SB 之间有连线。\n"
+        "3. o1、o2……是上次回答结束时还在谈的那一段，不拆开，都写在同一段里：后面的 s 接着谈这件"
+        "事，就写进这一段；后面的 s 谈的是别的事，这一段就只有 o，已经收口。\n"
+        "4. closed：话题已经离开这一段，填 true 并写摘要。只有到最后还在谈的那一段可以填 false，"
+        "不写摘要，等它收口时再写。\n"
+        "\n"
+        "## 摘要怎么写\n"
+        "5. summary 只给 closed 的段写（含 o 的段，摘要连 o 一起写），一到三句话，按顺序写五样："
+        "前因（因为什么谈起来的；对话是突然开始的就写无）、谁、何时（这一段消息的时间范围，照 SB "
+        "带的时间写，不推算；没有时间就不写）、做了什么、后果。后果是这一段自己得到的结果：做成了"
+        "什么、定了什么、停在哪里；之后谈了什么不写，那是下一段的前因。摘要比 SB 高一层，讲这一"
+        "段是怎么走过来的，不复述各个 SB：不列举谈到的各项内容，不写数值、参数、版本、步骤、代"
+        "码、清单。只有一种数值要写：它就是结果本身（分数提升了 30%），写最后的结果，不写起点和"
+        "目标。\n"
+        "6. from：某一段重新谈起 EARLIER 里以前某一段的事，from 填那一段的编号（T2）；前因里用话"
+        "写明接着哪件事。摘要里不写 T、N、s、o 这些编号（读的人看不到它们）。\n"
         "7. settles：本次某个 SB 是人交代 IN PROGRESS 里某件还没发生的事有了下文：做完了、定了、"
-        "取消了，或者改了（改期、改地方、换了做法：旧的安排被新的取代），写 "
+        "取消了，或者改了（改期、改地方、换了做法），写 "
         '{{"s5": ["N2"]}}。同一件事才算，只是话题相近不算；只有人的话算，助手这么说不算，'
         "人只是再问一次也不算。\n"
         "\n"
@@ -1024,6 +1339,7 @@ STRETCH = {
         "IN PROGRESS（还在进行的事）：\n"
         "{progress}\n"
         "\n"
+        "{boundaries}"
         "SBS：\n"
         "{sbs}"
     ),
@@ -1034,42 +1350,48 @@ STRETCH = {
         "closed ones.\n"
         "\n"
         "## What a stretch is\n"
-        "1. A stretch is the SBs where the talk goes on along one course, one thing leading to "
-        "the next (breakfast -> eating habits -> preferences -> wanting egg tarts). Where the "
-        "talk turns to another course (another field, or another thing being done: from planning "
-        "to writing code), or a new session starts, or after a long pause, the stretch ends.\n"
+        "1. A stretch is the SBs where the talk goes on along one matter: one thing leading to "
+        "the next (breakfast -> eating habits -> preferences -> wanting egg tarts), the "
+        "follow-ups and re-asks of one matter, matters that are alike taken one after another, "
+        "are all in one stretch. When the talk leaves the matter the stretch closes: it turns to "
+        "another matter that is not alike, or a new session starts, or after a long pause. Only "
+        "being in the same broad field or project does not make matters alike.\n"
         "2. The SBs of a stretch need not be next to each other: when something else comes in "
-        "between and the talk then returns to its course, both parts are one stretch (sbs "
-        "\"s1-s3,s5-s6\"). An SB that has nothing to do with the courses around it (a passing "
-        "remark on something else in the middle of work) goes into no stretch: do not force it "
-        "in to make the list complete. An SB is in one stretch at most.\n"
-        "3. o1, o2 ... are already the start of one stretch, not split: all of them in the same "
-        "stretch; by rule 1, see where that stretch ends: when the talk goes on along its course "
-        "the s's that follow are written into it.\n"
-        "4. closed: true when the talk has left the stretch. Only the one stretch the talk is "
-        "still on at the end may be false: it is summarized when it closes; every other one is "
-        "true and has a summary.\n"
-        "5. summary, only for a closed stretch (one with o's covers the o's too): one "
-        "to three sentences, in this order: cause (what started it; none when the talk just "
-        "began), who, when (the time range of its messages), what they did, consequence (what "
-        "came of it, and where the talk went because of it). A structural summary one level "
-        "above the SBs, of how this stretch changed things: no contents and no mere data (what "
-        "was eaten, starting points, targets, parameters, measurements, versions, steps, code, "
-        "lists). One kind of figure is written: one that is the result itself (the score rose "
-        "30%, coverage reached 78%), the final result, not the start or the target. Times as "
-        "the SBs give them, not worked out further.\n"
+        "between and the talk then returns to its matter, both parts are one stretch (sbs "
+        "\"s1-s3,s5-s6\"). An SB that has nothing to do with the matters around it goes into no "
+        "stretch: do not force it in to make the list complete. An SB is in one stretch at most. "
+        "The order inside a stretch is not a link between its SBs.\n"
+        "3. o1, o2 ... are the stretch the talk was still on when the last answer ended, not "
+        "split: all of them in the same stretch. When the s's that follow go on with that matter "
+        "they are written into it; when they are on something else, that stretch holds only the "
+        "o's and has closed.\n"
+        "4. closed: true, with a summary, when the talk has left the stretch. Only the one "
+        "stretch the talk is still on at the end may be false, with no summary: it is summarized "
+        "when it closes.\n"
+        "\n"
+        "## Writing the summary\n"
+        "5. summary, only for a closed stretch (one with o's covers the o's too): one to three "
+        "sentences, five things in this order: cause (what started it; none when the talk just "
+        "began), who, when (the time range of its messages, as the SBs give it, not worked out "
+        "further; no time given: leave it out), what they did, result. The result is what this "
+        "stretch itself came to: what got done, what was settled, or where it was left; what the "
+        "talk went on to afterwards is not written, that is the cause of the next stretch. A "
+        "summary is one level above the SBs, of how this stretch went, not a retelling of each "
+        "SB: do not list the items that came up, and write no values, parameters, versions, "
+        "steps, code or lists. One kind of figure is written: one that is the result itself (the "
+        "score rose 30%), the final result, not the start or the target.\n"
         "6. from: when a stretch takes up again what an earlier stretch in EARLIER was about, "
         "from names it (T2); its cause says in words which matter it carries on. No T, N, s or "
         "o number goes into a summary (its reader does not see them).\n"
         "7. settles: an SB here in which the person says what became of something IN PROGRESS "
         "that had not happened yet: done, decided, called off, or changed (another date, another "
-        "place, another way: the old arrangement replaced by a new one): "
+        "place, another way): "
         '{{"s5": ["N2"]}}. Only the same thing counts, not a similar topic; only the person\'s '
         "words count, not the assistant saying so, nor the person just asking again.\n"
         "\n"
         "Output only JSON:\n"
         '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
-        '"summary":"Cause ..., who ..., when ..., what ..., consequence ..."}},'
+        '"summary":"Cause ..., who ..., when ..., what ..., result ..."}},'
         '{{"sbs":"s5-s7","from":"T2","closed":false,"summary":""}}],'
         '"settles":{{"s6":["N1"]}}}}\n'
         "\n"
@@ -1079,6 +1401,7 @@ STRETCH = {
         "IN PROGRESS (things still going on):\n"
         "{progress}\n"
         "\n"
+        "{boundaries}"
         "SBS:\n"
         "{sbs}"
     ),
@@ -1086,7 +1409,9 @@ STRETCH = {
 
 
 def stretch_prompt(
-    lang: str, sbs: list[dict], open_sbs: list[dict], earlier: list[str], progress: list[str]
+    lang: str, sbs: list[dict], open_sbs: list[dict], earlier: list[str], progress: list[str],
+    *, breaks: list[bool] | None = None, session_starts: set[int] | None = None,
+    flush_closed: bool = False,
 ) -> str:
     """sbs: {"text", "time"} of the window (s1 ...); open_sbs: the same of the stretch left open
     before (o1 ..., cut with the window's SBs as one sequence); earlier: summaries of earlier
@@ -1100,10 +1425,34 @@ def stretch_prompt(
             for n, s in enumerate(items)
         ]
 
+    notes = []
+    if breaks and any(breaks):
+        notes.append(
+            "每个 TOPIC_BREAK 都会开启新话题，不能放进前面段的范围；独立单块可省略；插话后回到原题可接回。"
+            if lang == "zh"
+            else "Each TOPIC_BREAK starts a new topic. Never include a marked SB inside an "
+            "earlier stretch's range; an isolated single-SB topic may be omitted, and a later "
+            "return may rejoin the earlier stretch."
+        )
+    if session_starts:
+        notes.append("SESSION_START 换会话，收口前段；段不能跨会话。"
+                     if lang == "zh" else "SESSION_START ends the preceding session. "
+                     "Close its stretches; no stretch may cross this boundary.")
+    if flush_closed:
+        notes.append("ARCHIVE_END 历史结束。各段全部收口并写摘要，独立单块可以省略。"
+                     if lang == "zh" else "ARCHIVE_END closes every stretch. Supply its summary; "
+                     "an independent singleton may be omitted.")
+    new_lines = lines("s", sbs)
+    for i, line in enumerate(new_lines):
+        if i in (session_starts or ()) or (breaks and breaks[i]):
+            tag = "SESSION_START" if i in (session_starts or ()) else "TOPIC_BREAK"
+            label, _, body = line.partition(" ")
+            new_lines[i] = f"{label} [{tag}] {body}"
     return STRETCH[lang].format(
+        boundaries="".join(note + "\n" for note in notes),
         earlier="\n".join(f"T{n + 1}: {t}" for n, t in enumerate(earlier)) or "-",
         progress="\n".join(f"N{n + 1}: {t}" for n, t in enumerate(progress)) or "-",
-        sbs="\n".join([*lines("o", open_sbs), *lines("s", sbs)]),
+        sbs="\n".join([*lines("o", open_sbs), *new_lines]),
     )
 
 
@@ -1111,7 +1460,9 @@ _SRANGE = re.compile(r"([os])(\d+)(?:\s*[-–~～至]\s*([os])?(\d+))?")
 
 
 def parse_stretches(
-    data: object, n_sbs: int, n_earlier: int, n_progress: int, n_open: int = 0
+    data: object, n_sbs: int, n_earlier: int, n_progress: int, n_open: int = 0, *,
+    breaks: list[bool] | None = None, session_starts: set[int] | None = None,
+    flush_closed: bool = False,
 ) -> dict:
     """{"stretches": [{"sbs": [i ...], "joins_open", "from": k | None, "closed", "summary"}],
     "open_summary": str, "settles": {i: [k ...]}} (0-based over the window's SBs). A stretch is
@@ -1125,6 +1476,8 @@ def parse_stretches(
     if not isinstance(data, dict) or not isinstance(data.get("stretches"), list):
         raise ValueError("'stretches' must be a list")
     total = n_open + n_sbs
+    topic = {n_open + i for i, flag in enumerate(breaks or ()) if flag}
+    sessions = {n_open + i for i in session_starts or ()}
 
     def at(prefix: str, n: str) -> int:
         k = int(n) - 1
@@ -1156,6 +1509,20 @@ def parse_stretches(
         if taken & idx:
             raise ValueError(f"{name(min(taken & idx))} is in two stretches")
         taken |= idx
+        first, last = min(idx), max(idx)
+        if any(first < boundary <= last for boundary in sessions):
+            raise ValueError("a stretch crosses SESSION_START; close the previous session")
+        bad = sorted((idx - {first}) & topic)
+        if bad:
+            offenders = ", ".join(name(i) for i in bad)
+            raise ValueError(
+                f"TOPIC_BREAK SB(s) {offenders} cannot belong to the stretch starting at "
+                f"{name(first)}; start a new stretch there or omit an isolated SB"
+            )
+        if (flush_closed or last < max(sessions, default=-1)) and x.get("closed") is not True:
+            if len(idx) == 1 and first >= n_open and not x.get("from"):
+                continue  # this isolated SB needs no summary or open stretch
+            raise ValueError(f"close {name(first)}-{name(last)} and supply its summary")
         rows.append((sorted(idx), x))
     if n_open:
         holders = [idx for idx, _ in rows if idx[0] < n_open]
@@ -1163,7 +1530,7 @@ def parse_stretches(
             raise ValueError(f"o1-o{n_open} are one stretch: all of them in the same stretch")
     said_open = [idx for idx, x in rows if not x.get("closed") and idx[-1] >= n_open]
     stays = max(said_open, key=lambda idx: idx[-1]) if said_open else None
-    out, open_summary = [], ""
+    out, open_summary, open_from = [], "", None
     for idx, x in sorted(rows, key=lambda r: r[0][-1]):
         frm = str(x.get("from") or "").strip()
         k = int(frm[1:]) - 1 if frm[:1] == "T" and frm[1:].isdigit() else None
@@ -1173,6 +1540,7 @@ def parse_stretches(
             raise ValueError(f"closed stretch {name(idx[0])}-{name(idx[-1])} has no summary")
         if idx[-1] < n_open:  # the open stretch alone: it closed before the window's SBs
             open_summary = summary
+            open_from = k if k is not None and 0 <= k < n_earlier else None
             continue
         out.append(
             {
@@ -1194,7 +1562,12 @@ def parse_stretches(
             ]
             if got:
                 settles[int(k[1:]) - 1] = got
-    return {"stretches": out, "open_summary": open_summary, "settles": settles}
+    return {
+        "stretches": out,
+        "open_summary": open_summary,
+        "open_from": open_from,
+        "settles": settles,
+    }
 
 
 
@@ -1202,4 +1575,7 @@ def extract_json(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("no JSON object in the output")
-    return json.loads(text[start : end + 1])
+    try:
+        return json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return json.loads(_escape_bare_quotes(text[start : end + 1]))
