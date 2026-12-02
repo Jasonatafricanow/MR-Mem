@@ -669,6 +669,7 @@ class SemanticCompiler:
             return {
                 "stretches": carried_stretches(breaks, len(open_sbs), flush_closed),
                 "open_summary": "",
+                "open_from": None,
                 "settles": {},
             }
 

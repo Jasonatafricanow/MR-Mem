@@ -84,6 +84,7 @@ class AddJob:
     compiled: str | None = None
     # compile window (design 4.7): (window_id, seqs of its messages, carry allowed)
     window: tuple | None = None
+    archive: bool = False
 
 
 class _SystemClock:
@@ -667,9 +668,15 @@ class MemoryRuntime:
         return n if final and n else None
 
     def _window_job(
-        self, user_id: str, *, final: bool, request: dict | None = None
+        self,
+        user_id: str,
+        *,
+        final: bool,
+        archive: bool | None = None,
+        request: dict | None = None,
     ) -> AddJob | None:
         """Owner thread: the next due compile window of a user, if any."""
+        archive = final if archive is None else archive
         request = request or {"request_id": None, "user_id": user_id, "session_id": None}
         journaled = self.source.open_window(user_id)
         if journaled is not None:  # crash between journal and apply: apply it
@@ -680,8 +687,10 @@ class MemoryRuntime:
                 return None
             # Old journals did not record the boundary. Replay them as incremental;
             # an explicit archive can still finalize their open stretches afterwards.
-            window = (wid, seqs, compiled.get("tail", True))
-            return AddJob(request, messages, (), {}, compiled, window)
+            tail = compiled.get("tail", True)
+            archive_flag = compiled.get("archive", not tail)
+            window = (wid, seqs, tail)
+            return AddJob(request, messages, (), {}, compiled, window, archive=archive_flag)
         pending = self.source.pending(user_id)
         # a forked session repeats its parent's messages (same role, words and time): those
         # were compiled where they were first stored, so a run of them is a window of raw
@@ -710,6 +719,7 @@ class MemoryRuntime:
         seqs = tuple(seq for seq, _ in pending[:end])
         messages = tuple(m for _, m in pending[:end])
         carry = not (final and end == len(pending))  # the last window keeps its tail
+        closes_archive = bool(archive) and end == len(pending)
         cap = int(self.config.compile_window.get("max_chars_per_user") or 0)
         if cap and (user_id in self._capped or self.source.chars_before(user_id, seqs[0]) >= cap):
             # a user's history past the cap keeps its raw text only (searchable as P1 is):
@@ -726,6 +736,7 @@ class MemoryRuntime:
             known,
             None,
             (f"{user_id}:w{seqs[0]}", seqs, carry),
+            archive=closes_archive,
         )
 
     def language_of(self, user_id: str) -> str:
@@ -838,6 +849,7 @@ class MemoryRuntime:
         data = blocks_to_json(blocks, self.compiler.version)
         data["kept"] = len(job.messages) if kept is None else kept
         data["tail"] = job.window[2] or data["kept"] < len(job.messages)
+        data["archive"] = bool(job.archive) and data["kept"] == len(job.messages)
         if trace:  # kept for audit and replay, never ingested
             data["assembly"] = trace
         return data
@@ -905,10 +917,12 @@ class MemoryRuntime:
             placement = {}
             self.source.add_to_window(wid, "placement", placement)
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
+            is_archive = compiled.get(
+                "archive", not compiled.get("tail", tail_flag or kept < len(job.messages))
+            )
             try:
                 placement = yield from self._stretch(
-                    user_id, scope, compiled, committed, at,
-                    tail=compiled.get("tail", tail_flag or kept < len(job.messages)),
+                    user_id, scope, compiled, committed, at, tail=not is_archive,
                 )
             except CompileFailed as exc:
                 if not self.config.keep_raw_on_compile_failure:
@@ -1231,11 +1245,96 @@ class MemoryRuntime:
             )
         return {"steps": lines, "known": known}
 
-    def _stretch_item(self, memory, user_id: str) -> dict:
+    @staticmethod
+    def _plain_sb(memory) -> str:
         from mr_mem_aml.line_read import STAMP
 
-        return {"text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
-                "time": self._span_of(memory, user_id)}
+        return STAMP.sub("", memory.content.split("\n")[0]).strip()
+
+    def _stretch_item(self, memory, user_id: str) -> dict:
+        return {"text": self._plain_sb(memory), "time": self._span_of(memory, user_id)}
+
+    @staticmethod
+    def _record_stretch_origin(
+        earlier: list[tuple[str, str]],
+        idx: int,
+        thread_id: str,
+        live: dict,
+        node_of: dict[str, str],
+        origins: dict[str, dict],
+        taken_in: dict[str, str],
+    ) -> None:
+        kind, frm = earlier[idx]
+        if kind == "b":  # an SB standing alone is taken up: it joins this stretch
+            taken_in[frm] = thread_id
+        else:
+            last = [b for b in live[frm]["members"] if b in node_of][-1:]
+            if last:
+                origins[thread_id] = {"thread": frm, "step": last[0], "why": ""}
+
+    def _earlier_candidates(
+        self,
+        scope,
+        user_id: str,
+        anchors: list,
+        exclude_ids: set[str],
+        *,
+        node_of: dict[str, str] | None = None,
+        known: dict | None = None,
+        live: dict | None = None,
+    ):
+        tree = self.tree_for(scope)
+        if node_of is None:
+            far = datetime(9999, 1, 1, tzinfo=UTC)
+            node_of = {}
+            for _, node_id, state in tree.nodes(far):
+                if state.state_id not in exclude_ids:
+                    node_of.setdefault(state.state_id, node_id)
+        if known is None:
+            known = self.source.threads(user_id)
+        if live is None:
+            live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
+        closed = [t for t, x in live.items() if x["summary"]]
+        # what a stretch here may take up again (user 11-15): the closed stretches, and the SBs
+        # standing alone (a course of one SB is no stretch and has no summary: the SB is its own
+        # summary; it joins the stretch that takes it up). Offered per SB: each SB of the window
+        # wakes the earlier SBs nearest it, and what they are in is offered; one pooled list for
+        # the window left most of a window of unrelated things without their earlier course
+        in_a_stretch = {m for x in known.values() for m in x["members"]}
+        unit_of: dict[str, tuple[str, str]] = {
+            m: ("t", t) for t in closed for m in live[t]["members"] if m in node_of
+        }
+        for b in node_of:
+            if b not in in_a_stretch:
+                unit_of[b] = ("b", b)
+        old_text = {
+            b: self._plain_sb(m)
+            for b in unit_of
+            if (m := self.core.canonical.get(b)) is not None
+        }
+        latest = [("t", t) for t in sorted(closed, key=lambda t: -live[t]["last_seq"])]
+        earlier: list[tuple[str, str]] = latest[:8]
+        if self.embedding is not None and old_text and anchors:
+            import numpy as np
+
+            texts = [self._plain_sb(m) for m in anchors]
+            missing = [
+                x for x in dict.fromkeys([*texts, *old_text.values()]) if x not in self._vectors
+            ]
+            if missing:
+                got = yield (self._embed_texts, missing)
+                self._vectors.update(zip(missing, got, strict=True))
+            olds = list(old_text)
+            vecs = np.array([self._vectors[old_text[b]] for b in olds])
+            vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9)
+            woken = [
+                unit_of[olds[j]]
+                for x in texts
+                for j in np.argsort(-(vecs @ np.array(self._vectors[x])))[:2]
+            ]
+            earlier = list(dict.fromkeys([*woken, *latest[:3]]))
+        earlier_texts = [live[u]["summary"] if kind == "t" else old_text[u] for kind, u in earlier]
+        return tree, node_of, live, earlier, earlier_texts
 
     def _stretch(
         self,
@@ -1253,8 +1352,6 @@ class MemoryRuntime:
         its model call as (fn, *args) and gets the result back.
         No links are made here (user 11-11): step 1 wrote each SB's links in its own call;
         a stretch only closes a course and summarizes it."""
-        from mr_mem_aml.line_read import STAMP
-
         lang = (compiled.get("assembly") or {}).get("language") or self.language_of(user_id)
         tree = self.tree_for(scope)
         far = datetime(9999, 1, 1, tzinfo=UTC)
@@ -1263,9 +1360,6 @@ class MemoryRuntime:
         for _, node_id, state in tree.nodes(far):
             if state.state_id not in mine:
                 node_of.setdefault(state.state_id, node_id)
-
-        def text(memory) -> str:
-            return STAMP.sub("", memory.content.split("\n")[0]).strip()
 
         known = self.source.threads(user_id)
         live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
@@ -1327,43 +1421,9 @@ class MemoryRuntime:
                 "candidates": [[] for _ in committed],
                 "raw": {},
             }
-        closed = [t for t, x in live.items() if x["summary"]]
-        # what a stretch here may take up again (user 11-15): the closed stretches, and the SBs
-        # standing alone (a course of one SB is no stretch and has no summary: the SB is its own
-        # summary; it joins the stretch that takes it up). Offered per SB: each SB of the window
-        # wakes the earlier SBs nearest it, and what they are in is offered; one pooled list for
-        # the window left most of a window of unrelated things without their earlier course
-        in_a_stretch = {m for x in known.values() for m in x["members"]}
-        unit_of: dict[str, tuple[str, str]] = {
-            m: ("t", t) for t in closed for m in live[t]["members"] if m in node_of
-        }
-        for b in node_of:
-            if b not in in_a_stretch:
-                unit_of[b] = ("b", b)
-        old_text = {
-            b: text(m) for b in unit_of if (m := self.core.canonical.get(b)) is not None
-        }
-        latest = [("t", t) for t in sorted(closed, key=lambda t: -live[t]["last_seq"])]
-        earlier: list[tuple[str, str]] = latest[:8]
-        if self.embedding is not None and old_text:
-            import numpy as np
-
-            texts = [text(m) for m in committed]
-            missing = [
-                x for x in dict.fromkeys([*texts, *old_text.values()]) if x not in self._vectors
-            ]
-            if missing:
-                got = yield (self._embed_texts, missing)
-                self._vectors.update(zip(missing, got, strict=True))
-            olds = list(old_text)
-            vecs = np.array([self._vectors[old_text[b]] for b in olds])
-            vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9)
-            woken = [
-                unit_of[olds[j]]
-                for x in texts
-                for j in np.argsort(-(vecs @ np.array(self._vectors[x])))[:2]
-            ]
-            earlier = list(dict.fromkeys([*woken, *latest[:3]]))
+        _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
+            scope, user_id, committed, mine, node_of=node_of, known=known, live=live
+        )
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
         day = [
             b
@@ -1379,7 +1439,8 @@ class MemoryRuntime:
             # latest ones, and of the older ones those nearest what this window is about
             import numpy as np
 
-            new, old = [text(m) for m in committed], {b: text(dated[b]) for b in day[:-6]}
+            new = [self._plain_sb(m) for m in committed]
+            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
             missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
             if missing:
                 got = yield (self._embed_texts, missing)
@@ -1405,8 +1466,12 @@ class MemoryRuntime:
                 lang,
                 sbs,
                 open_sbs,
-                [live[u]["summary"] if kind == "t" else old_text[u] for kind, u in earlier],
-                [text(m) for b in progress if (m := self.core.canonical.get(b)) is not None],
+                earlier_texts,
+                [
+                    self._plain_sb(m)
+                    for b in progress
+                    if (m := self.core.canonical.get(b)) is not None
+                ],
             )
         except CompileError as exc:
             raise CompileFailed(f"stretches: {exc}") from exc
@@ -1433,13 +1498,9 @@ class MemoryRuntime:
             else:
                 t = f"t:{committed[first].memory_id}"
                 if s["from"] is not None:
-                    kind, frm = earlier[s["from"]]
-                    if kind == "b":  # an SB standing alone is taken up: it joins this stretch
-                        taken_in[frm] = t
-                    else:
-                        last = [b for b in live[frm]["members"] if b in node_of][-1:]
-                        if last:
-                            origins[t] = {"thread": frm, "step": last[0], "why": ""}
+                    self._record_stretch_origin(
+                        earlier, s["from"], t, live, node_of, origins, taken_in
+                    )
             # no links here (user 11-11): step 1 wrote each SB's links; the order inside a
             # stretch is not a link, and "from" is provenance of the summary, not an edge
             for i in s["sbs"]:
@@ -1557,6 +1618,7 @@ class MemoryRuntime:
 
     def close_open_stretches(self, user_id: str):
         """Finalize already-compiled members. No raw window or new SB is created."""
+        scope = user_scope(user_id)
         for thread, group in self.source.threads(user_id).items():
             if group["summary"]:
                 continue
@@ -1569,16 +1631,39 @@ class MemoryRuntime:
                 memories = [self.core.canonical.get(b) for b in ids]
                 if any(m is None for m in memories):
                     raise CompileFailed("cannot close a stretch with an unavailable member")
+                _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
+                    scope, user_id, memories, set(ids)
+                )
                 opened = [self._stretch_item(m, user_id) for m in memories]
                 self.stretch_calls += 1
                 try:
-                    result = yield (partial(self.compiler.stretches, flush_closed=True),
-                                    self.language_of(user_id), [], opened, [], [])
+                    result = yield (
+                        partial(self.compiler.stretches, flush_closed=True),
+                        self.language_of(user_id),
+                        [],
+                        opened,
+                        earlier_texts,
+                        [],
+                    )
                 except CompileError as exc:
                     raise CompileFailed(f"archive stretch: {exc}") from exc
+                origins, taken_in = {}, {}
+                if result.get("open_from") is not None:
+                    self._record_stretch_origin(
+                        earlier, result["open_from"], thread, live, node_of, origins, taken_in
+                    )
+                summary = result["open_summary"]
                 self.source.put_threads(
-                    user_id, receipt, last, {}, {thread: result["open_summary"]}
+                    user_id, receipt, last, taken_in, {thread: summary}, origins
                 )
+                if self.embedding is not None and summary and summary not in self._vectors:
+                    try:
+                        got = yield (self._embed_texts, [summary])
+                        self._vectors.update(zip([summary], got, strict=True))
+                    except Exception as exc:  # noqa: BLE001 - a Search embeds it itself, slower
+                        log.warning(
+                            "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
+                        )
             self._generation += 1
 
     def flush(self, user_id: str | None = None) -> dict:
