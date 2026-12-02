@@ -463,3 +463,26 @@ def test_configured_auth_cannot_silently_become_public(tmp_path, monkeypatch):
     monkeypatch.setenv("MRMEM_TEST_MISSING_TOKEN", " ")
     with pytest.raises(ValueError, match="authentication"):
         build_server(config, None)
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "::", "192.0.2.1", "public.example"])
+def test_public_listener_requires_auth_before_binding(tmp_path, address):
+    from mr_mem_aml.server import build_server
+    config = RuntimeConfig(data_dir=tmp_path, compiler={"type": "command", "argv": ["x"]},
+                           host=address, port=0)
+    with pytest.raises(ValueError, match="non-loopback"):
+        build_server(config, None)
+
+
+def test_authenticated_public_listener_is_allowed(tmp_path, monkeypatch):
+    import mr_mem_aml.server as module
+    monkeypatch.setenv("MRMEM_TEST_TOKEN", "test-only-token")
+    sentinel = object()
+    calls = []
+    monkeypatch.setattr(
+        module, "_Server", lambda address, handler: (calls.append(address), sentinel)[1]
+    )
+    config = RuntimeConfig(data_dir=tmp_path, compiler={"type": "command", "argv": ["x"]},
+                           host="0.0.0.0", port=0, auth_token_env="MRMEM_TEST_TOKEN")
+    assert module.build_server(config, None) is sentinel
+    assert calls == [("0.0.0.0", 0)]

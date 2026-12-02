@@ -84,7 +84,7 @@ mr-mem-aml serve --config runtime.json
 | `search_mode` | 默认读取模式：`path_a` 或 `baseline` |
 | `context_messages` | 每次编译带入的同一会话之前的消息条数（只作上下文，不可引用） |
 | `read_policy` | 见核心文档 [PATH_A.md](PATH_A.md) 第 4 节 |
-| `auth_token_env` | 设置后，所有 POST 请求需要鉴权，接受 AML 的三种方式：`Authorization: Bearer <token>`、`Authorization: Token <token>`、`X-Api-Key: <token>`。`GET /health` 不鉴权 |
+| `auth_token_env` | 非回环监听地址必须配置；未配置时仅允许本机回环监听（反向代理也应仅连接回环地址）。变量缺失或空白时启动失败。设置后，所有 POST 请求需要鉴权，接受 AML 的三种方式：`Authorization: Bearer <token>`、`Authorization: Token <token>`、`X-Api-Key: <token>`。`GET /health` 不鉴权 |
 
 编译窗口、场景、编译输入、读出（`line_read`）、后台编译、决策旁路等字段，是否建议开、实测效果和成本，见 [CONFIG_GUIDE.md](CONFIG_GUIDE.md)。
 

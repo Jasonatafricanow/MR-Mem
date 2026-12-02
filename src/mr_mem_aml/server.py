@@ -484,6 +484,14 @@ def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
     token = os.environ.get(config.auth_token_env) if config.auth_token_env else None
     if config.auth_token_env and not (token and token.strip()):
         raise ValueError("configured authentication environment variable is missing or empty")
+    # No-auth mode is a local development contract, never a public listener.
+    import ipaddress
+    try:
+        loopback = ipaddress.ip_address(config.host).is_loopback
+    except ValueError:
+        loopback = config.host.lower() == "localhost"
+    if not token and not loopback:
+        raise ValueError("non-loopback listeners require auth_token_env authentication")
     return _Server((config.host, config.port), make_handler(host, token))
 
 
