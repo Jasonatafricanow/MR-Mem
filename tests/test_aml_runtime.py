@@ -99,7 +99,7 @@ def test_an_invalid_model_answer_is_asked_again(tmp_path):
     try:
         add(rt, "r1", "hello there, I run on Tuesdays")
         rt.flush()
-        assert len(backend.windows) == 1 and backend.calls == 3  # bad answer, step 1, stretches
+        assert len(backend.windows) == 1 and backend.calls == 2  # bad answer, step 1 (1 SB skips stretches)
         assert len(rt.core.load_all()) == 1
     finally:
         rt.close()

@@ -1,0 +1,593 @@
+"""Natural breakpoints and evidence ownership through the runtime's public entry points."""
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from mr_mem_aml import moves
+from mr_mem_aml.compiler import SemanticCompiler
+from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.runtime import CompileFailed, MemoryRuntime
+from mr_mem_aml.server import RuntimeHost
+from tests.aml_live_backend import LiveBackend
+from tests.test_compile_links import FakeEmbedding
+from tests.test_nb_compiler import FakeBackend
+
+
+def step1(*rows):
+    blocks = [
+        dict(turns=turns, text=text, when="before", status="confirmed", **extra)
+        for turns, text, extra in rows
+    ]
+    return "ANALYSIS\nJSON:\n" + json.dumps(blocks, ensure_ascii=False)
+
+
+def payload(session, request, start, *messages):
+    return {
+        "user_id": "u",
+        "session_id": session,
+        "request_id": request,
+        "messages": [
+            {
+                "role": ("user", "assistant")[i % 2],
+                "content": m,
+                "timestamp": 1796112000000 + (start + i) * 60000,
+            }
+            for i, m in enumerate(messages)
+        ],
+    }
+
+
+def runtime(path, backend, size, **options):
+    return MemoryRuntime(
+        RuntimeConfig(
+            data_dir=path,
+            compiler={"type": "command", "argv": ["unused"]},
+            compile_window={"soft": size, "hard": size, "measure": "messages"},
+            raw_base=True,
+            raw_pieces=True,
+            **options,
+        ),
+        compiler=SemanticCompiler(backend, blocks=True, attempts=3),
+    )
+
+
+@pytest.mark.parametrize("bad_retry", ["missing", "same_text", "wrong_anchor", "past_stop"])
+def test_rewrite_cross_turn_claim_before_admission(tmp_path, bad_retry):
+    seats = ("M1-M2", "人安排座位。", {})
+    budget = ("M3-M4", "人决定茶点预算。", {})
+    parcel = ("M5-M6", "人取消快递。", {})
+    mixed = "人安排座位并取消快递。"
+    second = {
+        "missing": step1(seats, budget),
+        "same_text": step1(("M1-M2", mixed, {}), budget, parcel),
+        "wrong_anchor": step1(
+            ("M1-M2", seats[1], {"from": "图书馆", "to": "还书"}), budget, parcel
+        ),
+        "past_stop": step1(("M1-M4", "人谈座位和茶点。", {}), parcel) + "\nSTOP: M2",
+    }
+    backend = FakeBackend(
+        [
+            step1(("M1-M2,M5-M6", mixed, {}), budget),
+            second[bad_retry],
+            step1(seats, budget, parcel),
+        ]
+    )
+    rt = runtime(tmp_path, backend, 6)
+    try:
+        result = rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "订座位。",
+                "已订。",
+                "茶点沿用旧预算。",
+                "好。",
+                "请取消快递。",
+                "已取消。",
+            )
+        )
+        assert result["blocks"] == 3
+        assert len(backend.calls) == 3
+        assert "previous output was invalid" in backend.calls[-1]
+        assert rt.compiler.backend_calls() == {"step1": 3, "stretch": 0}
+        saved = rt.core.load_all()
+        assert [m.content.split(" [")[0] for m in saved if "座位" in m.content] == ["人安排座位。"]
+        block = next(m for m in saved if "快递" in m.content)
+        assert [ref.record_id for ref in block.provenance.source_refs] == ["req:4", "req:5"]
+    finally:
+        rt.close()
+
+
+def test_coverage_reports_short_whole_messages_and_chinese_character_gaps():
+    text = "保留报表。取消快递。"
+    blocks = [{"pointers": {"own": {1: [[0, 5]]}}}]
+    assert moves.coverage_gaps(blocks, ["user", "user"], ["好", text]) == [
+        (0, 0, 1),
+        (1, 5, len(text)),
+    ]
+
+
+@pytest.mark.parametrize("keep_raw", [False, True])
+def test_exhausted_cross_turn_retries_never_publish_the_bad_claim(tmp_path, keep_raw):
+    wrong = step1(("M1-M2,M5-M6", "人订座并取消快递。", {}), ("M3-M4", "人谈预算。", {}))
+    rt = runtime(tmp_path, FakeBackend([wrong] * 3), 6, keep_raw_on_compile_failure=keep_raw)
+    try:
+        assert (
+            rt.add(payload("s", "r", 0, "订座。", "好。", "预算。", "好。", "取消快递。", "好。"))[
+                "blocks"
+            ]
+            == 0
+        )
+        assert not rt.core.load_all()
+        assert len(rt.source.request_messages("r")) == 6
+        assert bool(rt.source.pending("u")) is (not keep_raw)
+    finally:
+        rt.close()
+
+
+def test_shared_reply_stays_searchable_without_hanging_under_either_sb(tmp_path):
+    rows = [
+        ("M1,M2", "人暂缓报表。", {"from": "报表先不改。", "to": "报表先不改。"}),
+        ("M1,M2", "人选择 PostgreSQL。", {"from": "数据库就用", "to": "PostgreSQL。"}),
+    ]
+    opts = {"raw_under_sb": True, "by_stretch": True, "sbs": 1, "raw_k": 8, "sb_k": 8}
+    closure = {"sbs": "o1-o2", "closed": True, "summary": "人谈到报表和数据库。"}
+    backend = FakeBackend([step1(*rows), json.dumps({"stretches": [closure]})])
+    rt = runtime(tmp_path, backend, 2, line_read=opts)
+    try:
+        rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "报表先不改。数据库就用 PostgreSQL。",
+                "报表编号 REPORT777。\n\n数据库编号 DATABASE999。",
+            )
+        )
+        assert rt.flush("u")["windows"] == 0
+        assert rt.compiler.backend_calls() == {"step1": 1, "stretch": 1}
+    finally:
+        rt.close()
+
+    rt = runtime(tmp_path, FakeBackend([]), 2, line_read=opts)
+    try:
+        (group,) = rt.source.threads("u").values()
+        assert group["summary"] == closure["summary"] and len(group["members"]) == 2
+        found = rt.search({"user_id": "u", "query": "PostgreSQL DATABASE999"})["data"]
+        lines = [item["content"] for item in found if item["id"].startswith("line:")]
+        assert any("PostgreSQL" in line for line in lines)
+        assert all("REPORT777" not in line for line in lines)
+        assert any("DATABASE999" in item["content"] for item in found)
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_recover_incremental_window_without_finalizing_it(tmp_path, legacy):
+    answer = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([answer]), 4)
+    try:
+        job = rt.prepare_add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+        compiled = rt.compile_job(job)
+        assert compiled["tail"] is True
+        if legacy:
+            del compiled["tail"]
+        wid, seqs, _ = job.window
+        rt.source.put_window(wid, "u", seqs[0], seqs[-1], compiled)
+    finally:
+        rt.close()
+    rt = runtime(tmp_path, FakeBackend([]), 4)
+    try:
+        restored = rt._window_job("u", final=False)
+        assert restored.window[2] is True
+        rt.finish_add(restored, rt.compile_job(restored))
+        assert rt.stretch_calls == 0
+        (group,) = rt.source.threads("u").values()
+        assert len(group["members"]) == 2 and not group["summary"]
+    finally:
+        rt.close()
+
+
+def test_stage_two_obeys_position_and_archive_but_allows_return_after_an_aside():
+    sbs = [{"text": label} for label in ["plan", "budget", "aside", "return"]]
+    all_open = {"sbs": "s1-s4", "closed": False}
+    resumed = {"sbs": "s1-s2,s4", "closed": False}
+    closed = {"sbs": "s1-s2", "closed": True, "summary": "The plan was agreed."}
+    end = {"sbs": "s3-s4", "closed": True, "summary": "The new session ended."}
+    answers = [[all_open], [resumed], [resumed], [closed, end], [all_open], [closed, end]]
+    backend = FakeBackend([json.dumps({"stretches": rows}) for rows in answers])
+    compiler = SemanticCompiler(backend)
+    result = compiler.stretches("en", sbs, [], [], [], sbs_breaks=[False, False, True, False])
+    assert result["stretches"][0]["sbs"] == [0, 1, 3]
+    assert "s3 [TOPIC_BREAK]" in backend.calls[0]
+    hard = compiler.stretches("en", sbs, [], [], [], session_starts={2})
+    assert [s["sbs"] for s in hard["stretches"]] == [[0, 1], [2, 3]]
+    assert "s3 [SESSION_START]" in backend.calls[2]
+    archived = compiler.stretches("en", sbs, [], [], [], flush_closed=True)
+    assert all(s["summary"] for s in archived["stretches"])
+    assert "\nARCHIVE_END " in backend.calls[4]
+    assert len(backend.calls) == 6
+    assert compiler.backend_calls() == {"step1": 0, "stretch": 6}
+
+
+def test_singletons_do_not_cross_sessions_or_need_a_summary(tmp_path):
+    backend = FakeBackend([step1(("M1-M2", "人谈座位。", {})), step1(("M1-M2", "人谈旅行。", {}))])
+    rt = runtime(tmp_path, backend, 2)
+    try:
+        rt.add(payload("first", "a", 0, "座位。", "好。"))
+        rt.add(payload("second", "b", 2, "旅行。", "好。"))
+        (current,) = rt.source.threads("u").values()
+        assert len(current["members"]) == 1
+        saved = rt.core.canonical.get(current["members"][0])
+        assert "旅行" in saved.content and len(rt.core.load_all()) == 2
+        assert rt.stretch_calls == 0 and len(backend.calls) == 2
+    finally:
+        rt.close()
+
+
+def test_sessions_inside_one_window_get_distinct_stretches(tmp_path):
+    backend = LiveBackend()
+    rt = runtime(tmp_path, backend, 4)
+    try:
+        rt.add(payload("first", "a", 0, "seats", "booked"))
+        rt.add(payload("second", "b", 2, "islands", "mapped"))
+        groups = rt.source.threads("u").values()
+        assert sorted((len(g["members"]), bool(g["summary"])) for g in groups) == [
+            (2, False),
+            (2, True),
+        ]
+        for group in groups:
+            assert (
+                len(
+                    {
+                        rt.core.canonical.get(b).provenance.source_refs[0].session_id
+                        for b in group["members"]
+                    }
+                )
+                == 1
+            )
+    finally:
+        rt.close()
+
+
+def test_agent_turn_compression_preserves_reply_at_a_session_boundary(tmp_path):
+    output = step1(("M1-M2", "人安排座位，助手确认预订。", {}), ("M3", "助手提供航线。", {}))
+    backend = FakeBackend([output])
+    rt = runtime(tmp_path, backend, 3)
+    try:
+        rt.add(payload("first", "a", 0, "座位安排好了吗？", "预订编号 C123。"))
+        reply = payload("second", "b", 2, "航线编号 A789。")
+        reply["messages"][0]["role"] = "assistant"
+        rt.add(reply)
+        assert "C123" in backend.calls[0] and "A789" in backend.calls[0]
+        refs = {tuple(r.record_id for r in m.provenance.source_refs) for m in rt.core.load_all()}
+        assert refs == {("a:0", "a:1"), ("b:0",)}
+    finally:
+        rt.close()
+
+
+def test_open_members_carry_through_two_real_runtime_windows(tmp_path):
+    first = step1(("M1-M2", "人准备场地。", {}), ("M3-M4", "人确认座位。", {}))
+    second = step1(("M1-M2", "人安排快递。", {"break": True}), ("M3-M4", "人确认收件。", {}))
+    groups = [
+        {"sbs": "o1-o2", "closed": True, "summary": "场地与座位齐备。"},
+        {"sbs": "s1-s2", "closed": False},
+    ]
+    backend = FakeBackend([first, second, json.dumps({"stretches": groups})])
+    rt = runtime(tmp_path, backend, 4)
+    try:
+        rt.add(payload("s", "a", 0, "场地？", "准备好。", "座位？", "已确认。"))
+        (opening,) = rt.source.threads("u").values()
+        assert rt.stretch_calls == 0 and len(opening["members"]) == 2
+        rt.add(payload("s", "b", 4, "换个话题，寄快递。", "已寄。", "收到了。", "好。"))
+        final = rt.source.threads("u").values()
+        (archived,) = (g for g in final if g["summary"])
+        (carried,) = (g for g in final if not g["summary"])
+        assert archived["members"] == opening["members"]
+        assert len(carried["members"]) == 2
+        assert rt.compiler.backend_calls() == {"step1": 2, "stretch": 1}
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_full_window_archive_after_restart_is_idempotent(tmp_path, hosted):
+    answer = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([answer]), 4)
+    rt.add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+    assert not rt.source.pending("u")
+    rt.close()
+    backend = LiveBackend()
+    if hosted:
+        host = RuntimeHost(lambda: runtime(tmp_path, backend, 4))
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(host.flush, [None, "u"]))
+            assert all(r == {"status": "ok", "windows": 0} for r in results)
+        finally:
+            host.close()
+    else:
+        rt = runtime(tmp_path, backend, 4)
+        try:
+            assert rt.flush() == rt.flush("u") == {"status": "ok", "windows": 0}
+        finally:
+            rt.close()
+    rt = runtime(tmp_path, FakeBackend([]), 4)
+    try:
+        (group,) = rt.source.threads("u").values()
+        assert group["summary"] and len(group["members"]) == 2
+        assert not rt.source.users_to_flush()
+        assert backend.stretch_calls == 1 and backend.windows == []
+        assert rt.flush()["windows"] == 0
+    finally:
+        rt.close()
+
+
+def test_archive_failure_is_retryable_and_leaves_no_empty_summary_receipt(tmp_path):
+    bad = json.dumps({"stretches": [{"sbs": "o1-o2", "closed": False}]})
+    good = json.dumps({"stretches": [{"sbs": "o1-o2", "closed": True, "summary": "已安排。"}]})
+    first = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([first, bad, bad, bad, good]), 4)
+    try:
+        rt.add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+        with pytest.raises(CompileFailed):
+            rt.flush()
+        assert rt.source.users_to_flush() == ("u",)
+        rt.flush()
+        assert not rt.source.users_to_flush()
+        assert next(iter(rt.source.threads("u").values()))["summary"] == "已安排。"
+    finally:
+        rt.close()
+
+
+def test_idle_tail_compiles_sbs_without_closing_open_stretch(tmp_path):
+    first = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人确定预算。", {}))
+    summary = {"stretches": [{"sbs": "o1-o2", "closed": True, "summary": "已安排座位与预算。"}]}
+    backend = FakeBackend([first, json.dumps(summary)])
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": 100, "hard": 200},
+        compile_before_search=False,
+        background_compile={"search_wait": 0.2, "idle_tail": 0.05},
+    )
+    host = RuntimeHost(
+        lambda: MemoryRuntime(config, compiler=SemanticCompiler(backend, blocks=True, attempts=3))
+    )
+    try:
+        host.add(payload("s", "req", 0, "订座位。", "好。", "定预算。", "好。"))
+        deadline = time.monotonic() + 5
+        while host.call(host.runtime.source.pending, "u") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not host.call(host.runtime.source.pending, "u")
+        assert len(host.call(host.runtime.core.load_all)) == 2
+        assert host.runtime.stretch_calls == 0
+        (opening,) = host.call(host.runtime.source.threads, "u").values()
+        assert len(opening["members"]) == 2 and not opening["summary"]
+
+        host.flush("u")
+        assert host.runtime.stretch_calls == 1
+        (closed,) = host.call(host.runtime.source.threads, "u").values()
+        assert closed["summary"] == "已安排座位与预算。"
+    finally:
+        host.close()
+
+
+def test_repaired_cross_turn_allows_short_filler_but_rejects_missing_clause():
+    roles = ["user", "assistant", "user", "assistant", "user", "assistant"]
+    texts = [
+        "嗯，订座位。",
+        "好。",
+        "预算两万。",
+        "妥。",
+        "Sure, cancel the express parcel now please.",
+        "Done.",
+    ]
+    paras = [1, 1, 1, 1, 1, 1]
+    required: set[int] = set()
+    rejected: set[str] = set()
+    mixed = [
+        {
+            "turns": "M1-M2,M5-M6",
+            "text": "人订座并取消快递。",
+            "when": "before",
+            "status": "confirmed",
+        },
+        {"turns": "M3-M4", "text": "人谈预算。", "when": "before", "status": "confirmed"},
+    ]
+    with pytest.raises(ValueError, match="Cross-turn"):
+        moves.check_step1_chat(mixed, roles, paras, texts, None, required, rejected_claims=rejected)
+
+    short_gap = [
+        {
+            "turns": "M1-M2",
+            "text": "人安排座位。",
+            "from": "订座位",
+            "to": "订座位。",
+            "when": "before",
+            "status": "confirmed",
+        },
+        {"turns": "M3-M4", "text": "人谈预算。", "when": "before", "status": "confirmed"},
+        {
+            "turns": "M5-M6",
+            "text": "人取消快递。",
+            "from": "cancel",
+            "to": "please.",
+            "when": "before",
+            "status": "confirmed",
+        },
+    ]
+    moves.check_step1_chat(short_gap, roles, paras, texts, None, required, rejected_claims=rejected)
+
+    big_gap = [
+        short_gap[0],
+        short_gap[1],
+        {
+            "turns": "M5-M6",
+            "text": "人取消快递。",
+            "from": "Sure,",
+            "to": "Sure,",
+            "when": "before",
+            "status": "confirmed",
+        },
+    ]
+    with pytest.raises(ValueError, match="M5"):
+        moves.check_step1_chat(
+            big_gap, roles, paras, texts, None, required, rejected_claims=rejected
+        )
+
+
+def test_close_open_stretches_passes_earlier_origin_and_prefetches_embedding(tmp_path):
+    w1 = step1(
+        ("M1-M2", "人确定旧方案。", {"from": "案一", "to": "定。"}),
+        ("M1-M2", "人复核预算。", {"from": "预算", "to": "两万。"}),
+        ("M3-M4", "人换话题讨论采购。", {"break": True}),
+    )
+    w1_stretch = {
+        "stretches": [
+            {"sbs": "s1-s2", "closed": True, "summary": "前期方案与预算已敲定。"},
+            {"sbs": "s3", "closed": False},
+        ]
+    }
+    w2 = step1(("M1-M4", "人落实采购清单。", {}))
+    archive_stretch = {
+        "stretches": [
+            {
+                "sbs": "o1-o2",
+                "closed": True,
+                "summary": "人落实新采购清单。",
+                "from": "T1",
+            }
+        ]
+    }
+    backend = FakeBackend([w1, json.dumps(w1_stretch), w2, json.dumps(archive_stretch)])
+    rt = runtime(tmp_path, backend, 4)
+    rt.embedding = FakeEmbedding()
+    try:
+        rt.add(payload("s", "r1", 0, "案一定。预算两万。", "好。", "谈采购。", "好。"))
+        rt.add(payload("s", "r2", 4, "清单呢？", "在列。", "明天发货。", "好。"))
+        assert rt.stretch_calls == 1
+        rt.flush("u")
+        assert rt.stretch_calls == 2
+        assert "前期方案与预算已敲定。" in backend.calls[-1]
+        assert "人落实新采购清单。" in rt._vectors
+        threads = list(rt.source.threads("u").values())
+        latest = max(threads, key=lambda g: g["last_seq"])
+        assert latest["summary"] == "人落实新采购清单。"
+        assert latest["origin"]["thread"].startswith("t:")
+    finally:
+        rt.close()
+
+
+def test_parse_stretches_names_offending_consecutive_topic_breaks():
+    sbs = [{"text": label} for label in ["a1", "a2", "a3", "t4", "t5"]]
+    breaks = [False, False, False, True, True]
+    prompt = moves.stretch_prompt("en", sbs, [], [], [], breaks=breaks)
+    assert "Each TOPIC_BREAK starts a new topic" in prompt
+    assert "s4 [TOPIC_BREAK]" in prompt and "s5 [TOPIC_BREAK]" in prompt
+
+    with pytest.raises(ValueError, match=r"s4, s5"):
+        moves.parse_stretches(
+            {"stretches": [{"sbs": "s1-s5", "closed": False}]},
+            len(sbs),
+            0,
+            0,
+            breaks=breaks,
+        )
+
+    omitted = moves.parse_stretches(
+        {"stretches": [{"sbs": "s1-s3", "closed": True, "summary": "Discussed A."}]},
+        len(sbs),
+        0,
+        0,
+        breaks=breaks,
+    )
+    assert len(omitted["stretches"]) == 1 and omitted["stretches"][0]["sbs"] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("hit_anchors", [False, True])
+def test_hit_anchors_keeps_raw_hit_sb_ranked_below_sbs(tmp_path, hit_anchors):
+    w1 = step1(
+        ("M1-M2", "人安排机票。", {}),
+        ("M3-M4", "人确认酒店。", {}),
+        ("M5-M6", "人核对护照编号。", {}),
+    )
+    lr_opts = {
+        "by_stretch": True,
+        "raw_of_sb": "hits",
+        "sb_raw": True,
+        "raw_under_sb": True,
+        "raw_k": 10,
+        "sb_k": 10,
+        "sbs": 1,
+        "hit_anchors": hit_anchors,
+        "assistant": "told",
+        "marks": False,
+    }
+    rt = runtime(tmp_path, FakeBackend([w1]), 6, line_read=lr_opts)
+    try:
+        rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "先订好去上海的机票。",
+                "机票已订。",
+                "顺便把酒店也订一下。",
+                "酒店已订。",
+                "护照编号是 PASS-8899，请登记。",
+                "已登记。",
+            )
+        )
+        mems = {m.content.split(" [")[0]: m.memory_id for m in rt.core.load_all()}
+        flight_id = mems["人安排机票。"]
+        hotel_id = mems["人确认酒店。"]
+        passport_id = mems["人核对护照编号。"]
+        flight_rec = rt.core.canonical.get(flight_id).provenance.source_refs[0].record_id
+        passport_rec = rt.core.canonical.get(passport_id).provenance.source_refs[0].record_id
+
+        class FakeRawSearch:
+            def search(self, _uid, _q, _limit):
+                return [
+                    (
+                        type(
+                            "U", (), {"unit_id": "raw:f", "record_id": flight_rec, "spans": None}
+                        )(),
+                        0.9,
+                    ),
+                    (
+                        type(
+                            "U", (), {"unit_id": "raw:p", "record_id": passport_rec, "spans": None}
+                        )(),
+                        0.8,
+                    ),
+                ]
+
+        class FakeSbIndex:
+            def retrieval(self):
+                class S:
+                    def search(self, _q):
+                        return [
+                            type("C", (), {"memory_id": flight_id})(),
+                            type("C", (), {"memory_id": hotel_id})(),
+                        ]
+
+                return S()
+
+            def close(self):
+                pass
+
+        rt.raw = FakeRawSearch()
+        rt.index = FakeSbIndex()
+        items = rt.search({"user_id": "u", "query": "PASS-8899"})["data"]
+        joined = "\n".join(x["content"] for x in items)
+        if hit_anchors:
+            assert "PASS-8899" in joined and "人核对护照编号" in joined
+        else:
+            assert "PASS-8899" not in joined
+    finally:
+        rt.close()

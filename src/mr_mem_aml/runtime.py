@@ -21,6 +21,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
@@ -43,12 +44,18 @@ from mr_mem_aml.compiler import (
     SemanticCompiler,
     blocks_from_json,
     blocks_to_json,
+    carried_stretches,
+    has_natural_breakpoint,
 )
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.moves import is_noise
+from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
 
 log = logging.getLogger("mr_mem_aml")
+# earlier steps shown to step 1 as candidates for its links (design 4.6): this session's
+# recent ones, those in progress, and each of the person's messages' nearest ones
+MAX_CANDIDATES = 60
 ORIGIN = "mr-mem-aml"
 
 
@@ -77,6 +84,7 @@ class AddJob:
     compiled: str | None = None
     # compile window (design 4.7): (window_id, seqs of its messages, carry allowed)
     window: tuple | None = None
+    archive: bool = False
 
 
 class _SystemClock:
@@ -219,7 +227,7 @@ class MemoryRuntime:
             self.backend,
             scene=config.scene,
             assistant_head=(config.compile_input or {}).get("assistant_head", 0),
-            agent_steps=bool((config.compile_input or {}).get("agent_steps", False)),
+            agent_steps=bool((config.compile_input or {}).get("agent_steps", True)),
             # on by default in the chat scene, whose step 1 writes them
             blocks=bool((config.compile_input or {}).get("blocks", config.scene == "chat")),
             tz_minutes=config.tz_minutes,
@@ -240,6 +248,9 @@ class MemoryRuntime:
             )
             self.core.canonical.projection_queue().register_projection_target(self.index.target)
         self._language: dict[str, str] = {}  # decided once per user
+        self._keys_cache: dict[str, frozenset] = {}  # memory id -> its source messages' keys
+        self._fork_cache: dict[str, frozenset] = {}  # memory id -> the keys fork copies use
+        self._at_cache: dict[str, datetime] = {}  # memory id -> when its words were first said
         self._bm25: tuple[int, BM25RetrievalProvider] | None = None
         self._generation = 0
         self._vectors: dict[str, tuple[float, ...]] = {}
@@ -255,8 +266,12 @@ class MemoryRuntime:
         # compile_window.max_chars_per_user: users past it, and their windows kept raw only
         self._capped: set[str] = set()
         self._capped_windows: set[str] = set()
+        self._copy_windows: set[str] = set()  # windows of a fork's repeated messages
+        self.compile_copies = 0
         self.compile_capped = 0
         self.window_failures = 0
+        self.stretch_calls = 0
+        self.stretch_skipped_no_bp = 0
         # upward link raw record -> Blocks compiled from it
         self._blocks_by_record: dict[str, list[str]] = {}
         self._standing: dict[
@@ -267,15 +282,20 @@ class MemoryRuntime:
         # Block -> {"own": {record: items | None}, "parts": [...]}: what its turns and each part
         # point to
         self._pointers: dict[str, dict] = {}
+        # design 5.5: a message that is one piece keeps its unit, its SBs are these; a message
+        # cut into pieces has its units replaced by them (RawUnit.blocks)
+        self._whole_owners: dict[str, tuple[str, ...]] = {}
+        self._pieced: set[str] = set()
+        self.raw = None
         for memory in self.core.canonical.load_all():
             self._link_blocks(memory)
-        self.raw = None
         if config.raw_base:
             from mr_mem_aml.raw_arm import RawArm, units_for
 
             self.raw = RawArm(self.embedding)
             for rid, messages in self.source.all_request_messages().items():
                 self.raw.add(units_for(rid, messages, config.raw_split))
+            self._index_pieces(list(self._blocks_by_record))
 
     def raw_record(self, unit_id: str) -> str | None:
         """Source record (message) of a raw hit, for evaluation mapping."""
@@ -347,6 +367,8 @@ class MemoryRuntime:
                     "threads": matters,
                     "lone_blocks": lone,
                     "relations_refused": list(self.tree_failures),
+                    "stretch_calls": self.stretch_calls,
+                    "stretch_skipped_no_bp": self.stretch_skipped_no_bp,
                 }
             )
         return out
@@ -377,6 +399,117 @@ class MemoryRuntime:
                 r: tuple(tuple(x) if isinstance(x, list) else x for x in p)
                 for r, p in json.loads(spans).items()
             }
+
+    def _index_pieces(self, records) -> None:
+        """Design 5.5 (user 11-13): cutting the SBs cuts the raw text. A compiled message is
+        indexed by the pieces its SBs point to, each piece knowing its SBs, so a hit brings its
+        SB by lookup (and an SB its pieces): no choosing among the SBs of a message. A message
+        its SBs all take whole keeps its unit; what no SB points to stays searchable, ownerless."""
+        if self.raw is None or not self.config.raw_pieces:
+            return
+        from mr_mem_aml import line_read
+        from mr_mem_aml.moves import _without
+        from mr_mem_aml.raw_arm import RawUnit, reply_parts, split_content
+
+        units = []
+        for record in dict.fromkeys(records):
+            m = self.source.message_by_record(record)
+            blocks = [
+                b
+                for b in self._blocks_by_record.get(record, ())
+                if self.core.canonical.get(b) is not None
+            ]
+            if m is None or not blocks:
+                continue
+            pieces: dict[tuple | None, list[str]] = {}
+            for b in blocks:
+                ptr = self._pointers.get(b) or {}
+                got, whole, seen = [], False, False
+                for d in [ptr.get("own") or {}, *(ptr.get("parts") or ())]:
+                    if record in d:
+                        seen = True
+                        if d[record] is None:
+                            whole = True
+                        else:
+                            got += [tuple(x) for x in d[record]]
+                if seen and not whole and not got:
+                    # Guard B: shared unscoped multi-paragraph reply is not exclusive to this sub-SB
+                    continue
+                spans = (
+                    tuple(sorted(set(got)))
+                    if ptr.get("chars") and seen and got and not whole
+                    else None
+                )
+                pieces.setdefault(spans, []).append(b)
+            if not pieces:
+                pieces[None] = []  # searchable raw evidence with no owning SB
+            if record in self._pieced:
+                self.raw.remove_record(record)
+                self._pieced.discard(record)
+                units += [
+                    RawUnit(f"raw:{record}:{k}", m.user_id, piece, record, m.occurred_at)
+                    for k, piece in enumerate(
+                        split_content(f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}")
+                    )
+                ]
+            # a long reply is indexed by its paragraphs, still under its SBs: a hit is then the
+            # paragraphs the question is on, which is all of the assistant's words the readout gives
+            reply = (
+                {
+                    spans: reply_parts(m.content, [(0, len(m.content))] if spans is None else spans)
+                    for spans in pieces
+                }
+                if m.role != "user"
+                else {}
+            )
+            if set(pieces) == {None} and len(reply.get(None, ())) < 2:
+                self._whole_owners[record] = tuple(pieces[None])
+                continue
+            self._whole_owners.pop(record, None)
+            self.raw.remove_record(record)
+            units = [u for u in units if u.record_id != record]
+            self._pieced.add(record)
+            label = "User" if m.role == "user" else "Assistant"
+            taken = [s for spans in pieces if spans is not None for s in spans]
+            if None not in pieces:  # what no SB points to: still raw evidence, with no SB
+                left = _without([[0, len(m.content)]], [list(s) for s in taken], m.content)
+                if left:
+                    pieces[tuple(tuple(x) for x in left)] = []
+            for k, (spans, owners) in enumerate(pieces.items()):
+                parts = reply.get(spans) or ()
+                for n, part in enumerate(parts if len(parts) > 1 else [spans]):
+                    text = m.content if part is None else line_read.cut_chars(m.content, part)
+                    for j, piece in enumerate(split_content(f"{label}: {text}")):
+                        units.append(
+                            RawUnit(
+                                f"piece:{record}:{k}:{n}.{j}" if len(parts) > 1
+                                else f"piece:{record}:{k}:{j}",
+                                m.user_id,
+                                piece,
+                                record,
+                                m.occurred_at,
+                                blocks=tuple(owners),
+                                spans=part,
+                            )
+                        )
+        if units:
+            self.raw.add(units)
+
+    def _owners(self, unit) -> list[str]:
+        """The SBs a raw hit belongs to, by the index."""
+        blocks = unit.blocks if unit.unit_id.startswith("piece:") else self._whole_owners.get(
+            unit.record_id, ()
+        )
+        return [b for b in blocks if self.core.canonical.get(b) is not None]
+
+    def _pasted(self, record: str) -> list:
+        """Where the pasted text sits in a message, as its SBs' compile said."""
+        out = []
+        for b in self._blocks_by_record.get(record, ()):
+            got = ((self._pointers.get(b) or {}).get("pasted") or {}).get(record)
+            if got:
+                out += [tuple(x) for x in got]
+        return out
 
     def _embed_cached(self, text: str) -> tuple[float, ...]:
         """Projection texts are re-ranked per query; embed each text once."""
@@ -535,9 +668,15 @@ class MemoryRuntime:
         return n if final and n else None
 
     def _window_job(
-        self, user_id: str, *, final: bool, request: dict | None = None
+        self,
+        user_id: str,
+        *,
+        final: bool,
+        archive: bool | None = None,
+        request: dict | None = None,
     ) -> AddJob | None:
         """Owner thread: the next due compile window of a user, if any."""
+        archive = final if archive is None else archive
         request = request or {"request_id": None, "user_id": user_id, "session_id": None}
         journaled = self.source.open_window(user_id)
         if journaled is not None:  # crash between journal and apply: apply it
@@ -546,27 +685,58 @@ class MemoryRuntime:
             seqs = self.source.seqs_between(user_id, first, last)
             if len(seqs) < compiled.get("kept", len(seqs)):  # its messages not all here yet
                 return None
-            return AddJob(request, messages, (), {}, compiled, (wid, seqs, False))
+            # Old journals did not record the boundary. Replay them as incremental;
+            # an explicit archive can still finalize their open stretches afterwards.
+            tail = compiled.get("tail", True)
+            archive_flag = compiled.get("archive", not tail)
+            window = (wid, seqs, tail)
+            return AddJob(request, messages, (), {}, compiled, window, archive=archive_flag)
         pending = self.source.pending(user_id)
+        # a forked session repeats its parent's messages (same role, words and time): those
+        # were compiled where they were first stored, so a run of them is a window of raw
+        # text only; what the fork goes on to say is compiled with them as CONTEXT and links
+        # to the parent's steps (user 11-13: the fork joins the one trunk)
+        repeated = self.source.repeated(user_id, (seq for seq, _ in pending))
+        if pending and pending[0][0] in repeated:
+            run = next((i for i, (s, _) in enumerate(pending) if s not in repeated), len(pending))
+            seqs = tuple(seq for seq, _ in pending[:run])
+            self._copy_windows.add(f"{user_id}:w{seqs[0]}")
+            return AddJob(
+                request,
+                tuple(m for _, m in pending[:run]),
+                (),
+                {},
+                None,
+                (f"{user_id}:w{seqs[0]}", seqs, False),
+            )
+        cut = next((i for i, (s, _) in enumerate(pending) if s in repeated), None)
+        if cut is not None:  # copies come next: what is before them is a window of its own
+            pending = pending[:cut]
+            final = True
         end = self._window_end(pending, final)
         if end is None:
             return None
         seqs = tuple(seq for seq, _ in pending[:end])
         messages = tuple(m for _, m in pending[:end])
         carry = not (final and end == len(pending))  # the last window keeps its tail
+        closes_archive = bool(archive) and end == len(pending)
         cap = int(self.config.compile_window.get("max_chars_per_user") or 0)
         if cap and (user_id in self._capped or self.source.chars_before(user_id, seqs[0]) >= cap):
             # a user's history past the cap keeps its raw text only (searchable as P1 is):
             # compile cost is every token read, and a few histories hold most of the tokens
             self._capped.add(user_id)
             self._capped_windows.add(f"{user_id}:w{seqs[0]}")
+        known = {"language": self.language_of(user_id)}
+        if self.config.scene == "chat" and f"{user_id}:w{seqs[0]}" not in self._capped_windows:
+            known["link_pool"] = self._link_pool(user_id, user_scope(user_id), messages)
         return AddJob(
             request,
             messages,
             self._context(messages[0]),
-            {"language": self.language_of(user_id)},
+            known,
             None,
             (f"{user_id}:w{seqs[0]}", seqs, carry),
+            archive=closes_archive,
         )
 
     def language_of(self, user_id: str) -> str:
@@ -610,9 +780,18 @@ class MemoryRuntime:
         """Any thread: the model call. Touches no store."""
         if job.compiled is not None:
             return job.compiled
+        if job.window is not None and job.window[0] in self._copy_windows:
+            self.compile_copies += 1  # a fork's repeat of messages compiled elsewhere: raw only
+            return self._journal(job, (), len(job.messages))
         if job.window is not None and job.window[0] in self._capped_windows:
             self.compile_capped += 1  # past the user's cap: raw only, no model call
             return self._journal(job, (), len(job.messages))
+        known_lines = dict(job.known_lines or {})
+        if "link_pool" in known_lines:  # the candidates are picked here, off the owner thread
+            try:
+                known_lines.update(self._link_steps(known_lines.pop("link_pool")))
+            except Exception as exc:  # noqa: BLE001 - no candidates: step 1 links within the window
+                log.warning("link candidates not built: %s", str(exc)[:200])
         trace: dict = {}  # step 1's output and audit, kept in the journal
         try:
             started = time.monotonic()
@@ -620,7 +799,7 @@ class MemoryRuntime:
             blocks, kept = self.compiler.compile(
                 job.messages,
                 job.context,
-                job.known_lines,
+                known_lines,
                 window=True,
                 trace=trace,
                 tail=job.window[2],
@@ -660,6 +839,8 @@ class MemoryRuntime:
                 self.compile_rejected += 1
                 return self._journal(job, (), len(job.messages))
             raise CompileFailed(str(exc)) from exc
+        if known_lines.get("known"):  # N id -> node id, journaled so the links can be replayed
+            trace["known"] = known_lines["known"]
         return self._journal(job, blocks, kept, trace)
 
     def _journal(
@@ -667,6 +848,8 @@ class MemoryRuntime:
     ) -> dict:
         data = blocks_to_json(blocks, self.compiler.version)
         data["kept"] = len(job.messages) if kept is None else kept
+        data["tail"] = job.window[2] or data["kept"] < len(job.messages)
+        data["archive"] = bool(job.archive) and data["kept"] == len(job.messages)
         if trace:  # kept for audit and replay, never ingested
             data["assembly"] = trace
         return data
@@ -675,7 +858,10 @@ class MemoryRuntime:
         """Owner thread: journal, admit, project, derive Path A; the model calls of placement made
         here, in turn. RuntimeHost drives finish_steps instead, with those calls off the owner
         thread."""
-        steps = self.finish_steps(job, compiled)
+        return self._drive_steps(self.finish_steps(job, compiled))
+
+    @staticmethod
+    def _drive_steps(steps):
         sent, thrown = None, None
         while True:
             try:
@@ -699,7 +885,7 @@ class MemoryRuntime:
         return (yield from self._finish_window(job, compiled))
 
     def _finish_window(self, job: AddJob, compiled: dict) -> dict:
-        wid, seqs, _ = job.window
+        wid, seqs, tail_flag = job.window
         user_id = job.request["user_id"]
         kept = compiled.get("kept", len(job.messages))
         self.source.put_window(wid, user_id, seqs[0], seqs[kept - 1], compiled)
@@ -731,8 +917,13 @@ class MemoryRuntime:
             placement = {}
             self.source.add_to_window(wid, "placement", placement)
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
+            is_archive = compiled.get(
+                "archive", not compiled.get("tail", tail_flag or kept < len(job.messages))
+            )
             try:
-                placement = yield from self._stretch(user_id, scope, compiled, committed, at)
+                placement = yield from self._stretch(
+                    user_id, scope, compiled, committed, at, tail=not is_archive,
+                )
             except CompileFailed as exc:
                 if not self.config.keep_raw_on_compile_failure:
                     raise
@@ -746,9 +937,17 @@ class MemoryRuntime:
                 user_id,
                 wid,
                 seqs[min(kept, len(seqs)) - 1],
-                {m.memory_id: t for m, t in zip(committed, placement["threads"], strict=True) if t},
+                {
+                    **placement.get("taken_in", {}),
+                    **{
+                        m.memory_id: t
+                        for m, t in zip(committed, placement["threads"], strict=True)
+                        if t
+                    },
+                },
                 placement.get("summaries", {}),
                 placement.get("origins", {}),
+                standalone=placement.get("standalone", {}),
             )
         if self.embedding is not None:
             # the texts a Search ranks by (each SB's first line, each stretch summary), embedded
@@ -798,6 +997,9 @@ class MemoryRuntime:
                 )
             )
             self._link_blocks(committed[-1])
+            self._index_pieces(
+                [ref.record_id for ref in committed[-1].provenance.source_refs]
+            )
         return committed
 
     def _project(self) -> None:
@@ -828,15 +1030,328 @@ class MemoryRuntime:
         got = [session_at[r.record_id] for r in refs if r.record_id in session_at]
         return f"session began {(min(got) + tz).strftime('%Y-%m-%d')}" if got else ""
 
-    def _stretch(self, user_id: str, scope, compiled: dict, committed, at: datetime):
+    # -- compile input: the earlier steps step 1 may link to (design 4.6, user 11-11) --------
+
+    def _same_step(self, a: dict, b: dict) -> bool:
+        """Two SBs compiled from mostly the same messages are one step (forked sessions repeat
+        the same history: work2's 6094 records are 4899 distinct), not a succession: they are
+        neither candidates for each other nor linked to each other (devlog tree_link2.same_step).
+        Keys are (role, content, time) of the source messages, as the fork copies share them."""
+        n = len(a["keys"] & b["keys"])
+        return n > 0 and n >= 0.5 * min(len(a["keys"]), len(b["keys"]))
+
+    def _step_keys(self, memory) -> frozenset:
+        keys = self._keys_cache.get(memory.memory_id)
+        if keys is None:
+            keys = frozenset(
+                (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
+                for r in memory.provenance.source_refs
+                if (m := self.source.message_by_record(r.record_id)) is not None
+            )
+            if len(self._keys_cache) > 50_000:
+                self._keys_cache.clear()
+            self._keys_cache[memory.memory_id] = keys
+        return keys
+
+    def _fork_keys(self, memory) -> frozenset:
+        """The keys a step is compared by for fork copies: its own sources, or its whole
+        compile window's messages when its sources are most of that window (a forked history
+        is compiled window by window, so each copy's SBs together hold the shared messages)."""
+        # a compiled step's window is journaled once and never changes: computed once per step
+        # (every window of a backfill looks at all earlier steps)
+        cached = self._fork_cache.get(memory.memory_id)
+        if cached is not None:
+            return cached
+        own = self._step_keys(memory)
+        seqs = self.source.seqs_of(r.record_id for r in memory.provenance.source_refs)
+        if not seqs:
+            return own
+        window = self.source.window_containing(memory.scope.user_id or "", min(seqs), max(seqs))
+        if not window:
+            return own  # not journaled yet: not cached, asked again once it is
+        keys = frozenset(
+            (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
+            for m in window
+        )
+        out = keys if len(own) >= 0.5 * len(keys) else own
+        if len(self._fork_cache) > 50_000:
+            self._fork_cache.clear()
+        self._fork_cache[memory.memory_id] = out
+        return out
+
+    def _said_at(self, memory) -> datetime:
+        """When a step's words were first said (the source's times only); fixed once compiled,
+        cached, for every window of a backfill asks again."""
+        at = self._at_cache.get(memory.memory_id)
+        if at is None:
+            times = [
+                r.occurred_at
+                for r in memory.provenance.source_refs
+                if self.source.time_given(r.record_id)
+            ]
+            at = self._at_cache[memory.memory_id] = min(times) if times else memory.occurred_at
+        return at
+
+    def _link_pool(self, user_id: str, scope, messages) -> dict:
+        """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
+        this window's own words to wake older ones with. Only steps said before this window;
+        the selection and numbering happen in _link_steps, off the owner thread."""
+        from mr_mem_aml.line_read import STAMP
+
+        tree = self.tree_for(scope)
+        far = datetime(9999, 1, 1, tzinfo=UTC)
+        # a window can hold the end of one session and the start of a session forked from it,
+        # which starts at the same time as the first: cut at the window's last message, and
+        # drop a link to a step said after the SB itself when the tree is grown (_grow_moves)
+        first = min(m.occurred_at for m in messages)  # still in progress as of this window
+        last = max(m.occurred_at for m in messages)
+        sessions = {m.session_id for m in messages}
+        node_of: dict[str, str] = {}
+        for _, node_id, state in tree.nodes(far):
+            node_of.setdefault(state.state_id, node_id)
+        # what these sessions already hold, a fork's repeat of its parent's start included: the
+        # steps compiled from it are this session's own earlier steps (user 11-13, one trunk)
+        start = min(self.source.seqs_of(m.record_id for m in messages) or [0])
+        held = self.source.session_keys(user_id, sessions, start)
+        pool: dict[str, dict] = {}
+        for memory in self.core.canonical.load_all():
+            if memory.scope != scope or memory.memory_id not in node_of:
+                continue
+            at = self._said_at(memory)
+            if at >= last:  # only what was said before this window's end
+                continue
+            keys = self._fork_keys(memory)
+            if not keys:
+                continue
+            pool[memory.memory_id] = {
+                "id": memory.memory_id,
+                "node": node_of[memory.memory_id],
+                "text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
+                "at": at,
+                # the source gave no time: "at" is only the order (when it was taken in)
+                "timed": any(
+                    self.source.time_given(r.record_id) for r in memory.provenance.source_refs
+                ),
+                "keys": keys,
+                "session": memory.provenance.source_refs[0].session_id,
+                "mine": memory.provenance.source_refs[0].session_id in sessions
+                or bool(self._step_keys(memory) & held),
+                "open": tree.confirmed(node_of[memory.memory_id], first) is False,
+            }
+        return {
+            "pool": pool,
+            "sessions": sessions,
+            # each of the person's messages wakes its own steps (design 4.6: by this batch's
+            # content); one mean of the last few lost what a window said earlier on, e.g. a
+            # report pasted from another agent in a window that ends on something else
+            "queries": [
+                m.content[:2000]
+                for m in messages
+                if m.role == "user" and not is_noise(m.role, m.content)
+            ][-40:],
+            "tz": self.config.tz_minutes,
+            "lang": self.language_of(user_id),
+        }
+
+    def _link_steps(self, info: dict) -> dict:
+        """Any thread: pick the candidates and number them (design 4.6 KNOWN_LINES): this
+        session's most recent steps; the steps still in progress (the latest 6, plus 4 older
+        ones nearest what this window is about); and steps woken by this window's words - from
+        other sessions and other agents too when the history holds them (backfill). Fork copies
+        of one step are shown once. A step whose messages this window repeats (the shared start
+        of a forked session) stays a candidate: what the fork goes on to say builds on it, and
+        the copy compiled here is kept from linking to it when the tree is grown (_grow_moves).
+        The code assigns the N ids; the mapping to node ids is journaled with the window
+        (assembly.known), so a compile can be replayed."""
+        pool, sessions = info["pool"], info["sessions"]
+        if not pool:
+            return {"steps": [], "known": {}}
+
+        chosen: dict[str, dict] = {}
+
+        def take(entry: dict) -> None:
+            if entry["id"] in chosen:
+                return
+            if any(self._same_step(entry, other) for other in chosen.values()):
+                return  # one copy of a step compiled in forked sessions
+            chosen[entry["id"]] = entry
+
+        recent = sorted(
+            (e for e in pool.values() if e["mine"]), key=lambda e: e["at"]
+        )
+        for entry in recent[-12:]:  # this session's latest steps
+            take(entry)
+        day = sorted((e for e in pool.values() if e["open"]), key=lambda e: e["at"])
+        for entry in day[-6:]:  # still in progress: the latest ones
+            take(entry)
+        # retrieval wakes older steps by what this window says (design 4.4: search the SBs
+        # themselves, no summary); with no embedding, the person's words are matched lexically
+        queries = info["queries"]
+        older = [e for e in pool.values() if e["id"] not in chosen]
+        if self.embedding is not None and queries and older:
+            import numpy as np
+
+            # the older in-progress steps are ranked too, and some of them may be chosen already
+            texts = [*queries, *(e["text"] for e in older), *(e["text"] for e in day[:-6])]
+            missing = [t for t in dict.fromkeys(texts) if t and t not in self._vectors]
+            if missing:
+                got = self._embed_texts(missing)
+                self._vectors.update(zip(missing, got, strict=True))
+            def unit(rows):
+                m = np.array(rows, dtype=float)
+                return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
+
+            q = unit([self._vectors[t] for t in queries if t])
+
+            def near(entries: list[dict]) -> list[dict]:
+                """Each message's nearest, then each one's second, ...: a step near only one
+                of the person's messages (a pasted report) is not crowded out by the rest."""
+                if not entries:
+                    return []
+                sims = q @ unit([self._vectors[e["text"]] for e in entries]).T
+                order = [np.argsort(-row)[:3] for row in sims]
+                return list({id(entries[j]): entries[j] for rank in range(3) for row in order
+                             if rank < len(row) for j in [row[rank]]}.values())
+
+            for entry in near(day[:-6])[:4]:  # in-progress intentions woken (design 4.6)
+                take(entry)
+            for entry in near(older):  # any earlier step woken, other sessions included
+                if len(chosen) >= MAX_CANDIDATES:
+                    break
+                take(entry)
+        elif queries and older:
+            terms = set().union(*(set(lexical_tokens(t)) for t in queries))
+            scored = sorted(
+                older, key=lambda e: -len(terms & set(lexical_tokens(e["text"])))
+            )
+            for entry in [e for e in scored if terms & set(lexical_tokens(e["text"]))][:12]:
+                take(entry)
+        steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
+        tz = timedelta(minutes=info["tz"])
+        lang = info["lang"]
+        here = {"zh": "本会话", "en": "this session"}[lang]
+        elsewhere = {"zh": "其他会话", "en": "other session"}[lang]
+        ongoing = {"zh": "进行中", "en": "in progress"}[lang]
+        lines, known = [], {}
+        for n, entry in enumerate(steps, 1):
+            ref = f"N{n}"
+            known[ref] = entry["node"]
+            where = here if entry["mine"] else elsewhere
+            lines.append(
+                # no time shown where the source gave none: the model would work out
+                # "next week" from the day the message was taken in
+                f"{ref} [{(entry['at'] + tz).strftime('%Y-%m-%d %H:%M ') if entry['timed'] else ''}{where}"
+                f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
+            )
+        return {"steps": lines, "known": known}
+
+    @staticmethod
+    def _plain_sb(memory) -> str:
+        from mr_mem_aml.line_read import STAMP
+
+        return STAMP.sub("", memory.content.split("\n")[0]).strip()
+
+    def _stretch_item(self, memory, user_id: str) -> dict:
+        return {"text": self._plain_sb(memory), "time": self._span_of(memory, user_id)}
+
+    @staticmethod
+    def _record_stretch_origin(
+        earlier: list[tuple[str, str]],
+        idx: int,
+        thread_id: str,
+        live: dict,
+        node_of: dict[str, str],
+        origins: dict[str, dict],
+        taken_in: dict[str, str],
+    ) -> None:
+        kind, frm = earlier[idx]
+        if kind == "b":  # an SB standing alone is taken up: it joins this stretch
+            taken_in[frm] = thread_id
+        else:
+            last = [b for b in live[frm]["members"] if b in node_of][-1:]
+            if last:
+                origins[thread_id] = {"thread": frm, "step": last[0], "why": ""}
+
+    def _earlier_candidates(
+        self,
+        scope,
+        user_id: str,
+        anchors: list,
+        exclude_ids: set[str],
+        *,
+        node_of: dict[str, str] | None = None,
+        known: dict | None = None,
+        live: dict | None = None,
+    ):
+        tree = self.tree_for(scope)
+        if node_of is None:
+            far = datetime(9999, 1, 1, tzinfo=UTC)
+            node_of = {}
+            for _, node_id, state in tree.nodes(far):
+                if state.state_id not in exclude_ids:
+                    node_of.setdefault(state.state_id, node_id)
+        if known is None:
+            known = self.source.threads(user_id)
+        if live is None:
+            live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
+        closed = [t for t, x in live.items() if x["summary"]]
+        # what a stretch here may take up again (user 11-15): the closed stretches, and the SBs
+        # standing alone (a course of one SB is no stretch and has no summary: the SB is its own
+        # summary; it joins the stretch that takes it up). Offered per SB: each SB of the window
+        # wakes the earlier SBs nearest it, and what they are in is offered; one pooled list for
+        # the window left most of a window of unrelated things without their earlier course
+        in_a_stretch = {m for x in known.values() for m in x["members"]}
+        unit_of: dict[str, tuple[str, str]] = {
+            m: ("t", t) for t in closed for m in live[t]["members"] if m in node_of
+        }
+        for b in node_of:
+            if b not in in_a_stretch:
+                unit_of[b] = ("b", b)
+        old_text = {
+            b: self._plain_sb(m)
+            for b in unit_of
+            if (m := self.core.canonical.get(b)) is not None
+        }
+        latest = [("t", t) for t in sorted(closed, key=lambda t: -live[t]["last_seq"])]
+        earlier: list[tuple[str, str]] = latest[:8]
+        if self.embedding is not None and old_text and anchors:
+            import numpy as np
+
+            texts = [self._plain_sb(m) for m in anchors]
+            missing = [
+                x for x in dict.fromkeys([*texts, *old_text.values()]) if x not in self._vectors
+            ]
+            if missing:
+                got = yield (self._embed_texts, missing)
+                self._vectors.update(zip(missing, got, strict=True))
+            olds = list(old_text)
+            vecs = np.array([self._vectors[old_text[b]] for b in olds])
+            vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9)
+            woken = [
+                unit_of[olds[j]]
+                for x in texts
+                for j in np.argsort(-(vecs @ np.array(self._vectors[x])))[:2]
+            ]
+            earlier = list(dict.fromkeys([*woken, *latest[:3]]))
+        earlier_texts = [live[u]["summary"] if kind == "t" else old_text[u] for kind, u in earlier]
+        return tree, node_of, live, earlier, earlier_texts
+
+    def _stretch(
+        self,
+        user_id: str,
+        scope,
+        compiled: dict,
+        committed,
+        at: datetime,
+        *,
+        tail: bool = True,
+    ):
         """layer2 "stretches" (docs/LCE_FROZEN.md): one call cuts the window's SBs into
         stretches, summarizes the closed ones once, says which earlier stretch one takes up
         again and which steps in progress the person's reports settle. A generator: yields
         its model call as (fn, *args) and gets the result back.
-        The SBs of a stretch go on one after another on the Line; a stretch carrying on the
-        open one, or taking up an earlier one, goes on from its last step."""
-        from mr_mem_aml.line_read import STAMP
-
+        No links are made here (user 11-11): step 1 wrote each SB's links in its own call;
+        a stretch only closes a course and summarizes it."""
         lang = (compiled.get("assembly") or {}).get("language") or self.language_of(user_id)
         tree = self.tree_for(scope)
         far = datetime(9999, 1, 1, tzinfo=UTC)
@@ -846,33 +1361,69 @@ class MemoryRuntime:
             if state.state_id not in mine:
                 node_of.setdefault(state.state_id, node_id)
 
-        def text(memory) -> str:
-            return STAMP.sub("", memory.content.split("\n")[0]).strip()
-
         known = self.source.threads(user_id)
         live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
         open_ = [t for t, x in live.items() if not x["summary"]]
         open_t = max(open_, key=lambda t: live[t]["last_seq"]) if open_ else None
-        open_sbs = [  # o1 ...: cut with the window's SBs as one sequence
-            {"text": text(m), "time": self._span_of(m, user_id)}
+        open_mems = [
+            m
             for b in (live[open_t]["members"] if open_t else [])
             if (m := self.core.canonical.get(b)) is not None
         ]
-        closed = [t for t, x in live.items() if x["summary"]]
-        earlier = sorted(closed, key=lambda t: -live[t]["last_seq"])[:8]
-        if self.embedding is not None and len(closed) > len(earlier):
-            import numpy as np
+        open_sbs = [self._stretch_item(m, user_id) for m in open_mems]
 
-            texts = [text(m) for m in committed]
-            missing = [x for x in [*texts, *(live[t]["summary"] for t in closed)]]
-            missing = [x for x in dict.fromkeys(missing) if x not in self._vectors]
-            if missing:
-                got = yield (self._embed_texts, missing)
-                self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[x]) for x in texts], axis=0)
-            vecs = np.array([self._vectors[live[t]["summary"]] for t in closed])
-            near = vecs @ q / (np.linalg.norm(vecs, axis=1) * np.linalg.norm(q) + 1e-9)
-            earlier = list(dict.fromkeys(earlier[:3] + [closed[i] for i in np.argsort(-near)]))[:8]
+        raw_blocks = compiled.get("blocks") or []
+        sbs_breaks = [
+            bool(raw_blocks[i].get("break")) if i < len(raw_blocks) else False
+            for i in range(len(committed))
+        ]
+        previous = open_mems[-1].provenance.source_refs[-1].session_id if open_mems else None
+        session_starts = set()
+        for i, memory in enumerate(committed):
+            session = memory.provenance.source_refs[0].session_id
+            if previous is not None and session != previous:
+                session_starts.add(i)
+                sbs_breaks[i] = True
+            previous = session
+
+        standalone = {}
+        if len(open_mems) == 1 and sbs_breaks[0]:
+            # Its own SB is its summary. It can be taken up independently in a later stretch.
+            standalone[open_mems[0].memory_id] = open_t
+            known.pop(open_t)
+            live.pop(open_t)
+            open_t, open_sbs = None, []
+
+        flush_closed = not tail
+        if not has_natural_breakpoint(sbs_breaks, len(open_sbs), flush_closed=flush_closed):
+            self.stretch_skipped_no_bp += 1
+            threads = [None] * len(committed)
+            summaries = {}
+            for group in carried_stretches(sbs_breaks, len(open_sbs), flush_closed):
+                first = group["sbs"][0]
+                t = open_t if group["joins_open"] else f"t:{committed[first].memory_id}"
+                for i in group["sbs"]:
+                    threads[i] = t
+                summaries[t] = ""
+            return {
+                "threads": threads,
+                "summaries": summaries,
+                "standalone": standalone,
+                "origins": {},
+                "taken_in": {},
+                "language": lang,
+                "refs": {},
+                "links": "step1",
+                "known": (compiled.get("assembly") or {}).get("known", {}),
+                "after": [[] for _ in committed],
+                "why": [[] for _ in committed],
+                "settles": [[] for _ in committed],
+                "candidates": [[] for _ in committed],
+                "raw": {},
+            }
+        _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
+            scope, user_id, committed, mine, node_of=node_of, known=known, live=live
+        )
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
         day = [
             b
@@ -888,7 +1439,8 @@ class MemoryRuntime:
             # latest ones, and of the older ones those nearest what this window is about
             import numpy as np
 
-            new, old = [text(m) for m in committed], {b: text(dated[b]) for b in day[:-6]}
+            new = [self._plain_sb(m) for m in committed]
+            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
             missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
             if missing:
                 got = yield (self._embed_texts, missing)
@@ -901,51 +1453,69 @@ class MemoryRuntime:
 
             woken = set(sorted(old, key=lambda b: -close(b))[:4])
             progress = [b for b in day if b in woken or b in day[-6:]]
-        sbs = [{"text": text(m), "time": self._span_of(m, user_id)} for m in committed]
+        sbs = [self._stretch_item(m, user_id) for m in committed]
+        self.stretch_calls += 1
         try:
             got = yield (
-                self.compiler.stretches,
+                partial(
+                    self.compiler.stretches,
+                    sbs_breaks=sbs_breaks,
+                    session_starts=session_starts,
+                    flush_closed=flush_closed,
+                ),
                 lang,
                 sbs,
                 open_sbs,
-                [live[t]["summary"] for t in earlier],
-                [text(m) for b in progress if (m := self.core.canonical.get(b)) is not None],
+                earlier_texts,
+                [
+                    self._plain_sb(m)
+                    for b in progress
+                    if (m := self.core.canonical.get(b)) is not None
+                ],
             )
         except CompileError as exc:
             raise CompileFailed(f"stretches: {exc}") from exc
 
         refs: dict[str, str] = {}
+        # step 1's candidates already hold N1..N<k> (assembly.known); settles' refs are
+        # numbered after them, so the two never name different steps by one id
+        known = (compiled.get("assembly") or {}).get("known", {})
+        base = len(known)
 
-        def ref(block: str) -> str:  # an earlier step, numbered for the tree as step 2's N<k>
-            key = f"N{len(refs) + 1}"
+        def ref(block: str) -> str:  # an earlier step, numbered for the tree as settles' N<k>
+            key = f"N{base + len(refs) + 1}"
             refs[key] = node_of[block]
             return key
 
         threads: list[str | None] = [None] * len(committed)
-        after: list[list[str]] = [[] for _ in committed]
         summaries: dict[str, str] = {}
         origins: dict[str, dict] = {}
+        taken_in: dict[str, str] = {}
         for s in got["stretches"]:
             first = s["sbs"][0]
             if s["joins_open"] and open_t:
                 t = open_t
-                last = [b for b in live[open_t]["members"] if b in node_of][-1:]
-                after[first] = [ref(last[0])] if last else []
             else:
                 t = f"t:{committed[first].memory_id}"
                 if s["from"] is not None:
-                    frm = earlier[s["from"]]
-                    last = [b for b in live[frm]["members"] if b in node_of][-1:]
-                    if last:
-                        after[first] = [ref(last[0])]
-                        origins[t] = {"thread": frm, "step": last[0], "why": ""}
-            for a, b in zip(s["sbs"], s["sbs"][1:], strict=False):
-                after[b] = [f"b{a + 1}"]
+                    self._record_stretch_origin(
+                        earlier, s["from"], t, live, node_of, origins, taken_in
+                    )
+            # no links here (user 11-11): step 1 wrote each SB's links; the order inside a
+            # stretch is not a link, and "from" is provenance of the summary, not an edge
             for i in s["sbs"]:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
         if open_t and got.get("open_summary"):  # cut as one with the window: it closed there
-            summaries[open_t] = got["open_summary"]
+            if len(open_mems) == 1:
+                standalone[open_mems[0].memory_id] = open_t
+            else:
+                summaries[open_t] = got["open_summary"]
+        # a course of one SB that closed and takes nothing up: no stretch, no summary
+        for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
+            if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
+                threads[threads.index(t)] = None
+                del summaries[t]
         settles = [
             [ref(progress[k]) for k in got["settles"].get(i, [])] for i in range(len(committed))
         ]
@@ -953,24 +1523,80 @@ class MemoryRuntime:
             "threads": threads,
             "summaries": summaries,
             "origins": origins,
+            "taken_in": taken_in,
+            "standalone": standalone,
             "language": lang,
             "refs": refs,
-            "after": after,
-            "why": [[""] * len(a) for a in after],
+            # the links are step 1's, journaled on the blocks; known maps its N ids to nodes
+            "links": "step1",
+            "known": (compiled.get("assembly") or {}).get("known", {}),
+            "after": [[] for _ in committed],
+            "why": [[] for _ in committed],
             "settles": settles,
             "candidates": [[] for _ in committed],
             "raw": {},
         }
 
     def _grow_moves(self, scope, blocks, committed, placement: dict, at: datetime) -> None:
-        """Placement "moves": every SB becomes a step; its links are step 2's."""
+        """Placement "moves": every SB becomes a step; its links are step 1's (user 11-11),
+        carried on the compiled blocks. An SB with no links stands alone - nothing joins it
+        to its neighbour by default. Older journals carry placement's "after" instead."""
         from mr_mem.lce.path_a import Attachment, BlockLines
 
         after, settles = placement.get("after", []), placement.get("settles", [])
+        step1_links = placement.get("links") == "step1"
+        refs_map = {**placement.get("refs", {}), **placement.get("known", {})}
+        known_steps: dict[str, object] = {}
+        if step1_links:  # N id -> the step's memory, for the fork-copy check below
+            lines_store = self.tree_for(scope).lines
+            for ref, node in refs_map.items():
+                if not ref.startswith("N"):
+                    continue
+                try:
+                    known_steps[ref] = self.core.canonical.get(lines_store.get_node(node).block_id)
+                except KeyError:  # a stale mapping never breaks the compile
+                    continue
         lines = []
         for i, (block, memory) in enumerate(zip(blocks, committed, strict=True)):
             happened = block.lines[0].committed if block.lines else True
-            refs = list(after[i] if i < len(after) else [])
+            # new compiles: only step 1's links, empty means alone; older journals: placement's
+            refs = list(block.after) if step1_links else list(after[i] if i < len(after) else [])
+            if step1_links:  # fork copies are one step, never a succession (user 11-11)
+                kept = []
+                for r in refs:
+                    if r.startswith("b") and r[1:].isdigit() and 0 < int(r[1:]) <= len(committed):
+                        # same window: each SB by its own sources (two SBs of one window are
+                        # distinct steps unless they really share most of their messages)
+                        target = committed[int(r[1:]) - 1]
+                        a, b = self._step_keys(memory), self._step_keys(target)
+                    else:
+                        # an earlier window's step: compared by whole windows, for the copies
+                        # of a forked history are compiled window by window
+                        target = known_steps.get(r)
+                        a, b = self._fork_keys(memory), (
+                            None if target is None else self._fork_keys(target)
+                        )
+                    if (
+                        target is not None
+                        # copies come from forked sessions: two SBs of one session (paragraphs
+                        # of one message can go to different SBs) are never one step
+                        and target.provenance.source_refs[0].session_id
+                        != memory.provenance.source_refs[0].session_id
+                        and self._same_step({"keys": a}, {"keys": b})
+                    ):
+                        log.info(
+                            "link dropped, fork copies of one step: %s -> %s", memory.memory_id, r
+                        )
+                        continue
+                    if (
+                        target is not None
+                        and not r.startswith("b")
+                        and self._said_at(target) > self._said_at(memory)
+                    ):  # a candidate said after this SB (the window spans a fork's start)
+                        log.info("link dropped, step said later: %s -> %s", memory.memory_id, r)
+                        continue
+                    kept.append(r)
+                refs = kept
             part = f"b{block.under + 1}" if block.under is not None and block.under != i else None
             if part is not None:  # what step 1 put it under, in the words: it is a part of that
                 refs = [part] + [r for r in refs if r != part]
@@ -985,21 +1611,70 @@ class MemoryRuntime:
                     tuple(settles[i]) if i < len(settles) else (),
                 )
             )
-        result = self.tree_for(scope).apply(
-            lines, placement.get("refs", {}), at, open_matters=False
-        )
+        result = self.tree_for(scope).apply(lines, refs_map, at, open_matters=False)
         if result.failures:  # a refused relation never loses a Block; counted, logged
             self.tree_failures.extend(result.failures)
             log.warning("Path A relation(s) refused: %s", "; ".join(result.failures)[:500])
+
+    def close_open_stretches(self, user_id: str):
+        """Finalize already-compiled members. No raw window or new SB is created."""
+        scope = user_scope(user_id)
+        for thread, group in self.source.threads(user_id).items():
+            if group["summary"]:
+                continue
+            ids = group["members"]
+            last = group["last_seq"]
+            receipt = f"archive:{thread}:{last}"
+            if len(ids) == 1:
+                self.source.put_threads(user_id, receipt, last, {}, {}, standalone={ids[0]: thread})
+            else:
+                memories = [self.core.canonical.get(b) for b in ids]
+                if any(m is None for m in memories):
+                    raise CompileFailed("cannot close a stretch with an unavailable member")
+                _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
+                    scope, user_id, memories, set(ids)
+                )
+                opened = [self._stretch_item(m, user_id) for m in memories]
+                self.stretch_calls += 1
+                try:
+                    result = yield (
+                        partial(self.compiler.stretches, flush_closed=True),
+                        self.language_of(user_id),
+                        [],
+                        opened,
+                        earlier_texts,
+                        [],
+                    )
+                except CompileError as exc:
+                    raise CompileFailed(f"archive stretch: {exc}") from exc
+                origins, taken_in = {}, {}
+                if result.get("open_from") is not None:
+                    self._record_stretch_origin(
+                        earlier, result["open_from"], thread, live, node_of, origins, taken_in
+                    )
+                summary = result["open_summary"]
+                self.source.put_threads(
+                    user_id, receipt, last, taken_in, {thread: summary}, origins
+                )
+                if self.embedding is not None and summary and summary not in self._vectors:
+                    try:
+                        got = yield (self._embed_texts, [summary])
+                        self._vectors.update(zip([summary], got, strict=True))
+                    except Exception as exc:  # noqa: BLE001 - a Search embeds it itself, slower
+                        log.warning(
+                            "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
+                        )
+            self._generation += 1
 
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of every user's history (or only ``user_id``'s), tail
         included."""
         windows = 0
-        for user in [user_id] if user_id else self.source.users_with_pending():
+        for user in [user_id] if user_id else self.source.users_to_flush():
             while (job := self._window_job(user, final=True)) is not None:
                 self.finish_add(job, self.compile_job(job))
                 windows += 1
+            self._drive_steps(self.close_open_stretches(user))
         return {"status": "ok", "windows": windows}
 
     # -- Search ---------------------------------------------------------
@@ -1347,7 +2022,144 @@ class MemoryRuntime:
             "threads": lambda: self.source.threads(user_id),
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
             "successors": lambda block: tree.tense.settled_by(block, now),
+            "pasted": self._pasted,
         }
+
+    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
+        """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
+        brings its SB by the index. Down: an SB that was found brings the person's own words it
+        points to. By the message's nature: the assistant's words are not given, its SB says
+        what it said; pasted text is left out. The stretch summaries nearest the question lift
+        their SBs (where in the history to look)."""
+        from mr_mem.memory.retrieval import MemoryRetrievalQuery
+        from mr_mem_aml import line_read
+
+        records: list[str] = []
+        owners: dict[str, list[str]] = {}
+        chars: dict[str, list | None] = {}
+        # the hits are pieces: raw_k counts them, a message's other pieces are not brought along
+        # told_finds off: the assistant's words find no SB. raw_k counts the other pieces; the
+        # assistant's pieces met on the way (as near the question as those) are only hung under
+        # an SB found otherwise
+        finders: list[str] = []
+        left = policy.raw_k
+        for unit, _ in self.raw.search(
+            user_id, text, min(policy.raw_k, 100) if policy.told_finds else 100
+        ):
+            r = unit.record_id
+            if not policy.told_finds:
+                if left <= 0:
+                    break
+                m = self.source.message_by_record(r)
+                if m is None or m.role == "user" or not self._owners(unit):
+                    left -= 1
+                    if r not in finders:
+                        finders.append(r)
+            if r not in owners:
+                records.append(r)
+                owners[r], chars[r] = [], []
+            for b in self._owners(unit):
+                if b not in owners[r]:
+                    owners[r].append(b)
+            if chars[r] is not None:
+                chars[r] = None if unit.spans is None else chars[r] + list(unit.spans)
+        sb_search = None if self.index is None else self.index.retrieval()
+        sb_hits = (
+            []
+            if sb_search is None
+            else [
+                c.memory_id
+                for c in sb_search.search(
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
+                )
+            ]
+        )
+        stretch_hits: list[list[str]] = []
+        best: list[str] = []
+        if policy.thread_locate:
+            known = {t: x for t, x in self.source.threads(user_id).items() if x.get("summary")}
+            if self.embedding is not None and known:
+                import numpy as np
+
+                q = np.array(self._embed_cached(text))
+
+                def near(t: str) -> float:
+                    v = np.array(self._embed_cached(known[t]["summary"]))
+                    return float(q @ v) / (float(np.linalg.norm(q) * np.linalg.norm(v)) or 1.0)
+
+                best = sorted(known, key=lambda t: (-near(t), t))
+            else:
+                terms = set(lexical_tokens(text))
+                best = sorted(
+                    known,
+                    key=lambda t: (-len(terms & set(lexical_tokens(known[t]["summary"]))), t),
+                )
+            stretch_hits = [list(known[t]["members"]) for t in best[: policy.thread_locate]]
+        fns = self._read_fns(scope, user_id, text)
+        ranked = [
+            b
+            for b in line_read.rank_blocks(
+                records if policy.told_finds else finders,
+                lambda r: owners.get(r, ()),
+                sb_hits,
+                policy.rrf_k,
+                stretch_hits=stretch_hits,
+            )
+            if self.core.canonical.get(b) is not None
+        ]
+        if policy.by_stretch and policy.converge:
+            # the question is placed on parts of the line; an SB in no part stands for itself
+            parts = self.source.threads(user_id)
+            part_of = {b: t for t, x in parts.items() for b in x["members"]}
+            located = line_read.converging_parts(
+                [
+                    [
+                        part_of.get(b, b)
+                        for r in (records if policy.told_finds else finders)
+                        for b in owners.get(r, ())
+                    ],
+                    [part_of.get(b, b) for b in sb_hits],
+                    best[: policy.thread_locate],
+                ],
+                {t: x["origin"]["thread"] for t, x in parts.items() if x.get("origin")},
+                policy.thread_locate,
+                policy.rrf_k,
+            )
+            ranked = [
+                b
+                for b in dict.fromkeys(
+                    m for t in located for m in (parts[t]["members"] if t in parts else [t])
+                )
+                if self.core.canonical.get(b) is not None
+            ]
+            policy = replace(policy, sbs=max(1, len(ranked)))
+        person = {
+            r for r in records if (m := self.source.message_by_record(r)) and m.role == "user"
+        }
+        ownerless = [r for r in records if not owners[r]]
+        # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)
+        told = {r for r in records if r not in person and owners[r]}
+        given = [r for r in records if r in person or r in ownerless or r in told]
+        hits = records if policy.told_finds else finders
+        hit_blocks = [b for r in hits for b in owners[r]] if policy.hit_anchors else []
+        if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
+            # hit_anchors: words the raw search found are given under their SB whatever the
+            # ranking makes of that SB. The SB is how the words are found and read, not a gate on
+            # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
+            found = set(ranked[: policy.sbs]) | set(hit_blocks)
+            given = [r for r in given if r in ownerless or found & set(owners[r])]
+        return line_read.compose_within(
+            text,
+            ranked,
+            given,
+            fill_records=given,
+            hit_chars={r: chars[r] for r in given},
+            uncompiled_records=ownerless,
+            lang=self.language_of(user_id),
+            policy=policy,
+            hit_blocks=hit_blocks,
+            **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
+        )
 
     def _line_read(self, scope, user_id: str, text: str) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
@@ -1356,6 +2168,8 @@ class MemoryRuntime:
         from mr_mem_aml import line_read
 
         policy = self._read_policy()
+        if self.config.raw_pieces:
+            return self._line_read_pieces(scope, user_id, text, policy)
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
         # (LCE shares P1's evidence: what the Lines do not cover is still given, as P1 gives it)
         pool = self._raw_records(user_id, text, policy)

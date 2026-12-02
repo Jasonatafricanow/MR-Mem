@@ -36,6 +36,9 @@ class RuntimeConfig:
     # >0: a message longer than this many characters is indexed by its paragraphs (consecutive
     # ones joined up to RAW_PART_CHARS), so a hit is the part that matched, not the whole message
     raw_split: int = 0
+    # design 5.5 (user 11-13): a compiled message is indexed by the pieces its SBs point to;
+    # a hit piece brings its SB by lookup, and the readout follows the message's nature
+    raw_pieces: bool = False
     append_options: bool = True  # multiple-choice options appended to the query (P1)
     # A request the compiler endpoint permanently rejects (HTTP 4xx, e.g. content
     # moderation) keeps its raw evidence but yields no Blocks instead of failing Add.

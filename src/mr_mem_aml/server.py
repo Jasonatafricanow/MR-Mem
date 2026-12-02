@@ -118,7 +118,9 @@ class RuntimeHost:
         """runtime.finish_steps: its store work on the owner thread, its model calls (step 2,
         threads, summaries) off it, each under a compile slot, so users place in parallel and
         calls that need nothing of each other go together."""
-        steps = self.runtime.finish_steps(job, compiled)
+        return self._drive_steps(self.runtime.finish_steps(job, compiled))
+
+    def _drive_steps(self, steps):
         sent, thrown = None, None
         while True:
             try:
@@ -255,7 +257,9 @@ class RuntimeHost:
                 final, state["final"], state["again"] = state["final"], False, False
             try:
                 with self._user_lock({"user_id": user}):
-                    while (job := self.call(runtime._window_job, user, final=final)) is not None:
+                    while (
+                        job := self.call(runtime._window_job, user, final=final, archive=False)
+                    ) is not None:
                         with self._compile_slots:
                             compiled = runtime.compile_job(job)
                         self._finish(job, compiled)
@@ -323,15 +327,18 @@ class RuntimeHost:
         under that user's lock with the model call off the owner thread, so a user still adding
         is never compiled from two threads at once."""
         runtime = self.runtime
-        users = [user_id] if user_id else list(self.call(runtime.source.users_with_pending))
+        users = [user_id] if user_id else list(self.call(runtime.source.users_to_flush))
         windows = 0
         for user in users:
             with self._user_lock({"user_id": user}):
-                while (job := self.call(runtime._window_job, user, final=True)) is not None:
+                while (
+                    job := self.call(runtime._window_job, user, final=True, archive=True)
+                ) is not None:
                     with self._compile_slots:
                         compiled = runtime.compile_job(job)
                     self._finish(job, compiled)
                     windows += 1
+                self._drive_steps(runtime.close_open_stretches(user))
         return {"status": "ok", "windows": windows}
 
     def health(self) -> dict:
@@ -348,6 +355,8 @@ class RuntimeHost:
             "compile_failed_kept_raw": runtime.compile_failed_kept_raw,
             "compile_rejected": runtime.compile_rejected,
             "compile_capped": runtime.compile_capped,
+            "stretch_calls": runtime.stretch_calls,
+            "stretch_skipped_no_bp": runtime.stretch_skipped_no_bp,
             "decision": runtime.decision.health() if runtime.decision else {"configured": False},
             "background_compile": (
                 {

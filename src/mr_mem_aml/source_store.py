@@ -98,6 +98,8 @@ class AmlSourceStore:
             );
             CREATE INDEX IF NOT EXISTS messages_session
                 ON messages(user_id, session_id, seq);
+            CREATE INDEX IF NOT EXISTS messages_said
+                ON messages(user_id, occurred_at);
             CREATE TABLE IF NOT EXISTS windows (
                 window_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
@@ -249,12 +251,18 @@ class AmlSourceStore:
         members: dict[str, str],
         summaries: dict[str, str],
         origins: dict[str, dict] | None = None,
+        *, standalone: dict[str, str] | None = None,
     ) -> None:
         """A window's threads (design: a thread is a stretch of a Line): which thread each of its
         SBs
         is in, and each touched thread's summary as it stood after this window, kept beside the
         earlier ones (git-like). Applied again on replay, the first entry wins."""
         with self._lock, self._conn:
+            # Detach only the provisional membership. On replay a later assignment may exist.
+            self._conn.executemany(
+                "DELETE FROM thread_members WHERE user_id=? AND memory_id=? AND thread_id=?",
+                [(user_id, m, t) for m, t in (standalone or {}).items()],
+            )
             self._conn.executemany(
                 "INSERT OR IGNORE INTO thread_members(memory_id,user_id,thread_id) VALUES (?,?,?)",
                 [(m, user_id, t) for m, t in members.items()],
@@ -280,7 +288,7 @@ class AmlSourceStore:
         with self._lock:
             versions = self._conn.execute(
                 "SELECT thread_id, summary, last_seq FROM threads WHERE user_id=? "
-                "ORDER BY last_seq",
+                "ORDER BY last_seq, rowid",
                 (user_id,),
             ).fetchall()
             members = self._conn.execute(
@@ -300,7 +308,7 @@ class AmlSourceStore:
         for t, frm, step, why in origins:
             if t in out:
                 out[t]["origin"] = {"thread": frm, "step": step, "why": why}
-        return out
+        return {t: info for t, info in out.items() if info["members"]}
 
     def window(self, window_id: str) -> tuple[str, dict] | None:
         """(status, compiled) of a journaled window: the first journal entry, which wins."""
@@ -442,6 +450,77 @@ class AmlSourceStore:
             "WHERE user_id=? AND seq BETWEEN ? AND ? ORDER BY seq", (user_id, first_seq, last_seq)
         )
 
+    def repeated(self, user_id: str, seqs) -> set[int]:
+        """Of these seqs, the messages another session already holds (same role, words and given
+        time, stored earlier): a forked session's shared start. They are compiled once, where
+        they were first stored; the fork goes on from those steps."""
+        seqs = list(seqs)
+        out: set[int] = set()
+        with self._lock:
+            for k in range(0, len(seqs), 500):
+                part = seqs[k : k + 500]
+                out.update(
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT m.seq FROM messages m WHERE m.user_id=? AND m.time_given=1 AND "
+                        f"m.seq IN ({','.join('?' * len(part))}) AND EXISTS (SELECT 1 FROM "
+                        "messages o WHERE o.user_id=m.user_id AND o.session_id<>m.session_id "
+                        "AND o.seq<m.seq AND o.occurred_at=m.occurred_at AND o.role=m.role "
+                        "AND o.content=m.content)",
+                        [user_id, *part],
+                    )
+                )
+        return out
+
+    def session_keys(self, user_id: str, sessions, before_seq: int) -> set[tuple]:
+        """(role, words, given time) of these sessions' messages stored before ``before_seq``:
+        what a session holds, its repeat of a parent's start included."""
+        sessions = list(sessions)
+        if not sessions:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role, content, occurred_at, time_given FROM messages WHERE user_id=? AND "
+                f"seq<? AND session_id IN ({','.join('?' * len(sessions))})",
+                [user_id, before_seq, *sessions],
+            ).fetchall()
+        return {
+            (r, c, datetime.fromisoformat(t).isoformat() if g is None or g else None)
+            for r, c, t, g in rows
+        }
+
+    def seqs_of(self, record_ids) -> list[int]:
+        """The seqs of these records (those stored), in no particular order."""
+        ids = list(dict.fromkeys(record_ids))
+        out: list[int] = []
+        with self._lock:
+            for k in range(0, len(ids), 500):
+                part = ids[k : k + 500]
+                out += [
+                    r[0]
+                    for r in self._conn.execute(
+                        f"SELECT seq FROM messages WHERE record_id IN ({','.join('?' * len(part))})",
+                        part,
+                    )
+                ]
+        return out
+
+    def window_containing(
+        self, user_id: str, first_seq: int, last_seq: int
+    ) -> tuple[RawMessage, ...]:
+        """The messages of the compile window that holds these seqs (the narrowest journaled
+        one covering them), () when none does. For the fork-copy check: a step compiled in a
+        window is compared by that window's messages, not by its request's."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT first_seq, last_seq FROM windows WHERE user_id=? AND first_seq<=? "
+                "AND last_seq>=? ORDER BY last_seq-first_seq LIMIT 1",
+                (user_id, first_seq, last_seq),
+            ).fetchone()
+        if row is None:
+            return ()
+        return self.messages_between(user_id, row[0], row[1])
+
     def chars_before(self, user_id: str, seq: int) -> int:
         """Characters of the user's messages stored before ``seq``."""
         with self._lock:
@@ -459,6 +538,16 @@ class AmlSourceStore:
                 "UNION SELECT user_id FROM windows WHERE status='compiled'"
             ).fetchall()
         return tuple(sorted(r[0] for r in rows))
+
+    def users_to_flush(self) -> tuple[str, ...]:
+        """Pending windows and users whose last full window left a stretch open."""
+        with self._lock:
+            opened = self._conn.execute(
+                "SELECT DISTINCT m.user_id FROM thread_members m WHERE ("
+                "SELECT t.summary FROM threads t WHERE t.user_id=m.user_id "
+                "AND t.thread_id=m.thread_id ORDER BY t.last_seq DESC, t.rowid DESC LIMIT 1)=''"
+            ).fetchall()
+            return tuple(sorted(set(self.users_with_pending()) | {r[0] for r in opened}))
 
     def request_messages(self, request_id: str) -> tuple[RawMessage, ...]:
         return self._select("WHERE request_id=? ORDER BY idx", (request_id,))
