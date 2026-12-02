@@ -845,7 +845,10 @@ class MemoryRuntime:
         """Owner thread: journal, admit, project, derive Path A; the model calls of placement made
         here, in turn. RuntimeHost drives finish_steps instead, with those calls off the owner
         thread."""
-        steps = self.finish_steps(job, compiled)
+        return self._drive_steps(self.finish_steps(job, compiled))
+
+    @staticmethod
+    def _drive_steps(steps):
         sent, thrown = None, None
         while True:
             try:
@@ -1227,6 +1230,12 @@ class MemoryRuntime:
             )
         return {"steps": lines, "known": known}
 
+    def _stretch_item(self, memory, user_id: str) -> dict:
+        from mr_mem_aml.line_read import STAMP
+
+        return {"text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
+                "time": self._span_of(memory, user_id)}
+
     def _stretch(
         self,
         user_id: str,
@@ -1266,9 +1275,7 @@ class MemoryRuntime:
             for b in (live[open_t]["members"] if open_t else [])
             if (m := self.core.canonical.get(b)) is not None
         ]
-        open_sbs = [  # o1 ...: cut with the window's SBs as one sequence
-            {"text": text(m), "time": self._span_of(m, user_id)} for m in open_mems
-        ]
+        open_sbs = [self._stretch_item(m, user_id) for m in open_mems]
 
         raw_blocks = compiled.get("blocks") or []
         sbs_breaks = [
@@ -1384,7 +1391,7 @@ class MemoryRuntime:
 
             woken = set(sorted(old, key=lambda b: -close(b))[:4])
             progress = [b for b in day if b in woken or b in day[-6:]]
-        sbs = [{"text": text(m), "time": self._span_of(m, user_id)} for m in committed]
+        sbs = [self._stretch_item(m, user_id) for m in committed]
         self.stretch_calls += 1
         try:
             got = yield (
@@ -1547,14 +1554,39 @@ class MemoryRuntime:
             self.tree_failures.extend(result.failures)
             log.warning("Path A relation(s) refused: %s", "; ".join(result.failures)[:500])
 
+    def close_open_stretches(self, user_id: str):
+        """Finalize already-compiled members. No raw window or new SB is created."""
+        for thread, group in self.source.threads(user_id).items():
+            if group["summary"]:
+                continue
+            ids = group["members"]
+            last = group["last_seq"]
+            receipt = f"archive:{thread}:{last}"
+            if len(ids) == 1:
+                self.source.put_threads(user_id, receipt, last, {}, {}, standalone={ids[0]: thread})
+            else:
+                memories = [self.core.canonical.get(b) for b in ids]
+                if any(m is None for m in memories):
+                    raise CompileFailed("cannot close a stretch with an unavailable member")
+                opened = [self._stretch_item(m, user_id) for m in memories]
+                self.stretch_calls += 1
+                try:
+                    result = yield (partial(self.compiler.stretches, flush_closed=True),
+                                    self.language_of(user_id), [], opened, [], [])
+                except CompileError as exc:
+                    raise CompileFailed(f"archive stretch: {exc}") from exc
+                self.source.put_threads(user_id, receipt, last, {}, {thread: result["open_summary"]})
+            self._generation += 1
+
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of every user's history (or only ``user_id``'s), tail
         included."""
         windows = 0
-        for user in [user_id] if user_id else self.source.users_with_pending():
+        for user in [user_id] if user_id else self.source.users_to_flush():
             while (job := self._window_job(user, final=True)) is not None:
                 self.finish_add(job, self.compile_job(job))
                 windows += 1
+            self._drive_steps(self.close_open_stretches(user))
         return {"status": "ok", "windows": windows}
 
     # -- Search ---------------------------------------------------------

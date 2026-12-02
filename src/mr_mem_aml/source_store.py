@@ -539,6 +539,16 @@ class AmlSourceStore:
             ).fetchall()
         return tuple(sorted(r[0] for r in rows))
 
+    def users_to_flush(self) -> tuple[str, ...]:
+        """Pending windows and users whose last full window left a stretch open."""
+        with self._lock:
+            opened = self._conn.execute(
+                "SELECT DISTINCT m.user_id FROM thread_members m WHERE ("
+                "SELECT t.summary FROM threads t WHERE t.user_id=m.user_id "
+                "AND t.thread_id=m.thread_id ORDER BY t.last_seq DESC, t.rowid DESC LIMIT 1)=''"
+            ).fetchall()
+            return tuple(sorted(set(self.users_with_pending()) | {r[0] for r in opened}))
+
     def request_messages(self, request_id: str) -> tuple[RawMessage, ...]:
         return self._select("WHERE request_id=? ORDER BY idx", (request_id,))
 
