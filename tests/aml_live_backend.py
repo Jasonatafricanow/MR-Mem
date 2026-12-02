@@ -66,7 +66,9 @@ class LiveBackend:
         self.stretch_calls += 1
         body = _SBS.split(prompt, maxsplit=1)[1]
         groups = []
-        for name, boundary in re.findall(r"^([os]\d+)\b(?: \[(TOPIC_BREAK|SESSION_START)\])?", body, re.M):
+        for name, boundary in re.findall(
+            r"^([os]\d+)\b(?: \[(TOPIC_BREAK|SESSION_START)\])?", body, re.M
+        ):
             if not groups or boundary:
                 groups.append([])
             groups[-1].append(name)
