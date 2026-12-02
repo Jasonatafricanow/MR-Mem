@@ -15,44 +15,83 @@ from tests.test_nb_compiler import FakeBackend
 
 
 def step1(*rows):
-    blocks = [dict(turns=turns, text=text, when="before", status="confirmed", **extra)
-              for turns, text, extra in rows]
+    blocks = [
+        dict(turns=turns, text=text, when="before", status="confirmed", **extra)
+        for turns, text, extra in rows
+    ]
     return "ANALYSIS\nJSON:\n" + json.dumps(blocks, ensure_ascii=False)
 
 
 def payload(session, request, start, *messages):
-    return {"user_id": "u", "session_id": session, "request_id": request, "messages": [
-        {"role": ("user", "assistant")[i % 2], "content": m,
-         "timestamp": 1796112000000 + (start + i) * 60000}
-        for i, m in enumerate(messages)
-    ]}
+    return {
+        "user_id": "u",
+        "session_id": session,
+        "request_id": request,
+        "messages": [
+            {
+                "role": ("user", "assistant")[i % 2],
+                "content": m,
+                "timestamp": 1796112000000 + (start + i) * 60000,
+            }
+            for i, m in enumerate(messages)
+        ],
+    }
 
 
 def runtime(path, backend, size, **options):
     return MemoryRuntime(
-        RuntimeConfig(data_dir=path, compiler={"type": "command", "argv": ["unused"]},
-                      compile_window={"soft": size, "hard": size, "measure": "messages"},
-                      raw_base=True, raw_pieces=True, **options),
+        RuntimeConfig(
+            data_dir=path,
+            compiler={"type": "command", "argv": ["unused"]},
+            compile_window={"soft": size, "hard": size, "measure": "messages"},
+            raw_base=True,
+            raw_pieces=True,
+            **options,
+        ),
         compiler=SemanticCompiler(backend, blocks=True, attempts=3),
     )
 
 
-def test_rewrite_cross_turn_claim_before_admission(tmp_path):
+@pytest.mark.parametrize("bad_retry", ["missing", "same_text", "wrong_anchor", "past_stop"])
+def test_rewrite_cross_turn_claim_before_admission(tmp_path, bad_retry):
     seats = ("M1-M2", "人安排座位。", {})
     budget = ("M3-M4", "人决定茶点预算。", {})
     parcel = ("M5-M6", "人取消快递。", {})
-    backend = FakeBackend([
-        step1(("M1-M2,M5-M6", "人安排座位并取消快递。", {}), budget),
-        step1(seats, budget),  # dropping the final decision also needs correction
-        step1(seats, budget, parcel),
-    ])
+    mixed = "人安排座位并取消快递。"
+    second = {
+        "missing": step1(seats, budget),
+        "same_text": step1(("M1-M2", mixed, {}), budget, parcel),
+        "wrong_anchor": step1(
+            ("M1-M2", seats[1], {"from": "图书馆", "to": "还书"}), budget, parcel
+        ),
+        "past_stop": step1(("M1-M4", "人谈座位和茶点。", {}), parcel) + "\nSTOP: M2",
+    }
+    backend = FakeBackend(
+        [
+            step1(("M1-M2,M5-M6", mixed, {}), budget),
+            second[bad_retry],
+            step1(seats, budget, parcel),
+        ]
+    )
     rt = runtime(tmp_path, backend, 6)
     try:
-        result = rt.add(payload("s", "req", 0, "订座位。", "已订。", "茶点沿用旧预算。", "好。",
-                                "请取消快递。", "已取消。"))
+        result = rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "订座位。",
+                "已订。",
+                "茶点沿用旧预算。",
+                "好。",
+                "请取消快递。",
+                "已取消。",
+            )
+        )
         assert result["blocks"] == 3
         assert len(backend.calls) == 3
-        assert "M5" in backend.calls[-1]
+        assert "previous output was invalid" in backend.calls[-1]
+        assert rt.compiler.backend_calls() == {"step1": 3, "stretch": 0}
         saved = rt.core.load_all()
         assert [m.content.split(" [")[0] for m in saved if "座位" in m.content] == ["人安排座位。"]
         block = next(m for m in saved if "快递" in m.content)
@@ -65,7 +104,9 @@ def test_coverage_reports_short_whole_messages_and_chinese_character_gaps():
     text = "保留报表。取消快递。"
     blocks = [{"pointers": {"own": {1: [[0, 5]]}}}]
     assert moves.coverage_gaps(blocks, ["user", "user"], ["好", text]) == [
-        (0, 0, 1), (1, 5, len(text))]
+        (0, 0, 1),
+        (1, 5, len(text)),
+    ]
 
 
 @pytest.mark.parametrize("keep_raw", [False, True])
@@ -73,7 +114,12 @@ def test_exhausted_cross_turn_retries_never_publish_the_bad_claim(tmp_path, keep
     wrong = step1(("M1-M2,M5-M6", "人订座并取消快递。", {}), ("M3-M4", "人谈预算。", {}))
     rt = runtime(tmp_path, FakeBackend([wrong] * 3), 6, keep_raw_on_compile_failure=keep_raw)
     try:
-        assert rt.add(payload("s", "r", 0, "订座。", "好。", "预算。", "好。", "取消快递。", "好。"))["blocks"] == 0
+        assert (
+            rt.add(payload("s", "r", 0, "订座。", "好。", "预算。", "好。", "取消快递。", "好。"))[
+                "blocks"
+            ]
+            == 0
+        )
         assert not rt.core.load_all()
         assert len(rt.source.request_messages("r")) == 6
         assert bool(rt.source.pending("u")) is (not keep_raw)
@@ -87,16 +133,28 @@ def test_shared_reply_stays_searchable_without_hanging_under_either_sb(tmp_path)
         ("M1,M2", "人选择 PostgreSQL。", {"from": "数据库就用", "to": "PostgreSQL。"}),
     ]
     opts = {"raw_under_sb": True, "by_stretch": True, "sbs": 1, "raw_k": 8, "sb_k": 8}
-    rt = runtime(tmp_path, FakeBackend([step1(*rows)]), 2, line_read=opts)
+    closure = {"sbs": "o1-o2", "closed": True, "summary": "人谈到报表和数据库。"}
+    backend = FakeBackend([step1(*rows), json.dumps({"stretches": [closure]})])
+    rt = runtime(tmp_path, backend, 2, line_read=opts)
     try:
-        rt.add(payload("s", "req", 0, "报表先不改。数据库就用 PostgreSQL。",
-                       "报表编号 REPORT777。\n\n数据库编号 DATABASE999。"))
+        rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "报表先不改。数据库就用 PostgreSQL。",
+                "报表编号 REPORT777。\n\n数据库编号 DATABASE999。",
+            )
+        )
+        assert rt.flush("u")["windows"] == 0
+        assert rt.compiler.backend_calls() == {"step1": 1, "stretch": 1}
     finally:
         rt.close()
 
-
     rt = runtime(tmp_path, FakeBackend([]), 2, line_read=opts)
     try:
+        (group,) = rt.source.threads("u").values()
+        assert group["summary"] == closure["summary"] and len(group["members"]) == 2
         found = rt.search({"user_id": "u", "query": "PostgreSQL DATABASE999"})["data"]
         lines = [item["content"] for item in found if item["id"].startswith("line:")]
         assert any("PostgreSQL" in line for line in lines)
@@ -126,7 +184,7 @@ def test_recover_incremental_window_without_finalizing_it(tmp_path, legacy):
         assert restored.window[2] is True
         rt.finish_add(restored, rt.compile_job(restored))
         assert rt.stretch_calls == 0
-        group, = rt.source.threads("u").values()
+        (group,) = rt.source.threads("u").values()
         assert len(group["members"]) == 2 and not group["summary"]
     finally:
         rt.close()
@@ -151,6 +209,7 @@ def test_stage_two_obeys_position_and_archive_but_allows_return_after_an_aside()
     assert all(s["summary"] for s in archived["stretches"])
     assert "\nARCHIVE_END " in backend.calls[4]
     assert len(backend.calls) == 6
+    assert compiler.backend_calls() == {"step1": 0, "stretch": 6}
 
 
 def test_singletons_do_not_cross_sessions_or_need_a_summary(tmp_path):
@@ -159,7 +218,7 @@ def test_singletons_do_not_cross_sessions_or_need_a_summary(tmp_path):
     try:
         rt.add(payload("first", "a", 0, "座位。", "好。"))
         rt.add(payload("second", "b", 2, "旅行。", "好。"))
-        current, = rt.source.threads("u").values()
+        (current,) = rt.source.threads("u").values()
         assert len(current["members"]) == 1
         saved = rt.core.canonical.get(current["members"][0])
         assert "旅行" in saved.content and len(rt.core.load_all()) == 2
@@ -176,10 +235,59 @@ def test_sessions_inside_one_window_get_distinct_stretches(tmp_path):
         rt.add(payload("second", "b", 2, "islands", "mapped"))
         groups = rt.source.threads("u").values()
         assert sorted((len(g["members"]), bool(g["summary"])) for g in groups) == [
-            (2, False), (2, True)]
+            (2, False),
+            (2, True),
+        ]
         for group in groups:
-            assert len({rt.core.canonical.get(b).provenance.source_refs[0].session_id
-                        for b in group["members"]}) == 1
+            assert (
+                len(
+                    {
+                        rt.core.canonical.get(b).provenance.source_refs[0].session_id
+                        for b in group["members"]
+                    }
+                )
+                == 1
+            )
+    finally:
+        rt.close()
+
+
+def test_agent_turn_compression_preserves_reply_at_a_session_boundary(tmp_path):
+    output = step1(("M1-M2", "人安排座位，助手确认预订。", {}), ("M3", "助手提供航线。", {}))
+    backend = FakeBackend([output])
+    rt = runtime(tmp_path, backend, 3)
+    try:
+        rt.add(payload("first", "a", 0, "座位安排好了吗？", "预订编号 C123。"))
+        reply = payload("second", "b", 2, "航线编号 A789。")
+        reply["messages"][0]["role"] = "assistant"
+        rt.add(reply)
+        assert "C123" in backend.calls[0] and "A789" in backend.calls[0]
+        refs = {tuple(r.record_id for r in m.provenance.source_refs) for m in rt.core.load_all()}
+        assert refs == {("a:0", "a:1"), ("b:0",)}
+    finally:
+        rt.close()
+
+
+def test_open_members_carry_through_two_real_runtime_windows(tmp_path):
+    first = step1(("M1-M2", "人准备场地。", {}), ("M3-M4", "人确认座位。", {}))
+    second = step1(("M1-M2", "人安排快递。", {"break": True}), ("M3-M4", "人确认收件。", {}))
+    groups = [
+        {"sbs": "o1-o2", "closed": True, "summary": "场地与座位齐备。"},
+        {"sbs": "s1-s2", "closed": False},
+    ]
+    backend = FakeBackend([first, second, json.dumps({"stretches": groups})])
+    rt = runtime(tmp_path, backend, 4)
+    try:
+        rt.add(payload("s", "a", 0, "场地？", "准备好。", "座位？", "已确认。"))
+        (opening,) = rt.source.threads("u").values()
+        assert rt.stretch_calls == 0 and len(opening["members"]) == 2
+        rt.add(payload("s", "b", 4, "换个话题，寄快递。", "已寄。", "收到了。", "好。"))
+        final = rt.source.threads("u").values()
+        (archived,) = (g for g in final if g["summary"])
+        (carried,) = (g for g in final if not g["summary"])
+        assert archived["members"] == opening["members"]
+        assert len(carried["members"]) == 2
+        assert rt.compiler.backend_calls() == {"step1": 2, "stretch": 1}
     finally:
         rt.close()
 
@@ -208,7 +316,7 @@ def test_full_window_archive_after_restart_is_idempotent(tmp_path, hosted):
             rt.close()
     rt = runtime(tmp_path, FakeBackend([]), 4)
     try:
-        group, = rt.source.threads("u").values()
+        (group,) = rt.source.threads("u").values()
         assert group["summary"] and len(group["members"]) == 2
         assert not rt.source.users_to_flush()
         assert backend.stretch_calls == 1 and backend.windows == []

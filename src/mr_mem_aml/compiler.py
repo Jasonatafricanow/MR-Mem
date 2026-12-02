@@ -26,7 +26,7 @@ from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
 # work scene, two steps: write the SBs, then place them (moves.py, 2026-10-24)
-# v8: step 1 links each SB to earlier steps in the same call (user 11-11, design 4.2/4.6)
+# v9 validates evidence scopes and carries topic, session and archive boundaries into step 2.
 MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v9"
 CONTENT_BYTES = 16000  # an assembled block stays under the canonical 16384-byte limit
 
@@ -370,6 +370,8 @@ class SemanticCompiler:
         if scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
         self.backend = backend
+        self._calls_lock = threading.Lock()
+        self._backend_calls = {"step1": 0, "stretch": 0}
         self.attempts = attempts
         self.scene = scene
         # step 1 reads each assistant message only to this many characters, a code block in it
@@ -411,10 +413,17 @@ class SemanticCompiler:
             return ((), 0) if window else ()
         return self._compile_moves(new, context, known_lines, window, trace, tail)
 
-    def _ask_json(self, prompt: str, check, extract=move_mode.extract_json):
+    def backend_calls(self) -> dict[str, int]:
+        """Calls to the completion backend in this process, including malformed-answer retries."""
+        with self._calls_lock:
+            return self._backend_calls.copy()
+
+    def _ask_json(self, prompt: str, check, extract=move_mode.extract_json, *, stage="step1"):
         last = ""
         retry = prompt
         for _ in range(self.attempts):
+            with self._calls_lock:
+                self._backend_calls[stage] += 1
             raw = self.backend.complete(retry)
             try:
                 data = extract(raw)
@@ -482,8 +491,11 @@ class SemanticCompiler:
         # background notices and other noise are not the person's or the agent's words
         use = [i for i in range(kept) if not move_mode.is_noise(new[i].role, new[i].content)]
         if self.agent_steps:
-            use = [i for i, j in zip(use, use[1:] + [None])
-                   if not (roles[i] == "assistant" and j is not None and roles[j] == "assistant")]
+            use = [
+                i for i, j in zip(use, use[1:] + [None], strict=False)
+                if not (j is not None and roles[i] == roles[j] == "assistant"
+                        and new[i].session_id == new[j].session_id)
+            ]
         if not use:
             return ((), kept) if window else ()
         material = [
@@ -517,11 +529,13 @@ class SemanticCompiler:
             prompt = move_mode.step1_prompt_topic(lang, material, ctx, self.blocks, steps)
             answer: list[str] = []
             required_sources: set[int] = set()
+            rejected_claims: set[str] = set()
 
             def check(d):
                 stop = move_mode.stop_at(answer[0], len(material)) if window and answer else None
                 move_mode.check_step1_chat(
-                    d, used_roles, paras, texts, stop, required_sources, sessions=sessions
+                    d, used_roles, paras, texts, stop, required_sources,
+                    sessions=sessions, rejected_claims=rejected_claims,
                 )
 
             def extract(raw: str):
@@ -667,7 +681,7 @@ class SemanticCompiler:
         data = self._ask_json(
             move_mode.stretch_prompt(lang, sbs, open_sbs, earlier, progress,
                                      breaks=breaks, session_starts=sessions,
-                                     flush_closed=flush_closed), check
+                                     flush_closed=flush_closed), check, stage="stretch"
         )
         return check(data)
 

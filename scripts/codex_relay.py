@@ -8,6 +8,7 @@ Drop-in relay compatible with MR-Mem CommandBackend:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import subprocess
@@ -49,12 +50,12 @@ def extract_answer(text: str) -> str:
     return text
 
 
-def main() -> None:
+def main(*, fresh_once: bool = False) -> None:
     prompt = sys.stdin.buffer.read().decode("utf-8")
     if not prompt.strip():
         raise SystemExit("codex relay: empty prompt")
 
-    cache_dir = os.environ.get("CODEX_RELAY_CACHE_DIR", "")
+    cache_dir = "" if fresh_once else os.environ.get("CODEX_RELAY_CACHE_DIR", "")
     kept = None
     if cache_dir:
         cdir = Path(cache_dir)
@@ -68,7 +69,8 @@ def main() -> None:
     codex_bin = find_codex()
     full_prompt = PREAMBLE + prompt
     last_err = ""
-    for attempt in range(3):
+    attempts = 1 if fresh_once else 3
+    for attempt in range(attempts):
         with tempfile.TemporaryDirectory(prefix="mrmem-codex-") as tmp:
             work_dir = Path(tmp) / "empty"
             work_dir.mkdir()
@@ -120,10 +122,16 @@ def main() -> None:
                 for k in ("quota", "401", "402", "403", "unauthorized", "model_not_found")
             ):
                 break
-        time.sleep(3 * (attempt + 1))
+        if attempt + 1 < attempts:
+            time.sleep(3 * (attempt + 1))
 
     raise SystemExit(f"codex relay ({MODEL}/{EFFORT}) failed: {last_err}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--fresh-once", action="store_true",
+        help="Bypass saved answers and invoke Codex once per request for a measured evaluation.",
+    )
+    main(fresh_once=parser.parse_args().fresh_once)
