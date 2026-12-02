@@ -440,8 +440,7 @@ class MemoryRuntime:
                 )
                 pieces.setdefault(spans, []).append(b)
             if not pieces:
-                self._whole_owners.pop(record, None)
-                continue
+                pieces[None] = []  # searchable raw evidence with no owning SB
             if record in self._pieced:
                 self.raw.remove_record(record)
                 self._pieced.discard(record)
@@ -462,7 +461,7 @@ class MemoryRuntime:
                 else {}
             )
             if set(pieces) == {None} and len(reply.get(None, ())) < 2:
-                self._whole_owners[record] = tuple(blocks)
+                self._whole_owners[record] = tuple(pieces[None])
                 continue
             self._whole_owners.pop(record, None)
             self.raw.remove_record(record)
@@ -2013,7 +2012,7 @@ class MemoryRuntime:
             lang=self.language_of(user_id),
             policy=policy,
             hit_blocks=hit_blocks,
-            **{**fns, "blocks_of": lambda r: owners.get(r) or self._blocks_by_record.get(r, ())},
+            **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
         )
 
     def _line_read(self, scope, user_id: str, text: str) -> list[dict]:
