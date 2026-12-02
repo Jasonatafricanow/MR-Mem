@@ -481,3 +481,113 @@ def test_close_open_stretches_passes_earlier_origin_and_prefetches_embedding(tmp
         assert latest["origin"]["thread"].startswith("t:")
     finally:
         rt.close()
+
+
+def test_parse_stretches_names_offending_consecutive_topic_breaks():
+    sbs = [{"text": label} for label in ["a1", "a2", "a3", "t4", "t5"]]
+    breaks = [False, False, False, True, True]
+    prompt = moves.stretch_prompt("en", sbs, [], [], [], breaks=breaks)
+    assert "Each TOPIC_BREAK starts a new topic" in prompt
+    assert "s4 [TOPIC_BREAK]" in prompt and "s5 [TOPIC_BREAK]" in prompt
+
+    with pytest.raises(ValueError, match=r"s4, s5"):
+        moves.parse_stretches(
+            {"stretches": [{"sbs": "s1-s5", "closed": False}]},
+            len(sbs),
+            0,
+            0,
+            breaks=breaks,
+        )
+
+    omitted = moves.parse_stretches(
+        {"stretches": [{"sbs": "s1-s3", "closed": True, "summary": "Discussed A."}]},
+        len(sbs),
+        0,
+        0,
+        breaks=breaks,
+    )
+    assert len(omitted["stretches"]) == 1 and omitted["stretches"][0]["sbs"] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("hit_anchors", [False, True])
+def test_hit_anchors_keeps_raw_hit_sb_ranked_below_sbs(tmp_path, hit_anchors):
+    w1 = step1(
+        ("M1-M2", "人安排机票。", {}),
+        ("M3-M4", "人确认酒店。", {}),
+        ("M5-M6", "人核对护照编号。", {}),
+    )
+    lr_opts = {
+        "by_stretch": True,
+        "raw_of_sb": "hits",
+        "sb_raw": True,
+        "raw_under_sb": True,
+        "raw_k": 10,
+        "sb_k": 10,
+        "sbs": 1,
+        "hit_anchors": hit_anchors,
+        "assistant": "told",
+        "marks": False,
+    }
+    rt = runtime(tmp_path, FakeBackend([w1]), 6, line_read=lr_opts)
+    try:
+        rt.add(
+            payload(
+                "s",
+                "req",
+                0,
+                "先订好去上海的机票。",
+                "机票已订。",
+                "顺便把酒店也订一下。",
+                "酒店已订。",
+                "护照编号是 PASS-8899，请登记。",
+                "已登记。",
+            )
+        )
+        mems = {m.content.split(" [")[0]: m.memory_id for m in rt.core.load_all()}
+        flight_id = mems["人安排机票。"]
+        hotel_id = mems["人确认酒店。"]
+        passport_id = mems["人核对护照编号。"]
+        flight_rec = rt.core.canonical.get(flight_id).provenance.source_refs[0].record_id
+        passport_rec = rt.core.canonical.get(passport_id).provenance.source_refs[0].record_id
+
+        class FakeRawSearch:
+            def search(self, _uid, _q, _limit):
+                return [
+                    (
+                        type(
+                            "U", (), {"unit_id": "raw:f", "record_id": flight_rec, "spans": None}
+                        )(),
+                        0.9,
+                    ),
+                    (
+                        type(
+                            "U", (), {"unit_id": "raw:p", "record_id": passport_rec, "spans": None}
+                        )(),
+                        0.8,
+                    ),
+                ]
+
+        class FakeSbIndex:
+            def retrieval(self):
+                class S:
+                    def search(self, _q):
+                        return [
+                            type("C", (), {"memory_id": flight_id})(),
+                            type("C", (), {"memory_id": hotel_id})(),
+                        ]
+
+                return S()
+
+            def close(self):
+                pass
+
+        rt.raw = FakeRawSearch()
+        rt.index = FakeSbIndex()
+        items = rt.search({"user_id": "u", "query": "PASS-8899"})["data"]
+        joined = "\n".join(x["content"] for x in items)
+        if hit_anchors:
+            assert "PASS-8899" in joined and "人核对护照编号" in joined
+        else:
+            assert "PASS-8899" not in joined
+    finally:
+        rt.close()
