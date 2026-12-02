@@ -27,7 +27,7 @@ from mr_mem_aml.source_store import RawMessage
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
 # work scene, two steps: write the SBs, then place them (moves.py, 2026-10-24)
 # v8: step 1 links each SB to earlier steps in the same call (user 11-11, design 4.2/4.6)
-MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v8"
+MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v9"
 CONTENT_BYTES = 16000  # an assembled block stays under the canonical 16384-byte limit
 
 
@@ -324,12 +324,26 @@ def has_natural_breakpoint(
     2) total SBs in sequence >= 2 AND a natural breakpoint (`break=True`) occurs at sequence
        index >= 2 (closing a preceding course of >= 2 SBs).
     """
-    total = n_open + len(sbs_breaks)
-    if total < 2:
-        return False
-    if flush_closed:
-        return True
-    return any(is_brk and (n_open + k) >= 2 for k, is_brk in enumerate(sbs_breaks))
+    run = n_open
+    for starts in sbs_breaks:
+        if starts:
+            if run >= 2:
+                return True
+            run = 0
+        run += 1
+    return flush_closed and run >= 2
+
+
+def carried_stretches(breaks: list[bool], n_open: int, flush_closed: bool) -> list[dict]:
+    """When no summary is due, completed singletons stand alone. Only the tail carries."""
+    if flush_closed or not breaks:
+        return []
+    last_break = max((i for i, flag in enumerate(breaks) if flag), default=-1)
+    return [{
+        "sbs": list(range(max(0, last_break), len(breaks))),
+        "joins_open": n_open > 0 and last_break < 0,
+        "from": None, "closed": False, "summary": "",
+    }]
 
 
 
@@ -506,7 +520,9 @@ class SemanticCompiler:
 
             def check(d):
                 stop = move_mode.stop_at(answer[0], len(material)) if window and answer else None
-                move_mode.check_step1_chat(d, used_roles, paras, texts, stop, required_sources)
+                move_mode.check_step1_chat(
+                    d, used_roles, paras, texts, stop, required_sources, sessions=sessions
+                )
 
             def extract(raw: str):
                 answer[:] = [raw]
@@ -623,6 +639,7 @@ class SemanticCompiler:
         progress: list[str],
         *,
         sbs_breaks: list[bool] | None = None,
+        session_starts: set[int] | None = None,
         flush_closed: bool = False,
     ) -> dict:
         """The stretch layer: a window's SBs cut into stretches, the closed ones summarized, and
@@ -630,32 +647,27 @@ class SemanticCompiler:
 
         Breakpoint-gated: makes 0 LLM calls when `has_natural_breakpoint` is False, keeping the
         current stretch open (`closed=False, summary=""`)."""
-        if not sbs:
-            return {"stretches": [], "open_summary": "", "settles": {}}
-
-        breaks = sbs_breaks if sbs_breaks is not None else [False] * len(sbs)
+        sessions = session_starts or set()
+        if sbs_breaks is not None and len(sbs_breaks) != len(sbs):
+            raise ValueError("one breakpoint flag is required per SB")
+        breaks = [i in sessions or bool(sbs_breaks and sbs_breaks[i]) for i in range(len(sbs))]
         if not has_natural_breakpoint(breaks, len(open_sbs), flush_closed=flush_closed):
             return {
-                "stretches": [
-                    {
-                        "sbs": list(range(len(sbs))),
-                        "joins_open": bool(open_sbs),
-                        "from": None,
-                        "closed": False,
-                        "summary": "",
-                    }
-                ],
+                "stretches": carried_stretches(breaks, len(open_sbs), flush_closed),
                 "open_summary": "",
                 "settles": {},
             }
 
         def check(d):
             return move_mode.parse_stretches(
-                d, len(sbs), len(earlier), len(progress), n_open=len(open_sbs)
+                d, len(sbs), len(earlier), len(progress), n_open=len(open_sbs),
+                breaks=breaks, session_starts=sessions, flush_closed=flush_closed,
             )
 
         data = self._ask_json(
-            move_mode.stretch_prompt(lang, sbs, open_sbs, earlier, progress), check
+            move_mode.stretch_prompt(lang, sbs, open_sbs, earlier, progress,
+                                     breaks=breaks, session_starts=sessions,
+                                     flush_closed=flush_closed), check
         )
         return check(data)
 

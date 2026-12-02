@@ -44,6 +44,7 @@ from mr_mem_aml.compiler import (
     SemanticCompiler,
     blocks_from_json,
     blocks_to_json,
+    carried_stretches,
     has_natural_breakpoint,
 )
 from mr_mem_aml.config import RuntimeConfig
@@ -928,6 +929,7 @@ class MemoryRuntime:
                 },
                 placement.get("summaries", {}),
                 placement.get("origins", {}),
+                standalone=placement.get("standalone", {}),
             )
         if self.embedding is not None:
             # the texts a Search ranks by (each SB's first line, each stretch summary), embedded
@@ -1273,23 +1275,38 @@ class MemoryRuntime:
             bool(raw_blocks[i].get("break")) if i < len(raw_blocks) else False
             for i in range(len(committed))
         ]
-        # Explicit session boundary natural breakpoint (LCE_FROZEN §2 / STRETCH rule 1)
-        if open_mems and committed:
-            last_open_refs = open_mems[-1].provenance.source_refs
-            first_new_refs = committed[0].provenance.source_refs
-            if last_open_refs and first_new_refs:
-                open_msg = self.source.message_by_record(last_open_refs[-1].record_id)
-                new_msg = self.source.message_by_record(first_new_refs[0].record_id)
-                if open_msg is not None and new_msg is not None and open_msg.session_id != new_msg.session_id:
-                    sbs_breaks[0] = True
+        previous = open_mems[-1].provenance.source_refs[-1].session_id if open_mems else None
+        session_starts = set()
+        for i, memory in enumerate(committed):
+            session = memory.provenance.source_refs[0].session_id
+            if previous is not None and session != previous:
+                session_starts.add(i)
+                sbs_breaks[i] = True
+            previous = session
+
+        standalone = {}
+        if len(open_mems) == 1 and sbs_breaks[0]:
+            # Its own SB is its summary. It can be taken up independently in a later stretch.
+            standalone[open_mems[0].memory_id] = open_t
+            known.pop(open_t)
+            live.pop(open_t)
+            open_t, open_sbs = None, []
 
         flush_closed = not tail
         if not has_natural_breakpoint(sbs_breaks, len(open_sbs), flush_closed=flush_closed):
             self.stretch_skipped_no_bp += 1
-            t = open_t if open_t else f"t:{committed[0].memory_id}"
+            threads = [None] * len(committed)
+            summaries = {}
+            for group in carried_stretches(sbs_breaks, len(open_sbs), flush_closed):
+                first = group["sbs"][0]
+                t = open_t if group["joins_open"] else f"t:{committed[first].memory_id}"
+                for i in group["sbs"]:
+                    threads[i] = t
+                summaries[t] = ""
             return {
-                "threads": [t] * len(committed),
-                "summaries": {t: ""},
+                "threads": threads,
+                "summaries": summaries,
+                "standalone": standalone,
                 "origins": {},
                 "taken_in": {},
                 "language": lang,
@@ -1374,6 +1391,7 @@ class MemoryRuntime:
                 partial(
                     self.compiler.stretches,
                     sbs_breaks=sbs_breaks,
+                    session_starts=session_starts,
                     flush_closed=flush_closed,
                 ),
                 lang,
@@ -1420,7 +1438,10 @@ class MemoryRuntime:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
         if open_t and got.get("open_summary"):  # cut as one with the window: it closed there
-            summaries[open_t] = got["open_summary"]
+            if len(open_mems) == 1:
+                standalone[open_mems[0].memory_id] = open_t
+            else:
+                summaries[open_t] = got["open_summary"]
         # a course of one SB that closed and takes nothing up: no stretch, no summary
         for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
             if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
@@ -1434,6 +1455,7 @@ class MemoryRuntime:
             "summaries": summaries,
             "origins": origins,
             "taken_in": taken_in,
+            "standalone": standalone,
             "language": lang,
             "refs": refs,
             # the links are step 1's, journaled on the blocks; known maps its N ids to nodes

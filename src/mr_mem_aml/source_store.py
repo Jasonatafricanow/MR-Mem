@@ -251,12 +251,18 @@ class AmlSourceStore:
         members: dict[str, str],
         summaries: dict[str, str],
         origins: dict[str, dict] | None = None,
+        *, standalone: dict[str, str] | None = None,
     ) -> None:
         """A window's threads (design: a thread is a stretch of a Line): which thread each of its
         SBs
         is in, and each touched thread's summary as it stood after this window, kept beside the
         earlier ones (git-like). Applied again on replay, the first entry wins."""
         with self._lock, self._conn:
+            # Detach only the provisional membership. On replay a later assignment may exist.
+            self._conn.executemany(
+                "DELETE FROM thread_members WHERE user_id=? AND memory_id=? AND thread_id=?",
+                [(user_id, m, t) for m, t in (standalone or {}).items()],
+            )
             self._conn.executemany(
                 "INSERT OR IGNORE INTO thread_members(memory_id,user_id,thread_id) VALUES (?,?,?)",
                 [(m, user_id, t) for m, t in members.items()],
@@ -282,7 +288,7 @@ class AmlSourceStore:
         with self._lock:
             versions = self._conn.execute(
                 "SELECT thread_id, summary, last_seq FROM threads WHERE user_id=? "
-                "ORDER BY last_seq",
+                "ORDER BY last_seq, rowid",
                 (user_id,),
             ).fetchall()
             members = self._conn.execute(
@@ -302,7 +308,7 @@ class AmlSourceStore:
         for t, frm, step, why in origins:
             if t in out:
                 out[t]["origin"] = {"thread": frm, "step": step, "why": why}
-        return out
+        return {t: info for t, info in out.items() if info["members"]}
 
     def window(self, window_id: str) -> tuple[str, dict] | None:
         """(status, compiled) of a journaled window: the first journal entry, which wins."""

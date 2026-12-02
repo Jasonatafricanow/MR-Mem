@@ -1193,6 +1193,7 @@ def check_step1_chat(
     texts: list[str] | None = None,
     done: int | None = None,
     required_sources: set[int] | None = None,
+    *, sessions: list[str] | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1204,6 +1205,12 @@ def check_step1_chat(
         return
     trimmed: list[dict] = []
     sbs = parse_step1_chat(data, roles, paras, texts, trimmed=trimmed)
+    if sessions is not None:
+        for sb in sbs:
+            if len({sessions[i] for i in sb["sources"]}) > 1:
+                if required_sources is not None:
+                    required_sources.update(i for i in sb["sources"] if roles[i] == "user")
+                raise ValueError("An SB crosses sessions. Compile each session's turns separately.")
     if trimmed:
         touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
         if required_sources is not None:
@@ -1309,6 +1316,7 @@ STRETCH = {
         "IN PROGRESS（还在进行的事）：\n"
         "{progress}\n"
         "\n"
+        "{boundaries}"
         "SBS：\n"
         "{sbs}"
     ),
@@ -1370,6 +1378,7 @@ STRETCH = {
         "IN PROGRESS (things still going on):\n"
         "{progress}\n"
         "\n"
+        "{boundaries}"
         "SBS:\n"
         "{sbs}"
     ),
@@ -1377,7 +1386,9 @@ STRETCH = {
 
 
 def stretch_prompt(
-    lang: str, sbs: list[dict], open_sbs: list[dict], earlier: list[str], progress: list[str]
+    lang: str, sbs: list[dict], open_sbs: list[dict], earlier: list[str], progress: list[str],
+    *, breaks: list[bool] | None = None, session_starts: set[int] | None = None,
+    flush_closed: bool = False,
 ) -> str:
     """sbs: {"text", "time"} of the window (s1 ...); open_sbs: the same of the stretch left open
     before (o1 ..., cut with the window's SBs as one sequence); earlier: summaries of earlier
@@ -1391,10 +1402,30 @@ def stretch_prompt(
             for n, s in enumerate(items)
         ]
 
+    notes = []
+    if breaks and any(breaks):
+        notes.append("TOPIC_BREAK 前后话题不同。标记的 SB 不能并入前段；插话后回到原题可接回。"
+                     if lang == "zh" else "TOPIC_BREAK starts a different topic. Exclude the "
+                     "marked SB from any preceding stretch; a later return may rejoin it.")
+    if session_starts:
+        notes.append("SESSION_START 换会话，收口前段；段不能跨会话。"
+                     if lang == "zh" else "SESSION_START ends the preceding session. "
+                     "Close its stretches; no stretch may cross this boundary.")
+    if flush_closed:
+        notes.append("ARCHIVE_END 历史结束。各段全部收口并写摘要，独立单块可以省略。"
+                     if lang == "zh" else "ARCHIVE_END closes every stretch. Supply its summary; "
+                     "an independent singleton may be omitted.")
+    new_lines = lines("s", sbs)
+    for i, line in enumerate(new_lines):
+        if i in (session_starts or ()) or (breaks and breaks[i]):
+            tag = "SESSION_START" if i in (session_starts or ()) else "TOPIC_BREAK"
+            label, _, body = line.partition(" ")
+            new_lines[i] = f"{label} [{tag}] {body}"
     return STRETCH[lang].format(
+        boundaries="".join(note + "\n" for note in notes),
         earlier="\n".join(f"T{n + 1}: {t}" for n, t in enumerate(earlier)) or "-",
         progress="\n".join(f"N{n + 1}: {t}" for n, t in enumerate(progress)) or "-",
-        sbs="\n".join([*lines("o", open_sbs), *lines("s", sbs)]),
+        sbs="\n".join([*lines("o", open_sbs), *new_lines]),
     )
 
 
@@ -1402,7 +1433,9 @@ _SRANGE = re.compile(r"([os])(\d+)(?:\s*[-–~～至]\s*([os])?(\d+))?")
 
 
 def parse_stretches(
-    data: object, n_sbs: int, n_earlier: int, n_progress: int, n_open: int = 0
+    data: object, n_sbs: int, n_earlier: int, n_progress: int, n_open: int = 0, *,
+    breaks: list[bool] | None = None, session_starts: set[int] | None = None,
+    flush_closed: bool = False,
 ) -> dict:
     """{"stretches": [{"sbs": [i ...], "joins_open", "from": k | None, "closed", "summary"}],
     "open_summary": str, "settles": {i: [k ...]}} (0-based over the window's SBs). A stretch is
@@ -1416,6 +1449,8 @@ def parse_stretches(
     if not isinstance(data, dict) or not isinstance(data.get("stretches"), list):
         raise ValueError("'stretches' must be a list")
     total = n_open + n_sbs
+    topic = {n_open + i for i, flag in enumerate(breaks or ()) if flag}
+    sessions = {n_open + i for i in session_starts or ()}
 
     def at(prefix: str, n: str) -> int:
         k = int(n) - 1
@@ -1447,6 +1482,15 @@ def parse_stretches(
         if taken & idx:
             raise ValueError(f"{name(min(taken & idx))} is in two stretches")
         taken |= idx
+        first, last = min(idx), max(idx)
+        if any(first < boundary <= last for boundary in sessions):
+            raise ValueError("a stretch crosses SESSION_START; close the previous session")
+        if (idx - {first}) & topic:
+            raise ValueError("a TOPIC_BREAK SB cannot belong to the preceding stretch")
+        if (flush_closed or last < max(sessions, default=-1)) and x.get("closed") is not True:
+            if len(idx) == 1 and first >= n_open and not x.get("from"):
+                continue  # this isolated SB needs no summary or open stretch
+            raise ValueError(f"close {name(first)}-{name(last)} and supply its summary")
         rows.append((sorted(idx), x))
     if n_open:
         holders = [idx for idx, _ in rows if idx[0] < n_open]

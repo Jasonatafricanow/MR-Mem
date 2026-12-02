@@ -65,13 +65,14 @@ class LiveBackend:
     def _stretches(self, prompt: str) -> str:
         self.stretch_calls += 1
         body = _SBS.split(prompt, maxsplit=1)[1]
-        opened = len(re.findall(r"^o\d+\b", body, re.M))
-        sbs = len(re.findall(r"^s\d+\b", body, re.M))
-        first = "o1" if opened else "s1"
-        return json.dumps(
-            {
-                # left open, so the next window's SBs carry it on (across windows on the Line)
-                "stretches": [{"sbs": f"{first}-s{sbs}", "from": None, "closed": False}],
-                "settles": {},
-            }
-        )
+        groups = []
+        for name, boundary in re.findall(r"^([os]\d+)\b(?: \[(TOPIC_BREAK|SESSION_START)\])?", body, re.M):
+            if not groups or boundary:
+                groups.append([])
+            groups[-1].append(name)
+        rows = []
+        for index, names in enumerate(groups):
+            closed = index < len(groups) - 1 or "\nARCHIVE_END " in prompt
+            rows.append({"sbs": ",".join(names), "closed": closed,
+                         "summary": "The discussion concluded." if closed else ""})
+        return json.dumps({"stretches": rows, "settles": {}})

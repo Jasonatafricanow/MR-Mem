@@ -22,6 +22,7 @@ from mr_mem_aml.compiler import SemanticCompiler, blocks_from_json, blocks_to_js
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.moves import compiled_before, parse_after, parse_step1_chat
 from mr_mem_aml.runtime import MemoryRuntime
+from tests.aml_live_backend import LiveBackend
 
 pytest.importorskip("lce")
 
@@ -157,14 +158,7 @@ class LinkBackend:
         if re.search(r"\nSBS[:：]\n", prompt):
             if self.stretches is not None:
                 return json.dumps(self.stretches)
-            body = re.split(r"\nSBS[:：]\n", prompt, maxsplit=1)[1]
-            sbs = len(re.findall(r"^s\d+\b", body, re.M))
-            opened = len(re.findall(r"^o\d+\b", body, re.M))
-            first = "o1" if opened else "s1"
-            return json.dumps(
-                {"stretches": [{"sbs": f"{first}-s{sbs}", "from": None, "closed": False}],
-                 "settles": {}}
-            )
+            return LiveBackend()._stretches(prompt)
         messages = []
         for line in re.split(r"\nNEW[:：]\n", prompt, maxsplit=1)[1].split("\n"):
             m = re.match(r"^\[M(\d+)[^\]]*?\s(\S+)\] ?(.*)$", line)
@@ -432,13 +426,10 @@ def test_settles_and_links_in_one_window_name_their_own_steps(tmp_path):
             if re.search(r"\nSBS[:：]\n", prompt) and "体检做完了" in prompt:
                 self.prompts.append(prompt)
                 body = re.split(r"\nSBS[:：]\n", prompt, maxsplit=1)[1]
-                sbs = len(re.findall(r"^s\d+\b", body, re.M))
-                opened = len(re.findall(r"^o\d+\b", body, re.M))
-                first = "o1" if opened else "s1"
                 s = next(int(m) for m in re.findall(r"^s(\d+)\b.*体检做完了", body, re.M))
-                return json.dumps({"stretches": [{"sbs": f"{first}-s{sbs}", "from": None,
-                                                  "closed": False}],
-                                   "settles": {f"s{s}": ["N1"]}})  # IN PROGRESS N1: the plan
+                result = json.loads(LiveBackend()._stretches(prompt))
+                result["settles"] = {f"s{s}": ["N1"]}  # IN PROGRESS N1: the plan
+                return json.dumps(result)
             out = super().complete(prompt)
             if "JSON:\n" in out:  # the plan is said as ahead
                 out = out.replace('"text": "明天去体检", "when": "before"',

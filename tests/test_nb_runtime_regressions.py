@@ -8,6 +8,7 @@ from mr_mem_aml import moves
 from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import MemoryRuntime
+from tests.aml_live_backend import LiveBackend
 from tests.test_nb_compiler import FakeBackend
 
 
@@ -125,5 +126,57 @@ def test_recover_incremental_window_without_finalizing_it(tmp_path, legacy):
         assert rt.stretch_calls == 0
         group, = rt.source.threads("u").values()
         assert len(group["members"]) == 2 and not group["summary"]
+    finally:
+        rt.close()
+
+
+def test_stage_two_obeys_position_and_archive_but_allows_return_after_an_aside():
+    sbs = [{"text": label} for label in ["plan", "budget", "aside", "return"]]
+    all_open = {"sbs": "s1-s4", "closed": False}
+    resumed = {"sbs": "s1-s2,s4", "closed": False}
+    closed = {"sbs": "s1-s2", "closed": True, "summary": "The plan was agreed."}
+    end = {"sbs": "s3-s4", "closed": True, "summary": "The new session ended."}
+    answers = [[all_open], [resumed], [resumed], [closed, end], [all_open], [closed, end]]
+    backend = FakeBackend([json.dumps({"stretches": rows}) for rows in answers])
+    compiler = SemanticCompiler(backend)
+    result = compiler.stretches("en", sbs, [], [], [], sbs_breaks=[False, False, True, False])
+    assert result["stretches"][0]["sbs"] == [0, 1, 3]
+    assert "s3 [TOPIC_BREAK]" in backend.calls[0]
+    hard = compiler.stretches("en", sbs, [], [], [], session_starts={2})
+    assert [s["sbs"] for s in hard["stretches"]] == [[0, 1], [2, 3]]
+    assert "s3 [SESSION_START]" in backend.calls[2]
+    archived = compiler.stretches("en", sbs, [], [], [], flush_closed=True)
+    assert all(s["summary"] for s in archived["stretches"])
+    assert "\nARCHIVE_END " in backend.calls[4]
+    assert len(backend.calls) == 6
+
+
+def test_singletons_do_not_cross_sessions_or_need_a_summary(tmp_path):
+    backend = FakeBackend([step1(("M1-M2", "人谈座位。", {})), step1(("M1-M2", "人谈旅行。", {}))])
+    rt = runtime(tmp_path, backend, 2)
+    try:
+        rt.add(payload("first", "a", 0, "座位。", "好。"))
+        rt.add(payload("second", "b", 2, "旅行。", "好。"))
+        current, = rt.source.threads("u").values()
+        assert len(current["members"]) == 1
+        saved = rt.core.canonical.get(current["members"][0])
+        assert "旅行" in saved.content and len(rt.core.load_all()) == 2
+        assert rt.stretch_calls == 0 and len(backend.calls) == 2
+    finally:
+        rt.close()
+
+
+def test_sessions_inside_one_window_get_distinct_stretches(tmp_path):
+    backend = LiveBackend()
+    rt = runtime(tmp_path, backend, 4)
+    try:
+        rt.add(payload("first", "a", 0, "seats", "booked"))
+        rt.add(payload("second", "b", 2, "islands", "mapped"))
+        groups = rt.source.threads("u").values()
+        assert sorted((len(g["members"]), bool(g["summary"])) for g in groups) == [
+            (2, False), (2, True)]
+        for group in groups:
+            assert len({rt.core.canonical.get(b).provenance.source_refs[0].session_id
+                        for b in group["members"]}) == 1
     finally:
         rt.close()
