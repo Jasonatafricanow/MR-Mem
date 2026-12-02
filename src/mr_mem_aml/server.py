@@ -118,7 +118,9 @@ class RuntimeHost:
         """runtime.finish_steps: its store work on the owner thread, its model calls (step 2,
         threads, summaries) off it, each under a compile slot, so users place in parallel and
         calls that need nothing of each other go together."""
-        steps = self.runtime.finish_steps(job, compiled)
+        return self._drive_steps(self.runtime.finish_steps(job, compiled))
+
+    def _drive_steps(self, steps):
         sent, thrown = None, None
         while True:
             try:
@@ -259,6 +261,8 @@ class RuntimeHost:
                         with self._compile_slots:
                             compiled = runtime.compile_job(job)
                         self._finish(job, compiled)
+                    if final:
+                        self._drive_steps(runtime.close_open_stretches(user))
             except Exception as exc:  # noqa: BLE001 - raw stays searchable; the next kick retries
                 runtime.window_failures += 1
                 log.warning("background compile of %s stopped: %s", user, str(exc)[:300])
@@ -323,7 +327,7 @@ class RuntimeHost:
         under that user's lock with the model call off the owner thread, so a user still adding
         is never compiled from two threads at once."""
         runtime = self.runtime
-        users = [user_id] if user_id else list(self.call(runtime.source.users_with_pending))
+        users = [user_id] if user_id else list(self.call(runtime.source.users_to_flush))
         windows = 0
         for user in users:
             with self._user_lock({"user_id": user}):
@@ -332,6 +336,7 @@ class RuntimeHost:
                         compiled = runtime.compile_job(job)
                     self._finish(job, compiled)
                     windows += 1
+                self._drive_steps(runtime.close_open_stretches(user))
         return {"status": "ok", "windows": windows}
 
     def health(self) -> dict:

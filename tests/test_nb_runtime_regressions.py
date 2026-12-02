@@ -1,13 +1,15 @@
 """Natural breakpoints and evidence ownership through the runtime's public entry points."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from mr_mem_aml import moves
 from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.runtime import MemoryRuntime
+from mr_mem_aml.runtime import CompileFailed, MemoryRuntime
+from mr_mem_aml.server import RuntimeHost
 from tests.aml_live_backend import LiveBackend
 from tests.test_nb_compiler import FakeBackend
 
@@ -178,5 +180,55 @@ def test_sessions_inside_one_window_get_distinct_stretches(tmp_path):
         for group in groups:
             assert len({rt.core.canonical.get(b).provenance.source_refs[0].session_id
                         for b in group["members"]}) == 1
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_full_window_archive_after_restart_is_idempotent(tmp_path, hosted):
+    answer = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([answer]), 4)
+    rt.add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+    assert not rt.source.pending("u")
+    rt.close()
+    backend = LiveBackend()
+    if hosted:
+        host = RuntimeHost(lambda: runtime(tmp_path, backend, 4))
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(host.flush, [None, "u"]))
+            assert all(r == {"status": "ok", "windows": 0} for r in results)
+        finally:
+            host.close()
+    else:
+        rt = runtime(tmp_path, backend, 4)
+        try:
+            assert rt.flush() == rt.flush("u") == {"status": "ok", "windows": 0}
+        finally:
+            rt.close()
+    rt = runtime(tmp_path, FakeBackend([]), 4)
+    try:
+        group, = rt.source.threads("u").values()
+        assert group["summary"] and len(group["members"]) == 2
+        assert not rt.source.users_to_flush()
+        assert backend.stretch_calls == 1 and backend.windows == []
+        assert rt.flush()["windows"] == 0
+    finally:
+        rt.close()
+
+
+def test_archive_failure_is_retryable_and_leaves_no_empty_summary_receipt(tmp_path):
+    bad = json.dumps({"stretches": [{"sbs": "o1-o2", "closed": False}]})
+    good = json.dumps({"stretches": [{"sbs": "o1-o2", "closed": True, "summary": "已安排。"}]})
+    first = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([first, bad, bad, bad, good]), 4)
+    try:
+        rt.add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+        with pytest.raises(CompileFailed):
+            rt.flush()
+        assert rt.source.users_to_flush() == ("u",)
+        rt.flush()
+        assert not rt.source.users_to_flush()
+        assert next(iter(rt.source.threads("u").values()))["summary"] == "已安排。"
     finally:
         rt.close()
