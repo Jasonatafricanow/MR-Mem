@@ -910,6 +910,8 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
         kept_srcs = [i for i in sb["sources"] if i < cutoff]
         if not removed or not kept_srcs:
             continue
+        if trimmed is None:
+            raise ValueError("SB crosses another turn; split and rewrite it from its own sources")
         sb["sources"] = kept_srcs
         for i in removed:
             sb["spans"].pop(i, None)
@@ -918,8 +920,8 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
                 sb["pointers"]["pasted"].pop(i, None)
         if "pasted" in sb["pointers"] and not sb["pointers"]["pasted"]:
             del sb["pointers"]["pasted"]
-        if trimmed is not None:
-            trimmed.append({"trimmed": removed, "reason": reason, "text": sb["situation"][:80]})
+        trimmed.append({"trimmed": removed, "retained": kept_srcs, "reason": reason,
+                        "text": sb["situation"][:80]})
 
 
 def parse_step1_chat(
@@ -1146,32 +1148,42 @@ def _without(spans: list, cut: list, text: str) -> list[list[int]]:
     return out
 
 
-def uncovered(
+def coverage_gaps(
     sbs: list[dict], roles: list[str], texts: list[str], words: int = 8
-) -> list[tuple[int, str]]:
-    """The stretches of the person's words that no SB fragment covers, of at least ``words``
-    words: (message, the words)."""
+) -> list[tuple[int, int, int]]:
+    """Unassigned whole utterances and substantive fragment gaps, in raw character offsets."""
     out = []
     for i, (role, text) in enumerate(zip(roles, texts, strict=False)):
         if role != "user":
             continue
         cov = [False] * len(text)
         for b in sbs:
-            if i not in b["pointers"]["own"]:
-                continue
-            p = b["pointers"]["own"][i]
-            for s, e in [[0, len(text)]] if p is None else p:
-                cov[s:e] = [True] * (max(0, min(e, len(text)) - s))
+            ptr = b["pointers"]
+            for spans in (ptr["own"], ptr.get("pasted", {})):
+                if i not in spans:
+                    continue
+                for s, e in [(0, len(text))] if spans[i] is None else spans[i]:
+                    cov[s:e] = [True] * (max(0, min(e, len(text)) - s))
+        whole = not any(cov)
         start = None
         for k, done in enumerate([*cov, True]):
             if not done and start is None:
                 start = k
             elif done and start is not None:
                 stretch = text[start:k].strip()
-                if len(stretch.split()) >= words:
-                    out.append((i, stretch))
+                if any(c.isalnum() for c in stretch) and (
+                    whole or re.search(r"[\u3400-\u9fff\uf900-\ufaff]", stretch)
+                    or len(stretch.split()) >= words
+                ):
+                    out.append((i, start, k))
                 start = None
     return out
+
+
+def uncovered(
+    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8
+) -> list[tuple[int, str]]:
+    return [(i, texts[i][s:e].strip()) for i, s, e in coverage_gaps(sbs, roles, texts, words)]
 
 
 def check_step1_chat(
@@ -1180,6 +1192,7 @@ def check_step1_chat(
     paras: list[int] | None = None,
     texts: list[str] | None = None,
     done: int | None = None,
+    required_sources: set[int] | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1187,9 +1200,23 @@ def check_step1_chat(
     rulebook or a thread, around their question) may have no SB while the question and the answer
     have one; an empty answer means nothing here to compile (a machine log): the raw text stays,
     nothing is asked again (2026-10-31, CL-Bench)."""
-    if data == []:
+    if data == [] and not required_sources:
         return
-    sbs = parse_step1_chat(data, roles, paras, texts)
+    trimmed: list[dict] = []
+    sbs = parse_step1_chat(data, roles, paras, texts, trimmed=trimmed)
+    if trimmed:
+        touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
+        if required_sources is not None:
+            required_sources.update(i for i in touched if roles[i] == "user")
+        names = ", ".join(f"M{i + 1}" for i in sorted(touched))
+        raise ValueError(f"Cross-turn SB at {names}. Split it and rewrite each SB only from "
+                         "its own turn(s); give each affected user message its own evidence.")
+    if required_sources and texts:
+        missing = {i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=1)
+                   if i in required_sources}
+        if missing:
+            names = ", ".join(f"M{i + 1}" for i in sorted(missing))
+            raise ValueError(f"Corrected SBs still lack source spans for {names}")
     people = [i for i, r in enumerate(roles[:done]) if r == "user"]
     covered = {i for b in sbs for i in b["sources"]}
     if (

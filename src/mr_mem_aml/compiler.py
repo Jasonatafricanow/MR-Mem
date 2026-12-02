@@ -409,7 +409,8 @@ class SemanticCompiler:
             except (ValueError, TypeError) as exc:
                 last = str(exc)
                 retry = (
-                    prompt + f"\n\nYour previous output was invalid ({last}). Return only the JSON."
+                    prompt + f"\n\nYour previous output was invalid ({last}). "
+                    "Return the complete answer again in the requested format."
                 )
         raise CompileError(f"invalid compiler output after {self.attempts} attempts: {last}")
 
@@ -501,10 +502,11 @@ class SemanticCompiler:
         if self.scene == "chat":  # by the thing talked about; links written in the same call
             prompt = move_mode.step1_prompt_topic(lang, material, ctx, self.blocks, steps)
             answer: list[str] = []
+            required_sources: set[int] = set()
 
             def check(d):
                 stop = move_mode.stop_at(answer[0], len(material)) if window and answer else None
-                move_mode.check_step1_chat(d, used_roles, paras, texts, stop)
+                move_mode.check_step1_chat(d, used_roles, paras, texts, stop, required_sources)
 
             def extract(raw: str):
                 answer[:] = [raw]
@@ -535,8 +537,11 @@ class SemanticCompiler:
                 trace["raw_answer"] = raw_ans
                 trace["use"] = use
                 trace["breaks"] = [bool(sb.get("break", False)) for sb in sbs]
-                trace["uncovered"] = [
-                    len(t) for _, t in move_mode.uncovered(sbs, used_roles[:done], texts[:done])
+                gaps = move_mode.coverage_gaps(sbs, used_roles[:done], texts[:done])
+                trace["uncovered"] = [len(texts[i][s:e].strip()) for i, s, e in gaps]
+                trace["uncovered_spans"] = [
+                    {"record_id": new[use[i]].record_id, "start": s, "end": e}
+                    for i, s, e in gaps
                 ]
                 trace["stopped_at"] = done
                 if trimmed_sources:
