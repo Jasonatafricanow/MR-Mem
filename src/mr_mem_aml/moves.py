@@ -1151,7 +1151,7 @@ def _without(spans: list, cut: list, text: str) -> list[list[int]]:
 
 
 def coverage_gaps(
-    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8
+    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8, cjk_chars: int = 4
 ) -> list[tuple[int, int, int]]:
     """Unassigned whole utterances and substantive fragment gaps, in raw character offsets."""
     out = []
@@ -1174,7 +1174,8 @@ def coverage_gaps(
             elif done and start is not None:
                 stretch = text[start:k].strip()
                 if any(c.isalnum() for c in stretch) and (
-                    whole or re.search(r"[\u3400-\u9fff\uf900-\ufaff]", stretch)
+                    whole
+                    or len(re.findall(r"[\u3400-\u9fff\uf900-\ufaff]", stretch)) >= cjk_chars
                     or len(stretch.split()) >= words
                 ):
                     out.append((i, start, k))
@@ -1183,9 +1184,10 @@ def coverage_gaps(
 
 
 def uncovered(
-    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8
+    sbs: list[dict], roles: list[str], texts: list[str], words: int = 8, cjk_chars: int = 4
 ) -> list[tuple[int, str]]:
-    return [(i, texts[i][s:e].strip()) for i, s, e in coverage_gaps(sbs, roles, texts, words)]
+    gaps = coverage_gaps(sbs, roles, texts, words, cjk_chars)
+    return [(i, texts[i][s:e].strip()) for i, s, e in gaps]
 
 
 def check_step1_chat(
@@ -1235,8 +1237,10 @@ def check_step1_chat(
     ):
         raise ValueError("Earlier mixed SB text was reused. Rewrite it from the corrected sources.")
     if required_sources and texts:
-        missing = {i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=1)
-                   if i in required_sources}
+        missing = {
+            i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=3, cjk_chars=4)
+            if i in required_sources
+        }
         for sb in sbs:
             if sb["pointers"].get("missed"):
                 missing.update(required_sources.intersection(sb["sources"]))
@@ -1517,7 +1521,7 @@ def parse_stretches(
             raise ValueError(f"o1-o{n_open} are one stretch: all of them in the same stretch")
     said_open = [idx for idx, x in rows if not x.get("closed") and idx[-1] >= n_open]
     stays = max(said_open, key=lambda idx: idx[-1]) if said_open else None
-    out, open_summary = [], ""
+    out, open_summary, open_from = [], "", None
     for idx, x in sorted(rows, key=lambda r: r[0][-1]):
         frm = str(x.get("from") or "").strip()
         k = int(frm[1:]) - 1 if frm[:1] == "T" and frm[1:].isdigit() else None
@@ -1527,6 +1531,7 @@ def parse_stretches(
             raise ValueError(f"closed stretch {name(idx[0])}-{name(idx[-1])} has no summary")
         if idx[-1] < n_open:  # the open stretch alone: it closed before the window's SBs
             open_summary = summary
+            open_from = k if k is not None and 0 <= k < n_earlier else None
             continue
         out.append(
             {
@@ -1548,7 +1553,12 @@ def parse_stretches(
             ]
             if got:
                 settles[int(k[1:]) - 1] = got
-    return {"stretches": out, "open_summary": open_summary, "settles": settles}
+    return {
+        "stretches": out,
+        "open_summary": open_summary,
+        "open_from": open_from,
+        "settles": settles,
+    }
 
 
 

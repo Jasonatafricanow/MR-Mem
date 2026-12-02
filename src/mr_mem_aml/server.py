@@ -257,12 +257,12 @@ class RuntimeHost:
                 final, state["final"], state["again"] = state["final"], False, False
             try:
                 with self._user_lock({"user_id": user}):
-                    while (job := self.call(runtime._window_job, user, final=final)) is not None:
+                    while (
+                        job := self.call(runtime._window_job, user, final=final, archive=False)
+                    ) is not None:
                         with self._compile_slots:
                             compiled = runtime.compile_job(job)
                         self._finish(job, compiled)
-                    if final:
-                        self._drive_steps(runtime.close_open_stretches(user))
             except Exception as exc:  # noqa: BLE001 - raw stays searchable; the next kick retries
                 runtime.window_failures += 1
                 log.warning("background compile of %s stopped: %s", user, str(exc)[:300])
@@ -331,7 +331,9 @@ class RuntimeHost:
         windows = 0
         for user in users:
             with self._user_lock({"user_id": user}):
-                while (job := self.call(runtime._window_job, user, final=True)) is not None:
+                while (
+                    job := self.call(runtime._window_job, user, final=True, archive=True)
+                ) is not None:
                     with self._compile_slots:
                         compiled = runtime.compile_job(job)
                     self._finish(job, compiled)

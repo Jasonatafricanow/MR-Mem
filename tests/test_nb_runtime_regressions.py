@@ -1,6 +1,7 @@
 """Natural breakpoints and evidence ownership through the runtime's public entry points."""
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -11,6 +12,7 @@ from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import CompileFailed, MemoryRuntime
 from mr_mem_aml.server import RuntimeHost
 from tests.aml_live_backend import LiveBackend
+from tests.test_compile_links import FakeEmbedding
 from tests.test_nb_compiler import FakeBackend
 
 
@@ -338,5 +340,144 @@ def test_archive_failure_is_retryable_and_leaves_no_empty_summary_receipt(tmp_pa
         rt.flush()
         assert not rt.source.users_to_flush()
         assert next(iter(rt.source.threads("u").values()))["summary"] == "已安排。"
+    finally:
+        rt.close()
+
+
+def test_idle_tail_compiles_sbs_without_closing_open_stretch(tmp_path):
+    first = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人确定预算。", {}))
+    summary = {"stretches": [{"sbs": "o1-o2", "closed": True, "summary": "已安排座位与预算。"}]}
+    backend = FakeBackend([first, json.dumps(summary)])
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": 100, "hard": 200},
+        compile_before_search=False,
+        background_compile={"search_wait": 0.2, "idle_tail": 0.05},
+    )
+    host = RuntimeHost(
+        lambda: MemoryRuntime(config, compiler=SemanticCompiler(backend, blocks=True, attempts=3))
+    )
+    try:
+        host.add(payload("s", "req", 0, "订座位。", "好。", "定预算。", "好。"))
+        deadline = time.monotonic() + 5
+        while host.call(host.runtime.source.pending, "u") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not host.call(host.runtime.source.pending, "u")
+        assert len(host.call(host.runtime.core.load_all)) == 2
+        assert host.runtime.stretch_calls == 0
+        (opening,) = host.call(host.runtime.source.threads, "u").values()
+        assert len(opening["members"]) == 2 and not opening["summary"]
+
+        host.flush("u")
+        assert host.runtime.stretch_calls == 1
+        (closed,) = host.call(host.runtime.source.threads, "u").values()
+        assert closed["summary"] == "已安排座位与预算。"
+    finally:
+        host.close()
+
+
+def test_repaired_cross_turn_allows_short_filler_but_rejects_missing_clause():
+    roles = ["user", "assistant", "user", "assistant", "user", "assistant"]
+    texts = [
+        "嗯，订座位。",
+        "好。",
+        "预算两万。",
+        "妥。",
+        "Sure, cancel the express parcel now please.",
+        "Done.",
+    ]
+    paras = [1, 1, 1, 1, 1, 1]
+    required: set[int] = set()
+    rejected: set[str] = set()
+    mixed = [
+        {
+            "turns": "M1-M2,M5-M6",
+            "text": "人订座并取消快递。",
+            "when": "before",
+            "status": "confirmed",
+        },
+        {"turns": "M3-M4", "text": "人谈预算。", "when": "before", "status": "confirmed"},
+    ]
+    with pytest.raises(ValueError, match="Cross-turn"):
+        moves.check_step1_chat(mixed, roles, paras, texts, None, required, rejected_claims=rejected)
+
+    short_gap = [
+        {
+            "turns": "M1-M2",
+            "text": "人安排座位。",
+            "from": "订座位",
+            "to": "订座位。",
+            "when": "before",
+            "status": "confirmed",
+        },
+        {"turns": "M3-M4", "text": "人谈预算。", "when": "before", "status": "confirmed"},
+        {
+            "turns": "M5-M6",
+            "text": "人取消快递。",
+            "from": "cancel",
+            "to": "please.",
+            "when": "before",
+            "status": "confirmed",
+        },
+    ]
+    moves.check_step1_chat(short_gap, roles, paras, texts, None, required, rejected_claims=rejected)
+
+    big_gap = [
+        short_gap[0],
+        short_gap[1],
+        {
+            "turns": "M5-M6",
+            "text": "人取消快递。",
+            "from": "Sure,",
+            "to": "Sure,",
+            "when": "before",
+            "status": "confirmed",
+        },
+    ]
+    with pytest.raises(ValueError, match="M5"):
+        moves.check_step1_chat(
+            big_gap, roles, paras, texts, None, required, rejected_claims=rejected
+        )
+
+
+def test_close_open_stretches_passes_earlier_origin_and_prefetches_embedding(tmp_path):
+    w1 = step1(
+        ("M1-M2", "人确定旧方案。", {"from": "案一", "to": "定。"}),
+        ("M1-M2", "人复核预算。", {"from": "预算", "to": "两万。"}),
+        ("M3-M4", "人换话题讨论采购。", {"break": True}),
+    )
+    w1_stretch = {
+        "stretches": [
+            {"sbs": "s1-s2", "closed": True, "summary": "前期方案与预算已敲定。"},
+            {"sbs": "s3", "closed": False},
+        ]
+    }
+    w2 = step1(("M1-M4", "人落实采购清单。", {}))
+    archive_stretch = {
+        "stretches": [
+            {
+                "sbs": "o1-o2",
+                "closed": True,
+                "summary": "人落实新采购清单。",
+                "from": "T1",
+            }
+        ]
+    }
+    backend = FakeBackend([w1, json.dumps(w1_stretch), w2, json.dumps(archive_stretch)])
+    rt = runtime(tmp_path, backend, 4)
+    rt.embedding = FakeEmbedding()
+    try:
+        rt.add(payload("s", "r1", 0, "案一定。预算两万。", "好。", "谈采购。", "好。"))
+        rt.add(payload("s", "r2", 4, "清单呢？", "在列。", "明天发货。", "好。"))
+        assert rt.stretch_calls == 1
+        rt.flush("u")
+        assert rt.stretch_calls == 2
+        assert "前期方案与预算已敲定。" in backend.calls[-1]
+        assert "人落实新采购清单。" in rt._vectors
+        threads = list(rt.source.threads("u").values())
+        latest = max(threads, key=lambda g: g["last_seq"])
+        assert latest["summary"] == "人落实新采购清单。"
+        assert latest["origin"]["thread"].startswith("t:")
     finally:
         rt.close()

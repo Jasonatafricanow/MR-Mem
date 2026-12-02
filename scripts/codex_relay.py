@@ -50,12 +50,12 @@ def extract_answer(text: str) -> str:
     return text
 
 
-def main(*, fresh_once: bool = False) -> None:
+def main(*, fresh_once: bool = False, no_cache: bool = False) -> None:
     prompt = sys.stdin.buffer.read().decode("utf-8")
     if not prompt.strip():
         raise SystemExit("codex relay: empty prompt")
 
-    cache_dir = "" if fresh_once else os.environ.get("CODEX_RELAY_CACHE_DIR", "")
+    cache_dir = "" if (fresh_once or no_cache) else os.environ.get("CODEX_RELAY_CACHE_DIR", "")
     kept = None
     if cache_dir:
         cdir = Path(cache_dir)
@@ -134,4 +134,9 @@ if __name__ == "__main__":
         "--fresh-once", action="store_true",
         help="Bypass saved answers and invoke Codex once per request for a measured evaluation.",
     )
-    main(fresh_once=parser.parse_args().fresh_once)
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="Bypass saved answers while retaining transient CLI retries.",
+    )
+    args = parser.parse_args()
+    main(fresh_once=args.fresh_once, no_cache=args.no_cache)
