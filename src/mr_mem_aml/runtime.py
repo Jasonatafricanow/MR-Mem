@@ -680,7 +680,8 @@ class MemoryRuntime:
                 return None
             # Old journals did not record the boundary. Replay them as incremental;
             # an explicit archive can still finalize their open stretches afterwards.
-            return AddJob(request, messages, (), {}, compiled, (wid, seqs, compiled.get("tail", True)))
+            window = (wid, seqs, compiled.get("tail", True))
+            return AddJob(request, messages, (), {}, compiled, window)
         pending = self.source.pending(user_id)
         # a forked session repeats its parent's messages (same role, words and time): those
         # were compiled where they were first stored, so a run of them is a window of raw
@@ -1575,7 +1576,9 @@ class MemoryRuntime:
                                     self.language_of(user_id), [], opened, [], [])
                 except CompileError as exc:
                     raise CompileFailed(f"archive stretch: {exc}") from exc
-                self.source.put_threads(user_id, receipt, last, {}, {thread: result["open_summary"]})
+                self.source.put_threads(
+                    user_id, receipt, last, {}, {thread: result["open_summary"]}
+                )
             self._generation += 1
 
     def flush(self, user_id: str | None = None) -> dict:
