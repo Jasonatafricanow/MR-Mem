@@ -892,7 +892,7 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
         }
         cutoff: int | None = None
         reason = ""
-        for u_prev, u_next in zip(p_msgs, p_msgs[1:]):
+        for u_prev, u_next in zip(p_msgs, p_msgs[1:], strict=False):
             mid = next(
                 (m for m in range(u_prev + 1, u_next) if roles[m] == "user" and m in other_users),
                 None,
@@ -920,8 +920,10 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
                 sb["pointers"]["pasted"].pop(i, None)
         if "pasted" in sb["pointers"] and not sb["pointers"]["pasted"]:
             del sb["pointers"]["pasted"]
-        trimmed.append({"trimmed": removed, "retained": kept_srcs, "reason": reason,
-                        "text": sb["situation"][:80]})
+        trimmed.append({
+            "trimmed": removed, "retained": kept_srcs, "reason": reason,
+            "text": sb["situation"].rsplit(" [", 1)[0],
+        })
 
 
 def parse_step1_chat(
@@ -1193,7 +1195,9 @@ def check_step1_chat(
     texts: list[str] | None = None,
     done: int | None = None,
     required_sources: set[int] | None = None,
-    *, sessions: list[str] | None = None,
+    *,
+    sessions: list[str] | None = None,
+    rejected_claims: set[str] | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1205,22 +1209,37 @@ def check_step1_chat(
         return
     trimmed: list[dict] = []
     sbs = parse_step1_chat(data, roles, paras, texts, trimmed=trimmed)
+    if trimmed:
+        touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
+        if required_sources is not None:
+            required_sources.update(i for i in touched if roles[i] == "user")
+        if rejected_claims is not None:
+            rejected_claims.update(t["text"] for t in trimmed)
+        names = ", ".join(f"M{i + 1}" for i in sorted(touched))
+        raise ValueError(
+            f"Cross-turn SB at {names}. Split it and rewrite each SB only from its own "
+            "turn(s); give each affected user message its own evidence."
+        )
+    if done is not None and done < len(roles):
+        sbs = compiled_before(sbs, done)
     if sessions is not None:
         for sb in sbs:
             if len({sessions[i] for i in sb["sources"]}) > 1:
                 if required_sources is not None:
                     required_sources.update(i for i in sb["sources"] if roles[i] == "user")
+                if rejected_claims is not None:
+                    rejected_claims.add(sb["situation"].rsplit(" [", 1)[0])
                 raise ValueError("An SB crosses sessions. Compile each session's turns separately.")
-    if trimmed:
-        touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
-        if required_sources is not None:
-            required_sources.update(i for i in touched if roles[i] == "user")
-        names = ", ".join(f"M{i + 1}" for i in sorted(touched))
-        raise ValueError(f"Cross-turn SB at {names}. Split it and rewrite each SB only from "
-                         "its own turn(s); give each affected user message its own evidence.")
+    if rejected_claims and any(
+        sb["situation"].rsplit(" [", 1)[0] in rejected_claims for sb in sbs
+    ):
+        raise ValueError("Earlier mixed SB text was reused. Rewrite it from the corrected sources.")
     if required_sources and texts:
         missing = {i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=1)
                    if i in required_sources}
+        for sb in sbs:
+            if sb["pointers"].get("missed"):
+                missing.update(required_sources.intersection(sb["sources"]))
         if missing:
             names = ", ".join(f"M{i + 1}" for i in sorted(missing))
             raise ValueError(f"Corrected SBs still lack source spans for {names}")
