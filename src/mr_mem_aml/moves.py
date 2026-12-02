@@ -1427,9 +1427,13 @@ def stretch_prompt(
 
     notes = []
     if breaks and any(breaks):
-        notes.append("TOPIC_BREAK 前后话题不同。标记的 SB 不能并入前段；插话后回到原题可接回。"
-                     if lang == "zh" else "TOPIC_BREAK starts a different topic. Exclude the "
-                     "marked SB from any preceding stretch; a later return may rejoin it.")
+        notes.append(
+            "每个 TOPIC_BREAK 都会开启新话题，不能放进前面段的范围；独立单块可省略；插话后回到原题可接回。"
+            if lang == "zh"
+            else "Each TOPIC_BREAK starts a new topic. Never include a marked SB inside an "
+            "earlier stretch's range; an isolated single-SB topic may be omitted, and a later "
+            "return may rejoin the earlier stretch."
+        )
     if session_starts:
         notes.append("SESSION_START 换会话，收口前段；段不能跨会话。"
                      if lang == "zh" else "SESSION_START ends the preceding session. "
@@ -1508,8 +1512,13 @@ def parse_stretches(
         first, last = min(idx), max(idx)
         if any(first < boundary <= last for boundary in sessions):
             raise ValueError("a stretch crosses SESSION_START; close the previous session")
-        if (idx - {first}) & topic:
-            raise ValueError("a TOPIC_BREAK SB cannot belong to the preceding stretch")
+        bad = sorted((idx - {first}) & topic)
+        if bad:
+            offenders = ", ".join(name(i) for i in bad)
+            raise ValueError(
+                f"TOPIC_BREAK SB(s) {offenders} cannot belong to the stretch starting at "
+                f"{name(first)}; start a new stretch there or omit an isolated SB"
+            )
         if (flush_closed or last < max(sessions, default=-1)) and x.get("closed") is not True:
             if len(idx) == 1 and first >= n_open and not x.get("from"):
                 continue  # this isolated SB needs no summary or open stretch
