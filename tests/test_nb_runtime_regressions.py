@@ -90,11 +90,40 @@ def test_shared_reply_stays_searchable_without_hanging_under_either_sb(tmp_path)
                        "报表编号 REPORT777。\n\n数据库编号 DATABASE999。"))
     finally:
         rt.close()
+
+
     rt = runtime(tmp_path, FakeBackend([]), 2, line_read=opts)
     try:
         found = rt.search({"user_id": "u", "query": "PostgreSQL DATABASE999"})["data"]
-        assert any("PostgreSQL" in item["content"] for item in found if item["id"].startswith("line:"))
-        assert all("REPORT777" not in item["content"] for item in found if item["id"].startswith("line:"))
+        lines = [item["content"] for item in found if item["id"].startswith("line:")]
+        assert any("PostgreSQL" in line for line in lines)
+        assert all("REPORT777" not in line for line in lines)
         assert any("DATABASE999" in item["content"] for item in found)
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_recover_incremental_window_without_finalizing_it(tmp_path, legacy):
+    answer = step1(("M1-M2", "人安排座位。", {}), ("M3-M4", "人安排茶点。", {}))
+    rt = runtime(tmp_path, FakeBackend([answer]), 4)
+    try:
+        job = rt.prepare_add(payload("s", "r", 0, "订座。", "好。", "加茶。", "好。"))
+        compiled = rt.compile_job(job)
+        assert compiled["tail"] is True
+        if legacy:
+            del compiled["tail"]
+        wid, seqs, _ = job.window
+        rt.source.put_window(wid, "u", seqs[0], seqs[-1], compiled)
+    finally:
+        rt.close()
+    rt = runtime(tmp_path, FakeBackend([]), 4)
+    try:
+        restored = rt._window_job("u", final=False)
+        assert restored.window[2] is True
+        rt.finish_add(restored, rt.compile_job(restored))
+        assert rt.stretch_calls == 0
+        group, = rt.source.threads("u").values()
+        assert len(group["members"]) == 2 and not group["summary"]
     finally:
         rt.close()

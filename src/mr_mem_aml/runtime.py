@@ -677,7 +677,9 @@ class MemoryRuntime:
             seqs = self.source.seqs_between(user_id, first, last)
             if len(seqs) < compiled.get("kept", len(seqs)):  # its messages not all here yet
                 return None
-            return AddJob(request, messages, (), {}, compiled, (wid, seqs, False))
+            # Old journals did not record the boundary. Replay them as incremental;
+            # an explicit archive can still finalize their open stretches afterwards.
+            return AddJob(request, messages, (), {}, compiled, (wid, seqs, compiled.get("tail", True)))
         pending = self.source.pending(user_id)
         # a forked session repeats its parent's messages (same role, words and time): those
         # were compiled where they were first stored, so a run of them is a window of raw
@@ -833,6 +835,7 @@ class MemoryRuntime:
     ) -> dict:
         data = blocks_to_json(blocks, self.compiler.version)
         data["kept"] = len(job.messages) if kept is None else kept
+        data["tail"] = job.window[2] or data["kept"] < len(job.messages)
         if trace:  # kept for audit and replay, never ingested
             data["assembly"] = trace
         return data
@@ -899,7 +902,8 @@ class MemoryRuntime:
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
             try:
                 placement = yield from self._stretch(
-                    user_id, scope, compiled, committed, at, tail=tail_flag
+                    user_id, scope, compiled, committed, at,
+                    tail=compiled.get("tail", tail_flag or kept < len(job.messages)),
                 )
             except CompileFailed as exc:
                 if not self.config.keep_raw_on_compile_failure:
