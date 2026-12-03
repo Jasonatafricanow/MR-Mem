@@ -177,6 +177,14 @@ class LineReadPolicy:
     code_diff: bool = (
         False  # code seen in an earlier excerpt is given as its changed lines (git-like)
     )
+    # Path B two-scale spatial readout (>0 chars): adds compact SB-only skeleton steps from hit
+    # Stretch-centroid Project Trees & fine SB mutual-kNN inline into their stretch timelines,
+    # keeping raw excerpts strictly on search-found anchors.
+    pathb_skeleton_chars: int = 0
+    pathb_sb_k: int = 4
+    pathb_sb_min_sim: float = 0.68
+    pathb_stretch_k: int = 4
+    pathb_stretch_min_sim: float = 0.72
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
@@ -451,6 +459,8 @@ def compose(
     successors: Callable[[str], Sequence[str]] = lambda block: (),
     hit_chars: dict[str, list | None] | None = None,
     pasted: Callable[[str], Sequence] = lambda record: (),
+    extra_skeleton: Sequence[str] = (),
+    tree_of: Callable[[str], int | None] | None = None,
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -844,13 +854,18 @@ def compose(
 
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
+    extra = [b for b in extra_skeleton if b not in seen and b not in found and step(b).text]
     shown = (
-        set(hits) | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
+        set(hits)
+        | set(extra)
+        | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
     ) - seen
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
-            if hang([b for b in blocks_of(record) if b in shown], m, text):
+            owners_here = [b for b in blocks_of(record) if b in shown]
+            found_here = [b for b in owners_here if b in found]
+            if hang(found_here or owners_here, m, text):
                 under_sb.add(record)
     part_of: dict[str, str] = {}
     known_parts: dict[str, dict] = {}
@@ -861,7 +876,30 @@ def compose(
         groups += [{b} for b in shown if b not in part_of]
     else:
         groups = pieces(shown, parents)
-    for group in sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g)):
+    if tree_of is not None:
+        tree_rank: dict[int, int] = {}
+        for g in groups:
+            g_rank = min(rank.get(b, len(hits)) for b in g)
+            for b in g:
+                if (tid := tree_of(b)) is not None:
+                    tree_rank[tid] = min(tree_rank.get(tid, len(hits)), g_rank)
+
+        def group_order(g: set[str]) -> tuple:
+            tids = sorted({tid for b in g if (tid := tree_of(b)) is not None})
+            best_t = min(tids, key=lambda t: (tree_rank.get(t, len(hits)), t)) if tids else None
+            g_rank = min(rank.get(b, len(hits)) for b in g)
+            first_ord = min(_order(step(b)) for b in g)
+            return (
+                tree_rank.get(best_t, g_rank) if best_t is not None else g_rank,
+                best_t if best_t is not None else -1,
+                first_ord,
+                g_rank,
+            )
+
+        ordered_groups = sorted(groups, key=group_order)
+    else:
+        ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
+    for group in ordered_groups:
         chain = sorted(group, key=lambda b: (*_order(step(b)), b))
         best = min(rank.get(b, len(hits)) for b in group)
         head = (

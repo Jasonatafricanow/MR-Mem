@@ -1,0 +1,212 @@
+"""Path B two-scale spatial geometry for readout and Tree discovery.
+
+Faithful to LCE's original point-cloud geometry (`structure/trajectory.py`):
+- Fine scale: SB mutual-kNN graph over unit-normalized embeddings (no global cohesion gate,
+  overlapping paths with shared intersection points).
+- Coarse scale: Stretch-centroid mutual-kNN graph over closed stretches (+ solo SBs),
+  forming cross-session Project Trees without rewritten global summaries.
+- Zero LLM calls at build or read time.
+"""
+
+from __future__ import annotations
+
+import collections
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True, slots=True)
+class TwoScaleSpace:
+    """Two-scale spatial structure over one user's compiled SBs and stretches."""
+
+    sb_adj: dict[str, dict[str, float]]
+    unit_of: dict[str, str]
+    unit_members: dict[str, list[str]]
+    stretch_adj: dict[str, dict[str, float]]
+    unit_tree_id: dict[str, int]
+    tree_members: dict[int, list[str]]
+
+    def tree_of_sb(self, memory_id: str) -> int | None:
+        unit = self.unit_of.get(memory_id)
+        if unit is None:
+            return None
+        return self.unit_tree_id.get(unit)
+
+
+def mutual_knn(
+    ids: Sequence[str],
+    vecs: Mapping[str, np.ndarray],
+    *,
+    k: int,
+    min_sim: float,
+) -> dict[str, dict[str, float]]:
+    """Exact cosine mutual-kNN graph over unit-normalized vectors."""
+    valid = [i for i in ids if i in vecs]
+    if len(valid) < 2 or k < 1:
+        return {}
+    mat = np.stack([vecs[i] for i in valid], axis=0)
+    sim = mat @ mat.T
+    np.fill_diagonal(sim, -1.0)
+    topk: dict[str, dict[str, float]] = {}
+    for idx, uid in enumerate(valid):
+        row = sim[idx]
+        cand = np.where(row >= min_sim)[0]
+        if len(cand) == 0:
+            topk[uid] = {}
+            continue
+        order = cand[np.argsort(-row[cand])][:k]
+        topk[uid] = {valid[int(j)]: float(row[int(j)]) for j in order}
+
+    adj: dict[str, dict[str, float]] = collections.defaultdict(dict)
+    for u, nbrs in topk.items():
+        for v, sc in nbrs.items():
+            if u in topk.get(v, {}):
+                w = min(sc, topk[v][u])
+                adj[u][v] = w
+                adj[v][u] = w
+    return dict(adj)
+
+
+def _components(nodes: Sequence[str], adj: Mapping[str, Mapping[str, float]]) -> list[list[str]]:
+    seen: set[str] = set()
+    comps: list[list[str]] = []
+    for n in nodes:
+        if n in seen:
+            continue
+        stack = [n]
+        seen.add(n)
+        comp = []
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in adj.get(cur, ()):
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        comps.append(comp)
+    return comps
+
+
+def build_two_scale_space(
+    raw_vecs: Mapping[str, Sequence[float] | np.ndarray],
+    sb_order: Mapping[str, int],
+    threads: Mapping[str, Mapping[str, object]],
+    *,
+    sb_k: int = 4,
+    sb_min_sim: float = 0.68,
+    stretch_k: int = 4,
+    stretch_min_sim: float = 0.72,
+) -> TwoScaleSpace:
+    """Build fine SB mKNN + coarse Stretch-centroid Project Trees for one scope."""
+    vecs: dict[str, np.ndarray] = {}
+    for mid, raw in raw_vecs.items():
+        v = np.asarray(raw, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        if n > 0.0:
+            vecs[mid] = v / n
+
+    ids = sorted(vecs, key=lambda m: (sb_order.get(m, 0), m))
+    sb_adj = mutual_knn(ids, vecs, k=sb_k, min_sim=sb_min_sim)
+
+    closed_of: dict[str, str] = {}
+    for tid, info in threads.items():
+        summary = str(info.get("summary") or "").strip()
+        if not summary:
+            continue
+        for mid in info.get("members") or ():
+            if mid in vecs and mid not in closed_of:
+                closed_of[mid] = tid
+
+    unit_of: dict[str, str] = {}
+    unit_members: dict[str, list[str]] = collections.defaultdict(list)
+    for mid in ids:
+        u = closed_of.get(mid, f"solo:{mid}")
+        unit_of[mid] = u
+        unit_members[u].append(mid)
+
+    unit_vecs: dict[str, np.ndarray] = {}
+    for u, mids in unit_members.items():
+        mids.sort(key=lambda m: (sb_order.get(m, 0), m))
+        centroid = np.mean([vecs[m] for m in mids], axis=0)
+        n = float(np.linalg.norm(centroid))
+        if n > 0.0:
+            unit_vecs[u] = centroid / n
+
+    unit_ids = sorted(unit_vecs, key=lambda u: (sb_order.get(unit_members[u][0], 0), u))
+    stretch_adj = mutual_knn(unit_ids, unit_vecs, k=stretch_k, min_sim=stretch_min_sim)
+
+    unit_tree_id: dict[str, int] = {}
+    tree_members: dict[int, list[str]] = collections.defaultdict(list)
+    for cid, comp in enumerate(_components(unit_ids, stretch_adj)):
+        comp.sort(key=lambda u: (sb_order.get(unit_members[u][0], 0), u))
+        for u in comp:
+            unit_tree_id[u] = cid
+            tree_members[cid].extend(unit_members[u])
+        tree_members[cid].sort(key=lambda m: (sb_order.get(m, 0), m))
+
+    return TwoScaleSpace(
+        sb_adj=sb_adj,
+        unit_of=unit_of,
+        unit_members=dict(unit_members),
+        stretch_adj=stretch_adj,
+        unit_tree_id=unit_tree_id,
+        tree_members=dict(tree_members),
+    )
+
+
+def select_skeleton(
+    space: TwoScaleSpace,
+    ranked: Sequence[str],
+    found: set[str],
+    text_len: Callable[[str], int],
+    sb_order: Mapping[str, int],
+    *,
+    char_budget: int,
+    tree_seeds: int = 3,
+    fine_seeds: int = 5,
+    backfill_ranked: bool = True,
+) -> list[str]:
+    """Select compact SB-only skeleton steps from hit Path B Trees (+ ranked backfill)."""
+    if char_budget <= 0 or not ranked:
+        return []
+    mrank = {b: i for i, b in enumerate(ranked)}
+    hit_trees = list(
+        dict.fromkeys(
+            tid
+            for b in ranked[:tree_seeds]
+            if (tid := space.tree_of_sb(b)) is not None
+        )
+    )
+    fine_nbrs = {v for u in ranked[:fine_seeds] for v in space.sb_adj.get(u, ())}
+    top_units = {space.unit_of[b] for b in ranked[:fine_seeds] if b in space.unit_of}
+
+    tree_cands = list(
+        dict.fromkeys(
+            m for tc in hit_trees for m in space.tree_members.get(tc, ()) if m not in found
+        )
+    )
+    tree_cands.sort(
+        key=lambda m: (
+            0 if (m in fine_nbrs or space.unit_of.get(m) in top_units) else 1,
+            mrank.get(m, len(ranked) + 100),
+            sb_order.get(m, 0),
+        )
+    )
+    pool = tree_cands
+    if backfill_ranked:
+        seen_c = set(tree_cands)
+        pool = tree_cands + [b for b in ranked if b not in found and b not in seen_c]
+
+    chosen: list[str] = []
+    used = 0
+    for b in pool:
+        cost = text_len(b)
+        if cost <= 0:
+            continue
+        if used + cost > char_budget:
+            break
+        chosen.append(b)
+        used += cost
+    return chosen

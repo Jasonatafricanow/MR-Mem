@@ -1,0 +1,113 @@
+"""Tests for Path B two-scale spatial geometry and unified-timeline inline readout."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import numpy as np
+
+from mr_mem_aml.line_read import LineReadPolicy, RawMessage, Step, compose
+from mr_mem_aml.pathb import build_two_scale_space, select_skeleton
+
+
+def test_two_scale_space_separates_projects_and_unites_cross_session_stretches():
+    # Two orthogonal projects (A in dims 0-1, B in dims 2-3) across two sessions
+    vecs = {
+        "a1": np.array([1.0, 0.1, 0.0, 0.0]),
+        "a2": np.array([0.95, 0.2, 0.0, 0.0]),
+        "a3": np.array([0.92, 0.15, 0.0, 0.0]),
+        "a4": np.array([0.96, 0.05, 0.0, 0.0]),
+        "b1": np.array([0.0, 0.0, 1.0, 0.1]),
+        "b2": np.array([0.0, 0.0, 0.95, 0.2]),
+    }
+    order = {"a1": 1, "a2": 2, "b1": 3, "b2": 4, "a3": 5, "a4": 6}
+    threads = {
+        "t_a_s1": {"summary": "Project A kickoff", "members": ["a1", "a2"]},
+        "t_b_s1": {"summary": "Project B setup", "members": ["b1", "b2"]},
+        "t_a_s2": {"summary": "Project A follow-up", "members": ["a3", "a4"]},
+    }
+    space = build_two_scale_space(
+        vecs, order, threads, sb_k=2, sb_min_sim=0.7, stretch_k=2, stretch_min_sim=0.72
+    )
+    assert space.tree_of_sb("a1") == space.tree_of_sb("a3")
+    assert space.tree_of_sb("a1") != space.tree_of_sb("b1")
+    skel = select_skeleton(
+        space,
+        ranked=["a4", "b1", "a2"],
+        found={"a4", "b1"},
+        text_len=lambda b: 20,
+        sb_order=order,
+        char_budget=200,
+        tree_seeds=1,
+    )
+    assert "a1" in skel and "a2" in skel and "a3" in skel
+    assert "a4" not in skel and "b1" not in skel
+
+
+def test_compose_inline_skeleton_unified_chronological_timeline_and_raw_isolation():
+    t1 = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 11, 1, 10, 5, tzinfo=UTC)
+    t3 = datetime(2026, 11, 1, 10, 10, tzinfo=UTC)
+    t4 = datetime(2026, 11, 5, 14, 0, tzinfo=UTC)
+    steps = {
+        "a1": Step("User started project Alpha [confirmed; before]", t1, True, (1, 1)),
+        "a2": Step("User chose SQLite for Alpha [confirmed; before]", t2, True, (1, 2)),
+        "a3": Step("User tested Alpha locally [confirmed; before]", t3, True, (1, 3)),
+        "a4": Step("User deployed Alpha to staging [confirmed; before]", t4, True, (2, 1)),
+    }
+    raws = {
+        "r1": RawMessage("user", "RAW_DETAIL_A1", t1, (1, 1)),
+        "r2": RawMessage("user", "RAW_DETAIL_A2", t2, (1, 2)),
+        "r3": RawMessage("user", "RAW_DETAIL_A3", t3, (1, 3)),
+        "r4": RawMessage("user", "RAW_DETAIL_A4", t4, (2, 1)),
+    }
+    src_map = {"a1": ("r1",), "a2": ("r2",), "a3": ("r3",), "a4": ("r4",)}
+    threads = {
+        "t_s1": {"summary": "Alpha phase 1", "members": ["a1", "a2", "a3"]},
+        "t_s2": {"summary": "Alpha phase 2", "members": ["a4"]},
+    }
+    # Session 2 anchor (a4) ranked #1, Session 1 anchor (a2) ranked #2; a1 & a3 are Path B skeleton!
+    pol = LineReadPolicy(
+        by_stretch=True,
+        sbs=2,
+        marks=False,
+        raw_of_sb="hits",
+        sb_raw=True,
+        raw_under_sb=True,
+        assistant="step",
+    )
+    items = compose(
+        "Alpha history",
+        ranked=["a4", "a2", "a1", "a3"],
+        raw_records=["r4", "r2"],
+        policy=pol,
+        lang="en",
+        step=steps.__getitem__,
+        parents=lambda _: (),
+        children=lambda _: (),
+        sources=src_map.__getitem__,
+        message=raws.get,
+        threads=lambda: threads,
+        blocks_of=lambda r: [b for b, rs in src_map.items() if r in rs],
+        extra_skeleton=["a1", "a3"],
+        tree_of=lambda _: 0,  # both stretches belong to Path B Tree #0
+    )
+    assert len(items) == 2
+    # Stretches inside the same Path B Tree must be ordered chronologically (S1 -> S2)
+    assert "Alpha phase 1" in items[0]["content"]
+    assert "Alpha phase 2" in items[1]["content"]
+
+    s1_text = items[0]["content"]
+    # Inline chronological order inside Session 1 stretch: a1 -> a2 -> a3
+    i1 = s1_text.index("User started project Alpha")
+    i2 = s1_text.index("User chose SQLite for Alpha")
+    i3 = s1_text.index("User tested Alpha locally")
+    assert i1 < i2 < i3
+    # Raw excerpts ONLY on search-found anchors (a2, a4), NEVER on skeleton-only SBs (a1, a3)
+    assert "RAW_DETAIL_A2" in s1_text
+    assert "RAW_DETAIL_A1" not in s1_text
+    assert "RAW_DETAIL_A3" not in s1_text
+    assert "RAW_DETAIL_A4" in items[1]["content"]
+    # Zero terminator tag leakage (LCE_FROZEN §4.1)
+    assert "[confirmed; before]" not in s1_text
+    assert "[confirmed; before]" not in items[1]["content"]
