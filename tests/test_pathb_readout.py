@@ -111,3 +111,54 @@ def test_compose_inline_skeleton_unified_chronological_timeline_and_raw_isolatio
     # Zero terminator tag leakage (LCE_FROZEN §4.1)
     assert "[confirmed; before]" not in s1_text
     assert "[confirmed; before]" not in items[1]["content"]
+
+
+def test_user_full_under_preserves_short_user_message_and_strips_pasted():
+    t1 = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+    full_msg = "First sentence has key fact. Second sentence is in span. PASTED_BLOB"
+    p_start = full_msg.index("PASTED_BLOB")
+    s_start = full_msg.index("Second sentence")
+    s_end = full_msg.index(" PASTED_BLOB")
+    steps = {"b1": Step("User shared a detail [confirmed; before]", t1, True, (1, 1))}
+    raws = {"r1": RawMessage(full_msg, "user", t1, (1, 1))}
+    ptrs = {"b1": {"chars": True, "own": {"r1": [[s_start, s_end]]}, "parts": []}}
+
+    def run(user_full_under: int) -> str:
+        pol = LineReadPolicy(
+            by_stretch=True,
+            sbs=1,
+            marks=False,
+            raw_of_sb="hits",
+            sb_raw=True,
+            raw_under_sb=True,
+            assistant="told",
+            user_full_under=user_full_under,
+        )
+        items = compose(
+            "key fact",
+            ranked=["b1"],
+            raw_records=["r1"],
+            hit_chars={"r1": [[s_start, s_end]]},
+            policy=pol,
+            lang="en",
+            step=steps.__getitem__,
+            parents=lambda _: (),
+            children=lambda _: (),
+            sources=lambda _: ("r1",),
+            message=raws.get,
+            pointers=ptrs.get,
+            pasted=lambda r: [(p_start, len(full_msg))] if r == "r1" else (),
+            threads=lambda: {},
+            blocks_of=lambda r: ["b1"] if r == "r1" else [],
+        )
+        return "\n".join(x["content"] for x in items)
+
+    sliced = run(0)
+    assert "First sentence has key fact." not in sliced
+    assert "Second sentence is in span." in sliced
+
+    kept = run(2000)
+    assert "First sentence has key fact." in kept
+    assert "Second sentence is in span." in kept
+    assert "PASTED_BLOB" not in kept
+    assert "left out" in kept

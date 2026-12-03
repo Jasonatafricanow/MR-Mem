@@ -185,6 +185,9 @@ class LineReadPolicy:
     pathb_sb_min_sim: float = 0.68
     pathb_stretch_k: int = 4
     pathb_stretch_min_sim: float = 0.72
+    # >0: keep a short/medium user message whole (still stripping pasted blocks) instead of
+    # slicing it to partial own-spans when len(m.text) <= user_full_under.
+    user_full_under: int = 0
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
@@ -741,12 +744,19 @@ def compose(
 
         given_ = []
         for record, m in found:
+            full_user = (
+                m.role == "user"
+                and policy.user_full_under > 0
+                and len(m.text) <= policy.user_full_under
+            )
             if record in chars:
                 text = (
-                    own_words(m.text, chars[record], pasted(record), lang)
+                    own_words(m.text, None if full_user else chars[record], pasted(record), lang)
                     if m.role == "user"
                     else cut_chars(m.text, chars[record])
                 )
+            elif full_user:
+                text = own_words(m.text, None, pasted(record), lang)
             else:
                 text = cut(m.text, keep[record])
             if policy.code_diff:
@@ -814,8 +824,15 @@ def compose(
         out = []
         for record, m in got:
             ps = want[record]
+            full_user = (
+                m.role == "user"
+                and policy.user_full_under > 0
+                and len(m.text) <= policy.user_full_under
+            )
             if any(p is None for _, p in ps):
                 given = m.text.strip()
+            elif full_user:
+                given = own_words(m.text, None, pasted(record), lang)
             elif all(kind == "chars" for kind, _ in ps):
                 given = own_words(
                     m.text, [tuple(x) for _, p in ps for x in p], pasted(record), lang
