@@ -254,6 +254,7 @@ class MemoryRuntime:
         self._bm25: tuple[int, BM25RetrievalProvider] | None = None
         self._generation = 0
         self._vectors: dict[str, tuple[float, ...]] = {}
+        self._pathb_cache: dict[tuple, tuple[object, dict[str, int]]] = {}
         self.compile_rejected = 0
         self._hyde = None  # the HyDE expander, built on first use
         from mr_mem_aml.decision import DecisionBypass
@@ -2180,6 +2181,57 @@ class MemoryRuntime:
             # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
             found = set(ranked[: policy.sbs]) | set(hit_blocks)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
+        extra_skeleton: list[str] = []
+        tree_of = None
+        if policy.pathb_skeleton_chars > 0 and self.index is not None:
+            from mr_mem_aml.pathb import build_two_scale_space, select_skeleton
+
+            cache_key = (
+                user_id,
+                self._generation,
+                policy.pathb_sb_k,
+                policy.pathb_sb_min_sim,
+                policy.pathb_stretch_k,
+                policy.pathb_stretch_min_sim,
+            )
+            cached = self._pathb_cache.get(cache_key)
+            if cached is None:
+                vecs = self.index.vectors_for_scope(scope)
+                sb_order: dict[str, int] = {}
+                for mid in vecs:
+                    m = self.core.canonical.get(mid)
+                    if m is not None:
+                        seqs = self.source.seqs_of(r.record_id for r in m.provenance.source_refs)
+                        sb_order[mid] = min(seqs) if seqs else 0
+                space = build_two_scale_space(
+                    vecs,
+                    sb_order,
+                    self.source.threads(user_id),
+                    sb_k=policy.pathb_sb_k,
+                    sb_min_sim=policy.pathb_sb_min_sim,
+                    stretch_k=policy.pathb_stretch_k,
+                    stretch_min_sim=policy.pathb_stretch_min_sim,
+                )
+                self._pathb_cache[cache_key] = (space, sb_order)
+            else:
+                space, sb_order = cached
+            found_set = set(ranked[: policy.sbs]) | set(hit_blocks)
+
+            def sb_line_len(mid: str) -> int:
+                m = self.core.canonical.get(mid)
+                if m is None:
+                    return 0
+                return len(m.content.split("\n")[0]) + 15
+
+            extra_skeleton = select_skeleton(
+                space,
+                ranked,
+                found_set,
+                sb_line_len,
+                sb_order,
+                char_budget=policy.pathb_skeleton_chars,
+            )
+            tree_of = space.tree_of_sb
         return line_read.compose_within(
             text,
             ranked,
@@ -2190,6 +2242,8 @@ class MemoryRuntime:
             lang=self.language_of(user_id),
             policy=policy,
             hit_blocks=hit_blocks,
+            extra_skeleton=extra_skeleton,
+            tree_of=tree_of,
             **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
         )
 

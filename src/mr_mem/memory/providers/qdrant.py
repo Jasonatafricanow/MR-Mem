@@ -121,6 +121,62 @@ class QdrantIndex:
     def retrieval(self) -> "QdrantRetrievalProvider":
         return QdrantRetrievalProvider(self)
 
+    def vectors_for_scope(self, scope: Any) -> dict[str, tuple[float, ...]]:
+        """Return stored vectors (memory_id -> vector) for one scope without re-embedding."""
+        if not self._client.collection_exists(self.collection):
+            return {}
+        target_scope = scope_json(scope)
+        try:
+            local = self._local()
+        except AttributeError:
+            local = None
+        if local is not None:
+            (name,) = local.vectors
+            rows = self._scope_rows(target_scope)
+            deleted = local.deleted
+            out: dict[str, tuple[float, ...]] = {}
+            for n in rows:
+                if deleted[n]:
+                    continue
+                payload = local.payload[n]
+                mid = payload.get("mr_memory_id")
+                if (
+                    isinstance(mid, str)
+                    and mid.strip()
+                    and all(payload.get(k) == v for k, v in self._metadata.items())
+                    and payload.get("mr_scope") == target_scope
+                ):
+                    out[mid] = tuple(float(x) for x in local.vectors[name][n])
+            return out
+
+        filters = self._metadata | {"mr_scope": target_scope}
+        qfilter = self._models.Filter(
+            must=[
+                self._models.FieldCondition(
+                    key=key, match=self._models.MatchValue(value=value)
+                )
+                for key, value in filters.items()
+            ]
+        )
+        out = {}
+        offset = None
+        while True:
+            pts, offset = self._client.scroll(
+                self.collection,
+                scroll_filter=qfilter,
+                limit=256,
+                offset=offset,
+                with_vectors=True,
+                with_payload=True,
+            )
+            for pt in pts:
+                mid = (pt.payload or {}).get("mr_memory_id")
+                if isinstance(mid, str) and mid.strip() and pt.vector is not None:
+                    out[mid] = tuple(float(x) for x in pt.vector)
+            if offset is None:
+                break
+        return out
+
     def close(self) -> None:
         self._client.close()
 
