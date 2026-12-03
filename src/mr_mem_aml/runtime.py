@@ -927,9 +927,16 @@ class MemoryRuntime:
             except CompileFailed as exc:
                 if not self.config.keep_raw_on_compile_failure:
                     raise
-                log.warning("placement failed, SBs kept unlinked: %s: %s", wid, str(exc)[:300])
+                log.warning(
+                    "placement failed, SBs kept without stretches: %s: %s", wid, str(exc)[:300]
+                )
                 self.compile_failed_kept_raw += 1
-                placement = {}
+                # step 1's links do not depend on step 2: kept (12-03: 2 windows of beam100k
+                # lost all their links, 3 of them across sessions, when step 2 failed)
+                placement = {
+                    "links": "step1",
+                    "known": (compiled.get("assembly") or {}).get("known", {}),
+                }
             self.source.add_to_window(wid, "placement", placement)
         self._grow_moves(scope, blocks, committed, placement, at)
         if placement.get("threads"):
@@ -1092,6 +1099,23 @@ class MemoryRuntime:
             at = self._at_cache[memory.memory_id] = min(times) if times else memory.occurred_at
         return at
 
+    def _said_after(self, a, b) -> bool:
+        """Whether step ``a`` was said after step ``b``. Their source times are compared only
+        when both have them; otherwise the order they were taken in (seq): a source with no
+        time carries the time it was taken in, a different clock (12-03: beam100k's few dated
+        messages are from 2024, the rest stamped at ingest, and links from an SB holding a
+        dated message to any earlier undated SB were dropped as "said later")."""
+        if self._timed(a) and self._timed(b):
+            return self._said_at(a) > self._said_at(b)
+        sa = self.source.seqs_of(r.record_id for r in a.provenance.source_refs)
+        sb = self.source.seqs_of(r.record_id for r in b.provenance.source_refs)
+        if not sa or not sb:
+            return self._said_at(a) > self._said_at(b)
+        return min(sa) > min(sb)
+
+    def _timed(self, memory) -> bool:
+        return any(self.source.time_given(r.record_id) for r in memory.provenance.source_refs)
+
     def _link_pool(self, user_id: str, scope, messages) -> dict:
         """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
         this window's own words to wake older ones with. Only steps said before this window;
@@ -1105,6 +1129,8 @@ class MemoryRuntime:
         # drop a link to a step said after the SB itself when the tree is grown (_grow_moves)
         first = min(m.occurred_at for m in messages)  # still in progress as of this window
         last = max(m.occurred_at for m in messages)
+        timed_window = all(m.time_given for m in messages)
+        last_seq = max(self.source.seqs_of(m.record_id for m in messages) or [2**62])
         sessions = {m.session_id for m in messages}
         node_of: dict[str, str] = {}
         for _, node_id, state in tree.nodes(far):
@@ -1118,7 +1144,13 @@ class MemoryRuntime:
             if memory.scope != scope or memory.memory_id not in node_of:
                 continue
             at = self._said_at(memory)
-            if at >= last:  # only what was said before this window's end
+            # only what was said before this window's end: by time when both sides have one,
+            # else by the order taken in (a source with no time carries its ingest time)
+            if timed_window and self._timed(memory):
+                if at >= last:
+                    continue
+            elif min(self.source.seqs_of(r.record_id for r in memory.provenance.source_refs)
+                     or [0]) >= last_seq:
                 continue
             keys = self._fork_keys(memory)
             if not keys:
@@ -1591,7 +1623,7 @@ class MemoryRuntime:
                     if (
                         target is not None
                         and not r.startswith("b")
-                        and self._said_at(target) > self._said_at(memory)
+                        and self._said_after(target, memory)
                     ):  # a candidate said after this SB (the window spans a fork's start)
                         log.info("link dropped, step said later: %s -> %s", memory.memory_id, r)
                         continue
