@@ -30,6 +30,7 @@ class QdrantIndex:
     """One explicitly opened client, shared by separate read/write capabilities."""
 
     collection = "memory"
+    logic_collection = "memory_logic"
 
     def __init__(
         self,
@@ -50,12 +51,19 @@ class QdrantIndex:
             "mr_embedding": asdict(self.identity),
             "mr_schema": "qdrant-cosine-v1",
         }
+        self._logic_metadata = {
+            "mr_namespace": namespace,
+            "mr_target": f"{self.target}:logic",
+            "mr_embedding": asdict(self.identity),
+            "mr_schema": "qdrant-cosine-logic-v1",
+        }
         # scope -> rows of Qdrant's local collection: its local mode scores every point of every
         # scope and filters the payloads in Python, so a query took ~2 s at 150k points (AML Full,
         # 2026-11-01) and 16 queued Searches ran past a gateway's 20 s; a filtered scroll is worse
         # (every page sorts all ids). One pass over the payloads groups the rows; a search scores
         # its scope's rows only: the same exact cosine ranking. None: not grouped yet
         self._rows: dict[str, list[int]] | None = None
+        self._logic_rows: dict[str, list[int]] | None = None
         self._rows_lock = threading.Lock()
 
     def _local(self) -> Any:
@@ -114,6 +122,177 @@ class QdrantIndex:
         """Derived upsert key; canonical identity is always retained separately."""
         key = json.dumps(["mr-point-v1", self._namespace, self.target, memory_id])
         return str(uuid5(NAMESPACE_URL, key))
+
+    def logic_point_id(self, memory_id: str) -> str:
+        """Derived upsert key for the de-topicalized underlying-logic subspace."""
+        key = json.dumps(["mr-logic-point-v1", self._namespace, self.target, memory_id])
+        return str(uuid5(NAMESPACE_URL, key))
+
+    def _ensure_logic_collection(self) -> None:
+        if not self._client.collection_exists(self.logic_collection):
+            self._client.create_collection(
+                self.logic_collection,
+                vectors_config=self._models.VectorParams(
+                    size=self.identity.dimension,
+                    distance=self._models.Distance.COSINE,
+                ),
+                metadata=self._logic_metadata,
+            )
+
+    def _logic_local(self) -> Any:
+        return self._client._client.collections[self.logic_collection]
+
+    def _logic_scope_rows(self, scope: str) -> list[int]:
+        with self._rows_lock:
+            if self._logic_rows is None:
+                rows: dict[str, list[int]] = {}
+                for n, payload in enumerate(self._logic_local().payload):
+                    if (
+                        payload.get("mr_namespace") == self._namespace
+                        and payload.get("mr_target") == f"{self.target}:logic"
+                    ):
+                        rows.setdefault(payload.get("mr_scope"), []).append(n)
+                self._logic_rows = rows
+            return list(self._logic_rows.get(scope, ()))
+
+    def _logic_scope_upserted(self, scope: str, point_id: str) -> None:
+        with self._rows_lock:
+            if self._logic_rows is None:
+                return
+            try:
+                n = self._logic_local().ids.get(point_id)
+            except AttributeError:
+                return
+            rows = self._logic_rows.setdefault(scope, [])
+            if n is not None and n not in rows:
+                rows.append(n)
+
+    def logic_vectors_for_scope(self, scope: Any) -> dict[str, tuple[float, ...]]:
+        """Return stored underlying-logic vectors (memory_id -> V_logic) for one scope."""
+        if not self._client.collection_exists(self.logic_collection):
+            return {}
+        target_scope = scope_json(scope)
+        try:
+            local = self._logic_local()
+        except AttributeError:
+            local = None
+        if local is not None:
+            (name,) = local.vectors
+            rows = self._logic_scope_rows(target_scope)
+            deleted = local.deleted
+            out: dict[str, tuple[float, ...]] = {}
+            for n in rows:
+                if deleted[n]:
+                    continue
+                payload = local.payload[n]
+                mid = payload.get("mr_memory_id")
+                if (
+                    isinstance(mid, str)
+                    and mid.strip()
+                    and all(payload.get(k) == v for k, v in self._logic_metadata.items())
+                    and payload.get("mr_scope") == target_scope
+                ):
+                    out[mid] = tuple(float(x) for x in local.vectors[name][n])
+            return out
+        filters = self._logic_metadata | {"mr_scope": target_scope}
+        qfilter = self._models.Filter(
+            must=[
+                self._models.FieldCondition(
+                    key=key, match=self._models.MatchValue(value=value)
+                )
+                for key, value in filters.items()
+            ]
+        )
+        out = {}
+        offset = None
+        while True:
+            pts, offset = self._client.scroll(
+                self.logic_collection,
+                scroll_filter=qfilter,
+                limit=256,
+                offset=offset,
+                with_vectors=True,
+                with_payload=True,
+            )
+            for pt in pts:
+                mid = (pt.payload or {}).get("mr_memory_id")
+                if isinstance(mid, str) and mid.strip() and pt.vector is not None:
+                    out[mid] = tuple(float(x) for x in pt.vector)
+            if offset is None:
+                break
+        return out
+
+    def search_logic(self, query: MemoryRetrievalQuery) -> tuple[RetrievedMemoryCandidate, ...]:
+        """Search the underlying-logic subspace (`memory_logic`) for structural matches."""
+        if query.limit == 0 or not self._client.collection_exists(self.logic_collection):
+            return ()
+        vector = validate_vector(self._embedding.embed(query.text), self.identity)
+        scope = scope_json(query.scope)
+        try:
+            import numpy as np
+
+            local = self._logic_local()
+            (name,) = local.vectors
+            rows = np.asarray(self._logic_scope_rows(scope), dtype=np.int64)
+            if rows.size:
+                rows = rows[np.asarray(local.deleted)[rows] == 0]
+            if not rows.size:
+                return ()
+            q = np.asarray(vector, dtype=np.float32)
+            q /= max(float(np.linalg.norm(q)), 1e-12)
+            matrix = np.asarray(local.vectors[name][rows], dtype=np.float32)
+            scores = (matrix @ q) / np.maximum(np.linalg.norm(matrix, axis=1), 1e-12)
+            result = []
+            for i in np.argsort(-scores, kind="stable"):
+                if len(result) == query.limit:
+                    break
+                n = int(rows[i])
+                payload, point = local.payload[n], local.ids_inv[n]
+                mid = payload.get("mr_memory_id")
+                if (
+                    isinstance(mid, str)
+                    and mid.strip()
+                    and all(payload.get(k) == v for k, v in self._logic_metadata.items())
+                    and payload.get("mr_scope") == scope
+                    and str(point) == self.logic_point_id(mid)
+                ):
+                    result.append(
+                        RetrievedMemoryCandidate(
+                            mid, "qdrant_logic", provider_ref=str(point), score=float(scores[i])
+                        )
+                    )
+            return tuple(result)
+        except Exception:  # noqa: BLE001 - fall back to Qdrant API query
+            pass
+        filters = {
+            "mr_namespace": self._namespace,
+            "mr_target": f"{self.target}:logic",
+            "mr_scope": scope,
+        }
+        raw = self._client.query_points(
+            self.logic_collection,
+            query=list(vector),
+            limit=query.limit,
+            with_vectors=False,
+            query_filter=self._models.Filter(
+                must=[
+                    self._models.FieldCondition(
+                        key=key,
+                        match=self._models.MatchValue(value=value),
+                    )
+                    for key, value in filters.items()
+                ]
+            ),
+        ).points
+        return tuple(
+            RetrievedMemoryCandidate(
+                mid, "qdrant_logic", provider_ref=str(hit.id), score=float(hit.score)
+            )
+            for hit in raw[: query.limit]
+            if isinstance(hit.payload, dict)
+            and isinstance((mid := hit.payload.get("mr_memory_id")), str)
+            and mid.strip()
+        )
 
     def writer(self) -> "QdrantProjectionWriter":
         return QdrantProjectionWriter(self)
@@ -194,6 +373,11 @@ class QdrantIndex:
             if self._client.count(self.collection, exact=True).count != 0:
                 raise ProviderStorageUnavailable("semantic index wipe incomplete")
             self._client.delete_collection(self.collection)
+        if self._client.collection_exists(self.logic_collection):
+            self._client.delete_collection(self.logic_collection)
+        with self._rows_lock:
+            self._rows = None
+            self._logic_rows = None
 
     def rebuild(self, queue: ProjectionQueue) -> int:
         """Explicit destructive index rebuild; canonical rows are only read."""
@@ -229,7 +413,10 @@ class QdrantProjectionWriter:
         if not index._client.collection_exists(index.collection):
             index._create()
         index._check()
-        vector = validate_vector(index._embedding.embed(memory.content), index.identity)
+        attrs = dict(memory.attributes)
+        matter_text = str(attrs.get("matter") or "").strip()
+        embed_text = matter_text if matter_text else memory.content
+        vector = validate_vector(index._embedding.embed(embed_text), index.identity)
         point_id = index.point_id(memory.memory_id)
         scope = scope_json(memory.scope)
         payload = index._metadata | {
@@ -248,6 +435,30 @@ class QdrantProjectionWriter:
                 ],
                 wait=True,
             )
+            logic_text = str(attrs.get("logic") or "").strip()
+            if logic_text:
+                index._ensure_logic_collection()
+                logic_vec = validate_vector(index._embedding.embed(logic_text), index.identity)
+                logic_pid = index.logic_point_id(memory.memory_id)
+                logic_payload = index._logic_metadata | {
+                    "mr_memory_id": memory.memory_id,
+                    "mr_scope": scope,
+                    "mr_logic": logic_text,
+                    "mr_holder": str(attrs.get("holder") or ""),
+                    "mr_stance": str(attrs.get("stance") or ""),
+                }
+                index._client.upsert(
+                    index.logic_collection,
+                    points=[
+                        index._models.PointStruct(
+                            id=logic_pid,
+                            vector=list(logic_vec),
+                            payload=logic_payload,
+                        )
+                    ],
+                    wait=True,
+                )
+                index._logic_scope_upserted(scope, logic_pid)
         except Exception as exc:
             raise RetrievalProviderUnavailable("Qdrant projection failed") from exc
         index._scope_upserted(scope, point_id)

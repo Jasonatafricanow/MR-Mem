@@ -440,15 +440,17 @@ STEP1_TOPIC = {
         "没有内容的寒暄。\n"
         "\n"
         "## SB 是什么\n"
-        "1. SB 是正在聊的一件事：某人提起一件事，以及围绕它的来回——追问、回答、补充、反应——只"
-        "要话题还在这件事上，几条还是上百条消息都是这一个 SB。话题转到另一件事，才开始新的 SB；"
-        "一条消息中途转了话题，新 SB 就从那里开始。人一条消息里对几件事分别做了决定、纠正、评价"
-        "或提出要求（哪怕没有写成 1、2、3），每件事各成一个 SB，或者归进它所回应的那件事的 SB，"
-        "不要合成一个；同一条消息可以出现在几个 SB 的 turns 里。例：「报表先不改，下周再说。"
-        "数据库就用 PostgreSQL 了。你接着把登录页做完」是三件事：报表暂缓、选定数据库、"
-        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。但只在一条消息确实包含彼此"
-        "独立的多个议题或决定时才拆；围绕同一件事的短句、过渡语、追问或附带反应不要拆碎。没有内容的寒暄不成 "
-        "SB。\n"
+        "1. SB 是最小的完整语义理解单元（既不断章取义，也不把一整场事件的发展过程捏成段摘要）："
+        "多条消息只有在共同补完同一个具体主张、同一个问题的一问一答或同一个微事件（拆开会残缺或曲解原意）时，"
+        "才归为这一个 SB。即使还在同一桩大事件里，只要对话推进到了下一个独立的论点、新的因果／机制解释、"
+        "明显的情绪态度反应、新的现实阻碍或行动转折（例如围绕同一场争议，依次讲「起因与对同事偏信外人的不满」"
+        "→「主张合同相对性与非排他」→「质疑垄断信息双向收费但愿为真实服务付费」→「面对施压权衡成本后让步」），"
+        "每一步推进都必须另起新的 SB（用 after 连回上一步），把事件整体的起承转合留给下一层的「段」来概括。"
+        "一条消息里对几件事分别做了决定、纠正、评价或提出独立主张（哪怕没有写成 1、2、3），每件事各成一个 SB，"
+        "或者归进它所回应的那一点的 SB，不要合成一个；同一条消息可以出现在几个 SB 的 turns 里。例：「报表先不改，"
+        "下周再说。数据库就用 PostgreSQL 了。你接着把登录页做完」是三件事：报表暂缓、选定数据库、"
+        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。但围绕同一个具体论点的短句、过渡语、"
+        "补充说明或直接追问不要拆碎。没有内容的寒暄不成 SB。\n"
         "2. SB 写的是理解，不是记录。用清晰的主干写：主语（谁）+ 谓语（做了什么：询问、讲述、"
         "解释、建议、决定、纠正、拒绝、给出……）+ 宾语（哪件事）。宾语写到能认出是哪一件事为止："
         "「吃了拉面」「改用 PostgreSQL」「去京都」，不写成「吃了东西」「改了方案」「出行」，让"
@@ -495,31 +497,45 @@ STEP1_TOPIC = {
         "多个独立议题、这件事从消息中途开始或结束时，才写 from（照原文抄下它开头的几个词）或 to"
         "（结尾的几个词），且各段范围互不重叠；单议题消息一律不写 from/to。\n"
         "9. after 写这一步是在哪些更早的步骤的基础上推进的：执行那一步定下的事、汇报那件事的结"
-        "果、回头改那一步的决定、把那一步的想法接着往下想、中间隔了别的轮次之后回到同一件事（即「回」的那些行；紧接着的追问标「同」合并在同一 SB 里）。可以接几步、一步，"
+        "果、回头改那一步的决定、在同一桩事里把那一步的想法接着往下推进一步、或中间隔了别的轮次之后回到同一件事（紧接着补完同一个具体点的追问标「同」合并在同一 SB 里；推进到新论点或新转折标「新」并用 after 接上一步）。可以接几步、一步，"
         "或者一步都不接；不接是正常的，不要硬连。方向改了、换了做法仍是同一件事，接回去。话头相接、时间重合、字面相近、同一类事又发生一"
         "次，都不是接的理由。只写它直接接的那一步，更早的前因由那一步自己往回接。编号只能用 STEPS 里的 N 编号，"
         "或本次 JSON 里排在它前面的 SB 的序号（第一个是 b1）；没有可接的就不写 after。\n"
+        "10. 向量定位与认识论字段（让每个 SB 在高维空间站准位置）：\n"
+        "  - holder：核心意思的持有者，填 \"self\"（记录本人「人」自己的经历、主张、决定、情绪或提问）、"
+        "\"peer\"（具名聊天对象的主张或经历）、\"other\"（转述第三方的说法，如同事、朋友、新闻报道、网帖作者）"
+        "或 \"assistant\"（AI 助手的汇报或说明）。\n"
+        "  - stance：核心语气与立场方向，填 \"fact\"（客观事实／经历陈述）、\"claim\"（肯定判断／决定／认可）、"
+        "\"critique\"（质疑／反驳／否定／拒绝）、\"plan\"（计划／意图／请求）、\"question\"（未决提问）、"
+        "\"affect\"（情绪与态度反应）或 \"hypothetical\"（假设／玩笑／反讽）。\n"
+        "  - matter（必填字符串）：剥去「人说／人认为／某某回应／助手给出」等对话转述外壳、不带状态标记的"
+        "纯净具体事理命题（一句话写出具体是什么事＋核心判断或结果，保留具体对象锚点，如「看车后绕开车商直接联系车主被朋友指责不守规矩，对朋友偏信车商说法感到不满」「项目数据库选定使用 PostgreSQL」）。\n"
+        "  - logic（可选字符串，无则填 null 或省略）：仅当该 SB 含有明确的因果机制、利益／权力结构、博弈权衡、"
+        "评判准则或方法论时，剥离具体领域和场景名词（不出现具体看车、车主、某股票、某软件库、人名等专名），"
+        "用一句话写出它背后可跨领域复用的底层结构关系（如「反对凭借信息渠道垄断进行无实质增值的双向抽成，认可按真实履约价值付费」"
+        "「双边契约的违约责任仅约束缔约双方，公开挂牌信息不自动对第三方形成排他绑定」）。"
+        "若只是日常起居、饮食购物、行程约定、纯事实记录、操作流水或简单问答，必须填 null（或省略），严禁强行拔高编造大道理。\n"
         "\n"
         "## 在哪里停\n"
         "一次回答最多大约 {cap} 个 SB。按顺序编；下一件事会让你超出这个数时，就停在它前面；后面"
         "的消息在下一次回答里编。\n"
         "\n"
         "## 输出\n"
-        "先写 ANALYSIS：第一行写是谁在说、有哪几类消息；然后为人的每一条消息按顺序写一行，说明它在哪件事上，以及话题是否出现自然断点：\n"
-        "- 「M1：新：这件事的简短名称」——紧挨着它之前没在聊的事（顺着当前大脉络引出的另一件事，未离开当前话题段）；\n"
-        "- 「M5：新（断）：这件事的简短名称」——自然断点：话题彻底离开前一条脉络，转到不相近的另一件事、突然插入题外话、或开启新会话／隔了很久；\n"
-        "- 「M5：同 M3」——中间没插进别的事，还在 M3 那一行写的那件事本身上（追问、就助手刚给的回答接着问或要求调整、补充、反应、纠正）；\n"
-        "- 「M5：回 M3」——中间隔了别的事之后，又回到从 M3 开始的那件事；\n"
-        "- 「M5：拆：报表先不改——新（断）：报表暂缓；数据库就用 PostgreSQL——回 M2；登录页——同 M3」——一条消息里讲了几件事时，每部分写开头的几个词并标明类别（多点消息里顺嘴带过的一句插话不标「（断）」，不切断前后脉络）。\n"
-        "注意：只要还在围绕 M3 那件事或它刚给出的回答追问、调整、补充，就是「同 M3」；只有转到了从它引出来的另一件独立问题或别的任务，才算「新」（可用 after 连回去）；只要中间隔了别的事再回来，一律写「回 M3」，绝不跨着别的事合并。助手的消息跟着它回答的那条人的消息。不加方括号。\n"
-        "然后另起一行写 JSON:，后面只跟合法 JSON 数组（字符串里不用英文双引号，引用用「」）。ANALYSIS 里的每一件事正好对应一个 SB：\n"
-        "- 一行「新」或「新（断）」连同紧随其后属于它的各行「同」合并为一个 SB，turns 覆盖它们全部，text 像阶段交接一样写出这件事的整体主干理解（绝不按轮次记流水账）；标了「新（断）」的 SB 加上 \"break\":true；\n"
+        "先写 ANALYSIS：第一行写是谁在说、有哪几类消息；然后为人的每一条消息按顺序写一行，说明它在哪一点上，以及是否跨出了当前事件段（自然断点）：\n"
+        "- 「M1：新：这一点主张或事件的简短名称」——当前事件脉络内开启的新认知点（如事件的起因、推进出的新论点、新原因、态度反应或行动转折；未离开当前这桩事，不标断）；\n"
+        "- 「M5：新（断）：新事件的简短名称」——自然断点：话题离开前一桩事件，转到另一件不相干的事、插入独立题外话、或开启新会话／隔了很久；\n"
+        "- 「M5：同 M3」——中间没插进别的事，只是在补完 M3 那同一个具体意思本身（话分多条发完、对同一点的简短追问确认或细节补充，拆开会残缺）；\n"
+        "- 「M5：回 M3」——中间隔了别的点或别的事之后，又回到 M3 那一点接着说；\n"
+        "- 「M5：拆：报表先不改——新（断）：报表暂缓；数据库就用 PostgreSQL——回 M2；登录页——同 M3」——一条消息里讲了几点独立意思时，每部分写开头的几个词并标明类别（多点消息里顺嘴带过的一句插话不标「（断）」，不切断前后脉络）。\n"
+        "注意：只有多条消息在共同补完同一个具体点时才标「同 M3」；只要在同一桩事里推进到了新的独立论点、新机制解释、情绪反应或行动转折，一律标「新」（不带「（断）」，在 JSON 里用 after 连回上一步），留给后面的「段」去汇总整桩事件的转折过程；只有真正换到另一桩事件时才标「新（断）」。只要中间隔了别的点再回来，一律写「回 M3」，绝不跨着别的点合并。助手的消息跟着它回答的那条人的消息。不加方括号。\n"
+        "然后另起一行写 JSON:，后面只跟合法 JSON 数组（字符串里不用英文双引号，引用用「」）。ANALYSIS 里的每一个认知点正好对应一个 SB：\n"
+        "- 一行「新」或「新（断）」连同紧随其后补完它的各行「同」合并为一个 SB，turns 覆盖它们全部，text 写出这一个最小语义单元清晰完整的意思；标了「新（断）」的 SB 加上 \"break\":true；\n"
         "- 每一行「回 M3」（含拆行里标「回 M3」的子项）都单独另起一个新 SB（保证每个 SB 的消息范围连续，绝不并回旧 SB），after 指回 M3 所在的 SB；\n"
-        "- 拆开的消息各部分分别归入它那件事的 SB，未分段消息被拆开时用独立的 \"from\" 和 \"to\" 字段指明起止词：\n"
-        '[{{"turns":"M1-M6","text":"人询问……并补充……，助手给出……","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
-        ' {{"turns":"M7,M8.1-M8.4","from":"报表先不改","to":"下周再看","text":"人决定……，助手确认。","when":"before","status":"confirmed","standing":false,"break":true}},\n'
-        ' {{"turns":"M9-M10","text":"人回到……，助手汇报……","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
-        "（没有 after 的不写 after；不是自然断点的不写 break；人的消息里有贴进来的文字时加上 \"pasted\":\"M3.2-M3.4\"。）\n"
+        "- 拆开的消息各部分分别归入它那一点的 SB，未分段消息被拆开时用独立的 \"from\" 和 \"to\" 字段指明起止词：\n"
+        '[{{"turns":"M1-M3","text":"人质疑看车收费与车商垄断车源信息双向收费，但表示愿为实际服务付费，小林回应看法。","matter":"反对看车收费及二手车商垄断信息双向收费，认可为实际履约服务付费","logic":"反对凭借信息渠道垄断进行无实质增值的双向抽成，认可按真实履约价值付费","holder":"self","stance":"critique","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
+        ' {{"turns":"M7,M8.1-M8.4","from":"报表先不改","to":"下周再看","text":"人决定报表先不改、下周再看，助手确认。","matter":"决定暂缓修改报表至下周","logic":null,"holder":"self","stance":"plan","when":"before","status":"confirmed","standing":false,"break":true}},\n'
+        ' {{"turns":"M9-M10","text":"人回到数据库索引进度询问，助手汇报已建好。","matter":"询问数据库索引进度并获知已建好","logic":null,"holder":"self","stance":"fact","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
+        "（没有 after 的不写 after；没有底层机制的 logic 填 null 或省略；不是自然断点的不写 break；人的消息里有贴进来的文字时加上 \"pasted\":\"M3.2-M3.4\"。）\n"
         "JSON 之后另起一行写 STOP: M<k>，k 是你编到的最后一条消息。\n"
         "\n"
         "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n"
@@ -540,20 +556,21 @@ STEP1_TOPIC = {
         "transcript of other people's talk), or small talk with nothing in it.\n"
         "\n"
         "## What an SB is\n"
-        "1. An SB is one thing being talked about: someone brings up a matter, and the "
-        "back-and-forth on it (questions, answers, further details, reactions), for as long as "
-        "the talk stays on it, over a few messages or a hundred, is this one SB. A new SB starts "
-        "only when the talk moves on to another thing; a message that turns to another thing "
-        "midway starts the new SB there. When one message of the person's decides, corrects, "
-        "judges or asks for several things (numbered or not), each of them is an SB of its own, "
-        "or goes into the SB of the matter it answers; do not merge them into one. One message "
-        "can appear in the turns of several SBs. E.g. 'Leave the report as it is until next "
-        "week. We'll use PostgreSQL. Go on and finish the login page' is three things: the "
-        "report put off, the database chosen, the login page continued. The assistant's reports "
-        "in a row on different things are several SBs too. Only split one message when it "
-        "genuinely raises distinct, independent matters or decisions; never slice a cohesive "
-        "single-matter turn or brief reaction into fragments. Small talk with nothing in it is no "
-        "SB.\n"
+        "1. An SB is the smallest complete unit of semantic understanding (neither distorted out "
+        "of context nor collapsed into a whole-episode stretch summary): several messages form one "
+        "SB only when they together complete one specific point, claim, Q&A exchange, or micro-event "
+        "(where splitting would leave fragments incomplete). Even within the same ongoing episode, "
+        "whenever the talk advances to a new distinct argument, a new causal/structural reason, a "
+        "clear emotional/attitudinal reaction, a new obstacle, or an action turn, start a new SB "
+        "(linking back via after), leaving the episode's overall progression and turns to the "
+        "stretch layer. When one message decides, corrects, judges or raises several independent "
+        "points (numbered or not), each is an SB of its own, or goes into the SB of the point it "
+        "answers; do not merge them into one. One message can appear in the turns of several SBs. "
+        "E.g. 'Leave the report as it is until next week. We'll use PostgreSQL. Go on and finish "
+        "the login page' is three things: the report put off, the database chosen, the login page "
+        "continued. The assistant's reports in a row on different things are several SBs too. Do "
+        "not slice short continuations or clarifications of the same single point into fragments. "
+        "Small talk with nothing in it is no SB.\n"
         "2. An SB holds understanding, not a record. Write its clear trunk: "
         "subject (who) + verb (what they did: asks, tells, explains, suggests, decides, corrects, "
         "refuses, gives ...) + object (which matter). The object goes as far as telling which "
@@ -622,8 +639,8 @@ STEP1_TOPIC = {
         "or ends midway through it, from copies the first few words and to the last few (with "
         "non-overlapping spans); never write from/to on a single-matter message.\n"
         "9. after: which earlier steps this one builds on - carrying out what that step settled, "
-        "reporting how that matter came out, going back to change that step's decision, taking "
-        "its thought further, coming back to the same matter after other turns came between (the back lines; immediate follow-ups marked same stay in the one SB). It can build on several steps, "
+        "reporting how that matter came out, going back to change that step's decision, advancing "
+        "to the next argument or turn on the same episode, or coming back to the same matter after other turns came between (immediate turns completing the exact same point stay in one SB via same; new arguments/turns start a new SB and link via after). It can build on several steps, "
         "on one, or on none; building on none is normal, do not force a link. A changed "
         "direction or another way is still the same matter: link back. Words following "
         "words, times overlapping, similar wording, the same kind of thing happening again: "
@@ -631,6 +648,20 @@ STEP1_TOPIC = {
         "builds on directly; earlier causes are reached through that step's own links. "
         "Use only the N ids in STEPS, or the number of an SB earlier in this "
         "JSON (the first is b1); nothing to build on: no after.\n"
+        "10. Vector positioning and epistemic fields:\n"
+        "  - holder: who holds the core claim/experience: \"self\" (the primary person), \"peer\" "
+        "(a named human interlocutor), \"other\" (reported third party such as parents, friends, "
+        "guards, authors), or \"assistant\" (AI assistant report).\n"
+        "  - stance: \"fact\", \"claim\", \"critique\", \"plan\", \"question\", \"affect\", or \"hypothetical\".\n"
+        "  - matter (required string): de-wrapped concrete semantic proposition stripping dialogue "
+        "wrappers like 'The person says / the assistant gives' and status tags, stating the specific "
+        "matter and core claim/outcome cleanly.\n"
+        "  - logic (optional string, null when absent): ONLY when the SB expresses an explicit causal "
+        "mechanism, incentive/power structure, strategic trade-off, evaluative principle, or methodology, "
+        "write one domain-agnostic sentence stripping concrete domain nouns (no specific real-estate, "
+        "ticker, library, or person names) to capture the reusable underlying relational pattern. "
+        "For routine daily events, logistics, factual logs, or simple Q&A, set logic to null (never "
+        "invent forced abstractions).\n"
         "\n"
         "## Where to stop\n"
         "One answer holds about {cap} SBs at most. Compile in order; when the next thing would "
@@ -644,15 +675,15 @@ STEP1_TOPIC = {
         "- 'M5: same M3' — with no other matter in between, still on the matter named on the line of M3 where that matter began (a follow-up, asking further about or adjusting what the assistant just gave on it, more details, a reaction, a correction);\n"
         "- 'M5: back M3' — comes back to the matter begun at M3 after other matters came between;\n"
         "- 'M5: split: Leave the report - new (break): report put off; We will use PostgreSQL - back M2; and the login page - same M3' — when one message takes up several matters, name each part by its first few words (a brief aside inside a multi-part message is not marked '(break)').\n"
-        "Note: as long as the person is following up on, refining, or reacting to the matter of M3 or the answer just given on it, mark 'same M3'; mark 'new' (and link with after) only when moving on to a distinct new question or task that grew out of it; returning after other matters came between is always 'back', never merged across intervening matters. Assistant messages go with the person's message they answer. No brackets.\n"
-        "Then write a line JSON: followed by only a valid JSON array (no ASCII double quotes inside strings). Each matter in ANALYSIS is exactly one SB:\n"
-        "- A 'new' or 'new (break)' line and its contiguous 'same' lines form one single SB, its turns covering all of them and its text stating the unified trunk understanding of the whole matter (never a turn-by-turn chronicle); a 'new (break)' SB adds \"break\":true;\n"
+        "Note: mark 'same M3' ONLY when the message is completing the exact same specific point or direct Q&A of M3; whenever advancing within the same episode to a new distinct claim, reason, emotional reaction, or action turn, mark 'new' (not 'new (break)', and link with after) so the stretch layer can project the episode's progression; mark 'new (break)' only when leaving the episode for another matter. Returning after other points came between is always 'back', never merged across intervening points. Assistant messages go with the person's message they answer. No brackets.\n"
+        "Then write a line JSON: followed by only a valid JSON array (no ASCII double quotes inside strings). Each point in ANALYSIS is exactly one SB:\n"
+        "- A 'new' or 'new (break)' line and its contiguous 'same' lines form one single SB, its turns covering all of them and its text stating the complete understanding of that minimal semantic unit; a 'new (break)' SB adds \"break\":true;\n"
         "- Every 'back M3' line (including any 'back M3' part inside a split line) starts a new SB of its own (keeping each SB contiguous, never merged back into M3's earlier SB), with after naming M3's SB;\n"
-        "- Each part of a split message goes to the SB of its own matter, using separate \"from\" and \"to\" JSON fields when slicing an unnumbered message:\n"
-        '[{{"turns":"M1-M6","text":"The person asks ... and adds ..., the assistant gives ...","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
-        ' {{"turns":"M7,M8.1-M8.4","from":"Leave the report","to":"until next week","text":"The person decides ..., the assistant confirms.","when":"before","status":"confirmed","standing":false,"break":true}},\n'
-        ' {{"turns":"M9-M10","text":"The person returns to ..., the assistant gives ...","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
-        "(Omit after when none; omit break when false; an SB whose message holds pasted text adds \"pasted\":\"M3.2-M3.4\".)\n"
+        "- Each part of a split message goes to the SB of its own point, using separate \"from\" and \"to\" JSON fields when slicing an unnumbered message:\n"
+        '[{{"turns":"M1-M3","text":"The person questions viewing fees and two-sided agency monopoly fees while willing to pay for real service, and Peer replies.","matter":"Questions viewing fees and real-estate agency information-monopoly double charging while willing to pay for actual service","logic":"Rejects two-sided rent extraction based solely on information-channel monopoly without value-add, while willing to pay for genuine execution service","holder":"self","stance":"critique","when":"before","status":"confirmed","standing":false,"after":["N2"]}},\n'
+        ' {{"turns":"M7,M8.1-M8.4","from":"Leave the report","to":"until next week","text":"The person decides to defer the report until next week, the assistant confirms.","matter":"Defers modifying the report until next week","logic":null,"holder":"self","stance":"plan","when":"before","status":"confirmed","standing":false,"break":true}},\n'
+        ' {{"turns":"M9-M10","text":"The person returns to ask about database index progress, the assistant gives completion status.","matter":"Checks database index progress and confirms it is built","logic":null,"holder":"self","stance":"fact","when":"before","status":"confirmed","standing":false,"after":["b1"]}}]\n'
+        "(Omit after when none; set logic to null or omit when purely concrete; omit break when false; an SB whose message holds pasted text adds \"pasted\":\"M3.2-M3.4\".)\n"
         "After the JSON write a line STOP: M<k>, the last message you compiled.\n"
         "\n"
         "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
@@ -738,11 +769,12 @@ _INTERLEAVED_NOTE = {
     "zh": (
         "\n## 多人对话与交错话题补充\n"
         "- 消息头标着「人」的是记录本人，主语一律写「人」（绝不写说话者 A）；其他带名字的参与者按其名字写，"
-        "写出对方围绕这件事的观点、回应或决定（不按 AI 助手压缩）。\n"
+        "写出对方围绕这一点的主要观点、回应或决定（不按 AI 助手压缩）。\n"
         "- 多人即时聊天常有两件事在相邻几条里交错穿插（如 M1 问 A、M2 提 B、M3 答 A、M6 答 B）："
-        "同一窗口内短暂穿插接着聊同一件事的，ANALYSIS 标「同 M1」，并在 JSON 里直接合进那件事的同一个 SB"
-        "（turns 可写不连续范围，如 \"M1,M3-M5,M7-M8\"），写出整件事完整的结论与推理链；"
-        "只有隔了很长一段别的讨论再重提旧事，才标「回」另起 SB。\n"
+        "同一窗口内短暂穿插但仍在补完同一个具体点的，ANALYSIS 标「同 M1」，并在 JSON 里合进那一点的同一个 SB"
+        "（turns 可写不连续范围，如 \"M1,M3-M5\"）；若在同一桩事件里推进到了新的独立论点、新的原因解释、"
+        "情绪反应或行动转折，则标「新」（不标「（断）」）另起 SB 并用 after 连回上一步；"
+        "离开这桩事件转入另一件事才标「新（断）」。\n"
     ),
     "en": (
         "\n## Multi-person and interleaved chat note\n"
@@ -750,11 +782,12 @@ _INTERLEAVED_NOTE = {
         '(never "Speaker A"); '
         "write other named participants by their names with their relevant points, replies, or "
         "decisions (do not compress them like an AI assistant).\n"
-        "- Instant messaging often interleaves two matters across nearby turns (e.g. M1 asks A, "
-        'M2 raises B, M3 answers A, M6 answers B): mark brief same-window continuations as "same '
-        'M1" and merge them into that matter\'s single SB in JSON (turns may list non-contiguous '
-        'ranges like "M1,M3-M5,M7-M8") with one unified reasoning chain; use "back" for a new SB '
-        "only after a long stretch on other matters.\n"
+        "- Instant messaging often interleaves two points across nearby turns (e.g. M1 asks A, "
+        'M2 raises B, M3 answers A, M6 answers B): mark brief same-window turns completing the '
+        'exact same point as "same M1" and merge them into one SB in JSON (turns may list '
+        'non-contiguous ranges like "M1,M3-M5"); when advancing within the same episode to a new '
+        'distinct argument, reason, reaction, or turn, mark "new" (without "(break)") and link via '
+        'after; mark "new (break)" only when leaving the episode for another matter.\n'
     ),
 }
 
@@ -1023,6 +1056,18 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
         })
 
 
+HOLD_KINDS = ("self", "peer", "other", "assistant")
+STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypothetical")
+_EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
+
+
+def _clean_optional_field(val: object) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in _EMPTY_LOGIC else s
+
+
 def parse_step1_chat(
     data: object,
     roles: list[str],
@@ -1103,12 +1148,22 @@ def parse_step1_chat(
             or str(b.get("break")).lower() == "true"
             or first_person_m in (analysis_breaks or set())
         )
+        matter = _clean_optional_field(b.get("matter"))
+        logic = _clean_optional_field(b.get("logic"))
+        raw_holder = str(b.get("holder") or "").strip().lower()
+        holder = raw_holder if raw_holder in HOLD_KINDS else ""
+        raw_stance = str(b.get("stance") or "").strip().lower()
+        stance = raw_stance if raw_stance in STANCE_KINDS else ""
         out.append(
             {
                 "sources": sorted_sources,
                 "spans": {i: sorted(p, key=span_key) for i, p in own.items()},
                 "situation": f"{text} {_stamp(b)}",
                 "move": "",
+                "matter": matter,
+                "logic": logic,
+                "holder": holder,
+                "stance": stance,
                 "pointers": {
                     "own": mine,
                     "parts": [],
@@ -1430,10 +1485,10 @@ STRETCH = {
         "要。\n"
         "\n"
         "## 段是什么\n"
-        "1. 段是话题在一件事上往前走的那几个 SB：一件事引出下一件（聊早饭 → 饮食习惯 → 偏好 → "
-        "想吃蛋挞），同一件事的追问、重问，几件相近的事接连着谈，都在同一段。话题离开了这件事，"
-        "这一段就收口：转到另一件不相近的事，或者开了新的会话、隔了很久。只是同属一个大的领域或"
-        "项目，不算相近。\n"
+        "1. 段是一个事件或具体议题的发展顺序与转折投影：围绕同一桩事依次展开的那几个 SB（如事件的起因 → "
+        "各方反应与论点推进 → 现实阻碍与转折 → 当前决定或落点，或一件事自然引出紧邻的下一件小事）归在同一段。"
+        "话题离开了这桩事，这一段就收口：转到另一桩独立事件（如更换了具体车源事件、换了另一个问题或任务）、"
+        "或者开了新的会话、隔了很久。只是同属一个宽泛领域或大项目（如都和租房有关、都和编程有关），不算同一段。\n"
         "2. 段里的 SB 不必挨着：中间插进别的事，之后又回到原来的话题，前后是同一段（sbs 写 "
         "s1-s3,s5-s6）。和前后哪个话题都没有关系的 SB 不放进任何段，不要为了凑齐硬塞。一个 SB "
         "最多在一段里。段里的先后不代表 SB 之间有连线。\n"
@@ -1445,11 +1500,11 @@ STRETCH = {
         "## 摘要怎么写\n"
         "5. summary 只给 closed 的段写（含 o 的段，摘要连 o 一起写），一到三句话，按顺序写五样："
         "前因（因为什么谈起来的；对话是突然开始的就写无）、谁、何时（这一段消息的时间范围，照 SB "
-        "带的时间写，不推算；没有时间就不写）、做了什么、后果。后果是这一段自己得到的结果：做成了"
-        "什么、定了什么、停在哪里；之后谈了什么不写，那是下一段的前因。摘要比 SB 高一层，讲这一"
-        "段是怎么走过来的，不复述各个 SB：不列举谈到的各项内容，不写数值、参数、版本、步骤、代"
-        "码、清单。只有一种数值要写：它就是结果本身（分数提升了 30%），写最后的结果，不写起点和"
-        "目标。\n"
+        "带的时间写，不推算；没有时间就不写）、发展与转折过程（这件事是怎么一步步推进、交锋或发生转折的）、"
+        "后果。后果是这一段自己得到的结果：做成了什么、定了什么、停在哪里；之后谈了什么不写，那是下一段的前因。"
+        "摘要比 SB 高一层，投影这一整桩事件的发展脉络与转折，不逐条抄各个 SB：不列举琐碎细目，不写数值、"
+        "参数、版本、步骤、代码、清单。只有一种数值要写：它就是结果本身（分数提升了 30%），写最后的结果，"
+        "不写起点和目标。\n"
         "6. from：某一段重新谈起 EARLIER 里以前某一段的事，from 填那一段的编号（T2）；前因里用话"
         "写明接着哪件事。摘要里不写 T、N、s、o 这些编号（读的人看不到它们）。\n"
         "7. settles：上面某个 SB（o 或 s）是人交代 IN PROGRESS 里某件还没发生的事有了下文：做完"

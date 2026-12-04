@@ -252,3 +252,63 @@ def select_skeleton(
         if u is not None:
             opened_units.add(u)
     return chosen
+
+
+@dataclass(frozen=True, slots=True)
+class LogicBridgeCandidate:
+    """Cross-domain structural resonance between two SBs in dual-subspace coordinates."""
+
+    left_id: str
+    right_id: str
+    logic_sim: float
+    matter_sim: float
+    separation_gain: float
+
+
+def cross_domain_logic_pairs(
+    matter_vecs: Mapping[str, Sequence[float] | np.ndarray],
+    logic_vecs: Mapping[str, Sequence[float] | np.ndarray],
+    *,
+    min_logic_sim: float = 0.58,
+    max_matter_sim: float = 0.62,
+    top_k: int = 20,
+) -> list[LogicBridgeCandidate]:
+    """Find SB pairs with strong alignment in V_logic yet distinct surface domains in V_matter.
+
+    Operationalizes LCE cross-domain underlying-logic discovery (0 LLM calls):
+    - Trivial daily SBs have no entry in `logic_vecs` and never enter the candidate pool.
+    - Pairs sharing the same concrete topic (`matter_sim > max_matter_sim`) are filtered out
+      because ordinary `V_matter` retrieval already links them.
+    """
+    ids = sorted(i for i in logic_vecs if i in matter_vecs)
+    if len(ids) < 2 or top_k < 1:
+        return []
+
+    def _norm_mat(source: Mapping[str, Sequence[float] | np.ndarray]) -> np.ndarray:
+        mat = np.stack([np.asarray(source[i], dtype=np.float32) for i in ids], axis=0)
+        norms = np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-12)
+        return mat / norms
+
+    l_mat = _norm_mat(logic_vecs)
+    m_mat = _norm_mat(matter_vecs)
+    l_sim = l_mat @ l_mat.T
+    m_sim = m_mat @ m_mat.T
+
+    cands: list[LogicBridgeCandidate] = []
+    n = len(ids)
+    for i in range(n):
+        for j in range(i + 1, n):
+            ls = float(l_sim[i, j])
+            ms = float(m_sim[i, j])
+            if ls >= min_logic_sim and ms <= max_matter_sim:
+                cands.append(
+                    LogicBridgeCandidate(
+                        left_id=ids[i],
+                        right_id=ids[j],
+                        logic_sim=ls,
+                        matter_sim=ms,
+                        separation_gain=ls - ms,
+                    )
+                )
+    cands.sort(key=lambda c: (-c.logic_sim, -c.separation_gain, c.left_id, c.right_id))
+    return cands[:top_k]

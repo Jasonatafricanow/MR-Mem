@@ -309,6 +309,11 @@ class CompiledBlock:
     after: tuple[str, ...] = ()
     # natural breakpoint: Step 1 marked this SB as leaving the prior topic course completely
     topic_break: bool = False
+    # dual-subspace vector coordinates & epistemic frame (empty when unset)
+    matter: str = ""
+    logic: str = ""
+    holder: str = ""
+    stance: str = ""
 
 
 def has_natural_breakpoint(
@@ -668,6 +673,10 @@ class SemanticCompiler:
                     under=sb.get("under"),
                     after=tuple(sb.get("after", [])),
                     topic_break=bool(sb.get("break", False)),
+                    matter=str(sb.get("matter") or ""),
+                    logic=str(sb.get("logic") or ""),
+                    holder=str(sb.get("holder") or ""),
+                    stance=str(sb.get("stance") or ""),
                 )
             )
         if trace is not None:
@@ -766,6 +775,10 @@ def blocks_to_json(blocks: tuple[CompiledBlock, ...], version: str = PROMPT_VERS
                 **({"under": b.under} if b.under is not None else {}),
                 **({"after": list(b.after)} if b.after else {}),
                 **({"break": True} if b.topic_break else {}),
+                **({"matter": b.matter} if b.matter else {}),
+                **({"logic": b.logic} if b.logic else {}),
+                **({"holder": b.holder} if b.holder else {}),
+                **({"stance": b.stance} if b.stance else {}),
             }
             for b in blocks
         ],
@@ -789,6 +802,10 @@ def blocks_from_json(data: dict) -> tuple[CompiledBlock, ...]:
             under=b.get("under"),
             after=tuple(b.get("after", ())),
             topic_break=b.get("break") is True,
+            matter=str(b.get("matter") or ""),
+            logic=str(b.get("logic") or ""),
+            holder=str(b.get("holder") or ""),
+            stance=str(b.get("stance") or ""),
         )
         for b in data["blocks"]
     )
