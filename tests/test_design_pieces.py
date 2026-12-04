@@ -288,3 +288,93 @@ def test_assistant_chunks_never_crowd_human_hits_out_of_finder_pool():
     ]
     assert filtered == ["h1"]
 
+
+def test_generic_assistant_speaker_label_does_not_masquerade_as_human_peer(tmp_path: Path):
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 2, "hard": 4},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={
+            "raw_k": 1,
+            "sb_k": 1,
+            "sbs": 1,
+            "by_stretch": True,
+            "told_finds": False,
+            "assistant": "told",
+            "raw_of_sb": "hits",
+            "raw_under_sb": True,
+            "sb_raw": True,
+            "marks": False,
+        },
+    )
+    rt = MemoryRuntime(config, compiler=SemanticCompiler(TwoThings(), scene="chat", blocks=True))
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "user",
+                        "content": SAID,
+                        "timestamp": 1_690_000_000_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "speaker": "assistant",
+                        "content": "Step one: dump the schema. Step two: load it.",
+                        "timestamp": 1_690_000_060_000,
+                    },
+                ],
+            }
+        )
+        rt.flush()
+        found = rt.search({"user_id": "u1", "query": "dump the schema load", "top_k": 20})
+        text = "\n".join(i["content"] for i in found["data"])
+        assert "lists the migration steps" not in text
+        db = rt.search({"user_id": "u1", "query": "which database PostgreSQL", "top_k": 20})
+        db_text = "\n".join(i["content"] for i in db["data"])
+        assert "Step one: dump the schema" not in db_text
+    finally:
+        rt.close()
+
+
+def test_compressed_standing_instruction_carries_its_own_raw_words():
+    t = datetime(2026, 11, 13, 10, 0)
+    raw_rules = (
+        "Always begin with a warm conversational sentence, insert a paragraph break, "
+        "format every list as bullet points with bold key terms, avoid robotic phrasing, "
+        "and end with a motivational sentence containing a relevant emoji."
+    )
+    msgs = {
+        "r0": lr.RawMessage(raw_rules, "user", t, (1, 1)),
+        "r1": lr.RawMessage("Show me the books", "user", t, (1, 2)),
+    }
+    steps = {
+        "st": lr.Step("The person sets conversational formatting rules", t, True, (1, 1)),
+        "a": lr.Step("The person asks for books", t, True, (1, 2)),
+    }
+    items = lr.compose(
+        "books",
+        ["a"],
+        ["r0", "r1"],
+        step=steps.__getitem__,
+        sources=lambda b: ["r0"] if b == "st" else ["r1"],
+        parents=lambda b: [],
+        children=lambda b: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(sb_raw=True, raw_under_sb=True, marks=False),
+        standing=["st"],
+        blocks_of=lambda r: ["st"] if r == "r0" else ["a"],
+    )
+    assert [i["id"] for i in items] == ["standing", "line:a"]
+    assert "relevant emoji" in items[0]["content"]
+    assert sum("relevant emoji" in i["content"] for i in items) == 1
+
+

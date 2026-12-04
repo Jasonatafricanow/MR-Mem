@@ -197,7 +197,10 @@ SESSION = {"zh": "会话", "en": "session "}
 
 def is_human_peer(role: str, speaker: str = "") -> bool:
     """Another human participant in a multi-person chat (not the primary user, not an AI agent)."""
-    return role not in ("user", "assistant", "system") or (role == "assistant" and bool(speaker))
+    from mr_mem_aml.source_store import named_speaker
+
+    spk = named_speaker(speaker)
+    return role not in ("user", "assistant", "system") or (role == "assistant" and bool(spk))
 
 
 def paragraphs(text: str) -> list[str]:
