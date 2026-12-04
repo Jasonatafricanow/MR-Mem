@@ -261,6 +261,9 @@ def rank_blocks(
     stretch_hits: Sequence[Sequence[str]] = (),
     logic_hits: Sequence[str] = (),
     stretch_step: int = 4,
+    assistant_records: Sequence[str] = (),
+    assistant_weight: float = 0.35,
+    assistant_blocks: Callable[[str], Sequence[str]] | None = None,
 ) -> list[str]:
     """SB ids by reciprocal rank over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
     route 3 (stretch summaries with intra-stretch step-down), and optional route 4 (V_logic)."""
@@ -269,6 +272,12 @@ def rank_blocks(
         blocks = list(blocks_for_record(record))
         for block in [closest(blocks)] if closest and len(blocks) > 1 else blocks:
             score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
+    if assistant_records and assistant_weight > 0:
+        afn = assistant_blocks or blocks_for_record
+        for rank, record in enumerate(assistant_records, 1):
+            blocks = list(afn(record))
+            for block in [closest(blocks)] if closest and len(blocks) > 1 else blocks:
+                score[block] = score.get(block, 0.0) + assistant_weight / (rrf_k + rank)
     for rank, block in enumerate(sb_hits, 1):
         score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
     # route 3: located stretches lift closest steps first without flat-flooding large stretches
@@ -279,6 +288,7 @@ def rank_blocks(
     # route 4 (opt-in): SBs whose de-topicalized V_logic matches the query
     for rank, block in enumerate(logic_hits, 1):
         score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
+    afn_first = assistant_blocks or blocks_for_record
     first = {
         b: i
         for i, b in enumerate(
@@ -287,6 +297,7 @@ def rank_blocks(
                     *(b for r in raw_records for b in blocks_for_record(r)),
                     *sb_hits,
                     *(b for members in stretch_hits for b in members),
+                    *(b for r in assistant_records for b in afn_first(r)),
                     *logic_hits,
                 ]
             )
@@ -577,6 +588,20 @@ def compose(
         first = text.split("\n")[0]
         return text if policy.marks else STAMP.sub("", first).rstrip() + text[len(first) :]
 
+    from mr_mem_aml.source_store import named_speaker
+
+    def who_of(m: RawMessage) -> str:
+        if m.role == "user":
+            return who["user"]
+        return named_speaker(m.speaker) or who.get(m.role, m.role)
+
+    def is_human(m: RawMessage) -> bool:
+        return m.role == "user" or bool(named_speaker(m.speaker)) or m.role not in (
+            "assistant",
+            "system",
+        )
+
+    standing_raw_records: set[str] = set()
     if standing:
         chain = sorted(standing, key=lambda b: (*_order(step(b)), b))
 
@@ -592,9 +617,56 @@ def compose(
             b for b in chain if policy.forget_scope and FORGOT.search(step(b).text.split("\n")[0])
         ]
         rest = [b for b in chain if b not in forget]
+        standing_raw_lines: list[str] = []
+        if rest and policy.sb_raw and policy.raw_under_sb:
+            st_spans: dict[str, list | None] = {}
+            st_sb_chars: dict[str, int] = {}
+            for b in rest:
+                b_len = len(unmarked(step(b).text))
+                ptr = pointers(b)
+                if ptr is None:
+                    for r in sources(b):
+                        st_spans[r] = None
+                        st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
+                    continue
+                for d in [ptr["own"], *ptr["parts"]]:
+                    for r, p in d.items():
+                        st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
+                        if p is None or st_spans.get(r, []) is None or not ptr.get("chars"):
+                            st_spans[r] = None
+                        else:
+                            st_spans.setdefault(r, []).extend(tuple(x) for x in p)
+            st_msgs = sorted(
+                (
+                    (r, m)
+                    for r in st_spans
+                    if (m := message(r)) is not None and is_human(m)
+                ),
+                key=lambda x: (
+                    x[1].place is None,
+                    x[1].place or (0, 0),
+                    x[1].time or datetime.min,
+                ),
+            )
+            for r, m in st_msgs:
+                p_sp = pasted(r) if m.role == "user" else ()
+                given_st = own_words(m.text, st_spans[r], p_sp, lang)
+                if len(given_st) > st_sb_chars.get(r, 0) + 60:
+                    standing_raw_lines.append(
+                        f"[{at_m(m)} {who_of(m)}] {given_st}".replace("[ ", "[", 1)
+                    )
+                standing_raw_records.add(r)
+            for b in rest:
+                for r in sources(b):
+                    if (m := message(r)) is not None and not is_human(m):
+                        standing_raw_records.add(r)
         text = "\n".join(
             [
-                *([STANDING[lang], *map(said_as, rest)] if rest else []),
+                *(
+                    [STANDING[lang], *map(said_as, rest), *standing_raw_lines]
+                    if rest
+                    else []
+                ),
                 *([FORGET[lang], *map(said_as, forget)] if forget else []),
             ]
         )
@@ -624,14 +696,6 @@ def compose(
             )
             return f"[{at_b(b)}] {text}{later}".replace("[ ", "[", 1).replace("[] ", "", 1)
         return f"[{at_b(b)} {side['past' if step(b).past else 'day']}] {text}".replace("[ ", "[", 1)
-
-    def who_of(m: RawMessage) -> str:
-        if m.role == "user":
-            return who["user"]
-        return m.speaker or who.get(m.role, m.role)
-
-    def is_human(m: RawMessage) -> bool:
-        return m.role == "user" or bool(m.speaker) or m.role not in ("assistant", "system")
 
     said = lambda b: any((m := message(r)) is not None and is_human(m) for r in sources(b))  # noqa: E731
 
@@ -855,13 +919,21 @@ def compose(
             rec_sb_ok = any(
                 _pasted_sb_relevant(b) for b in blocks_of(record) if b in found
             ) or (not blocks_of(record) and not has_emb)
+            doc_pasted_ok = any(
+                _pasted_sb_relevant(b)
+                and len((pointers(b) or {}).get("pasted") or {}) >= 2
+                for b in blocks_of(record)
+                if b in found
+            )
             if record in chars:
                 if m.role == "user":
                     use_spans = None if full_user else chars[record]
                     inc_pasted = False
                     if p_spans and (record in hits_here or rec_sb_ok):
                         left_sp, pst_sp, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
-                        if record in hits_here:
+                        if doc_pasted_ok:
+                            inc_pasted = True
+                        elif record in hits_here:
                             inc_pasted = _query_hits_pasted(
                                 question,
                                 cut_chars(m.text, left_sp) if left_sp else "",
@@ -901,7 +973,7 @@ def compose(
         return given_
 
     given: list[tuple[str, RawMessage, str]] | None = None
-    under_sb: set[str] = set()
+    under_sb: set[str] = set(standing_raw_records)
     carried_budget = [policy.sb_raw_chars]
     carried_tokens = [policy.sb_raw_tokens]
     hanging: dict[str, list[tuple[RawMessage, str]]] = {}
@@ -927,7 +999,7 @@ def compose(
             )
         ]
 
-    carried: set[str] = set(raw_records)  # the raw hits are given as raw items anyway
+    carried: set[str] = set(raw_records) | standing_raw_records  # raw hits given anyway
 
     def words(chain: list[str]) -> str:
         """policy.sb_raw: the words the steps of ``chain`` point to, in message order, each
@@ -973,18 +1045,32 @@ def compose(
                 and (has_emb or any(r in raw_hit_set for r in sources(b)))
                 for b in pointed.get(record, ())
             )
+            doc_pasted_ok = bool(p_spans) and any(
+                _pasted_sb_relevant(b)
+                and len((pointers(b) or {}).get("pasted") or {}) >= 2
+                and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                for b in pointed.get(record, ())
+            )
             if any(p is None for _, p in ps):
                 if m.role == "user" and p_spans:
                     left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
                     given = own_words(
-                        m.text, None, p_spans, lang, include_pasted=not left_sp and sb_pasted_ok
+                        m.text,
+                        None,
+                        p_spans,
+                        lang,
+                        include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
                     )
                 else:
                     given = m.text.strip()
             elif full_user:
                 left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
                 given = own_words(
-                    m.text, None, p_spans, lang, include_pasted=not left_sp and sb_pasted_ok
+                    m.text,
+                    None,
+                    p_spans,
+                    lang,
+                    include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
                 )
             elif all(kind == "chars" for kind, _ in ps):
                 use_spans = [tuple(x) for _, p in ps for x in p]
@@ -994,7 +1080,7 @@ def compose(
                     use_spans,
                     p_spans,
                     lang,
-                    include_pasted=not left_sp and sb_pasted_ok,
+                    include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
                 )
             else:
                 given = cut(

@@ -196,7 +196,9 @@ def validate_add(payload: object) -> dict:
         if message.get("speaker") is not None:
             if not isinstance(message["speaker"], str):
                 raise InvalidRequest("speaker must be a string")
-            spk = message["speaker"].strip()
+            from mr_mem_aml.source_store import named_speaker
+
+            spk = named_speaker(message["speaker"])
             if spk:
                 item["speaker"] = spk
         clean.append(item)
@@ -2316,18 +2318,50 @@ class MemoryRuntime:
 
         # the hits are pieces: raw_k counts them, a message's other pieces are not brought along.
         # told_finds off: the assistant's words are down-weighted — they never compete with the
-        # person's own words inside the upward finder pool, and find no SB on their own; assistant
-        # pieces met ahead of the k-th non-assistant hit in the mixed list only hang under an SB
-        # already found by the person's words, SB V_matter, or stretch location.
+        # person's own words inside the upward finder pool, and find no SB on their own; at most
+        # top-ranked assistant pieces inside raw_k (<= 2 per reply) hang under an SB already found.
+        compiled_upto = self.source.last_compiled_seq(user_id)
+        meta = self.source.record_meta(user_id)
+
+        def _is_ai_rec(r: str) -> bool:
+            info = meta.get(r)
+            if info is not None:
+                return info[0] == "assistant" and not info[1]
+            m = self.source.message_by_record(r)
+            return m is not None and m.role == "assistant" and not m.speaker
+
+        def _is_compiled_ai_filler(r: str) -> bool:
+            if not _is_ai_rec(r) or self._blocks_by_record.get(r) or compiled_upto <= 0:
+                return False
+            info = meta.get(r)
+            seq = info[2] if info is not None else (self.source.seqs_of([r]) or [0])[0]
+            return 0 < seq <= compiled_upto
+
+        def _is_human_sb(b: str) -> bool:
+            mem = self.core.canonical.get(b)
+            if mem is None:
+                return False
+            return any(
+                not _is_ai_rec(sr.record_id)
+                and (meta.get(sr.record_id) or ("user",))[0] != "system"
+                for sr in mem.provenance.source_refs
+            )
+
         finders: list[str] = []
+        ai_finders: list[str] = []
+        ai_top_joint: list[str] = []
+        ai_per_rec: dict[str, int] = {}
         if policy.told_finds:
             for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
                 _record_unit(unit)
         else:
             def _is_finder_unit(unit) -> bool:
-                m = self.source.message_by_record(unit.record_id)
-                is_ai = m is not None and m.role == "assistant" and not m.speaker
-                return not is_ai or not self._owners(unit)
+                r = unit.record_id
+                if not _is_ai_rec(r):
+                    return True
+                if self._owners(unit):
+                    return False
+                return not _is_compiled_ai_filler(r)
 
             finder_units = self.raw.search(
                 user_id, text, min(max(policy.raw_k * 2, 20), 100), allow=_is_finder_unit
@@ -2336,17 +2370,19 @@ class MemoryRuntime:
                 if unit.record_id not in finders:
                     finders.append(unit.record_id)
                 _record_unit(unit)
-            left = policy.raw_k
-            for unit, _ in self.raw.search(user_id, text, 100):
-                if left <= 0:
-                    break
+            mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
+            for m_idx, (unit, _) in enumerate(mixed_units):
                 r = unit.record_id
-                m = self.source.message_by_record(r)
-                is_ai = m is not None and m.role == "assistant" and not m.speaker
-                if not is_ai or not self._owners(unit):
-                    left -= 1
-                else:
+                if _is_ai_rec(r) and self._owners(unit) and ai_per_rec.get(r, 0) < 2:
+                    ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
                     _record_unit(unit)
+                    joint_bs = [b for b in self._owners(unit) if _is_human_sb(b)]
+                    if joint_bs and m_idx < policy.raw_k and r not in ai_finders:
+                        ai_finders.append(r)
+                    if joint_bs and m_idx < 3:
+                        for jb in joint_bs:
+                            if jb not in ai_top_joint:
+                                ai_top_joint.append(jb)
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -2416,6 +2452,8 @@ class MemoryRuntime:
                 policy.rrf_k,
                 stretch_hits=stretch_hits,
                 logic_hits=logic_hits,
+                assistant_records=() if policy.told_finds else ai_finders,
+                assistant_blocks=lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b)],
             )
             if self.core.canonical.get(b) is not None
         ]
@@ -2446,18 +2484,17 @@ class MemoryRuntime:
                 if self.core.canonical.get(b) is not None
             ]
             policy = replace(policy, sbs=max(1, len(ranked)))
-        person = {
-            r
-            for r in records
-            if (m := self.source.message_by_record(r))
-            and not (m.role == "assistant" and not m.speaker)
-        }
-        ownerless = [r for r in records if not owners[r]]
+        person = {r for r in records if not _is_ai_rec(r)}
+        ownerless = [r for r in records if not owners[r] and not _is_compiled_ai_filler(r)]
         # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)
         told = {r for r in records if r not in person and owners[r]}
         given = [r for r in records if r in person or r in ownerless or r in told]
         hits = records if policy.told_finds else finders
-        hit_blocks = [b for r in hits for b in owners[r]] if policy.hit_anchors else []
+        hit_blocks = (
+            [*([b for r in hits for b in owners[r]]), *ai_top_joint]
+            if policy.hit_anchors
+            else []
+        )
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
             # hit_anchors: words the raw search found are given under their SB whatever the
             # ranking makes of that SB. The SB is how the words are found and read, not a gate on
@@ -2469,11 +2506,29 @@ class MemoryRuntime:
                     for b in known_closed[best[0]]["members"]
                     if self.core.canonical.get(b) is not None
                 ]
-                if 2 <= len(m0) <= 4 and len(found & set(m0)) >= 2:
+                in_m0 = len(found & set(m0))
+                if (2 <= len(m0) <= 4 and in_m0 >= 2) or (
+                    len(m0) > 4 and in_m0 * 4 >= len(m0) * 3
+                ):
                     for b in m0:
                         if b not in found:
                             found.add(b)
                             hit_blocks.append(b)
+            if not policy.told_finds and found:
+                sub_ai = self.raw.search(
+                    user_id,
+                    text,
+                    min(max(policy.raw_k * 2, 20), 100),
+                    allow=lambda u: _is_ai_rec(u.record_id) and bool(found & set(self._owners(u))),
+                )
+                for unit, _ in sub_ai:
+                    r = unit.record_id
+                    if ai_per_rec.get(r, 0) < 2:
+                        ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
+                        _record_unit(unit)
+                        if r not in given:
+                            told.add(r)
+                            given.append(r)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
         extra_skeleton: list[str] = []
         tree_of = None

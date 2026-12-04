@@ -20,6 +20,15 @@ from mr_mem.contracts import Scope, ScopeDomain
 from mr_mem.memory.source import SourceRef
 
 NAMESPACE = "aml"
+_GENERIC_SPEAKERS = frozenset(
+    {"user", "assistant", "system", "ai", "agent", "bot", "model", "human", "person"}
+)
+
+
+def named_speaker(speaker: str | None) -> str:
+    """Return a named human participant label, or '' for generic 1:1 role tags."""
+    s = str(speaker or "").strip()
+    return "" if s.lower() in _GENERIC_SPEAKERS else s
 
 
 class RequestConflict(ValueError):
@@ -206,7 +215,7 @@ class AmlSourceStore:
                             hashlib.sha256(content.encode("utf-8")).hexdigest(),
                             seq + index + 1,
                             int(_has_time(message.get("timestamp"))),
-                            str(message.get("speaker") or "").strip(),
+                            named_speaker(message.get("speaker")),
                         ),
                     )
             return "received"
@@ -535,6 +544,24 @@ class AmlSourceStore:
             ).fetchone()
         return int(row[0])
 
+    def last_compiled_seq(self, user_id: str) -> int:
+        """Highest message seq covered by a completed compile window for ``user_id``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(last_seq), 0) FROM windows WHERE user_id=? AND status='done'",
+                (user_id,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def record_meta(self, user_id: str) -> dict[str, tuple[str, str, int]]:
+        """record_id -> (role, named_speaker, seq) for fast in-memory filtering during search."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT record_id, role, speaker, seq FROM messages WHERE user_id=?",
+                (user_id,),
+            ).fetchall()
+        return {r[0]: (r[1], named_speaker(r[2]), int(r[3])) for r in rows}
+
     def users_with_pending(self) -> tuple[str, ...]:
         with self._lock:
             rows = self._conn.execute(
@@ -609,7 +636,7 @@ class AmlSourceStore:
                 datetime.fromisoformat(r[7]),
                 r[8],
                 r[9] is None or bool(r[9]),
-                r[10] or "",
+                named_speaker(r[10]),
             )
             for r in rows
         )
