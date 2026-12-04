@@ -456,3 +456,53 @@ def test_runtime_session_boundary_triggers_stretch_and_tracks_metrics(tmp_path: 
     assert report[0]["stretch_calls"] == 1
     assert report[0]["stretch_skipped_no_bp"] == 1
     rt.close()
+
+
+def test_extract_analysis_same_merges_and_check_step1_enforces_contiguous() -> None:
+    raw_zh = (
+        "ANALYSIS:\n"
+        "人和助手讨论架构。\n"
+        "M1：新：火山向量接入\n"
+        "M3：同 M1\n"
+        "M5：同 M1\n"
+        "M7：新（断）：换题讨论日志\n"
+        "M9：拆：第一件——新：甲；第二件——同 M7\n"
+        "M11：同 M7\n"
+        "JSON:\n[]"
+    )
+    # Only contiguous non-split M3->M1 and M5->M1 are enforced; M9 split resets active group
+    assert move_mode.extract_analysis_same_merges(raw_zh) == [(0, 2), (0, 4)]
+
+    raw_en = (
+        "ANALYSIS:\n"
+        "Person and assistant discuss DB.\n"
+        "M1: new: pick postgres\n"
+        "M3: same M1\n"
+        "JSON:\n[]"
+    )
+    assert move_mode.extract_analysis_same_merges(raw_en) == [(0, 2)]
+
+    roles = ["user", "assistant", "user", "assistant"]
+    texts = ["用 PostgreSQL。", "好。", "还要加索引。", "好的。"]
+    paras = [1, 1, 1, 1]
+    split_json = [
+        {
+            "turns": "M1-M2",
+            "text": "人决定用 PostgreSQL。",
+            "when": "before",
+            "status": "confirmed",
+        },
+        {"turns": "M3-M4", "text": "人要求加索引。", "when": "before", "status": "confirmed"},
+    ]
+    with pytest.raises(ValueError, match="M3->M1"):
+        move_mode.check_step1_chat(split_json, roles, paras, texts, analysis_same=[(0, 2)])
+
+    merged_json = [
+        {
+            "turns": "M1-M4",
+            "text": "人决定用 PostgreSQL 并要求加索引，助手确认。",
+            "when": "before",
+            "status": "confirmed",
+        }
+    ]
+    move_mode.check_step1_chat(merged_json, roles, paras, texts, analysis_same=[(0, 2)])

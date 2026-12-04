@@ -537,9 +537,13 @@ class SemanticCompiler:
 
             def check(d):
                 stop = move_mode.stop_at(answer[0], len(material)) if window and answer else None
+                same_pairs = (
+                    move_mode.extract_analysis_same_merges(answer[0]) if answer else ()
+                )
                 move_mode.check_step1_chat(
                     d, used_roles, paras, texts, stop, required_sources,
                     sessions=sessions, rejected_claims=rejected_claims,
+                    analysis_same=same_pairs,
                 )
 
             def extract(raw: str):
