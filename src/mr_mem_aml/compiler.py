@@ -316,13 +316,15 @@ def has_natural_breakpoint(
     n_open: int,
     *,
     flush_closed: bool = False,
+    max_open: int = 0,
 ) -> bool:
     """Deterministic Natural-Breakpoint Gate (0 LLM calls).
 
     Returns True only if:
     1) total SBs in sequence >= 2 AND `flush_closed` is True (archive / session flush), OR
     2) total SBs in sequence >= 2 AND a natural breakpoint (`break=True`) occurs at sequence
-       index >= 2 (closing a preceding course of >= 2 SBs).
+       index >= 2 (closing a preceding course of >= 2 SBs), OR
+    3) `max_open > 0` and the open run reaches `max_open` SBs (prevents mega-stretch lock).
     """
     run = n_open
     for starts in sbs_breaks:
@@ -331,6 +333,8 @@ def has_natural_breakpoint(
                 return True
             run = 0
         run += 1
+        if max_open > 0 and run >= max_open:
+            return True
     return flush_closed and run >= 2
 
 
@@ -655,6 +659,7 @@ class SemanticCompiler:
         sbs_breaks: list[bool] | None = None,
         session_starts: set[int] | None = None,
         flush_closed: bool = False,
+        max_open: int = 0,
     ) -> dict:
         """The stretch layer: a window's SBs cut into stretches, the closed ones summarized, and
         the steps in progress they settle (moves.parse_stretches). Touches no store.
@@ -665,14 +670,15 @@ class SemanticCompiler:
         if sbs_breaks is not None and len(sbs_breaks) != len(sbs):
             raise ValueError("one breakpoint flag is required per SB")
         breaks = [i in sessions or bool(sbs_breaks and sbs_breaks[i]) for i in range(len(sbs))]
-        if not has_natural_breakpoint(breaks, len(open_sbs), flush_closed=flush_closed):
+        if not has_natural_breakpoint(
+            breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
+        ):
             return {
                 "stretches": carried_stretches(breaks, len(open_sbs), flush_closed),
                 "open_summary": "",
                 "open_from": None,
                 "settles": {},
             }
-
         def check(d):
             return move_mode.parse_stretches(
                 d, len(sbs), len(earlier), len(progress), n_open=len(open_sbs),

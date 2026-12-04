@@ -164,49 +164,91 @@ def select_skeleton(
     sb_order: Mapping[str, int],
     *,
     char_budget: int,
-    tree_seeds: int = 3,
+    tree_seeds: int = 2,
     fine_seeds: int = 5,
-    backfill_ranked: bool = True,
+    backfill_ranked: bool = False,
+    hit_units_first: bool = True,
+    unit_header_len: Callable[[str], int] | None = None,
+    relevance: Callable[[str], float] | None = None,
 ) -> list[str]:
-    """Select compact SB-only skeleton steps from hit Path B Trees (+ ranked backfill)."""
+    """Select compact SB-only skeleton steps from already-hit stretches and hit Path B Trees.
+
+    Precision-first design (no blind cross-topic noise):
+    - Prioritizes remaining SBs inside already-hit stretches (`hit_units_first`) so existing
+      timelines become complete without opening unrelated stretches.
+    - Expands only within the top `tree_seeds` Path B Project Trees + fine SB mKNN neighbors
+      (`backfill_ranked=False` by default, preventing unrelated stretches from flooding budget).
+    - Honestly charges `unit_header_len(unit)` against `char_budget` whenever a skeleton step
+      opens a stretch not already present in `found`, keeping real prompt growth tightly bounded.
+    """
     if char_budget <= 0 or not ranked:
         return []
     mrank = {b: i for i, b in enumerate(ranked)}
+    found_ranked = [b for b in ranked if b in found]
+    hit_units = {space.unit_of[b] for b in found if b in space.unit_of}
     hit_trees = list(
         dict.fromkeys(
             tid
-            for b in ranked[:tree_seeds]
+            for b in found_ranked[:tree_seeds]
             if (tid := space.tree_of_sb(b)) is not None
         )
     )
-    fine_nbrs = {v for u in ranked[:fine_seeds] for v in space.sb_adj.get(u, ())}
-    top_units = {space.unit_of[b] for b in ranked[:fine_seeds] if b in space.unit_of}
+    fine_nbrs = {v for u in found_ranked[:fine_seeds] for v in space.sb_adj.get(u, ())}
+    top_units = {space.unit_of[b] for b in found_ranked[:fine_seeds] if b in space.unit_of}
 
-    tree_cands = list(
-        dict.fromkeys(
-            m for tc in hit_trees for m in space.tree_members.get(tc, ()) if m not in found
-        )
-    )
-    tree_cands.sort(
-        key=lambda m: (
-            0 if (m in fine_nbrs or space.unit_of.get(m) in top_units) else 1,
-            mrank.get(m, len(ranked) + 100),
-            sb_order.get(m, 0),
-        )
-    )
-    pool = tree_cands
+    cands_list: list[str] = []
+    seen_c: set[str] = set(found)
+    if hit_units_first:
+        for b in ranked:
+            if b not in found:
+                continue
+            u = space.unit_of.get(b)
+            if u is None:
+                continue
+            for m in space.unit_members.get(u, ()):
+                if m not in seen_c:
+                    cands_list.append(m)
+                    seen_c.add(m)
+    for tc in hit_trees:
+        for m in space.tree_members.get(tc, ()):
+            if m not in seen_c:
+                cands_list.append(m)
+                seen_c.add(m)
+    for m in fine_nbrs:
+        if m not in seen_c:
+            cands_list.append(m)
+            seen_c.add(m)
+
+    def sort_key(m: str) -> tuple:
+        u = space.unit_of.get(m)
+        in_hit = 0 if (hit_units_first and u in hit_units) else 1
+        in_near = 0 if (m in fine_nbrs or u in top_units) else 1
+        rel = -relevance(m) if relevance is not None else 0.0
+        return (in_hit, in_near, rel, mrank.get(m, len(ranked) + 100), sb_order.get(m, 0))
+
+    cands_list.sort(key=sort_key)
+    pool = cands_list
     if backfill_ranked:
-        seen_c = set(tree_cands)
-        pool = tree_cands + [b for b in ranked if b not in found and b not in seen_c]
+        pool = cands_list + [b for b in ranked if b not in seen_c]
 
     chosen: list[str] = []
     used = 0
+    opened_units = set(hit_units)
     for b in pool:
         cost = text_len(b)
         if cost <= 0:
             continue
-        if used + cost > char_budget:
+        u = space.unit_of.get(b)
+        hdr = 0
+        if unit_header_len is not None and u is not None and u not in opened_units:
+            hdr = max(0, unit_header_len(u))
+        total_cost = cost + hdr
+        if used + total_cost > char_budget:
+            if hdr > 0:
+                continue  # skip heavy new-stretch opener; smaller hit-unit SBs may still fit
             break
         chosen.append(b)
-        used += cost
+        used += total_cost
+        if u is not None:
+            opened_units.add(u)
     return chosen

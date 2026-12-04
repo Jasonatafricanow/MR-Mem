@@ -162,3 +162,60 @@ def test_user_full_under_preserves_short_user_message_and_strips_pasted():
     assert "Second sentence is in span." in kept
     assert "PASTED_BLOB" not in kept
     assert "left out" in kept
+
+
+def test_select_skeleton_precision_no_backfill_and_header_budget():
+    # Project A across two stretches (t_a1, t_a2), unrelated Project B (t_b1)
+    vecs = {
+        "a1": np.array([1.0, 0.05, 0.0, 0.0]),
+        "a2": np.array([0.98, 0.1, 0.0, 0.0]),
+        "a3": np.array([0.96, 0.12, 0.0, 0.0]),
+        "b1": np.array([0.0, 0.0, 1.0, 0.05]),
+        "b2": np.array([0.0, 0.0, 0.98, 0.1]),
+    }
+    order = {"a1": 1, "a2": 2, "a3": 3, "b1": 4, "b2": 5}
+    threads = {
+        "t_a1": {"summary": "A part 1", "members": ["a1", "a2"]},
+        "t_a2": {"summary": "A part 2", "members": ["a3"]},
+        "t_b1": {"summary": "Unrelated B", "members": ["b1", "b2"]},
+    }
+    space = build_two_scale_space(
+        vecs, order, threads, sb_k=2, sb_min_sim=0.7, stretch_k=2, stretch_min_sim=0.72
+    )
+    # Only a1 is found; b1/b2 are in ranked but NOT in Project A's Tree.
+    # Budget=100, each SB=30, new-stretch header=90 -> a2 (hit stretch, 30) fits,
+    # a3 (new stretch t_a2, 120) exceeds budget, and unrelated b1/b2 are NEVER backfilled.
+    skel = select_skeleton(
+        space,
+        ranked=["a1", "b1", "b2", "a2", "a3"],
+        found={"a1"},
+        text_len=lambda _: 30,
+        sb_order=order,
+        char_budget=100,
+        tree_seeds=1,
+        backfill_ranked=False,
+        unit_header_len=lambda u: 90 if u in threads else 0,
+    )
+    assert skel == ["a2"]
+
+    # With budget=160, t_a2 (90+30=120) now fits too, still zero leak from unrelated Project B.
+    skel2 = select_skeleton(
+        space,
+        ranked=["a1", "b1", "b2", "a2", "a3"],
+        found={"a1"},
+        text_len=lambda _: 30,
+        sb_order=order,
+        char_budget=160,
+        tree_seeds=1,
+        backfill_ranked=False,
+        unit_header_len=lambda u: 90 if u in threads else 0,
+    )
+    assert skel2 == ["a2", "a3"]
+
+
+def test_has_natural_breakpoint_max_open_prevents_mega_stretch():
+    from mr_mem_aml.compiler import has_natural_breakpoint
+
+    assert has_natural_breakpoint([False] * 6, 8, flush_closed=False, max_open=0) is False
+    assert has_natural_breakpoint([False] * 6, 8, flush_closed=False, max_open=12) is True
+    assert has_natural_breakpoint([False] * 3, 4, flush_closed=False, max_open=12) is False
