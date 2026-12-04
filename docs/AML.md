@@ -26,15 +26,16 @@ POST /add
   原文检索单元（raw_base）  编译前就写入原文索引，原文立即可检索
   → 200 时，原文已持久化且可检索；编译按窗口进行（compile_window），background_compile 时在后台
   编译窗口               在 soft 之后的第一个自然断点收口（会话切换、长停顿、场景的回合边界），最迟 hard
-  第一步（SB）            一次模型调用写出本窗的 SB；模型可停在 SB 收口处，没编完的尾巴进下一窗
-                        结果先记入 journal；重试、重启时复用，不再调用模型
-  Canonical 准入         按语义身份幂等；向量投影（可选）
-  段层                  一次模型调用把本窗 SB 切成段、接上未收口的段或更早的段，给收口的段写摘要
-  Line 树               SB 按段内顺序和段的承接长到 Line 上（晨昏线：已发生 / 进行中）
+  第一步（SB）            一次模型调用写出本窗的 SB（含双子空间 matter / 稀疏 logic、立场标注与双向指针）；
+                        模型可停在 SB 收口处，没编完的尾巴进下一窗；结果先记入 journal，重试与重启复用
+  Canonical 准入         按语义身份幂等；写入主向量库 memory（V_matter）与稀疏逻辑库 memory_logic（V_logic）
+  段层（门控触发）        遇到自然断点、会话切换或未收口段达 max_open_stretch 时调用一次，切段并给收口段写摘要
+  Line 树               SB 按段内顺序和段的承接长到 Line 上（晨昏线：已发生 / 进行中，同步结算门控期 open_sbs）
   编译失败               keep_raw_on_compile_failure / skip_rejected_compiles 时只保留原文、计数，Add 仍返回 200
 
 POST /search            {"query","user_id","top_k"} → {"data":[{"id","content","score","created_at"}]}
   请求头 X-MRMem-Search-Mode: baseline | path_a   单次请求覆盖配置里的读取模式
+POST /discover          {"user_id","top_k"?,"min_logic_sim"?,"max_matter_sim"?} → 跨段高 V_logic 共鸣、低 V_matter 重叠的 SB 对
 POST /admin/flush       把所有用户（或指定用户）剩下的消息编完，尾巴也编
 GET  /health
 ```
