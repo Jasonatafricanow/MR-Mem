@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 
 ARROW = {"zh": " → 人：", "en": " -> Person: "}
 NO_MOVE = {"zh": "（无回应）", "en": "(no response)"}
@@ -431,23 +432,24 @@ STEP1_TOPIC = {
         "或提出要求（哪怕没有写成 1、2、3），每件事各成一个 SB，或者归进它所回应的那件事的 SB，"
         "不要合成一个；同一条消息可以出现在几个 SB 的 turns 里。例：「报表先不改，下周再说。"
         "数据库就用 PostgreSQL 了。你接着把登录页做完」是三件事：报表暂缓、选定数据库、"
-        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。没有内容的寒暄不成 "
+        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。但只在一条消息确实包含彼此"
+        "独立的多个议题或决定时才拆；围绕同一件事的短句、过渡语、追问或附带反应不要拆碎。没有内容的寒暄不成 "
         "SB。\n"
-        "2. SB 写的是理解，不是记录。用一句话的主干写：主语（谁）+ 谓语（做了什么：询问、讲述、"
+        "2. SB 写的是理解，不是记录。用清晰的主干写：主语（谁）+ 谓语（做了什么：询问、讲述、"
         "解释、建议、决定、纠正、拒绝、给出……）+ 宾语（哪件事）。宾语写到能认出是哪一件事为止："
         "「吃了拉面」「改用 PostgreSQL」「去京都」，不写成「吃了东西」「改了方案」「出行」，让"
-        "问到这件事的问题能找到它；到此为止。一道题、一个报错、一段代码、一份文档，用它是哪一类"
-        "来说（「怎么把菜谱换算到大一号的烤盘」「装打印机驱动时报错」），不抄它的文字：算式、数值、"
-        "代码、原话一概不写，哪怕是为了区分两件事——同一类的两道题写成 SB 可以很像，靠原文区"
-        "分。这件事里"
-        "面的内容一律不写：拉面什么口味、为什么选它、数值、算式、代码、报错原文、参数和配置的名"
-        "字、清单、步骤、原文里写着的日期，都在原文里，靠索引取，编一遍没有用。\n"
+        "问到这件事的问题能找到它。当人阐述想法或跨多轮推进同一件事时，写出人的核心结论与推理链"
+        "（因为 A 所以 B，但 C 所以倾向 D），不要只写成「人分析了……」这种空泛概括。一道题、一个"
+        "报错、一段代码、一份文档，用它是哪一类来说（「怎么把菜谱换算到大一号的烤盘」「装打印机驱动"
+        "时报错」），不抄它的文字：拉面什么口味、数值、价位、算式、代码、报错原文、参数和配置的名"
+        "字、清单、步骤、原文里写着的日期，一律留在原文里，靠索引取，编一遍没有用。\n"
         "3. 人在一件事里说的每一点（决定、纠正、要求、提问、理由、判断、对自己情况的讲述）都要写"
-        "到，每一点写它的主干（定了什么、否定了什么、要什么、问什么），里面展开的内容留在原文；"
+        "到，每一点写它的主干和逻辑（定了什么、否定了什么、为什么、要什么、问什么），里面的具体细节留在原文；"
         "人说的话和助手随后对它的回答、所做的事在同一个 SB 里：先写人的每一点，再写助手。助手只"
         "写它给了哪一类东西（一个解释、一段代码、一份计划、一个算出的结"
         "果），不写给的内容。人对助手或对事情的评价（批评、不满、肯定）照原意写，不改成中性的说"
-        "法。人在问的写成询问，不写成确认。原文没说的不加：不拿它和以前的话比较，不下「矛盾」"
+        "法。人在问的写成询问，玩笑、段子、反讽或假设按原语气标明（如「调侃」「假设」），绝不写成"
+        "既定事实。原文没说的不加：不拿它和以前的话比较，不下「矛盾」"
         "「重复」这类判断，不写后来才发生的事。\n"
         "4. 人给出的、从此以后都要遵守的指令或长期偏好（以后都……、每次……、我更喜欢……），单独"
         "成一个 SB，standing 填 true；这一个 SB 要写出指令本身说的是什么。一次性的决定（这次用哪"
@@ -475,9 +477,9 @@ STEP1_TOPIC = {
         "变这个状态（在 text 里写「建议……」）。when 说的是那件事，"
         "不是「决定」这个动作：约定、改期定下的是一件还没发生的事，按那件事写 after、likely 和"
         "它的日期，也不为「尚未发生」另立一个 SB。做出的一次性决定本身填 before、confirmed。\n"
-        '8. turns 写这件事所在的消息范围（"M3-M20"，只有一条写 "M3"）。只有这件事从某条消息中'
-        "途开始或在中途结束时，才写 from（照原文抄下它开头的几个词）或 to（结尾的几个词），"
-        "否则不写。\n"
+        '8. turns 写这件事所在的消息范围（"M3-M20"，只有一条写 "M3"）。只有一条消息确实被拆成'
+        "多个独立议题、这件事从消息中途开始或结束时，才写 from（照原文抄下它开头的几个词）或 to"
+        "（结尾的几个词），且各段范围互不重叠；单议题消息一律不写 from/to。\n"
         "9. after 写这一步是在哪些更早的步骤的基础上推进的：执行那一步定下的事、汇报那件事的结"
         "果、回头改那一步的决定、把那一步的想法接着往下想、中间隔了别的轮次之后回到同一件事（即「回」的那些行；紧接着的追问标「同」合并在同一 SB 里）。可以接几步、一步，"
         "或者一步都不接；不接是正常的，不要硬连。方向改了、换了做法仍是同一件事，接回去。话头相接、时间重合、字面相近、同一类事又发生一"
@@ -534,33 +536,35 @@ STEP1_TOPIC = {
         "can appear in the turns of several SBs. E.g. 'Leave the report as it is until next "
         "week. We'll use PostgreSQL. Go on and finish the login page' is three things: the "
         "report put off, the database chosen, the login page continued. The assistant's reports "
-        "in a row on different things are several SBs too. Small talk with nothing in it is no "
+        "in a row on different things are several SBs too. Only split one message when it "
+        "genuinely raises distinct, independent matters or decisions; never slice a cohesive "
+        "single-matter turn or brief reaction into fragments. Small talk with nothing in it is no "
         "SB.\n"
-        "2. An SB holds understanding, not a record. It is written as the core of one sentence: "
+        "2. An SB holds understanding, not a record. Write its clear trunk: "
         "subject (who) + verb (what they did: asks, tells, explains, suggests, decides, corrects, "
         "refuses, gives ...) + object (which matter). The object goes as far as telling which "
         "matter it is: 'had ramen', 'moved to PostgreSQL', 'a trip to Kyoto', never 'ate "
-        "something', 'changed the plan', 'a trip', so that a question about it finds it; and no "
-        "further. A problem, an error, a piece of code or a document is named by what kind it "
-        "is ('how to scale a recipe to a larger pan', 'an error while installing a printer "
-        "driver'), not by its text: never a formula, a value, a line of code or quoted words, "
-        "not even to tell two matters apart - two problems of one kind may read alike as SBs, "
-        "the raw text tells them apart. Nothing of what the matter holds inside is written: which "
-        "kind of ramen, why it was chosen, values, formulas, code, the text of an error, names "
-        "of parameters and settings, lists, steps, dates written in the words all stay in the "
-        "raw text, which the index reaches; writing them again adds nothing.\n"
+        "something', 'changed the plan', 'a trip', so that a question about it finds it. When "
+        "the person reasons through a matter or develops it across turns, include their core "
+        "conclusion and reasoning chain (because A -> B, yet C -> leans D) instead of hollow "
+        "labels like 'analyzed the topic'. A problem, an error, a piece of code or a document is "
+        "named by what kind it is ('how to scale a recipe to a larger pan', 'an error while "
+        "installing a printer driver'), not by its text: which kind of ramen, values, prices, "
+        "formulas, code, the text of an error, names of parameters and settings, lists, steps, "
+        "and dates written in the words all stay in the raw text, which the index reaches; "
+        "writing them again adds nothing.\n"
         "3. Every point the person makes on a matter (a decision, correction, request, question, "
-        "reason, judgement, something about themselves) is written, each by its core (what was "
-        "decided, refused, asked for, asked), what it holds inside staying in the raw text. What "
-        "the person says and what the assistant then answers or does on it are the same SB: the "
-        "person's points first, then the assistant. Of the "
-        "assistant write only what kind of thing it gave (an explanation, a piece of code, a "
-        "plan, a worked result), not what was in it. The person's "
-        "judgement of the assistant or of things (criticism, displeasure, approval) is written "
-        "as meant, not turned neutral. What the person asks is written as a question, not as "
-        "something confirmed. Add nothing the raw text does not say: do not compare it with "
-        "what was said before, do not call it a contradiction or a repetition, and write nothing "
-        "that happened later.\n"
+        "reason, judgement, something about themselves) is written, each by its core and logic "
+        "(what was decided, refused, why, asked for, asked), specific details staying in the raw "
+        "text. What the person says and what the assistant then answers or does on it are the "
+        "same SB: the person's points first, then the assistant. Of the assistant write only "
+        "what kind of thing it gave (an explanation, a piece of code, a plan, a worked result), "
+        "not what was in it. The person's judgement of the assistant or of things (criticism, "
+        "displeasure, approval) is written as meant, not turned neutral. What the person asks is "
+        "written as a question, and jokes, sarcasm, or hypotheses are marked in their original "
+        "tone (never as confirmed facts). Add nothing the raw text does not say: do not compare "
+        "it with what was said before, do not call it a contradiction or a repetition, and write "
+        "nothing that happened later.\n"
         "4. An instruction or lasting preference the person gives that is meant to hold from now "
         "on (\"always ...\", \"whenever ..., do ...\", \"I prefer ...\") is an SB of its own, "
         "standing true; this one SB says what the instruction itself is. A one-off decision "
@@ -599,9 +603,10 @@ STEP1_TOPIC = {
         "sets something still to come, so it is after and likely with its date, and there is no "
         "SB of its own for 'has not happened yet'. A one-off decision that has been made is "
         "before and confirmed.\n"
-        "8. turns: the run of messages the thing is in (\"M3-M20\", or \"M3\" for one). Only "
-        "when it starts or ends midway through a message, from copies exactly the first few "
-        "words of it, to the last few; otherwise leave them out.\n"
+        '8. turns: the run of messages the thing is in ("M3-M20", or "M3" for one). Only when '
+        "one message is genuinely split across distinct independent matters and this SB starts "
+        "or ends midway through it, from copies the first few words and to the last few (with "
+        "non-overlapping spans); never write from/to on a single-matter message.\n"
         "9. after: which earlier steps this one builds on - carrying out what that step settled, "
         "reporting how that matter came out, going back to change that step's decision, taking "
         "its thought further, coming back to the same matter after other turns came between (the back lines; immediate follow-ups marked same stay in the one SB). It can build on several steps, "
@@ -859,6 +864,8 @@ def parse_after(value, n_steps: int, at: int, invalid: list | None = None) -> li
 _ANALYSIS_M_LINE = re.compile(r"^\s*M(\d+)\s*[：:]\s*(.*)$")
 _BREAK_TAG_RE = re.compile(r"(?:新\s*[（(]\s*断\s*[)）]|new\s*\(\s*break\s*\))", re.I)
 _SPLIT_TAG_RE = re.compile(r"^(?:拆|split)\s*[：:]?", re.I)
+_SAME_TAG_RE = re.compile(r"^(?:同|same)\s*M(\d+)\b", re.I)
+_NEW_OR_BACK_RE = re.compile(r"^(?:新|回|new|back)\b", re.I)
 
 
 def extract_analysis_break_ms(raw_answer: str) -> set[int]:
@@ -873,6 +880,40 @@ def extract_analysis_break_ms(raw_answer: str) -> set[int]:
             rest = m.group(2).strip()
             if not _SPLIT_TAG_RE.match(rest) and _BREAK_TAG_RE.search(rest):
                 out.add(int(m.group(1)) - 1)
+    return out
+
+
+def extract_analysis_same_merges(raw_answer: str) -> list[tuple[int, int]]:
+    """Return contiguous (anchor_idx, follow_idx) 0-based message pairs marked `同 M<k>` /
+    `same M<k>` in ANALYSIS with no intervening `new`/`back`/`split` line."""
+    j_pos = raw_answer.find("JSON:")
+    analysis = raw_answer[:j_pos] if j_pos >= 0 else raw_answer
+    out: list[tuple[int, int]] = []
+    active_group: set[int] = set()
+    active_anchor: int | None = None
+    for ln in analysis.splitlines():
+        m = _ANALYSIS_M_LINE.match(ln.strip().lstrip("-* "))
+        if not m:
+            continue
+        idx = int(m.group(1)) - 1
+        rest = m.group(2).strip()
+        if _SPLIT_TAG_RE.match(rest):
+            active_group = set()
+            active_anchor = None
+            continue
+        sm = _SAME_TAG_RE.match(rest)
+        if sm:
+            target = int(sm.group(1)) - 1
+            if active_anchor is not None and target in active_group and idx > target:
+                out.append((active_anchor, idx))
+                active_group.add(idx)
+            else:
+                active_group = set()
+                active_anchor = None
+            continue
+        if _NEW_OR_BACK_RE.match(rest):
+            active_anchor = idx
+            active_group = {idx}
     return out
 
 
@@ -1200,6 +1241,7 @@ def check_step1_chat(
     *,
     sessions: list[str] | None = None,
     rejected_claims: set[str] | None = None,
+    analysis_same: Sequence[tuple[int, int]] | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1247,6 +1289,27 @@ def check_step1_chat(
         if missing:
             names = ", ".join(f"M{i + 1}" for i in sorted(missing))
             raise ValueError(f"Corrected SBs still lack source spans for {names}")
+    if analysis_same:
+        limit = done if done is not None else len(roles)
+        by_msg: dict[int, set[int]] = {}
+        for idx, sb in enumerate(sbs):
+            for s in sb["sources"]:
+                by_msg.setdefault(s, set()).add(idx)
+        unmerged: list[str] = []
+        for anchor_i, follow_i in analysis_same:
+            if anchor_i >= limit or follow_i >= limit:
+                continue
+            if sessions is not None and sessions[anchor_i] != sessions[follow_i]:
+                continue
+            a_sbs, f_sbs = by_msg.get(anchor_i), by_msg.get(follow_i)
+            if a_sbs and f_sbs and not (a_sbs & f_sbs):
+                unmerged.append(f"M{follow_i + 1}->M{anchor_i + 1}")
+        if unmerged:
+            pairs = ", ".join(unmerged[:5])
+            raise ValueError(
+                f"ANALYSIS marked contiguous same-matter follow-ups ({pairs}) that JSON split "
+                "into separate SBs; merge each contiguous 'same' run into one SB."
+            )
     people = [i for i, r in enumerate(roles[:done]) if r == "user"]
     covered = {i for b in sbs for i in b["sources"]}
     if (
