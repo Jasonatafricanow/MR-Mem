@@ -591,3 +591,97 @@ def test_hit_anchors_keeps_raw_hit_sb_ranked_below_sbs(tmp_path, hit_anchors):
             assert "PASS-8899" not in joined
     finally:
         rt.close()
+
+
+def test_gated_open_sbs_settle_in_progress_plans_on_breakpoint_and_flush(tmp_path):
+    from datetime import UTC, datetime
+
+    from mr_mem_aml.source_store import user_scope
+
+    # Window 1 (skips Step 2: 2 SBs, no break): o1 is an open plan, o2 reports it done
+    w1 = "ANALYSIS\nJSON:\n" + json.dumps(
+        [
+            {
+                "turns": "M1-M2",
+                "text": "人计划去医院体检。",
+                "when": "after",
+                "status": "likely",
+            },
+            {
+                "turns": "M3-M4",
+                "text": "人反馈医院体检已经全部做完。",
+                "when": "before",
+                "status": "confirmed",
+            },
+        ],
+        ensure_ascii=False,
+    )
+    # Window 2 hits a breakpoint -> Step 2 runs and marks o2 as settling N1 (o1)
+    w2 = step1(("M1-M2", "人换话题讨论数据库选型。", {"break": True}))
+    st_bp = json.dumps(
+        {
+            "stretches": [
+                {"sbs": "o1-o2", "closed": True, "summary": "前因无，人安排并完成医院体检。"},
+                {"sbs": "s1", "closed": False, "summary": ""},
+            ],
+            "settles": {"o2": ["N1"]},
+        },
+        ensure_ascii=False,
+    )
+    rt = runtime(tmp_path / "bp", FakeBackend([w1, w2, st_bp]), 4)
+    try:
+        rt.add(payload("s", "r1", 0, "打算去体检。", "好。", "体检刚做完了。", "收到。"))
+        assert rt.stretch_calls == 0
+        # Add 4 messages so window size=4 triggers synchronously without flush
+        w2_two = step1(
+            ("M1-M2", "人换话题讨论数据库选型。", {"break": True}),
+            ("M3-M4", "人确认用 PostgreSQL。", {}),
+        )
+        st_bp2 = json.dumps(
+            {
+                "stretches": [
+                    {"sbs": "o1-o2", "closed": True, "summary": "前因无，人安排并完成医院体检。"},
+                    {"sbs": "s1-s2", "closed": False, "summary": ""},
+                ],
+                "settles": {"o2": ["N1"]},
+            },
+            ensure_ascii=False,
+        )
+        rt.compiler.backend._answers[:] = [w2_two, st_bp2]
+        rt.add(payload("s", "r2", 4, "聊下数据库。", "好。", "用 PG。", "好。"))
+        assert rt.stretch_calls == 1
+        mems = {m.content.split(" [")[0]: m.memory_id for m in rt.core.load_all()}
+        plan_id = mems["人计划去医院体检。"]
+        done_id = mems["人反馈医院体检已经全部做完。"]
+        tree = rt.tree_for(user_scope("u"))
+        far = datetime(9999, 1, 1, tzinfo=UTC)
+        assert tree.tense.confirmed(plan_id, far) is True
+        assert tree.tense.settled_by(plan_id, far) == [done_id]
+    finally:
+        rt.close()
+
+    # Also verify close_open_stretches (explicit flush without a new window) settles IN PROGRESS
+    st_flush = json.dumps(
+        {
+            "stretches": [
+                {"sbs": "o1-o2", "closed": True, "summary": "前因无，人安排并完成医院体检。"},
+            ],
+            "settles": {"o2": ["N1"]},
+        },
+        ensure_ascii=False,
+    )
+    rt2 = runtime(tmp_path / "fl", FakeBackend([w1, st_flush]), 4)
+    try:
+        rt2.add(payload("s", "r1", 0, "打算去体检。", "好。", "体检刚做完了。", "收到。"))
+        assert rt2.stretch_calls == 0
+        rt2.flush("u")
+        assert rt2.stretch_calls == 1
+        mems2 = {m.content.split(" [")[0]: m.memory_id for m in rt2.core.load_all()}
+        tree2 = rt2.tree_for(user_scope("u"))
+        far = datetime(9999, 1, 1, tzinfo=UTC)
+        assert tree2.tense.confirmed(mems2["人计划去医院体检。"], far) is True
+        assert tree2.tense.settled_by(mems2["人计划去医院体检。"], far) == [
+            mems2["人反馈医院体检已经全部做完。"]
+        ]
+    finally:
+        rt2.close()

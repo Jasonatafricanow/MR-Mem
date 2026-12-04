@@ -1456,41 +1456,16 @@ class MemoryRuntime:
                 "after": [[] for _ in committed],
                 "why": [[] for _ in committed],
                 "settles": [[] for _ in committed],
+                "open_settles": {},
                 "candidates": [[] for _ in committed],
                 "raw": {},
             }
         _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
             scope, user_id, committed, mine, node_of=node_of, known=known, live=live
         )
-        dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
-        day = [
-            b
-            for b in sorted(dated, key=lambda b: (dated[b].occurred_at, b))
-            # ahead when said and nothing said since on how it came out: a date that has passed
-            # is no evidence that it happened (design 1.3), and the report of how it went is
-            # what settles it
-            if tree.confirmed(node_of[b], at) is False
-        ]
-        progress = day[-10:]
-        if self.embedding is not None and len(day) > 10:
-            # an intention with no time sleeps until the talk comes back to it (design 4.6): the
-            # latest ones, and of the older ones those nearest what this window is about
-            import numpy as np
-
-            new = [self._plain_sb(m) for m in committed]
-            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
-            missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
-            if missing:
-                got = yield (self._embed_texts, missing)
-                self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[x]) for x in new], axis=0)
-
-            def close(b: str) -> float:
-                v = np.array(self._vectors[old[b]])
-                return float(v @ q) / (float(np.linalg.norm(v) * np.linalg.norm(q)) or 1.0)
-
-            woken = set(sorted(old, key=lambda b: -close(b))[:4])
-            progress = [b for b in day if b in woken or b in day[-6:]]
+        dated, progress = yield from self._progress_candidates(
+            tree, node_of, [*open_mems, *committed], at=at
+        )
         sbs = [self._stretch_item(m, user_id) for m in committed]
         self.stretch_calls += 1
         try:
@@ -1558,6 +1533,19 @@ class MemoryRuntime:
         settles = [
             [ref(progress[k]) for k in got["settles"].get(i, [])] for i in range(len(committed))
         ]
+        open_settles: dict[str, list[str]] = {}
+        for idx, ks in (got.get("open_settles") or {}).items():
+            if not (0 <= idx < len(open_mems)):
+                continue
+            setter = open_mems[idx]
+            valid = [
+                ref(progress[k])
+                for k in ks
+                if progress[k] != setter.memory_id
+                and not self._said_after(dated[progress[k]], setter)
+            ]
+            if valid:
+                open_settles[setter.memory_id] = valid
         return {
             "threads": threads,
             "summaries": summaries,
@@ -1572,9 +1560,40 @@ class MemoryRuntime:
             "after": [[] for _ in committed],
             "why": [[] for _ in committed],
             "settles": settles,
+            "open_settles": open_settles,
             "candidates": [[] for _ in committed],
             "raw": {},
         }
+
+    def _progress_candidates(self, tree, node_of: dict[str, str], anchors: list, *, at: datetime):
+        dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
+        day = [
+            b
+            for b in sorted(dated, key=lambda b: (dated[b].occurred_at, b))
+            # ahead when said and nothing said since on how it came out: a date that has passed
+            # is no evidence that it happened (design 1.3), and the report of how it went is
+            # what settles it
+            if tree.confirmed(node_of[b], at) is False
+        ]
+        progress = day[-10:]
+        if self.embedding is not None and len(day) > 10 and anchors:
+            import numpy as np
+
+            new = [self._plain_sb(m) for m in anchors]
+            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
+            missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
+            if missing:
+                got = yield (self._embed_texts, missing)
+                self._vectors.update(zip(missing, got, strict=True))
+            q = np.mean([np.array(self._vectors[x]) for x in new], axis=0)
+
+            def close(b: str) -> float:
+                v = np.array(self._vectors[old[b]])
+                return float(v @ q) / (float(np.linalg.norm(v) * np.linalg.norm(q)) or 1.0)
+
+            woken = set(sorted(old, key=lambda b: -close(b))[:4])
+            progress = [b for b in day if b in woken or b in day[-6:]]
+        return dated, progress
 
     def _grow_moves(self, scope, blocks, committed, placement: dict, at: datetime) -> None:
         """Placement "moves": every SB becomes a step; its links are step 1's (user 11-11),
@@ -1650,10 +1669,30 @@ class MemoryRuntime:
                     tuple(settles[i]) if i < len(settles) else (),
                 )
             )
-        result = self.tree_for(scope).apply(lines, refs_map, at, open_matters=False)
+        tree = self.tree_for(scope)
+        result = tree.apply(lines, refs_map, at, open_matters=False)
         if result.failures:  # a refused relation never loses a Block; counted, logged
             self.tree_failures.extend(result.failures)
             log.warning("Path A relation(s) refused: %s", "; ".join(result.failures)[:500])
+        for by_id, s_refs in (placement.get("open_settles") or {}).items():
+            by_mem = self.core.canonical.get(by_id)
+            if by_mem is None:
+                continue
+            by_at = max((r.occurred_at for r in by_mem.provenance.source_refs), default=at)
+            for r in s_refs:
+                node_id = refs_map.get(r)
+                if not node_id:
+                    continue
+                try:
+                    target_id = tree.lines.get_node(node_id).block_id
+                except KeyError:
+                    continue
+                target_mem = self.core.canonical.get(target_id)
+                if target_id == by_id or (
+                    target_mem is not None and self._said_after(target_mem, by_mem)
+                ):
+                    continue
+                tree.tense.settle(target_id, at=by_at, by=by_id)
 
     def close_open_stretches(self, user_id: str):
         """Finalize already-compiled members. No raw window or new SB is created."""
@@ -1670,8 +1709,19 @@ class MemoryRuntime:
                 memories = [self.core.canonical.get(b) for b in ids]
                 if any(m is None for m in memories):
                     raise CompileFailed("cannot close a stretch with an unavailable member")
-                _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
+                tree, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
                     scope, user_id, memories, set(ids)
+                )
+                far = datetime(9999, 1, 1, tzinfo=UTC)
+                all_nodes = dict(node_of)
+                for _, nid, st in tree.nodes(far):
+                    all_nodes.setdefault(st.state_id, nid)
+                at_close = max(
+                    (r.occurred_at for m in memories for r in m.provenance.source_refs),
+                    default=datetime.now(UTC),
+                )
+                dated, progress = yield from self._progress_candidates(
+                    tree, all_nodes, memories, at=at_close
                 )
                 opened = [self._stretch_item(m, user_id) for m in memories]
                 self.stretch_calls += 1
@@ -1682,10 +1732,28 @@ class MemoryRuntime:
                         [],
                         opened,
                         earlier_texts,
-                        [],
+                        [
+                            self._plain_sb(m)
+                            for b in progress
+                            if (m := self.core.canonical.get(b)) is not None
+                        ],
                     )
                 except CompileError as exc:
                     raise CompileFailed(f"archive stretch: {exc}") from exc
+                for idx, ks in (result.get("open_settles") or {}).items():
+                    if not (0 <= idx < len(memories)):
+                        continue
+                    setter = memories[idx]
+                    by_at = max(
+                        (r.occurred_at for r in setter.provenance.source_refs), default=at_close
+                    )
+                    for k in ks:
+                        target_id = progress[k]
+                        if target_id == setter.memory_id or self._said_after(
+                            dated[target_id], setter
+                        ):
+                            continue
+                        tree.tense.settle(target_id, at=by_at, by=setter.memory_id)
                 origins, taken_in = {}, {}
                 if result.get("open_from") is not None:
                     self._record_stretch_origin(

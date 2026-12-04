@@ -682,6 +682,7 @@ class SemanticCompiler:
                 "open_summary": "",
                 "open_from": None,
                 "settles": {},
+                "open_settles": {},
             }
         def check(d):
             return move_mode.parse_stretches(
