@@ -1428,7 +1428,10 @@ class MemoryRuntime:
             open_t, open_sbs = None, []
 
         flush_closed = not tail
-        if not has_natural_breakpoint(sbs_breaks, len(open_sbs), flush_closed=flush_closed):
+        max_open = int((self.config.compile_input or {}).get("max_open_stretch", 0) or 0)
+        if not has_natural_breakpoint(
+            sbs_breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
+        ):
             self.stretch_skipped_no_bp += 1
             threads = [None] * len(committed)
             summaries = {}
@@ -1495,6 +1498,7 @@ class MemoryRuntime:
                     sbs_breaks=sbs_breaks,
                     session_starts=session_starts,
                     flush_closed=flush_closed,
+                    max_open=max_open,
                 ),
                 lang,
                 sbs,
@@ -2223,6 +2227,14 @@ class MemoryRuntime:
                     return 0
                 return len(m.content.split("\n")[0]) + 15
 
+            threads_map = self.source.threads(user_id)
+
+            def unit_hdr_len(unit_id: str) -> int:
+                info = threads_map.get(unit_id)
+                if not info:
+                    return 0
+                return len(str(info.get("summary") or "")) + 140
+
             extra_skeleton = select_skeleton(
                 space,
                 ranked,
@@ -2230,6 +2242,10 @@ class MemoryRuntime:
                 sb_line_len,
                 sb_order,
                 char_budget=policy.pathb_skeleton_chars,
+                tree_seeds=policy.pathb_tree_seeds,
+                backfill_ranked=policy.pathb_backfill,
+                unit_header_len=unit_hdr_len,
+                relevance=fns["relevance"],
             )
             tree_of = space.tree_of_sb
         return line_read.compose_within(

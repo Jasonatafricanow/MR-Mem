@@ -185,6 +185,8 @@ class LineReadPolicy:
     pathb_sb_min_sim: float = 0.68
     pathb_stretch_k: int = 4
     pathb_stretch_min_sim: float = 0.72
+    pathb_tree_seeds: int = 2
+    pathb_backfill: bool = False
     # >0: keep a short/medium user message whole (still stripping pasted blocks) instead of
     # slicing it to partial own-spans when len(m.text) <= user_full_under.
     user_full_under: int = 0
