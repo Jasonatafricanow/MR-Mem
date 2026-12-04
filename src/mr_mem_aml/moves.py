@@ -100,6 +100,11 @@ STEP1 = {
         "让它继续」。\n"
         "  - happened：说的时候这件事是否已经发生。人的决定、纠正、反馈本身是已发生（true）；"
         "人提出的以后要做的计划是 false。\n"
+        "  - stance：核心立场方向，填 \"claim\"（决定／采纳／认可）、\"critique\"（纠正／否定／质疑）、"
+        "\"plan\"（后续计划／指令）、\"question\"（提问）或 \"fact\"（情况确认）。\n"
+        "  - matter：剥去「人／Agent」转述外壳的纯净具体事理命题（一句话写出哪个模块或问题＋定下的具体做法或结论）。\n"
+        "  - logic：可选，无则填 null。仅当这一点体现了可跨项目复用的架构权衡、排障方法论、契约／机制设计准则时，"
+        "剥离具体文件名、库名、接口名，用一句话写出底层结构关系；常规改格式、催进度、纯事实确认必须填 null。\n"
         "几个会话交错在一个窗口里时，消息前标着会话（会话A、会话B……）：不同会话是不同的事，人"
         "的一点只回应同一会话里的 Agent 消息，about 只列同一会话的，situation 也只写那个会话里"
         "的事。\n"
@@ -111,7 +116,7 @@ STEP1 = {
         "\n"
         "用中文写。只输出紧凑 JSON，字符串里不要用英文双引号（引用用「」）：\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
-        '":"...","happened":true}}]}}\n'
+        '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
         "\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
         "{context}\n"
@@ -154,6 +159,13 @@ STEP1 = {
         "  - happened: whether it had already happened when said. The person's decision, corre"
         "ction or feedback itself has (true); a plan the person sets for later has not (false)"
         ".\n"
+        "  - stance: \"claim\", \"critique\", \"plan\", \"question\", or \"fact\".\n"
+        "  - matter: de-wrapped concrete semantic proposition stripping 'the person / the agent' "
+        "wrappers, stating the specific component/problem and settled action/conclusion in one sentence.\n"
+        "  - logic: optional (null when absent). ONLY when the point expresses a reusable "
+        "architectural trade-off, debugging methodology, or mechanism/contract principle, write one "
+        "domain-agnostic sentence stripping concrete filenames, library names, and endpoints; set "
+        "to null for routine edits, status checks, or plain scheduling.\n"
         "When several sessions interleave in one window, each message is marked with its sessi"
         "on (session A, session B ...): different sessions are different work; a point of the "
         "person responds only to agent messages of the same session, about lists only those, a"
@@ -169,7 +181,7 @@ STEP1 = {
         "\n"
         "Write in English. Return only compact JSON, no double quotes inside strings:\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
-        '":"...","happened":true}}]}}\n'
+        '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
         "\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
         "{context}\n"
@@ -348,11 +360,22 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict]) -> str:
     )
 
 
+HOLD_KINDS = ("self", "peer", "other", "assistant")
+STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypothetical")
+_EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
+
+
+def _clean_optional_field(val: object) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in _EMPTY_LOGIC else s
+
+
 def parse_step1(data: dict, roles: list[str], sessions: list | None = None) -> list[dict]:
     """SBs in the order their last message was said: {"sources": [message indexes], "situation",
-    "move", "happened"}. Unknown ids are dropped; a move whose msg is not the person's is dropped;
-    about keeps only earlier agent messages of the person's own session (``sessions`` per
-    message)."""
+    "move", "happened", ...}. Unknown ids are dropped; a move whose msg is not the person's is
+    dropped; about keeps only earlier agent messages of the person's own session."""
     if not isinstance(data, dict) or not isinstance(data.get("moves"), list):
         raise ValueError("'moves' must be a list")
     ids = {f"M{i + 1}": i for i in range(len(roles))}
@@ -372,12 +395,26 @@ def parse_step1(data: dict, roles: list[str], sessions: list | None = None) -> l
             and ids[a.strip()] < i
             and (sessions is None or sessions[ids[a.strip()]] == sessions[i])
         }
+        matter = _clean_optional_field(m.get("matter"))
+        logic = _clean_optional_field(m.get("logic"))
+        raw_holder = str(m.get("holder") or "").strip().lower()
+        raw_stance = str(m.get("stance") or "").strip().lower()
+        stance = raw_stance if raw_stance in STANCE_KINDS else ""
+        holder = (
+            raw_holder
+            if raw_holder in HOLD_KINDS
+            else ("self" if (matter or logic or stance) else "")
+        )
         out.append(
             {
                 "sources": sorted(about | {i}),
                 "situation": str(m.get("situation", "")).strip(),
                 "move": str(m["move"]).strip(),
                 "happened": m.get("happened") is not False,
+                "matter": matter,
+                "logic": logic,
+                "holder": holder,
+                "stance": stance,
             }
         )
     out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
@@ -441,16 +478,18 @@ STEP1_TOPIC = {
         "\n"
         "## SB 是什么\n"
         "1. SB 是最小的完整语义理解单元（既不断章取义，也不把一整场事件的发展过程捏成段摘要）："
-        "多条消息只有在共同补完同一个具体主张、同一个问题的一问一答或同一个微事件（拆开会残缺或曲解原意）时，"
-        "才归为这一个 SB。即使还在同一桩大事件里，只要对话推进到了下一个独立的论点、新的因果／机制解释、"
-        "明显的情绪态度反应、新的现实阻碍或行动转折（例如围绕同一场争议，依次讲「起因与对同事偏信外人的不满」"
+        "多条消息只有在共同补完同一个具体主张、同一个问题的一问一答、针对同一判断紧接着的一句直接赞同／保留／反驳"
+        "（如一方判断「某模型还有后训练空间」、对方紧接着答「试过训练所以对后训练空间谨慎」），"
+        "或同一个微事件（拆开会残缺或曲解原意）时，才归为这一个 SB。"
+        "即使还在同一桩大事件里，只要对话往下推进到了下一个独立的论点、展开新的具体经历／案例、新的因果／机制解释、"
+        "明显的情绪态度转折、新的现实阻碍或行动抉择（例如围绕同一场争议，依次讲「起因与对同事偏信外人的不满」"
         "→「主张合同相对性与非排他」→「质疑垄断信息双向收费但愿为真实服务付费」→「面对施压权衡成本后让步」），"
         "每一步推进都必须另起新的 SB（用 after 连回上一步），把事件整体的起承转合留给下一层的「段」来概括。"
         "一条消息里对几件事分别做了决定、纠正、评价或提出独立主张（哪怕没有写成 1、2、3），每件事各成一个 SB，"
         "或者归进它所回应的那一点的 SB，不要合成一个；同一条消息可以出现在几个 SB 的 turns 里。例：「报表先不改，"
         "下周再说。数据库就用 PostgreSQL 了。你接着把登录页做完」是三件事：报表暂缓、选定数据库、"
-        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。但围绕同一个具体论点的短句、过渡语、"
-        "补充说明或直接追问不要拆碎。没有内容的寒暄不成 SB。\n"
+        "继续做登录页。助手一连几条汇报讲的是几件不同的事，也是几个 SB。但围绕同一个具体判断紧邻的一句直接附和／保留／反驳、"
+        "过渡语、补充说明或直接追问不要拆碎成单句碎片。没有内容的寒暄不成 SB。\n"
         "2. SB 写的是理解，不是记录。用清晰的主干写：主语（谁）+ 谓语（做了什么：询问、讲述、"
         "解释、建议、决定、纠正、拒绝、给出……）+ 宾语（哪件事）。宾语写到能认出是哪一件事为止："
         "「吃了拉面」「改用 PostgreSQL」「去京都」，不写成「吃了东西」「改了方案」「出行」，让"
@@ -510,9 +549,10 @@ STEP1_TOPIC = {
         "\"affect\"（情绪与态度反应）或 \"hypothetical\"（假设／玩笑／反讽）。\n"
         "  - matter（必填字符串）：剥去「人说／人认为／某某回应／助手给出」等对话转述外壳、不带状态标记的"
         "纯净具体事理命题（一句话写出具体是什么事＋核心判断或结果，保留具体对象锚点，如「看车后绕开车商直接联系车主被朋友指责不守规矩，对朋友偏信车商说法感到不满」「项目数据库选定使用 PostgreSQL」）。\n"
-        "  - logic（可选字符串，无则填 null 或省略）：仅当该 SB 含有明确的因果机制、利益／权力结构、博弈权衡、"
-        "评判准则或方法论时，剥离具体领域和场景名词（不出现具体看车、车主、某股票、某软件库、人名等专名），"
-        "用一句话写出它背后可跨领域复用的底层结构关系（如「反对凭借信息渠道垄断进行无实质增值的双向抽成，认可按真实履约价值付费」"
+        "  - logic（可选字符串，无则填 null 或省略）：仅当该 SB 含有明确的因果机制、利益／契约／权力结构、博弈权衡、"
+        "评判准则、方法论，或可迁移的人际／心理互动结构（即使包裹在情绪倾诉或吐槽中，例如「团队在分歧中偏信外部角色说法而否定当事人解释」"
+        "「面对对方施压时权衡坚持的收益与代价而选择让步」）时，剥离具体领域和场景名词（不出现具体看车、车主、门卫、某股票、某软件库、人名等专名），"
+        "用一句话写出它背后可跨领域复用的底层关系模式（如「反对凭借信息渠道垄断进行无实质增值的双向抽成，认可按真实履约价值付费」"
         "「双边契约的违约责任仅约束缔约双方，公开挂牌信息不自动对第三方形成排他绑定」）。"
         "若只是日常起居、饮食购物、行程约定、纯事实记录、操作流水或简单问答，必须填 null（或省略），严禁强行拔高编造大道理。\n"
         "\n"
@@ -558,19 +598,20 @@ STEP1_TOPIC = {
         "## What an SB is\n"
         "1. An SB is the smallest complete unit of semantic understanding (neither distorted out "
         "of context nor collapsed into a whole-episode stretch summary): several messages form one "
-        "SB only when they together complete one specific point, claim, Q&A exchange, or micro-event "
-        "(where splitting would leave fragments incomplete). Even within the same ongoing episode, "
-        "whenever the talk advances to a new distinct argument, a new causal/structural reason, a "
-        "clear emotional/attitudinal reaction, a new obstacle, or an action turn, start a new SB "
-        "(linking back via after), leaving the episode's overall progression and turns to the "
-        "stretch layer. When one message decides, corrects, judges or raises several independent "
-        "points (numbered or not), each is an SB of its own, or goes into the SB of the point it "
-        "answers; do not merge them into one. One message can appear in the turns of several SBs. "
+        "SB only when they together complete one specific point, a direct Q&A exchange, an immediate "
+        "one-line agreement/reservation/rebuttal on that exact same point, or one micro-event "
+        "(where splitting would leave one-line fragments incomplete). Even within the same ongoing episode, "
+        "whenever the talk advances to a new distinct argument, unfolds a new supporting case/experience, "
+        "gives a new causal/structural reason, shifts emotional/attitudinal stance, hits a new obstacle, or "
+        "makes an action turn, start a new SB (linking back via after), leaving the episode's overall "
+        "progression and turns to the stretch layer. When one message decides, corrects, judges or raises "
+        "several independent points (numbered or not), each is an SB of its own, or goes into the SB of the "
+        "point it answers; do not merge them into one. One message can appear in the turns of several SBs. "
         "E.g. 'Leave the report as it is until next week. We'll use PostgreSQL. Go on and finish "
         "the login page' is three things: the report put off, the database chosen, the login page "
         "continued. The assistant's reports in a row on different things are several SBs too. Do "
-        "not slice short continuations or clarifications of the same single point into fragments. "
-        "Small talk with nothing in it is no SB.\n"
+        "not slice short continuations, clarifications, or immediate one-line counter-reactions on the "
+        "exact same single claim into standalone fragments. Small talk with nothing in it is no SB.\n"
         "2. An SB holds understanding, not a record. Write its clear trunk: "
         "subject (who) + verb (what they did: asks, tells, explains, suggests, decides, corrects, "
         "refuses, gives ...) + object (which matter). The object goes as far as telling which "
@@ -657,11 +698,13 @@ STEP1_TOPIC = {
         "wrappers like 'The person says / the assistant gives' and status tags, stating the specific "
         "matter and core claim/outcome cleanly.\n"
         "  - logic (optional string, null when absent): ONLY when the SB expresses an explicit causal "
-        "mechanism, incentive/power structure, strategic trade-off, evaluative principle, or methodology, "
-        "write one domain-agnostic sentence stripping concrete domain nouns (no specific real-estate, "
-        "ticker, library, or person names) to capture the reusable underlying relational pattern. "
-        "For routine daily events, logistics, factual logs, or simple Q&A, set logic to null (never "
-        "invent forced abstractions).\n"
+        "mechanism, incentive/contract/power structure, strategic trade-off, evaluative principle, "
+        "methodology, or transferable interpersonal/psychological relational dynamic (even when voiced "
+        "inside an emotional/grievance turn, e.g. 'close ties deferring to external strangers' lecturing "
+        "over an insider's firsthand explanation'), write one domain-agnostic sentence stripping concrete "
+        "domain nouns (no specific real-estate, ticker, library, role-title, or person names) to capture "
+        "the reusable underlying relational pattern. For routine daily events, meals/shopping/schedules, "
+        "factual logs, or simple Q&A, set logic to null (never invent forced abstractions).\n"
         "\n"
         "## Where to stop\n"
         "One answer holds about {cap} SBs at most. Compile in order; when the next thing would "
@@ -771,9 +814,10 @@ _INTERLEAVED_NOTE = {
         "- 消息头标着「人」的是记录本人，主语一律写「人」（绝不写说话者 A）；其他带名字的参与者按其名字写，"
         "写出对方围绕这一点的主要观点、回应或决定（不按 AI 助手压缩）。\n"
         "- 多人即时聊天常有两件事在相邻几条里交错穿插（如 M1 问 A、M2 提 B、M3 答 A、M6 答 B）："
-        "同一窗口内短暂穿插但仍在补完同一个具体点的，ANALYSIS 标「同 M1」，并在 JSON 里合进那一点的同一个 SB"
-        "（turns 可写不连续范围，如 \"M1,M3-M5\"）；若在同一桩事件里推进到了新的独立论点、新的原因解释、"
-        "情绪反应或行动转折，则标「新」（不标「（断）」）另起 SB 并用 after 连回上一步；"
+        "同一窗口内短暂穿插但仍在补完同一个具体点，或针对同一判断紧接着给出的一句直接附和／保留／反驳，"
+        "ANALYSIS 标「同 M1」，并在 JSON 里合进那一点的同一个 SB"
+        "（turns 可写不连续范围，如 \"M1,M3-M5\"）；若在同一桩事件里推进到了新的独立论点、展开新案例经历、新的原因解释、"
+        "情绪转折或行动抉择，则标「新」（不标「（断）」）另起 SB 并用 after 连回上一步；"
         "离开这桩事件转入另一件事才标「新（断）」。\n"
     ),
     "en": (
@@ -1054,18 +1098,6 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
             "trimmed": removed, "retained": kept_srcs, "reason": reason,
             "text": sb["situation"].rsplit(" [", 1)[0],
         })
-
-
-HOLD_KINDS = ("self", "peer", "other", "assistant")
-STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypothetical")
-_EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
-
-
-def _clean_optional_field(val: object) -> str:
-    if val is None or isinstance(val, bool):
-        return ""
-    s = str(val).strip()
-    return "" if s.lower() in _EMPTY_LOGIC else s
 
 
 def parse_step1_chat(

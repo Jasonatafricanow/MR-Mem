@@ -269,14 +269,17 @@ def cross_domain_logic_pairs(
     matter_vecs: Mapping[str, Sequence[float] | np.ndarray],
     logic_vecs: Mapping[str, Sequence[float] | np.ndarray],
     *,
-    min_logic_sim: float = 0.58,
-    max_matter_sim: float = 0.62,
+    unit_of: Mapping[str, str] | None = None,
+    min_logic_sim: float = 0.40,
+    max_matter_sim: float = 0.58,
     top_k: int = 20,
 ) -> list[LogicBridgeCandidate]:
     """Find SB pairs with strong alignment in V_logic yet distinct surface domains in V_matter.
 
     Operationalizes LCE cross-domain underlying-logic discovery (0 LLM calls):
     - Trivial daily SBs have no entry in `logic_vecs` and never enter the candidate pool.
+    - When `unit_of` (e.g. `sb_id -> stretch_id`) is given, SBs inside the same stretch/episode
+      are skipped so intra-episode continuity never crowds out cross-episode bridges.
     - Pairs sharing the same concrete topic (`matter_sim > max_matter_sim`) are filtered out
       because ordinary `V_matter` retrieval already links them.
     """
@@ -297,7 +300,10 @@ def cross_domain_logic_pairs(
     cands: list[LogicBridgeCandidate] = []
     n = len(ids)
     for i in range(n):
+        ua = unit_of.get(ids[i], "") if unit_of is not None else ""
         for j in range(i + 1, n):
+            if ua and unit_of is not None and ua == unit_of.get(ids[j], ""):
+                continue
             ls = float(l_sim[i, j])
             ms = float(m_sim[i, j])
             if ls >= min_logic_sim and ms <= max_matter_sim:

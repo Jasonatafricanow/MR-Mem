@@ -191,12 +191,17 @@ class LineReadPolicy:
     # >0: optional legacy safety net keeping short/medium user messages whole (still stripping
     # pasted blocks) instead of slicing to own-spans; default 0 preserves strict fragment readout.
     user_full_under: int = 0
+    # >0: opt-in cross-domain V_logic dense retrieval arm from Qdrant `memory_logic`, contributing
+    # SBs whose underlying relational pattern matches the query via RRF.
+    logic_k: int = 0
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
         policy = cls(**(value or {}))
         if min(policy.raw_k, policy.sb_k, policy.sbs) < 1:
             raise ValueError("line_read needs positive raw_k, sb_k, sbs")
+        if policy.logic_k < 0:
+            raise ValueError("line_read logic_k must be >= 0")
         if policy.assistant not in ("step", "told", "told_raw"):
             raise ValueError("line_read assistant must be 'step', 'told' or 'told_raw'")
         if policy.anchors not in ("ranked", "hits"):
@@ -233,11 +238,10 @@ def rank_blocks(
     rrf_k: int = 60,
     closest: Callable[[Sequence[str]], str] | None = None,
     stretch_hits: Sequence[Sequence[str]] = (),
+    logic_hits: Sequence[str] = (),
 ) -> list[str]:
-    """SB ids by reciprocal rank over route 1 (raw hit -> its SBs) and route 2 (SB search).
-    ``closest(blocks)``: of a hit message's SBs, the one the question is about; the hit's rank
-    goes to it alone, so a message cut into many SBs does not push the next hits down (the
-    others still come by route 2). None: every SB of the message takes the hit's rank."""
+    """SB ids by reciprocal rank over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
+    route 3 (stretch summaries), and optional route 4 (SB V_logic search)."""
     score: dict[str, float] = {}
     for rank, record in enumerate(raw_records, 1):
         blocks = list(blocks_for_record(record))
@@ -249,6 +253,9 @@ def rank_blocks(
     for rank, members in enumerate(stretch_hits, 1):
         for block in members:
             score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
+    # route 4 (opt-in): SBs whose de-topicalized V_logic matches the query
+    for rank, block in enumerate(logic_hits, 1):
+        score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
     first = {
         b: i
         for i, b in enumerate(
@@ -257,6 +264,7 @@ def rank_blocks(
                     *(b for r in raw_records for b in blocks_for_record(r)),
                     *sb_hits,
                     *(b for members in stretch_hits for b in members),
+                    *logic_hits,
                 ]
             )
         )
