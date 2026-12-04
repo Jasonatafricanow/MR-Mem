@@ -896,6 +896,7 @@ def compose(
             found_here = [b for b in owners_here if b in found]
             if hang(found_here or owners_here, m, text):
                 under_sb.add(record)
+                carried.add(record)
     part_of: dict[str, str] = {}
     known_parts: dict[str, dict] = {}
     if policy.by_stretch:  # the SBs found, by the part of the line they are in

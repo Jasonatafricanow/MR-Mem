@@ -740,7 +740,13 @@ def test_multi_speaker_interleaved_chat_preserves_peers_and_merges_threads(tmp_p
             compile_input={"assistant_head": 20, "agent_steps": True, "blocks": True},
             raw_base=True,
             raw_pieces=True,
-            line_read={"by_stretch": True, "raw_under_sb": True, "sbs": 4, "raw_k": 10},
+            line_read={
+                "by_stretch": True,
+                "raw_under_sb": True,
+                "sb_raw": True,
+                "sbs": 4,
+                "raw_k": 1,
+            },
         ),
         compiler=SemanticCompiler(
             backend, scene="chat", assistant_head=20, agent_steps=True, blocks=True
@@ -801,5 +807,6 @@ def test_multi_speaker_interleaved_chat_preserves_peers_and_merges_threads(tmp_p
         joined = "\n".join(x["content"] for x in found)
         assert "小林]" in joined and "老周]" in joined
         assert "专注取决于大脑自身状态" in joined
+        assert joined.count("确实，生理状态决定归因方向") == 1
     finally:
         rt.close()
