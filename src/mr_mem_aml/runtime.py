@@ -2347,6 +2347,23 @@ class MemoryRuntime:
                 for sr in mem.provenance.source_refs
             )
 
+        hu_chars_cache: dict[str, int] = {}
+
+        def _sb_allows_ai_raw(b: str) -> bool:
+            if b not in hu_chars_cache:
+                mem = self.core.canonical.get(b)
+                if mem is None:
+                    hu_chars_cache[b] = 0
+                else:
+                    tot = 0
+                    for sr in mem.provenance.source_refs:
+                        if not _is_ai_rec(sr.record_id):
+                            m = self.source.message_by_record(sr.record_id)
+                            if m is not None:
+                                tot += len(m.content)
+                    hu_chars_cache[b] = tot
+            return hu_chars_cache[b] <= 2500
+
         finders: list[str] = []
         ai_finders: list[str] = []
         ai_top_joint: list[str] = []
@@ -2373,10 +2390,16 @@ class MemoryRuntime:
             mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
             for m_idx, (unit, _) in enumerate(mixed_units):
                 r = unit.record_id
-                if _is_ai_rec(r) and self._owners(unit) and ai_per_rec.get(r, 0) < 2:
+                u_owners = self._owners(unit)
+                if (
+                    _is_ai_rec(r)
+                    and u_owners
+                    and any(_sb_allows_ai_raw(b) for b in u_owners)
+                    and ai_per_rec.get(r, 0) < 2
+                ):
                     ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
                     _record_unit(unit)
-                    joint_bs = [b for b in self._owners(unit) if _is_human_sb(b)]
+                    joint_bs = [b for b in u_owners if _is_human_sb(b) and _sb_allows_ai_raw(b)]
                     if joint_bs and m_idx < policy.raw_k and r not in ai_finders:
                         ai_finders.append(r)
                     if joint_bs and m_idx < 3:
@@ -2515,11 +2538,17 @@ class MemoryRuntime:
                             found.add(b)
                             hit_blocks.append(b)
             if not policy.told_finds and found:
-                sub_ai = self.raw.search(
-                    user_id,
-                    text,
-                    min(max(policy.raw_k * 2, 20), 100),
-                    allow=lambda u: _is_ai_rec(u.record_id) and bool(found & set(self._owners(u))),
+                ai_ok_found = {b for b in found if _sb_allows_ai_raw(b)}
+                sub_ai = (
+                    self.raw.search(
+                        user_id,
+                        text,
+                        min(max(policy.raw_k * 2, 20), 100),
+                        allow=lambda u: _is_ai_rec(u.record_id)
+                        and bool(ai_ok_found & set(self._owners(u))),
+                    )
+                    if ai_ok_found
+                    else []
                 )
                 for unit, _ in sub_ai:
                     r = unit.record_id

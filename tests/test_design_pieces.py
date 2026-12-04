@@ -378,3 +378,50 @@ def test_compressed_standing_instruction_carries_its_own_raw_words():
     assert sum("relevant emoji" in i["content"] for i in items) == 1
 
 
+def test_consecutive_pasted_document_chunks_coalesce_without_mid_sentence_headers():
+    msgs = {
+        "c1": lr.RawMessage("Invoice #10 - 2025 posters final", "user", None, (1, 1)),
+        "c2": lr.RawMessage("payment - $5,600 Sent invoice", "user", None, (1, 2)),
+        "c3": lr.RawMessage("Please reconstruct the schedule.", "user", None, (1, 3)),
+    }
+    steps = {"doc": lr.Step("The person pastes theatre invoices", None, True, (1, 1))}
+    ptr = {
+        "chars": True,
+        "own": {"c3": [(0, len(msgs["c3"].text))]},
+        "parts": [],
+        "pasted": {
+            "c1": [(0, len(msgs["c1"].text))],
+            "c2": [(0, len(msgs["c2"].text))],
+        },
+    }
+    pasted_map = {
+        "c1": [(0, len(msgs["c1"].text))],
+        "c2": [(0, len(msgs["c2"].text))],
+        "c3": [],
+    }
+    items = lr.compose(
+        "posters final payment schedule",
+        ["doc"],
+        ["c1"],
+        hit_chars={"c1": [(0, len(msgs["c1"].text))]},
+        step=steps.__getitem__,
+        sources=lambda _: ["c1", "c2", "c3"],
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(
+            raw_of_sb="hits", sb_raw=True, raw_under_sb=True, marks=False, assistant="told"
+        ),
+        pointers=lambda _: ptr,
+        pasted=lambda r: pasted_map.get(r, ()),
+        blocks_of=lambda _: ["doc"],
+        relevance=lambda _: 0.9,
+    )
+    content = items[0]["content"]
+    assert "[S1 #1 - S1 #3 Person] [Attached / pasted text]" in content
+    assert "Invoice #10 - 2025 posters final payment - $5,600 Sent invoice" in content
+    assert content.count("[Attached / pasted text]") == 1
+
+
+

@@ -650,7 +650,22 @@ def compose(
             )
             for r, m in st_msgs:
                 p_sp = pasted(r) if m.role == "user" else ()
-                given_st = own_words(m.text, st_spans[r], p_sp, lang)
+                sp_r = st_spans[r]
+                if sp_r is not None and m.text:
+                    cov = 0
+                    cur_s, cur_e = -1, -1
+                    for a, b_ in sorted(tuple(x) for x in sp_r):
+                        if a <= cur_e:
+                            cur_e = max(cur_e, b_)
+                        else:
+                            if cur_e > cur_s:
+                                cov += cur_e - cur_s
+                            cur_s, cur_e = a, b_
+                    if cur_e > cur_s:
+                        cov += cur_e - cur_s
+                    if cov * 20 >= len(m.text) * 17:
+                        sp_r = None
+                given_st = own_words(m.text, sp_r, p_sp, lang)
                 if len(given_st) > st_sb_chars.get(r, 0) + 60:
                     standing_raw_lines.append(
                         f"[{at_m(m)} {who_of(m)}] {given_st}".replace("[ ", "[", 1)
@@ -990,14 +1005,69 @@ def compose(
             hanging.setdefault(max(at, key=_rel), []).append((m, text))
         return bool(at)
 
+    def _join_consecutive(body0: str, body1: str) -> str:
+        b0 = body0.rstrip(" ")
+        b1 = body1.lstrip(" ")
+        if not b0:
+            return b1
+        if not b1:
+            return b0
+        if b0.endswith("\n") or b1.startswith(("#", "- ", "* ", "|", ">", "```")):
+            return b0.rstrip("\n") + "\n" + b1
+        return b0 + " " + b1
+
     def hung_under(b: str) -> list[str]:  # what hangs under a step, in message order
-        return [
-            text
-            for _, text in sorted(
-                hanging.get(b, ()),
-                key=lambda x: (x[0].place is None, x[0].place or (0, 0), x[0].time or datetime.min),
+        ordered = sorted(
+            hanging.get(b, ()),
+            key=lambda x: (x[0].place is None, x[0].place or (0, 0), x[0].time or datetime.min),
+        )
+        if len(ordered) <= 1:
+            return [text for _, text in ordered]
+        pasted_tag = PASTED_HEAD[lang] + "\n"
+        groups: list[list[tuple[RawMessage, str, str | None]]] = []
+        for m, text in ordered:
+            prefix = f"[{at_m(m)} {who_of(m)}] ".replace("[ ", "[", 1)
+            body = text[len(prefix) :] if text.startswith(prefix) else None
+            can_merge = (
+                body is not None
+                and m.role == "user"
+                and m.place is not None
+                and "pasted text here," not in body
+                and "贴进来的文字" not in body
             )
-        ]
+            if (
+                can_merge
+                and groups
+                and groups[-1][0][2] is not None
+                and groups[-1][0][2].startswith(pasted_tag)
+                and groups[-1][-1][2] is not None
+                and groups[-1][-1][0].role == "user"
+                and groups[-1][-1][0].place is not None
+                and groups[-1][-1][0].place[0] == m.place[0]
+                and groups[-1][-1][0].place[1] + 1 == m.place[1]
+            ):
+                groups[-1].append((m, text, body))
+            else:
+                groups.append([(m, text, body if can_merge else None)])
+        merged_out: list[str] = []
+        for g in groups:
+            if len(g) == 1 or g[0][2] is None:
+                merged_out.extend(t for _, t, _ in g)
+                continue
+            m_first, m_last = g[0][0], g[-1][0]
+            span_at = f"{at_m(m_first)} - {at_m(m_last)}"
+            head = f"[{span_at} {who_of(m_first)}] ".replace("[ ", "[", 1)
+            has_pasted = any((b_ or "").startswith(pasted_tag) for _, _, b_ in g)
+            acc = ""
+            for _, _, b_ in g:
+                chunk = (b_ or "")
+                if chunk.startswith(pasted_tag):
+                    chunk = chunk[len(pasted_tag) :]
+                acc = _join_consecutive(acc, chunk) if acc else chunk
+            if has_pasted:
+                acc = pasted_tag + acc
+            merged_out.append(head + acc)
+        return merged_out
 
     carried: set[str] = set(raw_records) | standing_raw_records  # raw hits given anyway
 
