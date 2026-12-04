@@ -1385,10 +1385,10 @@ STRETCH = {
         "目标。\n"
         "6. from：某一段重新谈起 EARLIER 里以前某一段的事，from 填那一段的编号（T2）；前因里用话"
         "写明接着哪件事。摘要里不写 T、N、s、o 这些编号（读的人看不到它们）。\n"
-        "7. settles：本次某个 SB 是人交代 IN PROGRESS 里某件还没发生的事有了下文：做完了、定了、"
-        "取消了，或者改了（改期、改地方、换了做法），写 "
-        '{{"s5": ["N2"]}}。同一件事才算，只是话题相近不算；只有人的话算，助手这么说不算，'
-        "人只是再问一次也不算。\n"
+        "7. settles：上面某个 SB（o 或 s）是人交代 IN PROGRESS 里某件还没发生的事有了下文：做完"
+        "了、定了、取消了，或者改了（改期、改地方、换了做法），写 "
+        '{{"o2": ["N1"], "s5": ["N2"]}}。同一件事才算，只是话题相近不算；只有人的话算，助手这么说'
+        "不算，人只是再问一次也不算。\n"
         "\n"
         "只输出 JSON：\n"
         '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
@@ -1446,11 +1446,11 @@ STRETCH = {
         "6. from: when a stretch takes up again what an earlier stretch in EARLIER was about, "
         "from names it (T2); its cause says in words which matter it carries on. No T, N, s or "
         "o number goes into a summary (its reader does not see them).\n"
-        "7. settles: an SB here in which the person says what became of something IN PROGRESS "
-        "that had not happened yet: done, decided, called off, or changed (another date, another "
-        "place, another way): "
-        '{{"s5": ["N2"]}}. Only the same thing counts, not a similar topic; only the person\'s '
-        "words count, not the assistant saying so, nor the person just asking again.\n"
+        "7. settles: an SB above (o or s) in which the person says what became of something IN "
+        "PROGRESS that had not happened yet: done, decided, called off, or changed (another date, "
+        "another place, another way): "
+        '{{"o2": ["N1"], "s5": ["N2"]}}. Only the same thing counts, not a similar topic; only '
+        "the person's words count, not the assistant saying so, nor the person just asking again.\n"
         "\n"
         "Output only JSON:\n"
         '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
@@ -1615,21 +1615,29 @@ def parse_stretches(
             }
         )
     settles: dict[int, list[int]] = {}
+    open_settles: dict[int, list[int]] = {}
     for key, refs in (data.get("settles") or {}).items():
         k = str(key).strip()
-        if k[:1] == "s" and k[1:].isdigit() and 0 < int(k[1:]) <= n_sbs:
-            got = [
-                int(r[1:]) - 1
-                for r in (refs if isinstance(refs, list) else [refs])
-                if str(r)[:1] == "N" and str(r)[1:].isdigit() and 0 < int(str(r)[1:]) <= n_progress
-            ]
-            if got:
-                settles[int(k[1:]) - 1] = got
+        if not (k[:1] in ("s", "o") and k[1:].isdigit()):
+            continue
+        idx_1 = int(k[1:])
+        got = [
+            int(r[1:]) - 1
+            for r in (refs if isinstance(refs, list) else [refs])
+            if str(r)[:1] == "N" and str(r)[1:].isdigit() and 0 < int(str(r)[1:]) <= n_progress
+        ]
+        if not got:
+            continue
+        if k[0] == "s" and 0 < idx_1 <= n_sbs:
+            settles[idx_1 - 1] = got
+        elif k[0] == "o" and 0 < idx_1 <= n_open:
+            open_settles[idx_1 - 1] = got
     return {
         "stretches": out,
         "open_summary": open_summary,
         "open_from": open_from,
         "settles": settles,
+        "open_settles": open_settles,
     }
 
 
