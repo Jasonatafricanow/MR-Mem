@@ -1428,7 +1428,9 @@ class MemoryRuntime:
             open_t, open_sbs = None, []
 
         flush_closed = not tail
-        max_open = int((self.config.compile_input or {}).get("max_open_stretch", 0) or 0)
+        ci = self.config.compile_input or {}
+        raw_max_open = ci.get("max_open_stretch", 12)
+        max_open = int(raw_max_open) if raw_max_open is not None else 0
         if not has_natural_breakpoint(
             sbs_breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
         ):
