@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher, unified_diff
 
+from mr_mem.memory.providers.bm25 import lexical_tokens
 from mr_mem_aml.moves import code_lines, is_code, paragraphs, span_key
 
 SIDE = {
@@ -40,6 +41,25 @@ PASTED = {
     "zh": "〔这里有贴进来的文字 {} 字，没有带出〕",
     "en": "[pasted text here, {} characters, left out]",
 }
+PASTED_HEAD = {
+    "zh": "〔附带／贴入文本〕",
+    "en": "[Attached / pasted text]",
+}
+_QUERY_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+        "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him",
+        "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "might", "more",
+        "my", "no", "not", "of", "on", "or", "our", "out", "over", "s", "she", "should", "so",
+        "some", "such", "t", "than", "that", "the", "their", "them", "then", "there", "these",
+        "they", "this", "to", "too", "up", "us", "very", "was", "we", "were", "what", "when",
+        "where", "which", "who", "whom", "why", "will", "with", "would", "you", "your",
+        "的", "了", "是", "在", "我", "你", "他", "她", "它", "我们", "你们", "他们",
+        "什么", "怎么", "为什么", "哪", "哪个", "哪些", "吗", "呢", "吧", "啊", "和", "与",
+        "或", "及", "把", "被", "让", "给", "对", "从", "到", "有", "没有", "这", "那",
+        "这个", "那个", "这些", "那些",
+    }
+)
 THREAD = {
     "zh": "【问题所在的一段：总结，以及其中和问题最相关的步骤】",
     "en": "[The stretch the question is on: its summary, and its steps nearest the question]",
@@ -240,9 +260,10 @@ def rank_blocks(
     closest: Callable[[Sequence[str]], str] | None = None,
     stretch_hits: Sequence[Sequence[str]] = (),
     logic_hits: Sequence[str] = (),
+    stretch_step: int = 4,
 ) -> list[str]:
     """SB ids by reciprocal rank over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
-    route 3 (stretch summaries), and optional route 4 (SB V_logic search)."""
+    route 3 (stretch summaries with intra-stretch step-down), and optional route 4 (V_logic)."""
     score: dict[str, float] = {}
     for rank, record in enumerate(raw_records, 1):
         blocks = list(blocks_for_record(record))
@@ -250,10 +271,11 @@ def rank_blocks(
             score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
     for rank, block in enumerate(sb_hits, 1):
         score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
-    # route 3: the stretches the question points to, each lifting its SBs by its own rank
+    # route 3: located stretches lift closest steps first without flat-flooding large stretches
+    step_stride = max(0, stretch_step)
     for rank, members in enumerate(stretch_hits, 1):
-        for block in members:
-            score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
+        for m_idx, block in enumerate(members):
+            score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank + m_idx * step_stride)
     # route 4 (opt-in): SBs whose de-topicalized V_logic matches the query
     for rank, block in enumerate(logic_hits, 1):
         score[block] = score.get(block, 0.0) + 1 / (rrf_k + rank)
@@ -367,17 +389,23 @@ def cut_chars(text: str, spans) -> str:
     return "\n".join(out) or text.strip()
 
 
-def own_words(text: str, spans, pasted_spans, lang: str) -> str:
-    """The spans of a person's message without the pasted text in them; a fixed note says how
-    much was left out (the SB it hangs under says what the pasted text is about)."""
-    spans = [(0, len(text))] if spans is None else sorted({tuple(x) for x in spans})
+def _split_own_and_pasted(
+    text: str, spans, pasted_spans
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], int]:
+    """Split ``spans`` into (own_non_pasted_spans, pasted_in_spans, pasted_char_count)."""
+    spans_norm = [(0, len(text))] if spans is None else sorted({tuple(x) for x in spans})
     cut_out = sorted(tuple(x) for x in (pasted_spans or ()))
     if not cut_out:
-        return cut_chars(text, spans)
-    left, gone = [], 0
-    for s, e in spans:
+        return spans_norm, [], 0
+    left: list[tuple[int, int]] = []
+    pasted_in: list[tuple[int, int]] = []
+    gone = 0
+    for s, e in spans_norm:
         pieces = [(s, e)]
         for c, d in cut_out:
+            os_, oe = max(s, c), min(e, d)
+            if os_ < oe and text[os_:oe].strip():
+                pasted_in.append((os_, oe))
             nxt = []
             for a, b in pieces:
                 gone += max(0, min(b, d) - max(a, c))
@@ -387,8 +415,49 @@ def own_words(text: str, spans, pasted_spans, lang: str) -> str:
                     nxt.append((max(a, d), b))
             pieces = nxt
         left += [p for p in pieces if text[p[0] : p[1]].strip()]
+    return left, sorted(set(pasted_in)), gone
+
+
+def _query_hits_pasted(
+    question: str,
+    own_text: str,
+    pasted_text: str,
+    *,
+    has_embedding: bool = False,
+    sb_relevant: bool = True,
+) -> bool:
+    """Whether a direct raw hit matched inside ``pasted_text`` rather than only ``own_text``."""
+    if not pasted_text.strip():
+        return False
+    q_terms = {t for t in lexical_tokens(question) if len(t) > 1 and t not in _QUERY_STOPWORDS}
+    if not own_text.strip():
+        if has_embedding:
+            return sb_relevant
+        return bool(q_terms & set(lexical_tokens(pasted_text)))
+    if not q_terms:
+        return False
+    own_ov = q_terms & set(lexical_tokens(own_text))
+    pasted_ov = q_terms & set(lexical_tokens(pasted_text))
+    unique_pasted = pasted_ov - own_ov
+    min_unique = 2 if len(pasted_text) > 400 else 1
+    return len(unique_pasted) >= min_unique and (not own_ov or len(pasted_ov) > len(own_ov))
+
+
+def own_words(
+    text: str, spans, pasted_spans, lang: str, *, include_pasted: bool = False
+) -> str:
+    """The spans of a person's message without the pasted text in them; a fixed note says how
+    much was left out (the SB it hangs under says what the pasted text is about). When
+    ``include_pasted`` is True (e.g. a direct raw hit inside the pasted material, or a pure
+    pasted document under a chosen anchor SB), the pasted spans are included under an explicit
+    provenance header so they are never mistaken for the person's own spoken claim."""
+    left, pasted_in, gone = _split_own_and_pasted(text, spans, pasted_spans)
     if not gone:
-        return cut_chars(text, spans)
+        spans_norm = [(0, len(text))] if spans is None else sorted({tuple(x) for x in spans})
+        return cut_chars(text, spans_norm)
+    if include_pasted and pasted_in:
+        pasted_block = f"{PASTED_HEAD[lang]}\n{cut_chars(text, pasted_in)}"
+        return f"{cut_chars(text, left)}\n{pasted_block}" if left else pasted_block
     note = PASTED[lang].format(gone)
     return (cut_chars(text, left) + "\n" + note) if left else note
 
@@ -603,11 +672,22 @@ def compose(
                 out += [told(b, ""), *hung(b)]
         return "\n".join(out)
 
+    def _rel(b: str) -> float:
+        return float(relevance(b) or 0.0)
+
     # the fused search finds anchors; the Line around them finds the rest
     around = sorted(
-        near(top, parents, children, policy.reach) - seen, key=lambda b: (-relevance(b), b)
+        near(top, parents, children, policy.reach) - seen, key=lambda b: (-_rel(b), b)
     )
     found = set(top)  # what the search found; the Line adds the rest
+    max_found_rel = max((_rel(b) for b in found), default=0.0)
+    has_emb = max_found_rel > 0.0
+
+    def _pasted_sb_relevant(b: str) -> bool:
+        if not has_emb:
+            return True
+        rb = _rel(b)
+        return rb >= 0.25 and rb >= 0.75 * max_found_rel
     top = [*top, *([] if policy.by_stretch else around[: policy.extend])]
     if (
         policy.thread_k and not policy.by_stretch
@@ -619,7 +699,7 @@ def compose(
         for n, t in enumerate(x for x in thread_hits if x in known):
             mine = [b for b in known[t]["members"] if step(b).text and b not in seen]
             near_ = sorted(
-                sorted(mine, key=lambda b: (-relevance(b), b))[: policy.thread_sbs],
+                sorted(mine, key=lambda b: (-_rel(b), b))[: policy.thread_sbs],
                 key=lambda b: (*_order(step(b)), b),
             )
             seen |= set(near_)
@@ -696,7 +776,8 @@ def compose(
             own = {
                 r: p for r, p in ptr["own"].items() if not any(r in d for d in ptr["parts"])
             }  # a part points into it
-            for d in [own, *ptr["parts"]]:
+            pasted_map = ptr.get("pasted") or {}
+            for d in [own, pasted_map, *ptr["parts"]]:
                 for record, p in d.items():
                     if hit is not None and record not in hit:
                         continue
@@ -722,18 +803,18 @@ def compose(
             policy.fuse_near and policy.assistant == "told" and not policy.sb_raw_assistant
         )
         hits_here = set(raw_records) | set(uncompiled_records)
-        found = [
+        records_found = [
             (r, m)
             for r in dict.fromkeys([*keep, *chars])
             if (m := message(r)) is not None
             and not (no_told_raw and not is_human(m) and r not in hits_here)
         ]
         if no_told_raw:  # by paragraphs or by character spans, the assistant's give the hit
-            for r, m in found:
+            for r, m in records_found:
                 if not is_human(m):
                     chars.pop(r, None)
                     keep[r] = hit_keep(r)
-        found.sort(
+        records_found.sort(
             key=lambda x: (
                 x[1].place is None,
                 x[1].place or (0, 0),
@@ -764,20 +845,52 @@ def compose(
             return re.sub(r"(```[^\n]*)\n(.*?)\n?```", one, text, flags=re.S)
 
         given_ = []
-        for record, m in found:
+        for record, m in records_found:
             full_user = (
                 m.role == "user"
                 and policy.user_full_under > 0
                 and len(m.text) <= policy.user_full_under
             )
+            p_spans = pasted(record) if m.role == "user" else ()
+            rec_sb_ok = any(
+                _pasted_sb_relevant(b) for b in blocks_of(record) if b in found
+            ) or (not blocks_of(record) and not has_emb)
             if record in chars:
-                text = (
-                    own_words(m.text, None if full_user else chars[record], pasted(record), lang)
-                    if m.role == "user"
-                    else cut_chars(m.text, chars[record])
-                )
+                if m.role == "user":
+                    use_spans = None if full_user else chars[record]
+                    inc_pasted = False
+                    if p_spans and (record in hits_here or rec_sb_ok):
+                        left_sp, pst_sp, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
+                        if record in hits_here:
+                            inc_pasted = _query_hits_pasted(
+                                question,
+                                cut_chars(m.text, left_sp) if left_sp else "",
+                                cut_chars(m.text, pst_sp) if pst_sp else "",
+                                has_embedding=has_emb,
+                                sb_relevant=rec_sb_ok,
+                            )
+                        else:
+                            inc_pasted = not left_sp and rec_sb_ok
+                    text = own_words(
+                        m.text, use_spans, p_spans, lang, include_pasted=inc_pasted
+                    )
+                else:
+                    text = cut_chars(m.text, chars[record])
             elif full_user:
-                text = own_words(m.text, None, pasted(record), lang)
+                inc_pasted = False
+                if p_spans and (record in hits_here or rec_sb_ok):
+                    left_sp, pst_sp, _ = _split_own_and_pasted(m.text, None, p_spans)
+                    if record in hits_here:
+                        inc_pasted = _query_hits_pasted(
+                            question,
+                            cut_chars(m.text, left_sp) if left_sp else "",
+                            cut_chars(m.text, pst_sp) if pst_sp else "",
+                            has_embedding=has_emb,
+                            sb_relevant=rec_sb_ok,
+                        )
+                    else:
+                        inc_pasted = not left_sp and rec_sb_ok
+                text = own_words(m.text, None, p_spans, lang, include_pasted=inc_pasted)
             else:
                 text = cut(m.text, keep[record])
             if policy.code_diff:
@@ -802,7 +915,7 @@ def compose(
             if policy.assistant != "told" or said(b) or (hit_chars is not None and not is_human(m))
         ]
         if at:
-            hanging.setdefault(max(at, key=relevance), []).append((m, text))
+            hanging.setdefault(max(at, key=_rel), []).append((m, text))
         return bool(at)
 
     def hung_under(b: str) -> list[str]:  # what hangs under a step, in message order
@@ -828,7 +941,10 @@ def compose(
                     want.setdefault(record, []).append(("keep", span(block, record)))
                     pointed.setdefault(record, []).append(block)
                 continue
-            for d in [ptr["own"], *ptr["parts"]]:
+            maps = [ptr["own"], *ptr["parts"]]
+            if ptr.get("pasted") and _pasted_sb_relevant(block):
+                maps.append(ptr["pasted"])
+            for d in maps:
                 for record, p in d.items():
                     want.setdefault(record, []).append(("chars" if ptr.get("chars") else "keep", p))
                     pointed.setdefault(record, []).append(block)
@@ -842,6 +958,7 @@ def compose(
             ),
             key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min),
         )
+        raw_hit_set = set(raw_records)
         out = []
         for record, m in got:
             ps = want[record]
@@ -850,13 +967,34 @@ def compose(
                 and policy.user_full_under > 0
                 and len(m.text) <= policy.user_full_under
             )
+            p_spans = pasted(record) if m.role == "user" else ()
+            sb_pasted_ok = bool(p_spans) and any(
+                _pasted_sb_relevant(b)
+                and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                for b in pointed.get(record, ())
+            )
             if any(p is None for _, p in ps):
-                given = m.text.strip()
+                if m.role == "user" and p_spans:
+                    left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
+                    given = own_words(
+                        m.text, None, p_spans, lang, include_pasted=not left_sp and sb_pasted_ok
+                    )
+                else:
+                    given = m.text.strip()
             elif full_user:
-                given = own_words(m.text, None, pasted(record), lang)
-            elif all(kind == "chars" for kind, _ in ps):
+                left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
                 given = own_words(
-                    m.text, [tuple(x) for _, p in ps for x in p], pasted(record), lang
+                    m.text, None, p_spans, lang, include_pasted=not left_sp and sb_pasted_ok
+                )
+            elif all(kind == "chars" for kind, _ in ps):
+                use_spans = [tuple(x) for _, p in ps for x in p]
+                left_sp, _, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
+                given = own_words(
+                    m.text,
+                    use_spans,
+                    p_spans,
+                    lang,
+                    include_pasted=not left_sp and sb_pasted_ok,
                 )
             else:
                 given = cut(

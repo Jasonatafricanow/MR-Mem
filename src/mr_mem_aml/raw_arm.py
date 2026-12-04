@@ -282,33 +282,63 @@ class RawArm:
     def unit(self, unit_id: str) -> RawUnit | None:
         return self._by_id.get(unit_id)
 
-    def _bm25(self, user_id: str, text: str, limit: int) -> list[tuple[str, float]]:
+    def _bm25(
+        self, user_id: str, text: str, limit: int, allow=None
+    ) -> list[tuple[str, float]]:
         index = self._users[user_id]
         terms = tuple(dict.fromkeys(lexical_tokens(text)))
         if not terms or not index.lengths:
             return []
-        n = len(index.lengths)
-        avg = sum(index.lengths.values()) / n
+        if allow is None:
+            lengths = index.lengths
+        else:
+            lengths = {
+                uid: ln
+                for uid, ln in index.lengths.items()
+                if (u := index.units.get(uid)) is not None and allow(u)
+            }
+            if not lengths:
+                return []
+        n = len(lengths)
+        avg = sum(lengths.values()) / n
         scores: dict[str, float] = defaultdict(float)
         for term in terms:
             posting = index.postings.get(term)
             if not posting:
                 continue
-            idf = math.log(1.0 + (n - len(posting) + 0.5) / (len(posting) + 0.5))
+            df = len(posting) if allow is None else sum(1 for uid in posting if uid in lengths)
+            if not df:
+                continue
+            idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
             for unit_id, tf in posting.items():
-                denom = tf + self.k1 * (1.0 - self.b + self.b * index.lengths[unit_id] / avg)
+                if unit_id not in lengths:
+                    continue
+                denom = tf + self.k1 * (1.0 - self.b + self.b * lengths[unit_id] / avg)
                 scores[unit_id] += idf * (tf * (self.k1 + 1.0)) / denom
         return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
-    def _dense(self, user_id: str, text: str, limit: int) -> list[tuple[str, float]]:
+    def _dense(
+        self, user_id: str, text: str, limit: int, allow=None
+    ) -> list[tuple[str, float]]:
         index = self._users[user_id]
         if index.vectors is None or not index.ids:
             return []
         q = np.asarray(self.embedding.embed(text[:DENSE_MAX_CHARS]), dtype=np.float32)
         q /= max(float(np.linalg.norm(q)), 1e-12)
         scores = index.vectors @ q
-        order = np.argsort(-scores, kind="stable")[:limit]
-        return [(index.ids[int(i)], float(scores[int(i)])) for i in order]
+        if allow is None:
+            order = np.argsort(-scores, kind="stable")[:limit]
+            return [(index.ids[int(i)], float(scores[int(i)])) for i in order]
+        allowed_idx = [
+            i
+            for i, uid in enumerate(index.ids)
+            if (u := index.units.get(uid)) is not None and allow(u)
+        ]
+        if not allowed_idx:
+            return []
+        sub_scores = scores[allowed_idx]
+        sub_order = np.argsort(-sub_scores, kind="stable")[:limit]
+        return [(index.ids[allowed_idx[int(j)]], float(sub_scores[int(j)])) for j in sub_order]
 
     def near(self, user_id: str, text: str, share: float) -> list[tuple[RawUnit, float]]:
         """Every unit whose vector score is at least ``share`` of the best one, best first, as
@@ -323,9 +353,25 @@ class RawArm:
             floor = share * hits[0][1]
             return [(index.units[u], s) for u, s in hits if s >= floor]
 
-    def search(self, user_id: str, text: str, limit: int) -> list[tuple[RawUnit, float]]:
+    def search(
+        self, user_id: str, text: str, limit: int, *, allow=None
+    ) -> list[tuple[RawUnit, float]]:
         with self._lock:
             index = self._users[user_id]
+            if allow is not None:
+                cand_k = max(limit, self.pool)
+                bm25_hits = self._bm25(user_id, text, cand_k, allow=allow)
+                if self._fused is None or self.embedding is None:
+                    return [(index.units[uid], score) for uid, score in bm25_hits[:limit]]
+                dense_hits = self._dense(user_id, text, cand_k, allow=allow)
+                rrf: dict[str, float] = defaultdict(float)
+                first_seen: dict[str, int] = {}
+                for arm_hits in (bm25_hits, dense_hits):
+                    for rank, (uid, _) in enumerate(arm_hits, 1):
+                        rrf[uid] += 1.0 / (self._fused._rrf_k + rank)
+                        first_seen.setdefault(uid, len(first_seen))
+                ordered = sorted(rrf, key=lambda uid: (-rrf[uid], first_seen[uid]))[:limit]
+                return [(index.units[uid], rrf[uid]) for uid in ordered]
             if self._fused is None:
                 hits = self._bm25(user_id, text, limit)
             else:
