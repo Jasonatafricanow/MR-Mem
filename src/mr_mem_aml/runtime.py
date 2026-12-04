@@ -2337,6 +2337,7 @@ class MemoryRuntime:
                 for c in self.index.search_logic(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
                 )
+                if (c.score or 0.0) >= policy.logic_min_sim
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
@@ -2586,6 +2587,7 @@ class MemoryRuntime:
                 for c in self.index.search_logic(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
                 )
+                if (c.score or 0.0) >= policy.logic_min_sim
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []

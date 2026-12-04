@@ -192,16 +192,17 @@ class LineReadPolicy:
     # pasted blocks) instead of slicing to own-spans; default 0 preserves strict fragment readout.
     user_full_under: int = 0
     # >0: opt-in cross-domain V_logic dense retrieval arm from Qdrant `memory_logic`, contributing
-    # SBs whose underlying relational pattern matches the query via RRF.
+    # SBs whose underlying relational pattern matches the query (above `logic_min_sim`) via RRF.
     logic_k: int = 0
+    logic_min_sim: float = 0.45
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
         policy = cls(**(value or {}))
         if min(policy.raw_k, policy.sb_k, policy.sbs) < 1:
             raise ValueError("line_read needs positive raw_k, sb_k, sbs")
-        if policy.logic_k < 0:
-            raise ValueError("line_read logic_k must be >= 0")
+        if policy.logic_k < 0 or not 0.0 <= policy.logic_min_sim < 1.0:
+            raise ValueError("line_read needs logic_k >= 0 and logic_min_sim in [0, 1)")
         if policy.assistant not in ("step", "told", "told_raw"):
             raise ValueError("line_read assistant must be 'step', 'told' or 'told_raw'")
         if policy.anchors not in ("ranked", "hits"):
