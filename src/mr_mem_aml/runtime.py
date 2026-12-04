@@ -907,11 +907,19 @@ class MemoryRuntime:
         blocks = blocks_from_json(compiled)
         committed = self._admit(scope, wid, blocks)
         if self.embedding is not None and committed:
-            # the SB index embeds each SB's content: fetched here in one batch off the owner
-            # thread into the embedding cache, so the projection below reads them locally
-            # instead of holding the owner thread (and every Search) for one call per SB
+            # the SB index embeds each SB's matter (or content fallback) plus optional logic:
+            # fetched here in one batch off the owner thread into the embedding cache, so the
+            # projection below reads them locally instead of holding the owner thread
             try:
-                yield (self._embed_texts, [m.content for m in committed])
+                prefetch = []
+                for m in committed:
+                    attrs = dict(m.attributes)
+                    mt = str(attrs.get("matter") or "").strip()
+                    prefetch.append(mt if mt else m.content)
+                    lg = str(attrs.get("logic") or "").strip()
+                    if lg:
+                        prefetch.append(lg)
+                yield (self._embed_texts, list(dict.fromkeys(prefetch)))
             except Exception as exc:  # noqa: BLE001 - the projection embeds them itself, slower
                 log.warning("SB vectors for %s not prefetched: %s", wid, str(exc)[:200])
         self._project()
@@ -965,10 +973,11 @@ class MemoryRuntime:
                 standalone=placement.get("standalone", {}),
             )
         if self.embedding is not None:
-            # the texts a Search ranks by (each SB's first line, each stretch summary), embedded
-            # here in one batch off the owner thread: left to the Search, they were embedded one
-            # by one on the owner thread, and Searches queued past a 20-second gateway
-            texts = [m.content.split("\n")[0] for m in committed]
+            # the texts a Search ranks by (each SB's matter/first line, each stretch summary),
+            # embedded here in one batch off the owner thread: left to the Search, they were
+            # embedded one by one on the owner thread, and Searches queued past a 20-second gateway
+            texts = [self._matter_text(m) for m in committed]
+            texts += [m.content.split("\n")[0] for m in committed]
             texts += [s for s in (placement.get("summaries") or {}).values() if s]
             missing = [t for t in dict.fromkeys(texts) if t and t not in self._vectors]
             if missing:
@@ -1007,7 +1016,11 @@ class MemoryRuntime:
                             if block.spans
                             else ()
                         )
-                        + ((("pointers", block.pointers),) if block.pointers else ()),
+                        + ((("pointers", block.pointers),) if block.pointers else ())
+                        + ((("matter", block.matter),) if block.matter else ())
+                        + ((("logic", block.logic),) if block.logic else ())
+                        + ((("holder", block.holder),) if block.holder else ())
+                        + ((("stance", block.stance),) if block.stance else ()),
                     )
                 )
             )
@@ -1290,6 +1303,12 @@ class MemoryRuntime:
         from mr_mem_aml.line_read import STAMP
 
         return STAMP.sub("", memory.content.split("\n")[0]).strip()
+
+    @staticmethod
+    def _matter_text(memory) -> str:
+        attrs = dict(memory.attributes)
+        matter = str(attrs.get("matter") or "").strip()
+        return matter if matter else MemoryRuntime._plain_sb(memory)
 
     def _stretch_item(self, memory, user_id: str) -> dict:
         return {"text": self._plain_sb(memory), "time": self._span_of(memory, user_id)}
@@ -1978,7 +1997,8 @@ class MemoryRuntime:
 
         line_of: dict[str, float] = {}
         for b in blocks:
-            first = self.core.canonical.get(b).content.split(chr(10))[0]
+            mem = self.core.canonical.get(b)
+            first = self._matter_text(mem) if dict(mem.attributes).get("matter") else mem.content.split(chr(10))[0]
             v = np.array(self._embed_cached(first))
             line_of[b] = float(q @ v) / (float(np.linalg.norm(v)) or 1.0)
         if not line_of:
