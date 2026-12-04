@@ -127,6 +127,10 @@ def test_a_hit_piece_brings_its_own_sb_and_the_readout_follows_the_messages_natu
         assert "We will move the database to PostgreSQL." in database  # the person's own words
         assert "Oracle licences" not in database and "pasted text here, 68" in database
         assert "Leave the quarterly report" not in database
+        # direct query hit inside the pasted vendor note brings it out with provenance framing
+        vendor = read("Oracle licences rise in January")
+        assert "Oracle licences rise by a fifth in January." in vendor
+        assert "Attached / pasted text" in vendor
         steps = read("dump the schema load")
         assert "lists the migration steps" in steps  # the assistant: its SB says what it said
         assert "Step one: dump the schema" in steps  # the words the question hit, as said
@@ -232,3 +236,55 @@ def test_a_question_is_placed_on_parts_and_the_parts_converging_on_them_come_alo
     taken_up_from = {"t3": "t1", "t8": "t3", "t6": "t5"}
     assert lr.converging_parts(lists, taken_up_from, locate=2) == ["t3", "t1", "t8", "t7"]
     assert lr.converging_parts(lists, taken_up_from, locate=1) == ["t3", "t1", "t8"]
+
+
+def test_large_stretch_does_not_evict_direct_sb_hits_in_rank_blocks():
+    # Stretch #1 has 15 SBs (s0..s14); direct SB V_matter search hit b1..b5 at ranks 1..5.
+    # Only the closest step(s) of Stretch #1 compete at the top; ride-alongs s3..s14 must not
+    # evict b2..b5 out of top-6.
+    big_stretch = [f"s{i}" for i in range(15)]
+    direct_sb = ["b1", "b2", "b3", "b4", "b5"]
+    ranked = lr.rank_blocks([], lambda _: [], direct_sb, stretch_hits=[big_stretch])
+    top6 = set(ranked[:6])
+    assert {"b1", "b2", "b3", "b4"} <= top6
+    assert "s0" in top6
+    assert not ({"s3", "s4", "s5", "s10", "s14"} & top6)
+
+
+def test_assistant_chunks_never_crowd_human_hits_out_of_finder_pool():
+    # Even when 240 assistant chunks outnumber 1 human unit past pool=200, allow= filters before
+    # BM25/dense pool truncation so the human unit still ranks #1.
+    class SameDirEmbedding:
+        def embed(self, text: str):
+            return [1.0, 0.2] if "assistant" in text.lower() else [0.95, 0.2]
+
+        def embed_many(self, texts):
+            return [self.embed(t) for t in texts]
+
+    arm = RawArm(SameDirEmbedding(), pool=200)
+    t = datetime(2026, 11, 13)
+    ai_units = [
+        RawUnit(
+            f"piece:a{i}:0:0",
+            "u",
+            f"Assistant: geometry formula geometry formula chunk {i}",
+            f"a{i}",
+            t,
+            blocks=("ai_sb",),
+        )
+        for i in range(240)
+    ]
+    human_unit = RawUnit(
+        "piece:h1:0:0", "u", "User: geometry formula target", "h1", t, blocks=("human_sb",)
+    )
+    arm.add([*ai_units, human_unit])
+
+    unfiltered = [u.record_id for u, _ in arm.search("u", "geometry formula", 10)]
+    assert "h1" not in unfiltered
+
+    filtered = [
+        u.record_id
+        for u, _ in arm.search("u", "geometry formula", 10, allow=lambda u: u.record_id == "h1")
+    ]
+    assert filtered == ["h1"]
+

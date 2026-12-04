@@ -428,11 +428,20 @@ class MemoryRuntime:
             ]
             if m is None or not blocks:
                 continue
+            def _coalesce(intervals) -> tuple[tuple[int, int], ...]:
+                merged: list[tuple[int, int]] = []
+                for a, b_ in sorted(tuple(x) for x in intervals):
+                    if merged and a <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], b_))
+                    else:
+                        merged.append((a, b_))
+                return tuple(merged)
+
             pieces: dict[tuple | None, list[str]] = {}
             for b in blocks:
                 ptr = self._pointers.get(b) or {}
                 got, whole, seen = [], False, False
-                for d in [ptr.get("own") or {}, *(ptr.get("parts") or ())]:
+                for d in [ptr.get("own") or {}, ptr.get("pasted") or {}, *(ptr.get("parts") or ())]:
                     if record in d:
                         seen = True
                         if d[record] is None:
@@ -443,7 +452,7 @@ class MemoryRuntime:
                     # Guard B: shared unscoped multi-paragraph reply is not exclusive to this sub-SB
                     continue
                 spans = (
-                    tuple(sorted(set(got)))
+                    _coalesce(got)
                     if ptr.get("chars") and seen and got and not whole
                     else None
                 )
@@ -2293,25 +2302,9 @@ class MemoryRuntime:
         records: list[str] = []
         owners: dict[str, list[str]] = {}
         chars: dict[str, list | None] = {}
-        # the hits are pieces: raw_k counts them, a message's other pieces are not brought along
-        # told_finds off: the assistant's words find no SB. raw_k counts the other pieces; the
-        # assistant's pieces met on the way (as near the question as those) are only hung under
-        # an SB found otherwise
-        finders: list[str] = []
-        left = policy.raw_k
-        for unit, _ in self.raw.search(
-            user_id, text, min(policy.raw_k, 100) if policy.told_finds else 100
-        ):
+
+        def _record_unit(unit) -> None:
             r = unit.record_id
-            if not policy.told_finds:
-                if left <= 0:
-                    break
-                m = self.source.message_by_record(r)
-                is_ai = m is not None and m.role == "assistant" and not m.speaker
-                if not is_ai or not self._owners(unit):
-                    left -= 1
-                    if r not in finders:
-                        finders.append(r)
             if r not in owners:
                 records.append(r)
                 owners[r], chars[r] = [], []
@@ -2320,6 +2313,40 @@ class MemoryRuntime:
                     owners[r].append(b)
             if chars[r] is not None:
                 chars[r] = None if unit.spans is None else chars[r] + list(unit.spans)
+
+        # the hits are pieces: raw_k counts them, a message's other pieces are not brought along.
+        # told_finds off: the assistant's words are down-weighted — they never compete with the
+        # person's own words inside the upward finder pool, and find no SB on their own; assistant
+        # pieces met ahead of the k-th non-assistant hit in the mixed list only hang under an SB
+        # already found by the person's words, SB V_matter, or stretch location.
+        finders: list[str] = []
+        if policy.told_finds:
+            for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
+                _record_unit(unit)
+        else:
+            def _is_finder_unit(unit) -> bool:
+                m = self.source.message_by_record(unit.record_id)
+                is_ai = m is not None and m.role == "assistant" and not m.speaker
+                return not is_ai or not self._owners(unit)
+
+            finder_units = self.raw.search(
+                user_id, text, min(max(policy.raw_k * 2, 20), 100), allow=_is_finder_unit
+            )
+            for unit, _ in finder_units[: policy.raw_k]:
+                if unit.record_id not in finders:
+                    finders.append(unit.record_id)
+                _record_unit(unit)
+            left = policy.raw_k
+            for unit, _ in self.raw.search(user_id, text, 100):
+                if left <= 0:
+                    break
+                r = unit.record_id
+                m = self.source.message_by_record(r)
+                is_ai = m is not None and m.role == "assistant" and not m.speaker
+                if not is_ai or not self._owners(unit):
+                    left -= 1
+                else:
+                    _record_unit(unit)
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -2342,28 +2369,44 @@ class MemoryRuntime:
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
         )
+        fns = self._read_fns(scope, user_id, text)
         stretch_hits: list[list[str]] = []
         best: list[str] = []
+        known_closed: dict[str, dict] = {}
         if policy.thread_locate:
-            known = {t: x for t, x in self.source.threads(user_id).items() if x.get("summary")}
-            if self.embedding is not None and known:
+            known_closed = {
+                t: x for t, x in self.source.threads(user_id).items() if x.get("summary")
+            }
+            if self.embedding is not None and known_closed:
                 import numpy as np
 
                 q = np.array(self._embed_cached(text))
 
                 def near(t: str) -> float:
-                    v = np.array(self._embed_cached(known[t]["summary"]))
+                    v = np.array(self._embed_cached(known_closed[t]["summary"]))
                     return float(q @ v) / (float(np.linalg.norm(q) * np.linalg.norm(v)) or 1.0)
 
-                best = sorted(known, key=lambda t: (-near(t), t))
+                best = sorted(known_closed, key=lambda t: (-near(t), t))
             else:
                 terms = set(lexical_tokens(text))
                 best = sorted(
-                    known,
-                    key=lambda t: (-len(terms & set(lexical_tokens(known[t]["summary"]))), t),
+                    known_closed,
+                    key=lambda t: (
+                        -len(terms & set(lexical_tokens(known_closed[t]["summary"]))),
+                        t,
+                    ),
                 )
-            stretch_hits = [list(known[t]["members"]) for t in best[: policy.thread_locate]]
-        fns = self._read_fns(scope, user_id, text)
+            rel_fn = fns["relevance"]
+            stretch_hits = [
+                [
+                    b
+                    for _, b in sorted(
+                        enumerate(known_closed[t]["members"]),
+                        key=lambda ib: (-rel_fn(ib[1]), ib[0]),
+                    )
+                ]
+                for t in best[: policy.thread_locate]
+            ]
         ranked = [
             b
             for b in line_read.rank_blocks(
@@ -2420,6 +2463,17 @@ class MemoryRuntime:
             # ranking makes of that SB. The SB is how the words are found and read, not a gate on
             # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
             found = set(ranked[: policy.sbs]) | set(hit_blocks)
+            if not policy.converge and best:
+                m0 = [
+                    b
+                    for b in known_closed[best[0]]["members"]
+                    if self.core.canonical.get(b) is not None
+                ]
+                if 2 <= len(m0) <= 4 and len(found & set(m0)) >= 2:
+                    for b in m0:
+                        if b not in found:
+                            found.add(b)
+                            hit_blocks.append(b)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
         extra_skeleton: list[str] = []
         tree_of = None
