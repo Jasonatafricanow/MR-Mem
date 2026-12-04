@@ -105,8 +105,8 @@ class LineReadPolicy:
     raw_of_sb: str = "all"
     # every raw hit brings its SB (of a message's SBs the one the question is about) as an anchor,
     # past ``sbs``: without a fill a hit whose SB ranks below ``sbs`` was lost (2026-10-31, BEAM:
-    # 128 of the person's 1800 top-30 hits, 12 in the top 10)
-    hit_anchors: bool = False
+    # 128 of the person's 1800 top-30 hits, 12 in the top 10; 2026-12-04 Hydrogen 100k/500k)
+    hit_anchors: bool = True
     # >0: the stretches whose summaries are nearest the question lift their SBs (design: the
     # summary is for finding where in the history to look); this many stretches
     thread_locate: int = 0
@@ -123,7 +123,8 @@ class LineReadPolicy:
     converge: bool = False
     # off: where pieces are indexed, a hit on the assistant's words finds no SB (the person's
     # words, the SB texts and the summaries do); its paragraphs hit are hung under an SB found
-    told_finds: bool = True
+    # (11-14 item 6.35 +5.2±3.4; 12-03 Hydrogen 2-pass +5.9 pp with user_full_under)
+    told_finds: bool = False
     # each SB shown carries the words it projects (its pointers' paragraphs or characters) inside
     # its own item, beside the raw hits: an SB is a projection, not a record, and the details a
     # question asks for stay in the words (BEAM holdout 11-02: 91% of the gold messages reached an
@@ -187,8 +188,8 @@ class LineReadPolicy:
     pathb_stretch_min_sim: float = 0.72
     pathb_tree_seeds: int = 2
     pathb_backfill: bool = False
-    # >0: keep a short/medium user message whole (still stripping pasted blocks) instead of
-    # slicing it to partial own-spans when len(m.text) <= user_full_under.
+    # >0: optional legacy safety net keeping short/medium user messages whole (still stripping
+    # pasted blocks) instead of slicing to own-spans; default 0 preserves strict fragment readout.
     user_full_under: int = 0
 
     @classmethod
