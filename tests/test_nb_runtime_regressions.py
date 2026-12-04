@@ -685,3 +685,121 @@ def test_gated_open_sbs_settle_in_progress_plans_on_breakpoint_and_flush(tmp_pat
         ]
     finally:
         rt2.close()
+
+
+def test_multi_speaker_interleaved_chat_preserves_peers_and_merges_threads(tmp_path):
+    # Reproduces the exact WeChat async interleaving pattern (chat1104 M101-M106):
+    # M1 (user, Topic A), M2 (user, Topic B), M3 (peer1 replies A), M4 (user continues A),
+    # M5 (peer1 replies B), M6 (peer2 adds to B) — with agent_steps=True & assistant_head=20!
+    ans = (
+        "ANALYSIS\n"
+        "人与小林、老周的聊天。\n"
+        "M1：新：换车原因与违约赔偿\n"
+        "M2：新：专注感取决于大脑自身状况\n"
+        "M4：同 M1\n"
+        "JSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1,M3-M4",
+                    "text": "人询问换车原因与赔偿，小林说因车主卖车获赔一个月租金。",
+                    "when": "before",
+                    "status": "confirmed",
+                },
+                {
+                    "turns": "M2,M5-M6",
+                    "text": (
+                        "人认为是否专注取决于大脑自身状态而非现实境遇，小林与老周认同是大脑投射。"
+                    ),
+                    "when": "before",
+                    "status": "confirmed",
+                },
+            ],
+            ensure_ascii=False,
+        )
+    )
+    st = json.dumps(
+        {
+            "stretches": [
+                {
+                    "sbs": "o1-o2",
+                    "closed": True,
+                    "summary": "前因无，人与小林、老周聊租车换车赔偿与专注心理机制。",
+                }
+            ],
+            "settles": {},
+        },
+        ensure_ascii=False,
+    )
+    backend = FakeBackend([ans, st])
+    rt = MemoryRuntime(
+        RuntimeConfig(
+            data_dir=tmp_path,
+            compiler={"type": "command", "argv": ["unused"]},
+            compile_window={"soft": 6, "hard": 6, "measure": "messages"},
+            compile_input={"assistant_head": 20, "agent_steps": True, "blocks": True},
+            raw_base=True,
+            raw_pieces=True,
+            line_read={"by_stretch": True, "raw_under_sb": True, "sbs": 4, "raw_k": 10},
+        ),
+        compiler=SemanticCompiler(
+            backend, scene="chat", assistant_head=20, agent_steps=True, blocks=True
+        ),
+    )
+    long_peer_msg = (
+        "其实就是脑子投射，这句话超过二十个字也不应该被当成AI助手截断掉尾部PEER_FULL_TAIL"
+    )
+    try:
+        res = rt.add(
+            {
+                "user_id": "u",
+                "session_id": "wx",
+                "request_id": "wx1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "说起来你之前为啥换车来着？",
+                        "timestamp": 1793766639000,
+                    },
+                    {
+                        "role": "user",
+                        "content": "人能不能专注高度依赖于脑子自身状况而不是外部环境",
+                        "timestamp": 1793766657000,
+                    },
+                    {
+                        "role": "participant",
+                        "speaker": "小林",
+                        "content": "之前车主要卖车，赔了一个月租金",
+                        "timestamp": 1793766665000,
+                    },
+                    {"role": "user", "content": "哦哦，应该要三个月的", "timestamp": 1793766676000},
+                    {
+                        "role": "assistant",
+                        "speaker": "小林",
+                        "content": long_peer_msg,
+                        "timestamp": 1793766685000,
+                    },
+                    {
+                        "role": "assistant",
+                        "speaker": "老周",
+                        "content": "确实，生理状态决定归因方向",
+                        "timestamp": 1793766695000,
+                    },
+                ],
+            }
+        )
+        assert res["blocks"] == 2
+        # Prompt preserved both consecutive peer messages (M5 & M6) and full peer text!
+        step1_prompt = backend.calls[0]
+        assert "[M1 " in step1_prompt and " 人] " in step1_prompt
+        assert " 小林] " in step1_prompt and " 老周] " in step1_prompt
+        assert "PEER_FULL_TAIL" in step1_prompt
+        assert "## 多人对话与交错话题补充" in step1_prompt
+        rt.flush("u")
+        assert rt.compiler.backend_calls() == {"step1": 1, "stretch": 1}
+        found = rt.search({"user_id": "u", "query": "脑子投射 生理状态"})["data"]
+        joined = "\n".join(x["content"] for x in found)
+        assert "小林]" in joined and "老周]" in joined
+        assert "专注取决于大脑自身状态" in joined
+    finally:
+        rt.close()

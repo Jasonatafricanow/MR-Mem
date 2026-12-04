@@ -370,6 +370,7 @@ class SemanticCompiler:
         blocks: bool = False,
         tz_minutes: int = 0,
         agent_steps: bool = True,
+        allow_interleaved: bool = False,
     ) -> None:
         if scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
@@ -392,6 +393,7 @@ class SemanticCompiler:
         # reads only the last one before the person speaks again, what the agent ended on; the
         # steps stay in the raw text for search and the readout (compile_input.agent_steps)
         self.agent_steps = bool(agent_steps)
+        self.allow_interleaved = bool(allow_interleaved)
         self.version = MOVES_PROMPT_VERSION + ("-topic" if scene == "chat" else "")
         if self.assistant_head:
             self.version += f"-ah{self.assistant_head}"
@@ -441,11 +443,11 @@ class SemanticCompiler:
                 )
         raise CompileError(f"invalid compiler output after {self.attempts} attempts: {last}")
 
-    def _read(self, role: str, text: str) -> str:
+    def _read(self, role: str, text: str, speaker: str = "") -> str:
         """What step 1 reads of a message (assistant_head): an assistant message's head and its
         end (its opening is often a preamble, what it concluded or changed comes last), each
         code block in it to its first 200 characters."""
-        if not self.assistant_head or role != "assistant":
+        if not self.assistant_head or role != "assistant" or bool(speaker):
             return text
         if self.blocks:
             return self._read_blocks(text)
@@ -489,24 +491,34 @@ class SemanticCompiler:
         lang = known_lines.get("language", "zh")
         steps = known_lines.get("steps") or []
         roles = [m.role for m in new]
-        start = move_mode.tail_start(roles, self.scene) if window and tail else None
+        all_speakers = [getattr(m, "speaker", "") or "" for m in new]
+        start = (
+            move_mode.tail_start(roles, self.scene, all_speakers) if window and tail else None
+        )
         carry = start is not None and len(new) // 2 <= start  # a window always moves on
         kept = start if carry else len(new)
         # background notices and other noise are not the person's or the agent's words
         use = [i for i in range(kept) if not move_mode.is_noise(new[i].role, new[i].content)]
         if self.agent_steps:
             use = [
-                i for i, j in zip(use, use[1:] + [None], strict=False)
-                if not (j is not None and roles[i] == roles[j] == "assistant"
-                        and new[i].session_id == new[j].session_id)
+                i
+                for i, j in zip(use, use[1:] + [None], strict=False)
+                if not (
+                    j is not None
+                    and roles[i] == roles[j] == "assistant"
+                    and not all_speakers[i]
+                    and not all_speakers[j]
+                    and new[i].session_id == new[j].session_id
+                )
             ]
         if not use:
             return ((), kept) if window else ()
         material = [
             {
                 "role": new[i].role,
-                "text": self._read(new[i].role, new[i].content),
+                "text": self._read(new[i].role, new[i].content, all_speakers[i]),
                 "session": new[i].session_id,
+                **({"speaker": all_speakers[i]} if all_speakers[i] else {}),
                 **(
                     {"time": (new[i].occurred_at + self.tz).strftime("%Y-%m-%d %H:%M")}
                     if getattr(new[i], "time_given", True)
@@ -516,11 +528,21 @@ class SemanticCompiler:
             for i in use
         ]
         ctx = [
-            {"role": m.role, "text": self._read(m.role, m.content), "session": m.session_id}
+            {
+                "role": m.role,
+                "text": self._read(m.role, m.content, getattr(m, "speaker", "") or ""),
+                "session": m.session_id,
+                **({"speaker": m.speaker} if getattr(m, "speaker", "") else {}),
+            }
             for m in context
             if not move_mode.is_noise(m.role, m.content)
         ][-6:]
         used_roles = [roles[i] for i in use]
+        used_speakers = [all_speakers[i] for i in use]
+        interleaved = self.allow_interleaved or any(
+            move_mode.is_human_peer(r, s)
+            for r, s in zip(used_roles, used_speakers, strict=False)
+        )
         sessions = [new[i].session_id for i in use]
         paras = [len(move_mode.paragraphs(m["text"])) for m in material]
         # the spans are cut from the raw text, which the readout gives: with blocks, what step 1
@@ -530,7 +552,9 @@ class SemanticCompiler:
         trimmed_sources: list[dict] = []
         raw_ans = ""
         if self.scene == "chat":  # by the thing talked about; links written in the same call
-            prompt = move_mode.step1_prompt_topic(lang, material, ctx, self.blocks, steps)
+            prompt = move_mode.step1_prompt_topic(
+                lang, material, ctx, self.blocks, steps, interleaved=interleaved
+            )
             answer: list[str] = []
             required_sources: set[int] = set()
             rejected_claims: set[str] = set()
@@ -538,12 +562,22 @@ class SemanticCompiler:
             def check(d):
                 stop = move_mode.stop_at(answer[0], len(material)) if window and answer else None
                 same_pairs = (
-                    move_mode.extract_analysis_same_merges(answer[0]) if answer else ()
+                    move_mode.extract_analysis_same_merges(answer[0], interleaved=interleaved)
+                    if answer
+                    else ()
                 )
                 move_mode.check_step1_chat(
-                    d, used_roles, paras, texts, stop, required_sources,
-                    sessions=sessions, rejected_claims=rejected_claims,
+                    d,
+                    used_roles,
+                    paras,
+                    texts,
+                    stop,
+                    required_sources,
+                    sessions=sessions,
+                    rejected_claims=rejected_claims,
                     analysis_same=same_pairs,
+                    speakers=used_speakers,
+                    interleaved=interleaved,
                 )
 
             def extract(raw: str):
@@ -562,6 +596,8 @@ class SemanticCompiler:
                 invalid=invalid_refs,
                 analysis_breaks=analysis_breaks,
                 trimmed=trimmed_sources,
+                speakers=used_speakers,
+                interleaved=interleaved,
             )
             # the compiler stops where its SBs close (design 4.7); what it left opens the next
             # window

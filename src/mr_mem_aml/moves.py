@@ -183,6 +183,11 @@ WHO = {"zh": {"user": "人", "assistant": "Agent"}, "en": {"user": "Person", "as
 SESSION = {"zh": "会话", "en": "session "}
 
 
+def is_human_peer(role: str, speaker: str = "") -> bool:
+    """Another human participant in a multi-person chat (not the primary user, not an AI agent)."""
+    return role not in ("user", "assistant", "system") or (role == "assistant" and bool(speaker))
+
+
 def paragraphs(text: str) -> list[str]:
     """A message's paragraphs as step 1 numbers them and the readout cuts them: the blocks between
     blank lines, a fenced code block whole and on its own. A message of one is one paragraph."""
@@ -317,7 +322,12 @@ def _numbered(lang: str, label: str, message: dict, tag: str = "") -> str:
 
 
 def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = "") -> str:
-    who = WHO[lang].get(message["role"], message["role"])
+    if message["role"] == "user":
+        who = WHO[lang]["user"]
+    elif message.get("speaker"):
+        who = str(message["speaker"])
+    else:
+        who = WHO[lang].get(message["role"], message["role"])
     when = f" {message['time']}" if message.get("time") else ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
@@ -384,12 +394,16 @@ def check_step1(data: dict, roles: list[str], sessions: list | None = None) -> N
         raise ValueError(f"SBs for {len(covered)} of the person's {people} messages")
 
 
-def tail_start(roles: list[str], scene: str = "work") -> int | None:
+def tail_start(
+    roles: list[str], scene: str = "work", speakers: Sequence[str] | None = None
+) -> int | None:
     """Where the unfinished end of a window starts (it goes to the next window). Work: an unanswered
     agent run, which the person's answer will close; chat: the person's last words before the
     assistant answers (with no assistant in the window, as between people, nothing waits)."""
+    spks = list(speakers) if speakers is not None else [""] * len(roles)
+    has_ai = any(r == "assistant" and not s for r, s in zip(roles, spks, strict=False))
     if scene == "chat":
-        if not roles or roles[-1] != "user" or "assistant" not in roles:
+        if not roles or roles[-1] != "user" or not has_ai:
             return None
         start = len(roles) - 1
         while start > 0 and roles[start - 1] == "user":
@@ -720,9 +734,39 @@ TOPIC_BLOCKS_RULE = {
 _TOPIC_RULE_8 = re.compile(r"8\. turns.*?\n(?=9\. |\n## )", re.S)
 
 
+_INTERLEAVED_NOTE = {
+    "zh": (
+        "\n## 多人对话与交错话题补充\n"
+        "- 消息头标着「人」的是记录本人，主语一律写「人」（绝不写说话者 A）；其他带名字的参与者按其名字写，"
+        "写出对方围绕这件事的观点、回应或决定（不按 AI 助手压缩）。\n"
+        "- 多人即时聊天常有两件事在相邻几条里交错穿插（如 M1 问 A、M2 提 B、M3 答 A、M6 答 B）："
+        "同一窗口内短暂穿插接着聊同一件事的，ANALYSIS 标「同 M1」，并在 JSON 里直接合进那件事的同一个 SB"
+        "（turns 可写不连续范围，如 \"M1,M3-M5,M7-M8\"），写出整件事完整的结论与推理链；"
+        "只有隔了很长一段别的讨论再重提旧事，才标「回」另起 SB。\n"
+    ),
+    "en": (
+        "\n## Multi-person and interleaved chat note\n"
+        '- Messages labeled "Person" are the owner — always write "The person" '
+        '(never "Speaker A"); '
+        "write other named participants by their names with their relevant points, replies, or "
+        "decisions (do not compress them like an AI assistant).\n"
+        "- Instant messaging often interleaves two matters across nearby turns (e.g. M1 asks A, "
+        'M2 raises B, M3 answers A, M6 answers B): mark brief same-window continuations as "same '
+        'M1" and merge them into that matter\'s single SB in JSON (turns may list non-contiguous '
+        'ranges like "M1,M3-M5,M7-M8") with one unified reasoning chain; use "back" for a new SB '
+        "only after a long stretch on other matters.\n"
+    ),
+}
+
+
 def step1_prompt_topic(
-    lang: str, new: list[dict], context: list[dict], blocks: bool = False,
+    lang: str,
+    new: list[dict],
+    context: list[dict],
+    blocks: bool = False,
     steps: list[str] | None = None,
+    *,
+    interleaved: bool = False,
 ) -> str:
     """The chat scene's step 1 (STEP1_TOPIC): NEW messages are M1, M2 ... in order. ``blocks``:
     it asks for block numbers. ``steps``: the earlier steps it may link to (STEPS, N1 ... in
@@ -736,6 +780,9 @@ def step1_prompt_topic(
     template = STEP1_TOPIC[lang]
     if blocks:
         template = _TOPIC_RULE_8.sub(lambda _: TOPIC_BLOCKS_RULE[lang], template)
+    if interleaved:
+        marker = "\nSTEPS"
+        template = template.replace(marker, _INTERLEAVED_NOTE[lang] + marker, 1)
     return template.format(
         cap=ANSWER_SBS,
         steps="\n".join(steps or []) or "-",
@@ -883,14 +930,17 @@ def extract_analysis_break_ms(raw_answer: str) -> set[int]:
     return out
 
 
-def extract_analysis_same_merges(raw_answer: str) -> list[tuple[int, int]]:
-    """Return contiguous (anchor_idx, follow_idx) 0-based message pairs marked `同 M<k>` /
-    `same M<k>` in ANALYSIS with no intervening `new`/`back`/`split` line."""
+def extract_analysis_same_merges(
+    raw_answer: str, *, interleaved: bool = False
+) -> list[tuple[int, int]]:
+    """Return (anchor_idx, follow_idx) 0-based message pairs marked `同 M<k>` / `same M<k>`.
+    When ``interleaved`` is True, `same M<k>` may cross a brief intervening matter in the window."""
     j_pos = raw_answer.find("JSON:")
     analysis = raw_answer[:j_pos] if j_pos >= 0 else raw_answer
     out: list[tuple[int, int]] = []
     active_group: set[int] = set()
     active_anchor: int | None = None
+    matter_of: dict[int, int] = {}
     for ln in analysis.splitlines():
         m = _ANALYSIS_M_LINE.match(ln.strip().lstrip("-* "))
         if not m:
@@ -904,9 +954,14 @@ def extract_analysis_same_merges(raw_answer: str) -> list[tuple[int, int]]:
         sm = _SAME_TAG_RE.match(rest)
         if sm:
             target = int(sm.group(1)) - 1
-            if active_anchor is not None and target in active_group and idx > target:
+            if interleaved and target in matter_of and idx > target:
+                anchor_i = matter_of[target]
+                out.append((anchor_i, idx))
+                matter_of[idx] = anchor_i
+            elif active_anchor is not None and target in active_group and idx > target:
                 out.append((active_anchor, idx))
                 active_group.add(idx)
+                matter_of[idx] = active_anchor
             else:
                 active_group = set()
                 active_anchor = None
@@ -914,6 +969,7 @@ def extract_analysis_same_merges(raw_answer: str) -> list[tuple[int, int]]:
         if _NEW_OR_BACK_RE.match(rest):
             active_anchor = idx
             active_group = {idx}
+            matter_of[idx] = idx
     return out
 
 
@@ -976,6 +1032,9 @@ def parse_step1_chat(
     invalid: list | None = None,
     analysis_breaks: set[int] | None = None,
     trimmed: list[dict] | None = None,
+    *,
+    speakers: Sequence[str] | None = None,
+    interleaved: bool = False,
 ) -> list[dict]:
     """SBs of the chat step 1 (STEP1_CHAT) as parse_step1_slim4 gives them, nested ones (next)
     unfolded: "situation" is the text and its [status; when]; "under" the SB of this window it
@@ -1024,8 +1083,11 @@ def parse_step1_chat(
         }
         status = str(b.get("status") or "").strip().lower()
         when = str(b.get("when") or "").strip().lower()
-        if status == "confirmed" and not when.startswith("before") and all(
-            roles[i] == "assistant" for i in sources
+        spks = list(speakers) if speakers is not None else [""] * n
+        if (
+            status == "confirmed"
+            and not when.startswith("before")
+            and all(roles[i] == "assistant" and not spks[i] for i in sources)
         ):
             # what the person is told does not hold by being said (design 1.2): only the person's
             # later words settle it. The assistant reporting what it has already done or found
@@ -1061,7 +1123,8 @@ def parse_step1_chat(
             }
         )
         kept[at] = out[-1]
-    _guard_sources(out, roles, trimmed)
+    if not interleaved:
+        _guard_sources(out, roles, trimmed)
     out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
     index = {id(b): i for i, b in enumerate(out)}
     for at, sb in kept.items():
@@ -1242,6 +1305,8 @@ def check_step1_chat(
     sessions: list[str] | None = None,
     rejected_claims: set[str] | None = None,
     analysis_same: Sequence[tuple[int, int]] | None = None,
+    speakers: Sequence[str] | None = None,
+    interleaved: bool = False,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1252,7 +1317,9 @@ def check_step1_chat(
     if data == [] and not required_sources:
         return
     trimmed: list[dict] = []
-    sbs = parse_step1_chat(data, roles, paras, texts, trimmed=trimmed)
+    sbs = parse_step1_chat(
+        data, roles, paras, texts, trimmed=trimmed, speakers=speakers, interleaved=interleaved
+    )
     if trimmed:
         touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
         if required_sources is not None:
