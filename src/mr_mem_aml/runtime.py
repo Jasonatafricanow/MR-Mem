@@ -193,6 +193,12 @@ def validate_add(payload: object) -> dict:
             ):
                 raise InvalidRequest("timestamp must be Unix milliseconds")
             item["timestamp"] = message["timestamp"]
+        if message.get("speaker") is not None:
+            if not isinstance(message["speaker"], str):
+                raise InvalidRequest("speaker must be a string")
+            spk = message["speaker"].strip()
+            if spk:
+                item["speaker"] = spk
         clean.append(item)
     return {
         "request_id": payload["request_id"],
@@ -228,6 +234,7 @@ class MemoryRuntime:
             scene=config.scene,
             assistant_head=(config.compile_input or {}).get("assistant_head", 0),
             agent_steps=bool((config.compile_input or {}).get("agent_steps", True)),
+            allow_interleaved=bool((config.compile_input or {}).get("allow_interleaved", False)),
             # on by default in the chat scene, whose step 1 writes them
             blocks=bool((config.compile_input or {}).get("blocks", config.scene == "chat")),
             tz_minutes=config.tz_minutes,
@@ -647,7 +654,7 @@ class MemoryRuntime:
         for _, m in pending:
             counted = not is_noise(m.role, m.content)
             length = len(m.content)
-            if head and m.role == "assistant":
+            if head and m.role == "assistant" and not m.speaker:
                 length = min(length, head)
             size.append(size[-1] + (length if chars else 1) * int(counted))
         n = len(pending)
@@ -2100,6 +2107,7 @@ class MemoryRuntime:
                     m.occurred_at if m.time_given else None,
                     places.get(record),
                     None if m.time_given else session_at.get(record),
+                    speaker=m.speaker,
                 )
             )
 
@@ -2158,7 +2166,8 @@ class MemoryRuntime:
                 if left <= 0:
                     break
                 m = self.source.message_by_record(r)
-                if m is None or m.role == "user" or not self._owners(unit):
+                is_ai = m is not None and m.role == "assistant" and not m.speaker
+                if not is_ai or not self._owners(unit):
                     left -= 1
                     if r not in finders:
                         finders.append(r)
@@ -2241,7 +2250,10 @@ class MemoryRuntime:
             ]
             policy = replace(policy, sbs=max(1, len(ranked)))
         person = {
-            r for r in records if (m := self.source.message_by_record(r)) and m.role == "user"
+            r
+            for r in records
+            if (m := self.source.message_by_record(r))
+            and not (m.role == "assistant" and not m.speaker)
         }
         ownerless = [r for r in records if not owners[r]]
         # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)

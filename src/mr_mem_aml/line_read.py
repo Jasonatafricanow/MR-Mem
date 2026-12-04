@@ -223,6 +223,7 @@ class RawMessage:
     time: datetime | None
     place: tuple[int, int] | None = None
     session: datetime | None = None  # as Step.session
+    speaker: str = ""
 
 
 def rank_blocks(
@@ -546,7 +547,15 @@ def compose(
             return f"[{at_b(b)}] {text}{later}".replace("[ ", "[", 1).replace("[] ", "", 1)
         return f"[{at_b(b)} {side['past' if step(b).past else 'day']}] {text}".replace("[ ", "[", 1)
 
-    said = lambda b: any((m := message(r)) is not None and m.role == "user" for r in sources(b))  # noqa: E731
+    def who_of(m: RawMessage) -> str:
+        if m.role == "user":
+            return who["user"]
+        return m.speaker or who.get(m.role, m.role)
+
+    def is_human(m: RawMessage) -> bool:
+        return m.role == "user" or bool(m.speaker) or m.role not in ("assistant", "system")
+
+    said = lambda b: any((m := message(r)) is not None and is_human(m) for r in sources(b))  # noqa: E731
 
     def show(
         chain: list[str],
@@ -708,11 +717,11 @@ def compose(
             (r, m)
             for r in dict.fromkeys([*keep, *chars])
             if (m := message(r)) is not None
-            and not (no_told_raw and m.role != "user" and r not in hits_here)
+            and not (no_told_raw and not is_human(m) and r not in hits_here)
         ]
         if no_told_raw:  # by paragraphs or by character spans, the assistant's give the hit
             for r, m in found:
-                if m.role != "user":
+                if not is_human(m):
                     chars.pop(r, None)
                     keep[r] = hit_keep(r)
         found.sort(
@@ -765,7 +774,7 @@ def compose(
             if policy.code_diff:
                 text = changes(text, _when(None, 0, m.place) or record)
             given_.append(
-                (record, m, f"[{at_m(m)} {who.get(m.role, m.role)}] {text}".replace("[ ", "[", 1))
+                (record, m, f"[{at_m(m)} {who_of(m)}] {text}".replace("[ ", "[", 1))
             )
         return given_
 
@@ -781,7 +790,7 @@ def compose(
         at = [
             b
             for b in blocks
-            if policy.assistant != "told" or said(b) or (hit_chars is not None and m.role != "user")
+            if policy.assistant != "told" or said(b) or (hit_chars is not None and not is_human(m))
         ]
         if at:
             hanging.setdefault(max(at, key=relevance), []).append((m, text))
@@ -820,7 +829,7 @@ def compose(
                 for r in want
                 if r not in carried
                 and (m := message(r)) is not None
-                and (policy.sb_raw_assistant or policy.assistant != "told" or m.role == "user")
+                and (policy.sb_raw_assistant or policy.assistant != "told" or is_human(m))
             ),
             key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min),
         )
@@ -850,7 +859,7 @@ def compose(
                         for x in p
                     },
                 )
-            line = f"[{at_m(m)} {who.get(m.role, m.role)}] {given}".replace("[ ", "[", 1)
+            line = f"[{at_m(m)} {who_of(m)}] {given}".replace("[ ", "[", 1)
             cost = estimate_tokens(line)
             if len(line) > carried_budget[0] or (policy.sb_raw_tokens and cost > carried_tokens[0]):
                 break
@@ -977,7 +986,7 @@ def compose(
         for k, (record, m) in enumerate(extra):
             text = (
                 FILL[lang] + "\n" if k == 0 else ""
-            ) + f"[{at_m(m)} {who.get(m.role, m.role)}] {m.text}".replace("[ ", "[", 1)
+            ) + f"[{at_m(m)} {who_of(m)}] {m.text}".replace("[ ", "[", 1)
             items.append(
                 {
                     "id": f"raw:{record}",

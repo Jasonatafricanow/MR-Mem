@@ -38,6 +38,7 @@ class RawMessage:
     occurred_at: datetime
     fingerprint: str
     time_given: bool = True  # False: the source gave no time; only the order is real
+    speaker: str = ""  # named human participant in multi-person chats; "" for 1:1 user/agent
 
     @property
     def ref(self) -> SourceRef:
@@ -94,7 +95,8 @@ class AmlSourceStore:
                 content TEXT NOT NULL,
                 occurred_at TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
-                seq INTEGER NOT NULL
+                seq INTEGER NOT NULL,
+                speaker TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS messages_session
                 ON messages(user_id, session_id, seq);
@@ -150,6 +152,8 @@ class AmlSourceStore:
                 "(SELECT received_at FROM requests r WHERE r.request_id = messages.request_id)"
                 ")) * 86400.0 >= 1.0)"
             )
+        if "speaker" not in columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN speaker TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
         self._time_given: dict[str, bool] = {}
 
@@ -188,8 +192,8 @@ class AmlSourceStore:
                     content = message["content"]
                     self._conn.execute(
                         "INSERT INTO messages(record_id,user_id,session_id,request_id,idx,"
-                        "role,content,occurred_at,fingerprint,seq,time_given)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "role,content,occurred_at,fingerprint,seq,time_given,speaker)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             f"{payload['request_id']}:{index}",
                             payload["user_id"],
@@ -202,6 +206,7 @@ class AmlSourceStore:
                             hashlib.sha256(content.encode("utf-8")).hexdigest(),
                             seq + index + 1,
                             int(_has_time(message.get("timestamp"))),
+                            str(message.get("speaker") or "").strip(),
                         ),
                     )
             return "received"
@@ -589,7 +594,7 @@ class AmlSourceStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT record_id,user_id,session_id,request_id,idx,role,content,occurred_at,"
-                f"fingerprint,time_given FROM messages {clause}",
+                f"fingerprint,time_given,speaker FROM messages {clause}",
                 args,
             ).fetchall()
         return tuple(
@@ -604,6 +609,7 @@ class AmlSourceStore:
                 datetime.fromisoformat(r[7]),
                 r[8],
                 r[9] is None or bool(r[9]),
+                r[10] or "",
             )
             for r in rows
         )
@@ -650,10 +656,11 @@ class AmlSourceStore:
         message = self.message_for(ref)
         if message is None:
             return None
+        who = message.speaker or message.role
         if not self.time_given(message.record_id):
-            return f"[Original message] {message.role}: {message.content}"
+            return f"[Original message] {who}: {message.content}"
         stamp = message.occurred_at.strftime("%Y-%m-%d %H:%M")
-        return f"[Original message | {stamp}] {message.role}: {message.content}"
+        return f"[Original message | {stamp}] {who}: {message.content}"
 
 
 def _has_time(timestamp: object) -> bool:
