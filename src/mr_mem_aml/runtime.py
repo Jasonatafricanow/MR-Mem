@@ -362,11 +362,9 @@ class MemoryRuntime:
                 }
                 for t in self.core.products.list_threads(scope)
             ]
-            lone = [
-                m.content
-                for m in self.core.canonical.load_all()
-                if m.scope == scope and m.memory_id not in on_lines
-            ]
+            all_scope_mems = [m for m in self.core.canonical.load_all() if m.scope == scope]
+            lone = [m.content for m in all_scope_mems if m.memory_id not in on_lines]
+            logic_blocks = sum(1 for m in all_scope_mems if dict(m.attributes).get("logic"))
             out.append(
                 {
                     "user_id": user_id,
@@ -374,6 +372,7 @@ class MemoryRuntime:
                     "lines": lines,
                     "threads": matters,
                     "lone_blocks": lone,
+                    "logic_blocks": logic_blocks,
                     "relations_refused": list(self.tree_failures),
                     "stretch_calls": self.stretch_calls,
                     "stretch_skipped_no_bp": self.stretch_skipped_no_bp,
@@ -1899,6 +1898,128 @@ class MemoryRuntime:
             ]
         }
 
+    def discover_logic(self, payload: object) -> dict:
+        """Discover cross-domain underlying logic bridges or query-seeded logic resonances.
+
+        - Without `query`: scans the user's dual-subspace point cloud (0 LLM calls) for pairs of
+          SBs from different stretches whose `V_logic` aligns while `V_matter` stays distinct.
+        - With `query`: ranks SBs by `V_logic` similarity to `query` alongside `V_matter` distance.
+        """
+        import numpy as np
+        from mr_mem_aml.pathb import cross_domain_logic_pairs
+
+        if not isinstance(payload, dict):
+            raise InvalidRequest("JSON object required")
+        user_id = payload.get("user_id")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        user_id = user_id.strip()
+        query = payload.get("query")
+        if query is not None and not isinstance(query, str):
+            raise InvalidRequest("query must be a string when present")
+        top_k = payload.get("top_k", 10)
+        if type(top_k) is not int or not 1 <= top_k <= 100:
+            raise InvalidRequest("top_k must be an integer in [1, 100]")
+        min_logic_sim = payload.get("min_logic_sim", 0.38)
+        max_matter_sim = payload.get("max_matter_sim", 0.58)
+        if not isinstance(min_logic_sim, int | float) or isinstance(min_logic_sim, bool):
+            raise InvalidRequest("min_logic_sim must be numeric")
+        if not isinstance(max_matter_sim, int | float) or isinstance(max_matter_sim, bool):
+            raise InvalidRequest("max_matter_sim must be numeric")
+        if self.index is None or self.embedding is None:
+            return {"mode": "query" if (query and query.strip()) else "bridges", "data": []}
+
+        scope = user_scope(user_id)
+        matter_vecs = self.index.vectors_for_scope(scope)
+        logic_vecs = self.index.logic_vectors_for_scope(scope)
+        threads = self.source.threads(user_id)
+        unit_of: dict[str, str] = {}
+        summary_of: dict[str, str] = {}
+        for tid, info in threads.items():
+            summ = str(info.get("summary") or "")
+            for mid in info.get("members") or ():
+                if mid not in unit_of:
+                    unit_of[mid] = tid
+                    summary_of[mid] = summ
+
+        def _sb_card(mid: str) -> dict:
+            mem = self.core.canonical.get(mid)
+            if mem is None:
+                return {"id": mid}
+            attrs = dict(mem.attributes)
+            refs = mem.provenance.source_refs
+            ev_at = self._evidence_time(mem)
+            return {
+                "id": mid,
+                "session_id": refs[0].session_id if refs else "",
+                "created_at": ev_at.isoformat() if ev_at is not None else None,
+                "holder": attrs.get("holder", ""),
+                "stance": attrs.get("stance", ""),
+                "matter": attrs.get("matter") or self._matter_text(mem),
+                "logic": attrs.get("logic", ""),
+                "content": mem.content,
+                "stretch_id": unit_of.get(mid, ""),
+                "stretch_summary": summary_of.get(mid, ""),
+            }
+
+        q_str = (query or "").strip()
+        if not q_str:
+            bridges = cross_domain_logic_pairs(
+                matter_vecs,
+                logic_vecs,
+                unit_of=unit_of,
+                min_logic_sim=float(min_logic_sim),
+                max_matter_sim=float(max_matter_sim),
+                top_k=top_k,
+            )
+            return {
+                "mode": "bridges",
+                "data": [
+                    {
+                        "logic_sim": round(b.logic_sim, 4),
+                        "matter_sim": round(b.matter_sim, 4),
+                        "separation_gain": round(b.separation_gain, 4),
+                        "left": _sb_card(b.left_id),
+                        "right": _sb_card(b.right_id),
+                    }
+                    for b in bridges
+                ],
+            }
+
+        qv = np.asarray(self._embed_cached(q_str[:4096]), dtype=np.float32)
+        qv /= max(float(np.linalg.norm(qv)), 1e-12)
+        scored: list[tuple[float, float, str]] = []
+        for mid, lv_raw in logic_vecs.items():
+            lv = np.asarray(lv_raw, dtype=np.float32)
+            lv /= max(float(np.linalg.norm(lv)), 1e-12)
+            lsim = float(qv @ lv)
+            if lsim < float(min_logic_sim):
+                continue
+            mv_raw = matter_vecs.get(mid)
+            if mv_raw is not None:
+                mv = np.asarray(mv_raw, dtype=np.float32)
+                mv /= max(float(np.linalg.norm(mv)), 1e-12)
+                msim = float(qv @ mv)
+            else:
+                msim = 0.0
+            if msim > float(max_matter_sim):
+                continue
+            scored.append((lsim, msim, mid))
+        scored.sort(key=lambda x: (-x[0], -(x[0] - x[1]), x[2]))
+        return {
+            "mode": "query",
+            "query": q_str,
+            "data": [
+                {
+                    "logic_sim": round(lsim, 4),
+                    "matter_sim": round(msim, 4),
+                    "separation_gain": round(lsim - msim, 4),
+                    **_sb_card(mid),
+                }
+                for lsim, msim, mid in scored[:top_k]
+            ],
+        }
+
     def decision_hits(self, payload: dict) -> tuple[str, list, str]:
         """For the decision bypass: the question, its raw hits as messages (search order), and the
         person's language. Owner thread: reads the raw index and the source store."""
@@ -2139,7 +2260,7 @@ class MemoryRuntime:
         ]
         question: list = []
 
-        def relevance(block: str) -> float:  # how close the step's text is to the question
+        def relevance(block: str) -> float:  # how close the step's matter is to the question
             import numpy as np
 
             memory = self.core.canonical.get(block)
@@ -2147,7 +2268,7 @@ class MemoryRuntime:
                 return 0.0
             if not question:
                 question.append(np.array(self._embed_cached(text)))
-            q, v = question[0], np.array(self._embed_cached(memory.content.split("\n")[0]))
+            q, v = question[0], np.array(self._embed_cached(self._matter_text(memory)))
             return float(q @ v) / (np.linalg.norm(q) * np.linalg.norm(v) or 1)
         return {
             "step": step, "sources": sources, "parents": parents, "children": children,
@@ -2210,6 +2331,16 @@ class MemoryRuntime:
                 )
             ]
         )
+        logic_hits = (
+            [
+                c.memory_id
+                for c in self.index.search_logic(
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
+                )
+            ]
+            if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
+            else []
+        )
         stretch_hits: list[list[str]] = []
         best: list[str] = []
         if policy.thread_locate:
@@ -2240,6 +2371,7 @@ class MemoryRuntime:
                 sb_hits,
                 policy.rrf_k,
                 stretch_hits=stretch_hits,
+                logic_hits=logic_hits,
             )
             if self.core.canonical.get(b) is not None
         ]
@@ -2256,6 +2388,7 @@ class MemoryRuntime:
                     ],
                     [part_of.get(b, b) for b in sb_hits],
                     best[: policy.thread_locate],
+                    *([[part_of.get(b, b) for b in logic_hits]] if logic_hits else []),
                 ],
                 {t: x["origin"]["thread"] for t, x in parts.items() if x.get("origin")},
                 policy.thread_locate,
@@ -2447,6 +2580,16 @@ class MemoryRuntime:
                 )
             ]
         )
+        logic_hits = (
+            [
+                c.memory_id
+                for c in self.index.search_logic(
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
+                )
+            ]
+            if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
+            else []
+        )
         fns = self._read_fns(scope, user_id, text)
         relevance = fns["relevance"]
 
@@ -2458,6 +2601,7 @@ class MemoryRuntime:
                 sb_hits,
                 policy.rrf_k,
                 closest=lambda blocks: max(blocks, key=relevance),
+                logic_hits=logic_hits,
             )
             if self.core.canonical.get(b) is not None
         ]

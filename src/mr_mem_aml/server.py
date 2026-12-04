@@ -322,6 +322,26 @@ class RuntimeHost:
                 )
         return found
 
+    def discover(self, payload: object) -> dict:
+        runtime = self.runtime
+        if (
+            runtime.config.compile_before_search
+            and isinstance(payload, dict)
+            and isinstance(payload.get("user_id"), str)
+        ):
+            if self._background:
+                idle = (
+                    self._kick(payload["user_id"], final=True)
+                    if self._background.get("search_closes_tail", True)
+                    else self._compiling(payload["user_id"])
+                )
+                if idle is not None:
+                    idle.wait(float(self._background.get("search_wait", 15)))
+            else:
+                self.flush(payload["user_id"])
+        self._warm(payload)
+        return self.call(runtime.discover_logic, payload)
+
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of one user's history (or every user's), tail included: as Add does,
         under that user's lock with the model call off the owner thread, so a user still adding
@@ -460,6 +480,8 @@ def make_handler(host: RuntimeHost, token: str | None):
                     return done(host.add(payload))
                 if route == "/search":
                     return done(host.search(payload, self.headers.get("X-MRMem-Search-Mode")))
+                if route == "/discover":
+                    return done(host.discover(payload))
                 if route == "/admin/flush":
                     return self._send(200, host.flush())
                 return self._send(404, {"error": "not found"})
