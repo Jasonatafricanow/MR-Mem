@@ -1226,7 +1226,7 @@ class MemoryRuntime:
         the copy compiled here is kept from linking to it when the tree is grown (_grow_moves).
         The code assigns the N ids; the mapping to node ids is journaled with the window
         (assembly.known), so a compile can be replayed."""
-        pool, sessions = info["pool"], info["sessions"]
+        pool = info["pool"]
         if not pool:
             return {"steps": [], "known": {}}
 
@@ -1300,10 +1300,13 @@ class MemoryRuntime:
             ref = f"N{n}"
             known[ref] = entry["node"]
             where = here if entry["mine"] else elsewhere
+            when_prefix = (
+                (entry["at"] + tz).strftime("%Y-%m-%d %H:%M ") if entry["timed"] else ""
+            )
             lines.append(
                 # no time shown where the source gave none: the model would work out
                 # "next week" from the day the message was taken in
-                f"{ref} [{(entry['at'] + tz).strftime('%Y-%m-%d %H:%M ') if entry['timed'] else ''}{where}"
+                f"{ref} [{when_prefix}{where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
             )
         return {"steps": lines, "known": known}
@@ -1917,6 +1920,7 @@ class MemoryRuntime:
         - With `query`: ranks SBs by `V_logic` similarity to `query` alongside `V_matter` distance.
         """
         import numpy as np
+
         from mr_mem_aml.pathb import cross_domain_logic_pairs
 
         if not isinstance(payload, dict):
@@ -2130,7 +2134,11 @@ class MemoryRuntime:
         line_of: dict[str, float] = {}
         for b in blocks:
             mem = self.core.canonical.get(b)
-            first = self._matter_text(mem) if dict(mem.attributes).get("matter") else mem.content.split(chr(10))[0]
+            first = (
+                self._matter_text(mem)
+                if dict(mem.attributes).get("matter")
+                else mem.content.split(chr(10))[0]
+            )
             v = np.array(self._embed_cached(first))
             line_of[b] = float(q @ v) / (float(np.linalg.norm(v)) or 1.0)
         if not line_of:
@@ -2225,6 +2233,7 @@ class MemoryRuntime:
                     )
                     if got and min(got) not in later:
                         later.append(min(got))
+                attrs = {} if memory is None else dict(memory.attributes)
                 steps[block] = line_read.Step(
                     "" if memory is None else memory.content,
                     min(given) if given else None,
@@ -2241,6 +2250,8 @@ class MemoryRuntime:
                         ),
                         default=None,
                     ),
+                    holder=str(attrs.get("holder") or ""),
+                    stance=str(attrs.get("stance") or ""),
                 )
             return steps[block]
 
@@ -2348,8 +2359,25 @@ class MemoryRuntime:
             )
 
         hu_chars_cache: dict[str, int] = {}
+        hs_cache: dict[str, tuple[str, str]] = {}
+
+        def _sb_holder_stance(b: str) -> tuple[str, str]:
+            if b not in hs_cache:
+                mem = self.core.canonical.get(b)
+                if mem is None:
+                    hs_cache[b] = ("", "")
+                else:
+                    attrs = dict(mem.attributes)
+                    hs_cache[b] = (
+                        str(attrs.get("holder") or ""),
+                        str(attrs.get("stance") or ""),
+                    )
+            return hs_cache[b]
 
         def _sb_allows_ai_raw(b: str) -> bool:
+            holder, stance = _sb_holder_stance(b)
+            if holder in ("assistant", "other") or stance in ("hypothetical", "critique"):
+                return False
             if b not in hu_chars_cache:
                 mem = self.core.canonical.get(b)
                 if mem is None:
@@ -2362,12 +2390,14 @@ class MemoryRuntime:
                             if m is not None:
                                 tot += len(m.content)
                     hu_chars_cache[b] = tot
-            return hu_chars_cache[b] <= 2500
+            return 0 < hu_chars_cache[b] <= 2500
 
         finders: list[str] = []
         ai_finders: list[str] = []
         ai_top_joint: list[str] = []
         ai_per_rec: dict[str, int] = {}
+        ai_per_sb: dict[str, int] = {}
+        mixed_units: list = []
         if policy.told_finds:
             for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
                 _record_unit(unit)
@@ -2391,21 +2421,22 @@ class MemoryRuntime:
             for m_idx, (unit, _) in enumerate(mixed_units):
                 r = unit.record_id
                 u_owners = self._owners(unit)
-                if (
-                    _is_ai_rec(r)
-                    and u_owners
-                    and any(_sb_allows_ai_raw(b) for b in u_owners)
-                    and ai_per_rec.get(r, 0) < 2
-                ):
-                    ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
-                    _record_unit(unit)
-                    joint_bs = [b for b in u_owners if _is_human_sb(b) and _sb_allows_ai_raw(b)]
-                    if joint_bs and m_idx < policy.raw_k and r not in ai_finders:
-                        ai_finders.append(r)
-                    if joint_bs and m_idx < 3:
-                        for jb in joint_bs:
-                            if jb not in ai_top_joint:
-                                ai_top_joint.append(jb)
+                if not (_is_ai_rec(r) and u_owners):
+                    continue
+                joint_bs = [b for b in u_owners if _is_human_sb(b) and _sb_allows_ai_raw(b)]
+                elig_bs = [b for b in joint_bs if ai_per_sb.get(b, 0) < 2]
+                if not elig_bs or ai_per_rec.get(r, 0) >= 2:
+                    continue
+                ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
+                for b in elig_bs:
+                    ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
+                _record_unit(unit)
+                if m_idx < policy.raw_k and r not in ai_finders:
+                    ai_finders.append(r)
+                if m_idx < 3:
+                    for jb in elig_bs:
+                        if jb not in ai_top_joint:
+                            ai_top_joint.append(jb)
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -2522,7 +2553,8 @@ class MemoryRuntime:
             # hit_anchors: words the raw search found are given under their SB whatever the
             # ranking makes of that SB. The SB is how the words are found and read, not a gate on
             # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
-            found = set(ranked[: policy.sbs]) | set(hit_blocks)
+            direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
+            found = set(direct_found)
             if not policy.converge and best:
                 m0 = [
                     b
@@ -2538,22 +2570,28 @@ class MemoryRuntime:
                             found.add(b)
                             hit_blocks.append(b)
             if not policy.told_finds and found:
-                ai_ok_found = {b for b in found if _sb_allows_ai_raw(b)}
+                ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
                 sub_ai = (
                     self.raw.search(
                         user_id,
                         text,
                         min(max(policy.raw_k * 2, 20), 100),
                         allow=lambda u: _is_ai_rec(u.record_id)
-                        and bool(ai_ok_found & set(self._owners(u))),
+                        and bool(ai_ok_direct & set(self._owners(u))),
                     )
-                    if ai_ok_found
+                    if ai_ok_direct
                     else []
                 )
                 for unit, _ in sub_ai:
                     r = unit.record_id
-                    if ai_per_rec.get(r, 0) < 2:
+                    matched_bs = [b for b in self._owners(unit) if b in ai_ok_direct]
+                    if not matched_bs:
+                        continue
+                    elig_bs = [b for b in matched_bs if ai_per_sb.get(b, 0) < 2]
+                    if elig_bs and ai_per_rec.get(r, 0) < 2:
                         ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
+                        for b in elig_bs:
+                            ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
                         _record_unit(unit)
                         if r not in given:
                             told.add(r)
