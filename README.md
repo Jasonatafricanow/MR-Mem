@@ -27,6 +27,18 @@ SB: one matter talked about ── carries pointers to its words
 Line ──▶ stretches with cause → who → when → what → outcome   (LCE)
 ```
 
+**One example, end to end** (simplified; message text made up, mechanism as in
+[`line_read.py`](src/mr_mem_aml/line_read.py) and [`decision.py`](src/mr_mem_aml/decision.py)):
+
+```text
+raw   03-02 user: "Test coverage is at 65% now."   03-20 user: "Up to 78% after the refactor."
+SB    "user tracks the project's test coverage"  → points to both messages (numbers stay in the raw text)
+ask   "What is my test coverage now?"  → raw hits → their SB → both messages, each with its message time
+D1    the answerer sees 65% (03-02) and 78% (03-20) side by side → "78%"; nothing was overwritten
+ask   "Have I ever set up CI?"  → the person said "set up CI last week" and, later, "never set up CI"
+D2    a note goes in front: "the person's own messages disagree" + both quotes; memory picks no winner
+```
+
 | | |
 |---|---|
 | **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)), then public BEAM, PersonaMem-v2 and CLBench sets locally |
@@ -184,4 +196,4 @@ deployment in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Research code by one author, developed in the open. `main` holds the measured version;
 `dev` carries work in progress behind switches that default off. What was tried, kept and
-dropped is in the [research log](docs/DEVLOG.md). No license has been chosen yet.
+dropped is in the [research log](docs/DEVLOG.md). Released under the [MIT License](LICENSE).
