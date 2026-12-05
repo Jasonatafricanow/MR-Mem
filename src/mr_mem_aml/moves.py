@@ -388,6 +388,10 @@ STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypo
 _EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
 
 
+def allows_settlement(holder: str, stance: str) -> bool:
+    return holder in ("", "self") and stance in ("", "fact", "claim", "plan", "critique")
+
+
 def _clean_optional_field(val: object) -> str:
     if val is None or isinstance(val, bool):
         return ""
@@ -443,7 +447,7 @@ def parse_step1(
                 "holder": holder,
                 "stance": stance,
                 "after": m.get("after"),
-                "settles": m.get("settles"),
+                "settles": m.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
             }
         )
         if texts and (m.get("from") or m.get("to")):
@@ -1365,7 +1369,7 @@ def parse_step1_chat(
                 "break": is_brk,
                 "unresolved": None,
                 "after": b.get("after"),  # raw refs; checked once the order is settled
-                "settles": b.get("settles"),
+                "settles": b.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
             }
         )
         kept[at] = out[-1]
@@ -1885,7 +1889,10 @@ def parse_stretches(
         rows.append((sorted(idx), x))
     if n_open:
         holders = [idx for idx, _ in rows if idx[0] < n_open]
-        if len(holders) != 1 or sum(i < n_open for i in holders[0]) != n_open:
+        omitted_singleton = n_open == 1 and breaks and breaks[0] and not holders
+        if not omitted_singleton and (
+            len(holders) != 1 or sum(i < n_open for i in holders[0]) != n_open
+        ):
             raise ValueError(f"o1-o{n_open} are one stretch: all of them in the same stretch")
     said_open = [idx for idx, x in rows if not x.get("closed") and idx[-1] >= n_open]
     stays = max(said_open, key=lambda idx: idx[-1]) if said_open else None
@@ -1895,7 +1902,8 @@ def parse_stretches(
         k = int(frm[1:]) - 1 if frm[:1] == "T" and frm[1:].isdigit() else None
         closed = idx is not stays
         summary = str(x.get("summary") or "").strip()[:2000]
-        if closed and not summary:
+        independent_open = idx == [0] and n_open == 1 and breaks and breaks[0]
+        if closed and not summary and not independent_open:
             raise ValueError(f"closed stretch {name(idx[0])}-{name(idx[-1])} has no summary")
         if idx[-1] < n_open:  # the open stretch alone: it closed before the window's SBs
             open_summary = summary
