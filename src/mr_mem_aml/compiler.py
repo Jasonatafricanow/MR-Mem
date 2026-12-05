@@ -27,7 +27,7 @@ from mr_mem_aml.source_store import RawMessage
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
 # work scene, two steps: write the SBs, then place them (moves.py, 2026-10-24)
 # v9 validates evidence scopes and carries topic, session and archive boundaries into step 2.
-MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v9"
+MOVES_PROMPT_VERSION = "mr-mem-aml-move-compiler-v10"
 CONTENT_BYTES = 16000  # an assembled block stays under the canonical 16384-byte limit
 
 
@@ -627,10 +627,12 @@ class SemanticCompiler:
                     trace["trimmed_sources"] = trimmed_sources
         else:
             data = self._ask_json(
-                move_mode.step1_prompt(lang, material, ctx),
+                move_mode.step1_prompt(lang, material, ctx, steps),
                 lambda d: move_mode.check_step1(d, used_roles, sessions),
             )
-            sbs = move_mode.parse_step1(data, used_roles, sessions)
+            sbs = move_mode.parse_step1(
+                data, used_roles, sessions, n_steps=len(steps), invalid=invalid_refs, texts=texts,
+            )
         out = []
         for sb in sbs:
             content = move_mode.content_of(sb["situation"], sb["move"], lang)
@@ -672,6 +674,7 @@ class SemanticCompiler:
                     pointers=pointers,
                     under=sb.get("under"),
                     after=tuple(sb.get("after", [])),
+                    settles=tuple(sb.get("settles", [])),
                     topic_break=bool(sb.get("break", False)),
                     matter=str(sb.get("matter") or ""),
                     logic=str(sb.get("logic") or ""),
