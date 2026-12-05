@@ -424,4 +424,109 @@ def test_consecutive_pasted_document_chunks_coalesce_without_mid_sentence_header
     assert content.count("[Attached / pasted text]") == 1
 
 
+def test_blank_summary_stretch_uses_plain_line_header_instead_of_empty_part_summary():
+    t1 = datetime(2026, 1, 10, 9, 0)
+    msgs = {"r1": lr.RawMessage("Distance formula question", "user", t1, (1, 2))}
+    steps = {"b1": lr.Step("The person asks about distance", t1, True, (1, 2))}
+    threads = {"t_solo": {"summary": "", "members": ["b1"]}}
+    items = lr.compose(
+        "distance",
+        ["b1"],
+        ["r1"],
+        step=steps.__getitem__,
+        sources=lambda _: ["r1"],
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(
+            by_stretch=True, sbs=1, sb_raw=True, raw_under_sb=True, marks=False, assistant="told"
+        ),
+        threads=lambda: threads,
+        blocks_of=lambda _: ["b1"],
+    )
+    assert len(items) == 1
+    assert items[0]["content"].startswith("[A line]\n")
+    assert "[A part of a line" not in items[0]["content"]
+
+
+@pytest.mark.parametrize(("stance", "ai_given"), [("hypothetical", False), ("claim", True)])
+def test_holder_and_stance_suppress_subordinate_assistant_raw_on_hypothetical_or_other_sbs(
+    tmp_path: Path, stance: str, ai_given: bool
+):
+    class StanceCompiler(LiveBackend):
+        """Step 1: the person's message and the reply are one SB of the given stance."""
+
+        def complete(self, prompt: str) -> str:
+            if _SBS.search(prompt):
+                return super().complete(prompt)
+            sbs = [
+                {
+                    "turns": "M1-M2",
+                    "text": "The person poses a contact form case; the assistant names a tier",
+                    "matter": "Contact form setup",
+                    "logic": None,
+                    "holder": "self",
+                    "stance": stance,
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ]
+            return "ANALYSIS: test\nJSON:\n" + json.dumps(sbs) + "\nSTOP: M2"
+
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 2, "hard": 4},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={
+            "raw_k": 5,
+            "sb_k": 5,
+            "sbs": 2,
+            "by_stretch": True,
+            "told_finds": False,
+            "assistant": "told",
+            "raw_of_sb": "hits",
+            "raw_under_sb": True,
+            "sb_raw": True,
+            "marks": False,
+        },
+    )
+    rt = MemoryRuntime(
+        config, compiler=SemanticCompiler(StanceCompiler(), scene="chat", blocks=True)
+    )
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Suppose hypothetically we tested a contact form workflow.",
+                        "timestamp": 1_690_000_000_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "You could subscribe to the Formspree Gold enterprise tier.",
+                        "timestamp": 1_690_000_060_000,
+                    },
+                ],
+            }
+        )
+        rt.flush()
+        res = rt.search({"user_id": "u1", "query": "contact form Formspree tier", "top_k": 20})
+        text = "\n".join(i["content"] for i in res["data"])
+        assert "Suppose hypothetically" in text
+        # a hypothetical SB keeps the assistant's words out; an ordinary one still gives them
+        assert ("Formspree Gold enterprise tier" in text) is ai_given
+    finally:
+        rt.close()
+
+
+
 

@@ -65,7 +65,10 @@ THREAD = {
     "en": "[The stretch the question is on: its summary, and its steps nearest the question]",
 }
 PART = {
-    "zh": "【一条线上的一截：先是这一截的概述（帮助理解，不是证据），然后是检索到的步骤和人的原话（原话才是证据）】",
+    "zh": (
+        "【一条线上的一截：先是这一截的概述（帮助理解，不是证据），"
+        "然后是检索到的步骤和人的原话（原话才是证据）】"
+    ),
     "en": "[A part of a line: first what happened in it in short (to understand, not evidence), "
     "then the steps found and the person's own words (the words are the evidence)]",
 }
@@ -240,6 +243,8 @@ class Step:
     place: tuple[int, int] | None = None  # (session, message number) of its first source: the order
     later: tuple[tuple[int, int], ...] = ()  # places of the later steps that settled it
     session: datetime | None = None  # no message time: the time the source gave its session so far
+    holder: str = ""
+    stance: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,7 +717,10 @@ def compose(
             return f"[{at_b(b)}] {text}{later}".replace("[ ", "[", 1).replace("[] ", "", 1)
         return f"[{at_b(b)} {side['past' if step(b).past else 'day']}] {text}".replace("[ ", "[", 1)
 
-    said = lambda b: any((m := message(r)) is not None and is_human(m) for r in sources(b))  # noqa: E731
+    said = lambda b: (  # noqa: E731
+        step(b).holder not in ("assistant",)
+        and any((m := message(r)) is not None and is_human(m) for r in sources(b))
+    )
 
     def show(
         chain: list[str],
@@ -1241,13 +1249,16 @@ def compose(
         # only the SBs the search found carry their words; the steps the Line adds around them give
         # their own line (11-08: 50-70 SBs a question carried all their words, 80% of the readout)
         listed = words([b for b in chain if b in found]) if policy.sb_raw else ""
+        # a stretch with no summary yet reads as a plain line, not an empty part header
+        pid = part_of.get(chain[0])
+        has_part_sum = bool(pid and (known_parts[pid].get("summary") or "").strip())
         items.append(
             {
                 "id": f"line:{head}",
                 "kind": "line",
                 "content": (
-                    PART[lang] + "\n" + part_summary(part_of[chain[0]])
-                    if chain[0] in part_of
+                    PART[lang] + "\n" + part_summary(pid)
+                    if has_part_sum
                     else line_head
                 )
                 + "\n"
