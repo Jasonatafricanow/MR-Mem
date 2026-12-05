@@ -27,16 +27,18 @@ SB: one matter talked about ── carries pointers to its words
 Line ──▶ stretches with cause → who → when → what → outcome   (LCE)
 ```
 
-**One example, end to end** (simplified; message text made up, mechanism as in
-[`line_read.py`](src/mr_mem_aml/line_read.py) and [`decision.py`](src/mr_mem_aml/decision.py)):
+**One example, end to end** (message text made up; field names and the note text are the real ones from [`compiler.py`](src/mr_mem_aml/compiler.py), [`line_read.py`](src/mr_mem_aml/line_read.py) and [`decision.py`](src/mr_mem_aml/decision.py)):
 
 ```text
-raw   03-02 user: "Test coverage is at 65% now."   03-20 user: "Up to 78% after the refactor."
-SB    "user tracks the project's test coverage"  → points to both messages (numbers stay in the raw text)
-ask   "What is my test coverage now?"  → raw hits → their SB → both messages, each with its message time
-D1    the answerer sees 65% (03-02) and 78% (03-20) side by side → "78%"; nothing was overwritten
-ask   "Have I ever set up CI?"  → the person said "set up CI last week" and, later, "never set up CI"
-D2    a note goes in front: "the person's own messages disagree" + both quotes; memory picks no winner
+raw      r12 [2026-03-02 10:05 Person] Test coverage is at 65% now.
+         r87 [2026-03-20 16:40 Person] Up to 78% after the refactor.
+compile  SB = CompiledBlock(content="Person tracks the project's test coverage",
+                            source_record_ids=("r12", "r87"))    # numbers stay in the raw text
+ask      "What is my test coverage now?" → raw hits r12, r87 → their SB → both lines, with times
+D1       answer "78%": the newer statement wins; r12 is still stored, nothing was overwritten
+ask      "Have I ever set up CI?" → r40 "I set up CI last week" · r95 "I've never set up CI"
+D2       readout opens with "[Note from the memory search: … the person's own messages disagree]"
+         + both quotes; memory shows the conflict and does not pick a winner
 ```
 
 | | |
