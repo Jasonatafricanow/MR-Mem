@@ -1109,12 +1109,11 @@ def parse_after(value, n_steps: int, at: int, invalid: list | None = None) -> li
     out: list[str] = []
     for item in value if isinstance(value, list) else ([value] if value else []):
         ref = str(item).strip()
-        k = ref[1:]
-        if (
-            ref[:1] in ("N", "b")
-            and k.isascii() and k.isdecimal() and len(k) <= len(str(max(n_steps, at)))
-            and (0 < int(k) <= n_steps if ref[0] == "N" else 0 < int(k) < at)
-        ):
+        limit = n_steps if ref.startswith("N") else at - 1
+        digits = ref[1:].lstrip("0")
+        if (ref[:1] in ("N", "b") and digits.isascii() and digits.isdecimal()
+                and len(digits) <= len(str(limit)) and int(digits) <= limit):
+            ref = ref[0] + digits
             if ref not in out:
                 out.append(ref)
         elif invalid is not None:
@@ -1129,21 +1128,18 @@ def _order_step_refs(out, kept, n_steps, invalid):
     for at, sb in kept.items():
         own = index[id(sb)]
         for field in ("after", "settles"):
-            value = sb.get(field)
             refs = []
-            for item in value if isinstance(value, list) else ([value] if value else []):
-                ref = str(item).strip()
-                if (ref.startswith("b") and ref[1:].isascii() and ref[1:].isdecimal()
-                        and len(ref[1:]) <= len(str(len(kept) + at))):
+            for ref in parse_after(sb.get(field), n_steps, at + 1, invalid):
+                if ref.startswith("b"):
                     j = int(ref[1:]) - 1
-                    target = index[id(kept[j])] if 0 <= j < at and j in kept else None
+                    target = index[id(kept[j])] if j in kept else None
                     if target is None or target >= own:
                         if invalid is not None:
                             invalid.append(ref)
                         continue
                     ref = f"b{target + 1}"
                 refs.append(ref)
-            sb[field] = parse_after(refs, n_steps, own + 1, invalid)
+            sb[field] = refs
     return index
 
 
@@ -1394,6 +1390,11 @@ def parse_step1_chat(
                         mine[i] = left
         _own_code(out, roles, texts)
         _cut_clean(out, texts, roles)
+    for sb in out:
+        if sb["settles"] and not any(
+            roles[i] == "user" and spans != [] for i, spans in sb["pointers"]["own"].items()
+        ):
+            sb["settles"] = []
     return out
 
 
