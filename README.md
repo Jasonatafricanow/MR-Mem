@@ -124,6 +124,14 @@ This is evidence recall, not answer score. The answer-score gain is still being 
 precise readout moved the dev set 37.1 → 43.1 (stable over two answer passes); the other
 changes stayed within answer noise ([research log](docs/DEVLOG.md)).
 
+**Known limits.** 59.78 is the platform's re-score of the submitted run; the fix above was
+made after the run and is not in that number, so its effect on the answer score waits for
+the next AML round. The weakest areas in the preliminary sub-scores (the leaderboard does not
+publish all of them) are personalization and care (E, 47.21: preference following 48.42,
+background and health 46.28) and deletion and forgetting (D3, 20.00): long-term preferences,
+health context and forget requests have no structure of their own in an SB and depend on
+retrieval happening to find them. Details in [technical report §4.1 and §6.4](docs/TECHNICAL_REPORT.md).
+
 **Reading the result.** 59.78 is 2.5 points from the top five, and both governance
 sub-scores are among the leaders; the spend is a public, reproducible number. Most entries
 have not published their cost, so no cost-effectiveness optimum is claimed here — just one
