@@ -2597,8 +2597,24 @@ class MemoryRuntime:
                             told.add(r)
                             given.append(r)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
+        elif not policy.told_finds and mixed_units:
+            for unit, _ in mixed_units[: max(policy.raw_k * 2, 20)]:
+                r = unit.record_id
+                u_owners = self._owners(unit)
+                if (
+                    _is_ai_rec(r)
+                    and u_owners
+                    and any(_sb_allows_ai_raw(b) for b in u_owners)
+                    and ai_per_rec.get(r, 0) < 2
+                ):
+                    ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
+                    _record_unit(unit)
+                    if r not in given:
+                        told.add(r)
+                        given.append(r)
         extra_skeleton: list[str] = []
         tree_of = None
+        unit_parents = None
         if policy.pathb_skeleton_chars > 0 and self.index is not None:
             from mr_mem_aml.pathb import build_two_scale_space, select_skeleton
 
@@ -2614,11 +2630,19 @@ class MemoryRuntime:
             if cached is None:
                 vecs = self.index.vectors_for_scope(scope)
                 sb_order: dict[str, int] = {}
+                sb_parents_map: dict[str, list[str]] = {}
+                sealed_sbs: set[str] = set()
+                parents_fn = fns["parents"]
                 for mid in vecs:
                     m = self.core.canonical.get(mid)
                     if m is not None:
                         seqs = self.source.seqs_of(r.record_id for r in m.provenance.source_refs)
                         sb_order[mid] = min(seqs) if seqs else 0
+                        if line_read.FORGOT.search(m.content.split("\n")[0]):
+                            sealed_sbs.add(mid)
+                        ps = [p for p in parents_fn(mid) if p in vecs]
+                        if ps:
+                            sb_parents_map[mid] = ps
                 space = build_two_scale_space(
                     vecs,
                     sb_order,
@@ -2627,6 +2651,8 @@ class MemoryRuntime:
                     sb_min_sim=policy.pathb_sb_min_sim,
                     stretch_k=policy.pathb_stretch_k,
                     stretch_min_sim=policy.pathb_stretch_min_sim,
+                    sb_parents=sb_parents_map,
+                    sealed_sbs=sealed_sbs,
                 )
                 self._pathb_cache[cache_key] = (space, sb_order)
             else:
@@ -2660,6 +2686,7 @@ class MemoryRuntime:
                 relevance=fns["relevance"],
             )
             tree_of = space.tree_of_sb
+            unit_parents = space.unit_parents
         return line_read.compose_within(
             text,
             ranked,
@@ -2672,6 +2699,7 @@ class MemoryRuntime:
             hit_blocks=hit_blocks,
             extra_skeleton=extra_skeleton,
             tree_of=tree_of,
+            unit_parents=unit_parents,
             **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
         )
 
@@ -2817,14 +2845,21 @@ class MemoryRuntime:
 
 
 def _within(items: list[dict], limit: int) -> list[dict]:
-    """At most ``limit`` items (AML: more than top_k fails the contract). The stretch summaries
-    go first, the furthest from the question first (they come in order of nearness); cutting the
-    tail instead dropped raw hits, the evidence itself (a long history has 60 summaries: with the
-    Line pieces and 30 raw hits, past 100)."""
+    """At most ``limit`` items (AML: more than top_k fails the contract). Stretch-only items
+    go first, furthest from the question first; if still past ``limit``, drop the lowest-score
+    non-standing item so chronological display order preserves top-relevance stretches."""
     items = list(items)
     while len(items) > limit:
         far = [n for n, i in enumerate(items) if str(i["id"]).startswith("thread:")]
-        items.pop(far[-1] if far else len(items) - 1)
+        if far:
+            items.pop(far[-1])
+            continue
+        droppable = [
+            (float(i.get("score", 0.0)), -n, n)
+            for n, i in enumerate(items)
+            if str(i.get("id")) != "standing"
+        ]
+        items.pop(min(droppable)[2] if droppable else len(items) - 1)
     return items
 
 

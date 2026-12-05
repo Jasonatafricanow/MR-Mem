@@ -19,8 +19,9 @@ Pure functions over callables, so the graph, the stores and the searches stay wi
 
 from __future__ import annotations
 
+import heapq
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher, unified_diff
@@ -208,7 +209,7 @@ class LineReadPolicy:
     pathb_sb_k: int = 4
     pathb_sb_min_sim: float = 0.68
     pathb_stretch_k: int = 4
-    pathb_stretch_min_sim: float = 0.72
+    pathb_stretch_min_sim: float = 0.64
     pathb_tree_seeds: int = 2
     pathb_backfill: bool = False
     # >0: optional legacy safety net keeping short/medium user messages whole (still stripping
@@ -562,6 +563,7 @@ def compose(
     pasted: Callable[[str], Sequence] = lambda record: (),
     extra_skeleton: Sequence[str] = (),
     tree_of: Callable[[str], int | None] | None = None,
+    unit_parents: Mapping[str, Sequence[str]] | None = None,
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -1195,11 +1197,19 @@ def compose(
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
     extra = [b for b in extra_skeleton if b not in seen and b not in found and step(b).text]
-    shown = (
-        set(hits)
-        | set(extra)
-        | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
-    ) - seen
+    if not policy.by_stretch:
+        bridge = between(set(hits), parents, policy.gap)
+    elif tree_of is not None or unit_parents is not None:
+        bridge = {
+            b
+            for b in between(set(hits), parents, 1)
+            if step(b).text
+            and not FORGOT.search(step(b).text.split("\n")[0])
+            and (not has_emb or _rel(b) >= 0.45 * max_found_rel)
+        }
+    else:
+        bridge = set()
+    shown = (set(hits) | set(extra) | bridge) - seen
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
@@ -1217,39 +1227,139 @@ def compose(
         groups += [{b} for b in shown if b not in part_of]
     else:
         groups = pieces(shown, parents)
-    if tree_of is not None:
-        tree_rank: dict[int, int] = {}
-        for g in groups:
-            g_rank = min(rank.get(b, len(hits)) for b in g)
-            for b in g:
-                if (tid := tree_of(b)) is not None:
-                    tree_rank[tid] = min(tree_rank.get(tid, len(hits)), g_rank)
+    rank_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
+    group_chains = [sorted(g, key=lambda b: (*_order(step(b)), b)) for g in rank_groups]
+    # Allocate sb_raw words in relevance order first so tight token caps prioritize top-ranked SBs.
+    group_listed = [
+        words([b for b in ch if b in found]) if policy.sb_raw else "" for ch in group_chains
+    ]
+    n_grp = len(rank_groups)
+    group_indices = list(range(n_grp))
+    if (tree_of is not None or unit_parents is not None) and n_grp > 1:
+        g_ranks = [min(rank.get(b, len(hits)) for b in g) for g in rank_groups]
+        g_ords = [_order(step(ch[0])) for ch in group_chains]
+        g_sealed = [
+            all(bool(FORGOT.search(step(b).text.split("\n")[0])) for b in ch)
+            for ch in group_chains
+        ]
+        g_pids = [part_of.get(ch[0]) for ch in group_chains]
+        g_units = [pid or f"solo:{ch[0]}" for pid, ch in zip(g_pids, group_chains, strict=True)]
+        g_coherent = [
+            not has_emb or max((_rel(b) for b in g), default=0.0) >= 0.45 * max_found_rel
+            for g in rank_groups
+        ]
+        sb_to_grp = {b: idx for idx, g in enumerate(rank_groups) for b in g}
 
-        def group_order(g: set[str]) -> tuple:
-            tids = sorted({tid for b in g if (tid := tree_of(b)) is not None})
-            best_t = min(tids, key=lambda t: (tree_rank.get(t, len(hits)), t)) if tids else None
-            g_rank = min(rank.get(b, len(hits)) for b in g)
-            first_ord = min(_order(step(b)) for b in g)
-            return (
-                tree_rank.get(best_t, g_rank) if best_t is not None else g_rank,
-                best_t if best_t is not None else -1,
-                first_ord,
-                g_rank,
-            )
+        def _ancestors_2hop(b: str) -> set[str]:
+            p1 = [
+                p
+                for p in parents(b)
+                if not FORGOT.search(step(p).text.split("\n")[0])
+            ]
+            p2 = [
+                q
+                for p in p1
+                for q in parents(p)
+                if not FORGOT.search(step(q).text.split("\n")[0])
+            ]
+            return set(p1) | set(p2)
 
-        ordered_groups = sorted(groups, key=group_order)
-    else:
-        ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
-    for group in ordered_groups:
-        chain = sorted(group, key=lambda b: (*_order(step(b)), b))
+        fwd_adj: dict[int, set[int]] = {idx: set() for idx in range(n_grp)}
+        rev_adj: dict[int, set[int]] = {idx: set() for idx in range(n_grp)}
+
+        def _add_world_edge(u_idx: int, v_idx: int) -> None:
+            if (
+                u_idx == v_idx
+                or g_sealed[u_idx]
+                or g_sealed[v_idx]
+                or not (g_ords[u_idx] < g_ords[v_idx])
+            ):
+                return
+            fwd_adj[u_idx].add(v_idx)
+            rev_adj[v_idx].add(u_idx)
+
+        # 1. Explicit causal SB worldline edges (1-2 hops) & Stretch `origin` resumptions
+        if policy.by_stretch:
+            pid_to_idx = {pid: idx for idx, pid in enumerate(g_pids) if pid}
+            for j, ch_j in enumerate(group_chains):
+                if g_sealed[j]:
+                    continue
+                pid_j = g_pids[j]
+                if pid_j:
+                    orig = (known_parts.get(pid_j) or {}).get("origin")
+                    frm = str(orig.get("thread") or "") if isinstance(orig, dict) else ""
+                    if frm in pid_to_idx and g_coherent[pid_to_idx[frm]]:
+                        _add_world_edge(pid_to_idx[frm], j)
+                for b in ch_j:
+                    for anc in _ancestors_2hop(b):
+                        i = sb_to_grp.get(anc)
+                        if i is not None and g_coherent[i]:
+                            _add_world_edge(i, j)
+
+        # 2. Spacetime Tree directed edges (`unit_parents`) or legacy `tree_of` fallback
+        if unit_parents is not None:
+            unit_to_idx = {u: idx for idx, u in enumerate(g_units)}
+            for j, u_j in enumerate(g_units):
+                for u_p in unit_parents.get(u_j, ()):
+                    i = unit_to_idx.get(u_p)
+                    if i is not None and g_coherent[i]:
+                        _add_world_edge(i, j)
+        elif tree_of is not None:
+            by_tid: dict[int, list[int]] = {}
+            for idx, g in enumerate(rank_groups):
+                tids = sorted({tid for b in g if (tid := tree_of(b)) is not None})
+                if tids and not g_sealed[idx]:
+                    by_tid.setdefault(tids[0], []).append(idx)
+            for members in by_tid.values():
+                members.sort(key=lambda idx: (g_ords[idx], g_ranks[idx], idx))
+                for a_pos, u_idx in enumerate(members):
+                    if a_pos + 1 < len(members):
+                        _add_world_edge(u_idx, members[a_pos + 1])
+
+        # Partition into independent parallel Worlds; rank Worlds by query relevance, then expand
+        # each World along its causal timeline (resolving parallel sibling forks by relevance).
+        visited: set[int] = set()
+        worlds: list[tuple[int, int, list[int]]] = []
+        for start in range(n_grp):
+            if start in visited:
+                continue
+            comp: list[int] = []
+            stack = [start]
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in fwd_adj[cur] | rev_adj[cur]:
+                    if nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+            comp_set = set(comp)
+            in_deg = {u: len(rev_adj[u] & comp_set) for u in comp}
+            heap = [(g_ranks[u], g_ords[u], u) for u in comp if in_deg[u] == 0]
+            heapq.heapify(heap)
+            topo: list[int] = []
+            while heap:
+                _, _, u = heapq.heappop(heap)
+                topo.append(u)
+                for v in sorted(fwd_adj[u] & comp_set):
+                    in_deg[v] -= 1
+                    if in_deg[v] == 0:
+                        heapq.heappush(heap, (g_ranks[v], g_ords[v], v))
+            w_rank = min(g_ranks[u] for u in comp)
+            w_first = min(u for u in comp)
+            worlds.append((w_rank, w_first, topo))
+
+        worlds.sort(key=lambda w: (w[0], w[1]))
+        group_indices = [u for _, _, topo in worlds for u in topo]
+
+    for idx in group_indices:
+        group = rank_groups[idx]
+        chain = group_chains[idx]
+        listed = group_listed[idx]
         best = min(rank.get(b, len(hits)) for b in group)
         head = (
             hits[best] if best < len(hits) else chain[0]
         )  # only steps between hits given elsewhere
-        # only the SBs the search found carry their words; the steps the Line adds around them give
-        # their own line (11-08: 50-70 SBs a question carried all their words, 80% of the readout)
-        listed = words([b for b in chain if b in found]) if policy.sb_raw else ""
-        # a stretch with no summary yet reads as a plain line, not an empty part header
         pid = part_of.get(chain[0])
         has_part_sum = bool(pid and (known_parts[pid].get("summary") or "").strip())
         items.append(

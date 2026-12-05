@@ -219,3 +219,90 @@ def test_has_natural_breakpoint_max_open_prevents_mega_stretch():
     assert has_natural_breakpoint([False] * 6, 8, flush_closed=False, max_open=0) is False
     assert has_natural_breakpoint([False] * 6, 8, flush_closed=False, max_open=12) is True
     assert has_natural_breakpoint([False] * 3, 4, flush_closed=False, max_open=12) is False
+
+
+def test_spacetime_worldline_tree_preserves_parallel_branches_and_seals_forgotten():
+    t1 = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 1, 20, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 1, 25, 9, 0, tzinfo=UTC)
+    t4 = datetime(2026, 3, 25, 9, 0, tzinfo=UTC)
+    t5 = datetime(2026, 2, 10, 9, 0, tzinfo=UTC)
+
+    # Root r1 forks into two parallel timelines (b_early, b_late); f1 is a sealed forget capsule;
+    # d1 is an unrelated world that ranked low.
+    vecs = {
+        "r1": np.array([1.0, 0.0, 0.0, 0.0]),
+        "f1": np.array([0.98, 0.05, 0.0, 0.0]),  # vector-close, but sealed by FORGOT!
+        "b_early": np.array([0.92, 0.30, 0.0, 0.0]),
+        "b_late": np.array([0.92, 0.28, 0.0, 0.0]),
+        "d1": np.array([0.0, 0.0, 1.0, 0.0]),
+    }
+    order = {"r1": 1, "f1": 2, "b_early": 3, "d1": 4, "b_late": 5}
+    threads = {
+        "t_root": {"summary": "Root goal set on Feb 1", "members": ["r1"]},
+        "t_forget": {"summary": "Forgotten capsule", "members": ["f1"]},
+        "t_branch_early": {"summary": "Parallel branch Feb 5", "members": ["b_early"]},
+        "t_other_world": {"summary": "Unrelated circle world", "members": ["d1"]},
+        "t_branch_late": {"summary": "Parallel branch Apr 1", "members": ["b_late"]},
+    }
+    # Both b_early and b_late explicitly forked from r1 (parallel sibling branches!)
+    sb_parents = {"b_early": ["r1"], "b_late": ["r1"]}
+    space = build_two_scale_space(
+        vecs,
+        order,
+        threads,
+        sb_parents=sb_parents,
+        sealed_sbs={"f1"},
+    )
+    assert "t_forget" in space.sealed_units
+    assert space.tree_of_sb("f1") != space.tree_of_sb("r1")
+    assert space.tree_of_sb("r1") == space.tree_of_sb("b_early") == space.tree_of_sb("b_late")
+    # Parallel branches share t_root without false serial edge t_branch_early -> t_branch_late
+    assert space.unit_parents["t_branch_early"] == ("t_root",)
+    assert space.unit_parents["t_branch_late"] == ("t_root",)
+
+    steps = {
+        "r1": Step("Person sets Feb 1 root goal", t1, True, (1, 1)),
+        "f1": Step("Person asks to forget old habit", t2, True, (1, 9)),
+        "b_early": Step("Person tries Feb 5 branch", t3, True, (2, 1)),
+        "d1": Step("Person studies circles", t5, True, (3, 1)),
+        "b_late": Step("Person commits to Apr 1 branch", t4, True, (6, 1)),
+    }
+    raws = {k: RawMessage(s.text, "user", s.time, s.place) for k, s in steps.items()}
+    pol = LineReadPolicy(
+        by_stretch=True,
+        sbs=4,
+        marks=False,
+        raw_of_sb="hits",
+        sb_raw=True,
+        raw_under_sb=True,
+        assistant="told",
+    )
+    # Query matches b_late (#1), then b_early (#2), then r1 (#3), then unrelated d1 (#4)
+    items = compose(
+        "Apr 1 plan from Feb 1 goal",
+        ranked=["b_late", "b_early", "r1", "d1"],
+        raw_records=["b_late", "b_early", "r1", "d1"],
+        policy=pol,
+        lang="en",
+        step=steps.__getitem__,
+        parents=lambda b: sb_parents.get(b, ()),
+        children=lambda b: ["b_early", "b_late"] if b == "r1" else [],
+        sources=lambda b: (b,),
+        message=raws.get,
+        threads=lambda: threads,
+        blocks_of=lambda r: [r],
+        tree_of=space.tree_of_sb,
+        unit_parents=space.unit_parents,
+        relevance=lambda b: {"b_late": 0.92, "b_early": 0.78, "r1": 0.70, "d1": 0.48}[b],
+    )
+    assert len(items) == 4
+    # 1st: causal root of the active worldline tree (`t_root`)
+    assert "Root goal set on Feb 1" in items[0]["content"]
+    # 2nd: higher-relevance parallel branch (`t_branch_late`, Apr 1) BEFORE lower-relevance sibling!
+    assert "Parallel branch Apr 1" in items[1]["content"]
+    # 3rd: sibling parallel branch (`t_branch_early`, Feb 5)
+    assert "Parallel branch Feb 5" in items[2]["content"]
+    # 4th: unrelated lower-ranked world (`t_other_world`) stays at the tail, never promoted ahead!
+    assert "Unrelated circle world" in items[3]["content"]
+
