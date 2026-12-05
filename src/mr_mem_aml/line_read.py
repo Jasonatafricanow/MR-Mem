@@ -562,6 +562,7 @@ def compose(
     pasted: Callable[[str], Sequence] = lambda record: (),
     extra_skeleton: Sequence[str] = (),
     tree_of: Callable[[str], int | None] | None = None,
+    single_item: bool = False,
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -585,8 +586,22 @@ def compose(
     # an earlier version stays findable but is not to be applied (user 11-10): a step later
     # settled (done, called off, replaced by a new arrangement) brings the step that settled it,
     # as one the search found, so the two are read together in the order they were said
-    later = {s: b for b in top for s in successors(b) if s not in top and step(s).text}
-    top = [x for b in top for x in (b, *(s for s in later if later[s] == b))]
+    anchors = set(top)
+    settlements = {b: [s for s in successors(b) if s != b and step(s).text] for b in top}
+    settled_tails = {s for updates in settlements.values() for s in updates}
+    top = list(dict.fromkeys(
+        x for b in top for x in (b, *(s for s in settlements[b] if s not in anchors))
+    ))
+    # A short message can report several subjects. A settlement brings only the
+    # user's part that updated this subject, unless another anchor found that message too.
+    tail_spans: dict[str, list] = {}
+    other_anchors = anchors - settled_tails
+    for block in settled_tails:
+        ptr = pointers(block)
+        if ptr and ptr.get("chars"):
+            for r, spans in ptr["own"].items():
+                if spans and other_anchors.isdisjoint(blocks_of(r)):
+                    tail_spans.setdefault(r, []).extend(spans)
     items, seen = [], set()
 
     def unmarked(text: str) -> str:  # the terminator is the memory side's own (docs/LCE_FROZEN.md)
@@ -933,8 +948,11 @@ def compose(
 
         given_ = []
         for record, m in records_found:
+            if m.role == "user" and record in tail_spans:
+                chars[record] = tail_spans[record]
             full_user = (
                 m.role == "user"
+                and record not in tail_spans
                 and policy.user_full_under > 0
                 and len(m.text) <= policy.user_full_under
             )
@@ -999,6 +1017,8 @@ def compose(
     under_sb: set[str] = set(standing_raw_records)
     carried_budget = [policy.sb_raw_chars]
     carried_tokens = [policy.sb_raw_tokens]
+    reserve_chars = min(800, policy.sb_raw_chars // 3)
+    reserve_tokens = policy.sb_raw_tokens // 3
     hanging: dict[str, list[tuple[RawMessage, str]]] = {}
 
     def hang(blocks: Sequence[str], m: RawMessage, text: str) -> bool:
@@ -1079,11 +1099,17 @@ def compose(
         return merged_out
 
     carried: set[str] = set(raw_records) | standing_raw_records  # raw hits given anyway
+    if single_item and policy.by_stretch and policy.sb_raw and not policy.raw_under_sb:
+        # A separately listed raw hit would be clipped after the sole line item.
+        carried.difference_update(
+            r for b in settled_tails for r in sources(b) if r not in standing_raw_records
+        )
 
     def words(chain: list[str]) -> str:
         """policy.sb_raw: the words the steps of ``chain`` point to, in message order, each
         message once in the readout, within what is left of ``sb_raw_chars``. With
         ``raw_under_sb`` each goes under its step and nothing is returned."""
+        nonlocal reserve_chars, reserve_tokens
         want: dict[str, list] = {}
         pointed: dict[str, list[str]] = {}
         for block in chain:
@@ -1113,8 +1139,12 @@ def compose(
         out = []
         for record, m in got:
             ps = want[record]
+            is_tail = bool(settled_tails.intersection(pointed[record]))
+            if m.role == "user" and record in tail_spans:
+                ps = [("chars", tail_spans[record])]
             full_user = (
                 m.role == "user"
+                and record not in tail_spans
                 and policy.user_full_under > 0
                 and len(m.text) <= policy.user_full_under
             )
@@ -1173,15 +1203,26 @@ def compose(
                 )
             line = f"[{at_m(m)} {who_of(m)}] {given}".replace("[ ", "[", 1)
             cost = estimate_tokens(line)
-            if len(line) > carried_budget[0] or (policy.sb_raw_tokens and cost > carried_tokens[0]):
+            protect = bool(tails_left) and not is_tail
+            chars_left = carried_budget[0] - (reserve_chars if protect else 0)
+            tokens_left = carried_tokens[0] - (reserve_tokens if protect else 0)
+            if len(line) > chars_left or (policy.sb_raw_tokens and cost > tokens_left):
+                if tails_left:
+                    continue
                 break
             carried_budget[0] -= len(line)
             carried_tokens[0] -= cost
+            if is_tail:
+                reserve_chars = max(0, reserve_chars - len(line))
+                reserve_tokens = max(0, reserve_tokens - cost)
             carried.add(record)
             if policy.raw_under_sb:
                 hang(pointed[record], m, line)
             else:
                 out.append(line)
+                if single_item and is_tail:
+                    under_sb.add(record)
+        tails_left.difference_update(chain)
         return ("\n" + CARRIED[lang] + "\n" + "\n".join(out)) if out else ""
 
     def part_summary(t: str) -> str:  # where the part sits, and what happened in it
@@ -1201,6 +1242,7 @@ def compose(
         | set(extra)
         | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
     ) - seen
+    tails_left = shown & settled_tails
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
@@ -1241,7 +1283,16 @@ def compose(
         ordered_groups = sorted(groups, key=group_order)
     else:
         ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
-    for group in ordered_groups:
+    # At top_k=1 attach the first group's explicit updates to the same result, even
+    # for two standalone SBs. Leave unrelated members of later stretches in place.
+    inline: set[str] = set()
+    if single_item and policy.by_stretch and ordered_groups:
+        first = ordered_groups[0]
+        inline = {s for b in first & anchors for s in settlements[b] if s in shown} - first
+    for idx, group in enumerate(ordered_groups):
+        group = group - inline
+        if not group:
+            continue
         chain = sorted(group, key=lambda b: (*_order(step(b)), b))
         best = min(rank.get(b, len(hits)) for b in group)
         head = (
@@ -1269,6 +1320,10 @@ def compose(
                 "occurred_at": step(head).time,
             }
         )
+        if idx == 0 and inline:
+            updates = sorted(inline, key=lambda b: (*_order(step(b)), b))
+            update_words = words(updates) if policy.sb_raw else ""
+            items[-1]["content"] += "\n" + show(updates, hung=hung_under) + update_words
     if given is None:
         given = downward()
     rest = [g for g in given if g[0] not in under_sb]
@@ -1324,4 +1379,6 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
     rest = compose(question, ranked, raw_records, policy=replace(policy, sb_raw=False), **kw)
     used = sum(estimate_tokens(i["content"]) for i in rest)
     left = max(1, policy.readout_tokens - used)  # 0 would mean no cap
+    if policy.sb_raw_tokens:
+        left = min(left, policy.sb_raw_tokens)
     return compose(question, ranked, raw_records, policy=replace(policy, sb_raw_tokens=left), **kw)

@@ -21,7 +21,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
@@ -1766,7 +1766,7 @@ class MemoryRuntime:
         lines = []
         updates = {}
         # Step 2 numbers its own IN PROGRESS list. Only resolved SB ids can be merged.
-        stretch_refs = {**placement.get("known", {}), **placement.get("refs", {})}
+        stretch_refs = placement.get("refs", {}) if step1_links else refs_map
 
         def stretch_targets(refs, before):
             for ref in refs:
@@ -2017,7 +2017,9 @@ class MemoryRuntime:
                     for item in _within(
                         [
                             i
-                            for i in self._line_read(scope, user_id.strip(), text[:4096])
+                            for i in self._line_read(
+                                scope, user_id.strip(), text[:4096], single_item=top_k == 1
+                            )
                             if i["content"].strip()
                         ],
                         # a decision note is fitted in by RuntimeHost.search only when there is
@@ -2422,6 +2424,14 @@ class MemoryRuntime:
         places = self.source.places(user_id)
         session_at = self.source.session_times(user_id)
 
+        @cache
+        def direct_settlers(block: str) -> tuple[str, ...]:
+            return tuple(
+                b for b in tree.tense.settled_by(block, now)
+                if b != block and (m := self.core.canonical.get(b)) is not None
+                and m.scope == scope and m.lifecycle is MemoryLifecycle.ACTIVE and m.content
+            )
+
         def step(block: str) -> line_read.Step:
             if block not in steps:
                 memory = self.core.canonical.get(block)
@@ -2445,7 +2455,7 @@ class MemoryRuntime:
                 )
                 on = nodes(block)
                 later = []
-                for by in tree.tense.settled_by(block, now):
+                for by in direct_settlers(block):
                     m = self.core.canonical.get(by)
                     got = (
                         []
@@ -2479,6 +2489,27 @@ class MemoryRuntime:
                     stance=str(attrs.get("stance") or ""),
                 )
             return steps[block]
+
+        @cache
+        def successors(block: str) -> list[str]:
+            """Keep direct settlements and terminal updates within four explicit edges."""
+            frontier = set(direct_settlers(block))
+            keep = frontier.copy()
+            visited = {block, *frontier}
+            for _ in range(3):
+                following = set()
+                for b in frontier:
+                    kids = direct_settlers(b)
+                    if kids:
+                        following.update(kids)
+                    else:
+                        keep.add(b)
+                frontier = following - visited
+                if not frontier:
+                    break
+                visited.update(frontier)
+            keep.update(frontier)
+            return sorted(keep, key=lambda b: (*line_read._order(step(b)), b))
 
         def sources(block: str) -> list[str]:
             memory = self.core.canonical.get(block)
@@ -2524,7 +2555,7 @@ class MemoryRuntime:
             "pointers": self._pointers.get,
             "threads": lambda: self.source.threads(user_id),
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
-            "successors": lambda block: tree.tense.settled_by(block, now),
+            "successors": successors,
             "pasted": self._pasted,
         }
 
@@ -2787,6 +2818,7 @@ class MemoryRuntime:
                         if b not in found:
                             found.add(b)
                             hit_blocks.append(b)
+            found.update(s for b in direct_found for s in fns["successors"](b))
             if not policy.told_finds and found:
                 ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
                 sub_ai = (
@@ -2827,7 +2859,9 @@ class MemoryRuntime:
             "is_ai_rec": _is_ai_rec,
         }
 
-    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
+    def _line_read_pieces(
+        self, scope, user_id: str, text: str, policy, *, single_item=False
+    ) -> list[dict]:
         """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
         brings its SB by the index. Down: an SB that was found brings the person's own words it
         points to. By the message's nature: the assistant's words are not given, its SB says
@@ -2922,10 +2956,11 @@ class MemoryRuntime:
             hit_blocks=hit_blocks,
             extra_skeleton=extra_skeleton,
             tree_of=tree_of,
+            single_item=single_item,
             **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
         )
 
-    def _line_read(self, scope, user_id: str, text: str) -> list[dict]:
+    def _line_read(self, scope, user_id: str, text: str, *, single_item=False) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
         plus raw snippets. Owner thread: reads the source, canonical and Line stores."""
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
@@ -2933,7 +2968,7 @@ class MemoryRuntime:
 
         policy = self._read_policy()
         if self.config.raw_pieces:
-            return self._line_read_pieces(scope, user_id, text, policy)
+            return self._line_read_pieces(scope, user_id, text, policy, single_item=single_item)
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
         # (LCE shares P1's evidence: what the Lines do not cover is still given, as P1 gives it)
         pool = self._raw_records(user_id, text, policy)
@@ -3062,6 +3097,7 @@ class MemoryRuntime:
             lang=self.language_of(user_id),
             policy=policy,
             hit_blocks=hit_blocks,
+            single_item=single_item,
             **fns,
         )
 
