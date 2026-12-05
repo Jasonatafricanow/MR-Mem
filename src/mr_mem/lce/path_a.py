@@ -141,6 +141,7 @@ class TenseStore:
 
     def settle(self, memory_id: str, *, at: datetime, by: str) -> None:
         with self.conn:
+            # A replay can encounter a legacy window-end timestamp for the same evidence.
             self.conn.execute(
                 "DELETE FROM settled WHERE memory_id = ? AND by_memory_id = ? AND settled_at <> ?",
                 (memory_id, by, at.isoformat()),

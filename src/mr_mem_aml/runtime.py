@@ -48,7 +48,7 @@ from mr_mem_aml.compiler import (
     has_natural_breakpoint,
 )
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.moves import is_noise
+from mr_mem_aml.moves import allows_settlement, is_noise
 from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
 
@@ -762,7 +762,7 @@ class MemoryRuntime:
             self._capped.add(user_id)
             self._capped_windows.add(f"{user_id}:w{seqs[0]}")
         known = {"language": self.language_of(user_id)}
-        if self.config.scene == "chat" and f"{user_id}:w{seqs[0]}" not in self._capped_windows:
+        if f"{user_id}:w{seqs[0]}" not in self._capped_windows:
             known["link_pool"] = self._link_pool(user_id, user_scope(user_id), messages)
         return AddJob(
             request,
@@ -879,6 +879,8 @@ class MemoryRuntime:
             raise CompileFailed(str(exc)) from exc
         if known_lines.get("known"):  # N id -> node id, journaled so the links can be replayed
             trace["known"] = known_lines["known"]
+            if "open_refs" in known_lines:
+                trace["open_refs"] = known_lines["open_refs"]
         return self._journal(job, blocks, kept, trace)
 
     def _journal(
@@ -1001,7 +1003,15 @@ class MemoryRuntime:
                     "known": (compiled.get("assembly") or {}).get("known", {}),
                 }
             self.source.add_to_window(wid, "placement", placement)
-        self._grow_moves(scope, blocks, committed, placement, at)
+        self._grow_moves(
+            scope,
+            blocks,
+            committed,
+            placement,
+            at,
+            open_refs=(compiled.get("assembly") or {}).get("open_refs"),
+            first_at=min(m.occurred_at for m in job.messages[:kept]),
+        )
         if placement.get("threads") or placement.get("standalone") or placement.get("summaries"):
             self.source.put_threads(
                 user_id,
@@ -1390,7 +1400,8 @@ class MemoryRuntime:
                 f"{ref} [{when_prefix}{where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
             )
-        return {"steps": lines, "known": known}
+        return {"steps": lines, "known": known,
+                "open_refs": [f"N{i}" for i, entry in enumerate(steps, 1) if entry["open"]]}
 
     @staticmethod
     def _plain_sb(memory) -> str:
@@ -1540,12 +1551,7 @@ class MemoryRuntime:
             previous = session
 
         standalone = {}
-        if len(open_mems) == 1 and sbs_breaks[0]:
-            # Its own SB is its summary. It can be taken up independently in a later stretch.
-            standalone[open_mems[0].memory_id] = open_t
-            known.pop(open_t)
-            live.pop(open_t)
-            open_t, open_sbs = None, []
+        closes_singleton = len(open_mems) == 1 and sbs_breaks[0]
 
         flush_closed = not tail
         ci = self.config.compile_input or {}
@@ -1555,6 +1561,9 @@ class MemoryRuntime:
             sbs_breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
         ):
             self.stretch_skipped_no_bp += 1
+            if closes_singleton:
+                standalone[open_mems[0].memory_id] = open_t
+                open_t, open_sbs = None, []
             threads = [None] * len(committed)
             summaries = {}
             for group in carried_stretches(sbs_breaks, len(open_sbs), flush_closed):
@@ -1580,6 +1589,10 @@ class MemoryRuntime:
                 "candidates": [[] for _ in committed],
                 "raw": {},
             }
+        if closes_singleton:
+            # Still eligible as an independent earlier step, and as the o1 setter in this call.
+            known.pop(open_t)
+            live.pop(open_t)
         _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
             scope, user_id, committed, mine, node_of=node_of, known=known, live=live
         )
@@ -1640,11 +1653,8 @@ class MemoryRuntime:
             for i in s["sbs"]:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
-        if open_t and got.get("open_summary"):  # cut as one with the window: it closed there
-            if len(open_mems) == 1:
-                standalone[open_mems[0].memory_id] = open_t
-            else:
-                summaries[open_t] = got["open_summary"]
+        if open_t and len(open_mems) > 1 and got.get("open_summary"):
+            summaries[open_t] = got["open_summary"]
         # a course of one SB that closed and takes nothing up: no stretch, no summary
         for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
             if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
@@ -1670,6 +1680,9 @@ class MemoryRuntime:
             ]
             if valid:
                 open_settles[setter.memory_id] = valid
+        if (len(open_mems) == 1 and (closes_singleton or got.get("open_summary"))
+                and not any(s["joins_open"] for s in got["stretches"])):
+            standalone[open_mems[0].memory_id] = open_t
         return {
             "threads": threads,
             "summaries": summaries,
@@ -1728,7 +1741,9 @@ class MemoryRuntime:
             progress = [b for b in day if b in woken or b in day[-6:]]
         return dated, progress
 
-    def _grow_moves(self, scope, blocks, committed, placement: dict, at: datetime) -> None:
+    def _grow_moves(
+        self, scope, blocks, committed, placement: dict, at: datetime, *, open_refs, first_at,
+    ) -> None:
         """Placement "moves": every SB becomes a step; its links are step 1's (user 11-11),
         carried on the compiled blocks. An SB with no links stands alone - nothing joins it
         to its neighbour by default. Older journals carry placement's "after" instead."""
@@ -1737,10 +1752,11 @@ class MemoryRuntime:
         after, settles = placement.get("after", []), placement.get("settles", [])
         step1_links = placement.get("links") == "step1"
         refs_map = {**placement.get("refs", {}), **placement.get("known", {})}
+        tree = self.tree_for(scope)
         known_steps: dict[str, object] = {}
         if step1_links:  # N id -> the step's memory, for the fork-copy check below
-            lines_store = self.tree_for(scope).lines
-            for ref, node in refs_map.items():
+            lines_store = tree.lines
+            for ref, node in placement.get("known", {}).items():
                 if not ref.startswith("N"):
                     continue
                 try:
@@ -1748,6 +1764,20 @@ class MemoryRuntime:
                 except KeyError:  # a stale mapping never breaks the compile
                     continue
         lines = []
+        updates = {}
+        # Step 2 numbers its own IN PROGRESS list. Only resolved SB ids can be merged.
+        stretch_refs = {**placement.get("known", {}), **placement.get("refs", {})}
+
+        def stretch_targets(refs, before):
+            for ref in refs:
+                if ref.startswith("b") and ref[1:].isdecimal() and 0 < int(ref[1:]) <= before:
+                    yield committed[int(ref[1:]) - 1].memory_id
+                elif ref in stretch_refs:
+                    try:
+                        yield tree.lines.get_node(stretch_refs[ref]).block_id
+                    except KeyError:
+                        continue
+
         for i, (block, memory) in enumerate(zip(blocks, committed, strict=True)):
             happened = block.lines[0].committed if block.lines else True
             # new compiles: only step 1's links, empty means alone; older journals: placement's
@@ -1792,28 +1822,22 @@ class MemoryRuntime:
             if part is not None:  # what step 1 put it under, in the words: it is a part of that
                 refs = [part] + [r for r in refs if r != part]
             refs = refs or [None]
-            valid_settles = []
-            for s_ref in settles[i] if i < len(settles) else ():
-                s_target = None
-                if (
-                    s_ref.startswith("b")
-                    and s_ref[1:].isdigit()
-                    and 0 < int(s_ref[1:]) <= i
-                ):
-                    s_target = committed[int(s_ref[1:]) - 1]
-                elif s_ref.startswith("N") and (s_node := refs_map.get(s_ref)):
-                    try:
-                        s_target = self.core.canonical.get(
-                            self.tree_for(scope).lines.get_node(s_node).block_id
-                        )
-                    except KeyError:
-                        s_target = None
-                if s_target is not None and not self._can_settle(memory, s_target):
-                    self.tree_failures.append(
-                        f"{memory.memory_id}: refused backdated settle {s_ref}"
+            targets = set(stretch_targets(settles[i], i)) if i < len(settles) else set()
+            for r in block.settles:
+                if r.startswith("b") and r[1:].isdecimal() and 0 < int(r[1:]) <= i:
+                    j = int(r[1:]) - 1
+                    if blocks[j].lines and not blocks[j].lines[0].committed:
+                        targets.add(committed[j].memory_id)
+                elif (prior := known_steps.get(r)) is not None:
+                    pending = (
+                        r in open_refs
+                        if open_refs is not None
+                        else tree.tense.confirmed(prior.memory_id, first_at) is False
                     )
-                    continue
-                valid_settles.append(s_ref)
+                    if pending:
+                        targets.add(prior.memory_id)
+            if targets:
+                updates[memory.memory_id] = targets
             lines.append(
                 BlockLines(
                     memory.memory_id,
@@ -1821,30 +1845,50 @@ class MemoryRuntime:
                         Attachment(None, r, happened, None, part=r is not None and r == part)
                         for r in refs
                     ),
-                    tuple(valid_settles),
                 )
             )
-        tree = self.tree_for(scope)
         result = tree.apply(lines, refs_map, at, open_matters=False)
         if result.failures:  # a refused relation never loses a Block; counted, logged
             self.tree_failures.extend(result.failures)
             log.warning("Path A relation(s) refused: %s", "; ".join(result.failures)[:500])
         for by_id, s_refs in (placement.get("open_settles") or {}).items():
-            by_mem = self.core.canonical.get(by_id)
-            if by_mem is None:
+            updates.setdefault(by_id, set()).update(stretch_targets(s_refs, 0))
+        for by_id, targets in updates.items():
+            setter = self.core.canonical.get(by_id)
+            if setter is not None and setter.scope == scope:
+                self._settle_updates(tree, setter, targets, fallback_at=at)
+
+    def _settle_updates(self, tree, setter, targets, *, fallback_at=None):
+        attrs = dict(setter.attributes)
+        if not allows_settlement(attrs.get("holder", ""), attrs.get("stance", "")):
+            return
+        refs = setter.provenance.source_refs
+        own = (self._pointers.get(setter.memory_id) or {}).get("own")
+        if not any(
+            (own is None or (r.record_id in own and own[r.record_id] != []))
+            and (m := self.source.message_by_record(r.record_id)) is not None
+            and m.role == "user"
+            for r in refs
+        ):
+            return
+        for target_id in targets:
+            target = self.core.canonical.get(target_id)
+            if target is None or target.scope != setter.scope or target_id == setter.memory_id:
                 continue
-            for r in s_refs:
-                node_id = refs_map.get(r)
-                if not node_id:
-                    continue
-                try:
-                    target_id = tree.lines.get_node(node_id).block_id
-                except KeyError:
-                    continue
-                target_mem = self.core.canonical.get(target_id)
-                if target_mem is None or not self._can_settle(by_mem, target_mem):
-                    continue
-                tree.settle(target_id, by=by_mem, fallback_at=at)
+            if not self._can_settle(setter, target):
+                self.tree_failures.append(
+                    f"{setter.memory_id}: refused backdated settle {target_id}"
+                )
+                continue
+            if target.provenance.source_refs[0].session_id != refs[0].session_id and self._same_step(
+                {"keys": self._fork_keys(target)},
+                {"keys": self._fork_keys(setter)},
+            ):
+                continue
+            if not tree.settle(target_id, by=setter, fallback_at=fallback_at):
+                self.tree_failures.append(
+                    f"{setter.memory_id}: refused backdated settle {target_id}"
+                )
 
     def close_open_stretches(self, user_id: str):
         """Finalize already-compiled members. No raw window or new SB is created."""
@@ -1872,7 +1916,7 @@ class MemoryRuntime:
                     (r.occurred_at for m in memories for r in m.provenance.source_refs),
                     default=datetime.now(UTC),
                 )
-                dated, progress = yield from self._progress_candidates(
+                _, progress = yield from self._progress_candidates(
                     tree, all_nodes, memories, at=at_close
                 )
                 opened = [self._stretch_item(m, user_id) for m in memories]
@@ -1896,13 +1940,12 @@ class MemoryRuntime:
                     if not (0 <= idx < len(memories)):
                         continue
                     setter = memories[idx]
-                    for k in ks:
-                        if not (0 <= k < len(progress)):
-                            continue
-                        target_id = progress[k]
-                        if not self._can_settle(setter, dated[target_id]):
-                            continue
-                        tree.settle(target_id, by=setter, fallback_at=at_close)
+                    self._settle_updates(
+                        tree,
+                        setter,
+                        {progress[k] for k in ks if 0 <= k < len(progress)},
+                        fallback_at=at_close,
+                    )
                 origins, taken_in = {}, {}
                 if result.get("open_from") is not None:
                     self._record_stretch_origin(
