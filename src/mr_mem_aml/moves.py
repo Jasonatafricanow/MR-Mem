@@ -116,10 +116,14 @@ STEP1 = {
         "人说的「你」指人，「我」指 Agent），不用「你」「我」。\n"
         "内容里说到的相对时间，按消息时间换成 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。\n"
         "\n"
+        "明确承接的步骤可填 after，引用 STEPS 的 N 编号或本次 JSON 中更早的 b 编号。\n"
+        "{settlement_rule} 同一条人类消息含多个独立事项时，每个 move 的 from 和 to "
+        "逐字引用属于该事项的起止文字。\n"
         "用中文写。只输出紧凑 JSON，字符串里不要用英文双引号（引用用「」）：\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
         '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
         "\n"
+        "STEPS（更早的步骤）：\n{steps}\n\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
         "{context}\n"
         "\n"
@@ -182,10 +186,14 @@ STEP1 = {
         "Write a relative time in the content as YYYY-MM-DD or YYYY-MM-DD HH:MM, resolved agai"
         "nst the message time.\n"
         "\n"
+        "For an explicit continuation, after may name an N id from STEPS or an earlier "
+        "b id in this JSON.\n{settlement_rule} If a person's message contains separate matters, "
+        "quote the exact start and end of each move's own passage in from and to.\n"
         "Write in English. Return only compact JSON, no double quotes inside strings:\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
         '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
         "\n"
+        "STEPS (earlier steps):\n{steps}\n\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
         "{context}\n"
         "\n"
@@ -195,6 +203,13 @@ STEP1 = {
 }
 
 WHO = {"zh": {"user": "人", "assistant": "Agent"}, "en": {"user": "Person", "assistant": "Agent"}}
+SETTLEMENT_RULE = {
+    "zh": '仅当本人原话明确报告同一事项已完成、取消或改期，填 settles，如 ["N1"]。'
+          '只引用标记为进行中的 N 或本次输出前面尚未发生的 b。问句、猜测、助手汇报均省略。',
+    "en": 'Set settles (e.g. ["N1"]) only when the person explicitly reports completion, '
+          'cancellation or rescheduling of that same matter. Target an in-progress N or an '
+          'earlier pending b in this output. Omit for questions, speculation and agent reports.',
+}
 SESSION = {"zh": "会话", "en": "session "}
 
 
@@ -350,7 +365,7 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
 
-def step1_prompt(lang: str, new: list[dict], context: list[dict]) -> str:
+def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequence[str] = ()) -> str:
     """new / context: {"role", "text", "time"?, "session"?}; NEW messages are M1, M2 ... in order.
     Sessions are marked A, B ... (order of first appearance) only when more than one is present."""
     order = list(dict.fromkeys(m.get("session") for m in [*context, *new]))
@@ -360,6 +375,8 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict]) -> str:
         else (lambda m: "")
     )
     return STEP1[lang].format(
+        steps="\n".join(steps) or "-",
+        settlement_rule=SETTLEMENT_RULE[lang],
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
         or "-",
         new="\n".join(_line(lang, f"M{i + 1}", m, None, tag(m)) for i, m in enumerate(new)),
@@ -371,6 +388,10 @@ STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypo
 _EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
 
 
+def allows_settlement(holder: str, stance: str) -> bool:
+    return holder in ("", "self") and stance in ("", "fact", "claim", "plan", "critique")
+
+
 def _clean_optional_field(val: object) -> str:
     if val is None or isinstance(val, bool):
         return ""
@@ -378,7 +399,10 @@ def _clean_optional_field(val: object) -> str:
     return "" if s.lower() in _EMPTY_LOGIC else s
 
 
-def parse_step1(data: dict, roles: list[str], sessions: list | None = None) -> list[dict]:
+def parse_step1(
+    data: dict, roles: list[str], sessions: list | None = None, *,
+    n_steps: int = 0, invalid: list | None = None, texts: list[str] | None = None,
+) -> list[dict]:
     """SBs in the order their last message was said: {"sources": [message indexes], "situation",
     "move", "happened", ...}. Unknown ids are dropped; a move whose msg is not the person's is
     dropped; about keeps only earlier agent messages of the person's own session."""
@@ -386,7 +410,8 @@ def parse_step1(data: dict, roles: list[str], sessions: list | None = None) -> l
         raise ValueError("'moves' must be a list")
     ids = {f"M{i + 1}": i for i in range(len(roles))}
     out = []
-    for m in data["moves"]:
+    kept = {}
+    for at, m in enumerate(data["moves"]):
         if not isinstance(m, dict) or ids.get(str(m.get("msg", "")).strip()) is None:
             continue
         i = ids[str(m["msg"]).strip()]
@@ -421,9 +446,17 @@ def parse_step1(data: dict, roles: list[str], sessions: list | None = None) -> l
                 "logic": logic,
                 "holder": holder,
                 "stance": stance,
+                "after": m.get("after"),
+                "settles": m.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
             }
         )
-    out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
+        if texts and (m.get("from") or m.get("to")):
+            own, missed = _fragments(texts, {i}, {}, m.get("from"), m.get("to"))
+            if not missed:
+                out[-1]["pointers"] = {"own": {**dict.fromkeys(about), **own},
+                                       "parts": [], "chars": True}
+        kept[at] = out[-1]
+    _order_step_refs(out, kept, n_steps, invalid)
     return out
 
 
@@ -556,6 +589,7 @@ STEP1_TOPIC = {
         "都不是接的理由。只写它直接接的那一步，更早的前因由那一步自己往回接。"
         "编号只能用 STEPS 里的 N 编号，"
         "或本次 JSON 里排在它前面的 SB 的序号（第一个是 b1）；没有可接的就不写 after。\n"
+        "{settlement_rule}\n"
         "10. 向量定位与认识论字段（让每个 SB 在高维空间站准位置）：\n"
         '  - holder：核心意思的持有者，填 "self"（记录本人「人」自己的经历、主张、决定、'
         '情绪或提问）、"peer"（具名聊天对象的主张或经历）、'
@@ -748,6 +782,7 @@ STEP1_TOPIC = {
         "builds on directly; earlier causes are reached through that step's own links. "
         "Use only the N ids in STEPS, or the number of an SB earlier in this "
         "JSON (the first is b1); nothing to build on: no after.\n"
+        "{settlement_rule}\n"
         "10. Vector positioning and epistemic fields:\n"
         "  - holder: who holds the core claim/experience: \"self\" (the primary person), \"peer\" "
         "(a named human interlocutor), \"other\" (reported third party such as parents, friends, "
@@ -862,13 +897,14 @@ def compiled_before(sbs: list[dict], done: int) -> list[dict]:
         {
             **b,
             "under": index.get(id(sbs[b["under"]])) if b.get("under") is not None else None,
-            "after": [
-                ref
-                if ref[0] == "N"
-                else f"b{index[id(sbs[int(ref[1:]) - 1])] + 1}"
-                for ref in b.get("after", [])
-                if ref[0] == "N" or id(sbs[int(ref[1:]) - 1]) in index
-            ],
+            **{
+                field: [
+                    ref if ref[0] == "N" else f"b{index[id(sbs[int(ref[1:]) - 1])] + 1}"
+                    for ref in b.get(field, [])
+                    if ref[0] == "N" or id(sbs[int(ref[1:]) - 1]) in index
+                ]
+                for field in ("after", "settles")
+            },
         }
         for b in keep
     ]
@@ -961,6 +997,7 @@ def step1_prompt_topic(
         marker = "\nSTEPS"
         template = template.replace(marker, _INTERLEAVED_NOTE[lang] + marker, 1)
     return template.format(
+        settlement_rule=SETTLEMENT_RULE[lang],
         cap=ANSWER_SBS,
         steps="\n".join(steps or []) or "-",
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
@@ -1072,17 +1109,38 @@ def parse_after(value, n_steps: int, at: int, invalid: list | None = None) -> li
     out: list[str] = []
     for item in value if isinstance(value, list) else ([value] if value else []):
         ref = str(item).strip()
-        k = ref[1:]
-        if (
-            ref[:1] in ("N", "b")
-            and k.isdigit()
-            and (0 < int(k) <= n_steps if ref[0] == "N" else 0 < int(k) < at)
-        ):
+        limit = n_steps if ref.startswith("N") else at - 1
+        digits = ref[1:].lstrip("0")
+        if (ref[:1] in ("N", "b") and digits.isascii() and digits.isdecimal()
+                and len(digits) <= len(str(limit)) and int(digits) <= limit):
+            ref = ref[0] + digits
             if ref not in out:
                 out.append(ref)
         elif invalid is not None:
             invalid.append(ref)
     return out
+
+
+def _order_step_refs(out, kept, n_steps, invalid):
+    """Resolve the model's JSON positions to retained blocks in chronological order."""
+    out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
+    index = {id(sb): i for i, sb in enumerate(out)}
+    for at, sb in kept.items():
+        own = index[id(sb)]
+        for field in ("after", "settles"):
+            refs = []
+            for ref in parse_after(sb.get(field), n_steps, at + 1, invalid):
+                if ref.startswith("b"):
+                    j = int(ref[1:]) - 1
+                    target = index[id(kept[j])] if j in kept else None
+                    if target is None or target >= own:
+                        if invalid is not None:
+                            invalid.append(ref)
+                        continue
+                    ref = f"b{target + 1}"
+                refs.append(ref)
+            sb[field] = refs
+    return index
 
 
 _ANALYSIS_M_LINE = re.compile(r"^\s*M(\d+)\s*[：:]\s*(.*)$")
@@ -1307,36 +1365,18 @@ def parse_step1_chat(
                 "break": is_brk,
                 "unresolved": None,
                 "after": b.get("after"),  # raw refs; checked once the order is settled
+                "settles": b.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
             }
         )
         kept[at] = out[-1]
     if not interleaved:
         _guard_sources(out, roles, trimmed)
-    out.sort(key=lambda b: (b["sources"][-1], b["sources"][0]))
-    index = {id(b): i for i, b in enumerate(out)}
+    index = _order_step_refs(out, kept, n_steps, invalid)
     for at, sb in kept.items():
         parent = flat[at][1]
         while parent is not None and parent not in kept:  # an SB dropped: the one it built on
             parent = flat[parent][1]
         sb["under"] = None if parent is None else index[id(kept[parent])]
-        # b<k> names the k-th SB of the JSON as the model wrote it (the prompt says so, and the
-        # model numbers that way); it is renumbered to the compiled order, where it must still
-        # be an earlier place (design 4.2). Everything else is dropped and recorded.
-        own = index[id(sb)]
-        raw = sb["after"] if isinstance(sb["after"], list) else [sb["after"]] if sb["after"] else []
-        refs = []
-        for item in raw:
-            ref = str(item).strip()
-            if ref[:1] == "b" and ref[1:].isdigit():
-                j = int(ref[1:]) - 1
-                target = index[id(kept[j])] if 0 <= j < at and j in kept else None
-                if target is None or target >= own:
-                    if invalid is not None:
-                        invalid.append(ref)
-                    continue
-                ref = f"b{target + 1}"
-            refs.append(ref)
-        sb["after"] = parse_after(refs, n_steps, own + 1, invalid)
     if texts:  # an SB's own words: its fragment without the words of what branches from it there
         for sb in out:
             for kid in (k for k in out if k.get("under") is not None and out[k["under"]] is sb):
@@ -1350,6 +1390,11 @@ def parse_step1_chat(
                         mine[i] = left
         _own_code(out, roles, texts)
         _cut_clean(out, texts, roles)
+    for sb in out:
+        if sb["settles"] and not any(
+            roles[i] == "user" and spans != [] for i, spans in sb["pointers"]["own"].items()
+        ):
+            sb["settles"] = []
     return out
 
 
@@ -1845,7 +1890,10 @@ def parse_stretches(
         rows.append((sorted(idx), x))
     if n_open:
         holders = [idx for idx, _ in rows if idx[0] < n_open]
-        if len(holders) != 1 or sum(i < n_open for i in holders[0]) != n_open:
+        omitted_singleton = n_open == 1 and breaks and breaks[0] and not holders
+        if not omitted_singleton and (
+            len(holders) != 1 or sum(i < n_open for i in holders[0]) != n_open
+        ):
             raise ValueError(f"o1-o{n_open} are one stretch: all of them in the same stretch")
     said_open = [idx for idx, x in rows if not x.get("closed") and idx[-1] >= n_open]
     stays = max(said_open, key=lambda idx: idx[-1]) if said_open else None
@@ -1855,7 +1903,8 @@ def parse_stretches(
         k = int(frm[1:]) - 1 if frm[:1] == "T" and frm[1:].isdigit() else None
         closed = idx is not stays
         summary = str(x.get("summary") or "").strip()[:2000]
-        if closed and not summary:
+        independent_open = idx == [0] and n_open == 1 and breaks and breaks[0]
+        if closed and not summary and not independent_open:
             raise ValueError(f"closed stretch {name(idx[0])}-{name(idx[-1])} has no summary")
         if idx[-1] < n_open:  # the open stretch alone: it closed before the window's SBs
             open_summary = summary

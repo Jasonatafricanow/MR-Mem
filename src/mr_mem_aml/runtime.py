@@ -21,13 +21,14 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
 from mr_mem.contracts import Scope
 from mr_mem.integrations.path_a_read import PathAReader, RawHit
 from mr_mem.memory.providers.bm25 import BM25RetrievalProvider
+from mr_mem.memory.providers.bm25 import entity_tokens as _entity_tokens
 from mr_mem.memory.providers.hybrid import (
     HybridRRFProvider,
     HyDEAugmentedProvider,
@@ -48,7 +49,7 @@ from mr_mem_aml.compiler import (
     has_natural_breakpoint,
 )
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.moves import is_noise
+from mr_mem_aml.moves import allows_settlement, is_noise
 from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
 
@@ -57,6 +58,32 @@ log = logging.getLogger("mr_mem_aml")
 # recent ones, those in progress, and each of the person's messages' nearest ones
 MAX_CANDIDATES = 60
 ORIGIN = "mr-mem-aml"
+
+
+def _rank_entity_lexical(
+    queries: list[str] | tuple[str, ...],
+    candidate_ids: list[str] | tuple[str, ...],
+    candidate_texts: dict[str, str],
+) -> list[str]:
+    """Rank candidates by inverse document frequency sum over shared _entity_tokens."""
+    if not queries or not candidate_ids:
+        return []
+    q_tokens = {t for q in queries if q for t in _entity_tokens(q)}
+    if not q_tokens:
+        return []
+    cand_toks = {b: set(_entity_tokens(candidate_texts[b])) for b in candidate_ids}
+    df: dict[str, int] = {}
+    for toks in cand_toks.values():
+        for tok in toks:
+            df[tok] = df.get(tok, 0) + 1
+    scored: list[tuple[float, int, int, str]] = []
+    for idx, b in enumerate(candidate_ids):
+        shared = q_tokens & cand_toks[b]
+        if shared:
+            idf_sum = sum(1.0 / df[tok] for tok in shared if df.get(tok))
+            scored.append((-idf_sum, -len(shared), idx, b))
+    scored.sort()
+    return [b for _, _, _, b in scored]
 
 
 class RetryableError(RuntimeError):
@@ -762,7 +789,7 @@ class MemoryRuntime:
             self._capped.add(user_id)
             self._capped_windows.add(f"{user_id}:w{seqs[0]}")
         known = {"language": self.language_of(user_id)}
-        if self.config.scene == "chat" and f"{user_id}:w{seqs[0]}" not in self._capped_windows:
+        if f"{user_id}:w{seqs[0]}" not in self._capped_windows:
             known["link_pool"] = self._link_pool(user_id, user_scope(user_id), messages)
         return AddJob(
             request,
@@ -879,6 +906,8 @@ class MemoryRuntime:
             raise CompileFailed(str(exc)) from exc
         if known_lines.get("known"):  # N id -> node id, journaled so the links can be replayed
             trace["known"] = known_lines["known"]
+            if "open_refs" in known_lines:
+                trace["open_refs"] = known_lines["open_refs"]
         return self._journal(job, blocks, kept, trace)
 
     def _journal(
@@ -1001,7 +1030,15 @@ class MemoryRuntime:
                     "known": (compiled.get("assembly") or {}).get("known", {}),
                 }
             self.source.add_to_window(wid, "placement", placement)
-        self._grow_moves(scope, blocks, committed, placement, at)
+        self._grow_moves(
+            scope,
+            blocks,
+            committed,
+            placement,
+            at,
+            open_refs=(compiled.get("assembly") or {}).get("open_refs"),
+            first_at=min(m.occurred_at for m in job.messages[:kept]),
+        )
         if placement.get("threads") or placement.get("standalone") or placement.get("summaries"):
             self.source.put_threads(
                 user_id,
@@ -1267,10 +1304,12 @@ class MemoryRuntime:
             keys = self._fork_keys(memory)
             if not keys:
                 continue
+            text_plain = STAMP.sub("", memory.content.split("\n")[0]).strip()
             pool[memory.memory_id] = {
                 "id": memory.memory_id,
                 "node": node_of[memory.memory_id],
-                "text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
+                "text": text_plain,
+                "matter": self._matter_text(memory),
                 "at": at,
                 # the source gave no time: "at" is only the order (when it was taken in)
                 "timed": any(
@@ -1332,15 +1371,29 @@ class MemoryRuntime:
         # themselves, no summary); with no embedding, the person's words are matched lexically
         queries = info["queries"]
         older = [e for e in pool.values() if e["id"] not in chosen]
+
+        def wake_text(entry: dict) -> str:
+            return str(entry.get("matter") or entry["text"])
+
+        def lex_text(entry: dict) -> str:
+            mt = str(entry.get("matter") or "").strip()
+            tx = entry["text"]
+            return f"{mt} {tx}" if mt and mt != tx else tx
+
         if self.embedding is not None and queries and older:
             import numpy as np
 
             # the older in-progress steps are ranked too, and some of them may be chosen already
-            texts = [*queries, *(e["text"] for e in older), *(e["text"] for e in day[:-6])]
+            texts = [
+                *queries,
+                *(wake_text(e) for e in older),
+                *(wake_text(e) for e in day[:-6]),
+            ]
             missing = [t for t in dict.fromkeys(texts) if t and t not in self._vectors]
             if missing:
                 got = self._embed_texts(missing)
                 self._vectors.update(zip(missing, got, strict=True))
+
             def unit(rows):
                 m = np.array(rows, dtype=float)
                 return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
@@ -1352,24 +1405,63 @@ class MemoryRuntime:
                 of the person's messages (a pasted report) is not crowded out by the rest."""
                 if not entries:
                     return []
-                sims = q @ unit([self._vectors[e["text"]] for e in entries]).T
+                sims = q @ unit([self._vectors[wake_text(e)] for e in entries]).T
                 order = [np.argsort(-row)[:3] for row in sims]
-                return list({id(entries[j]): entries[j] for rank in range(3) for row in order
-                             if rank < len(row) for j in [row[rank]]}.values())
+                return list(
+                    {
+                        id(entries[j]): entries[j]
+                        for rank in range(3)
+                        for row in order
+                        if rank < len(row)
+                        for j in [row[rank]]
+                    }.values()
+                )
 
-            for entry in near(day[:-6])[:4]:  # in-progress intentions woken (design 4.6)
+            older_open = day[:-6]
+            for entry in near(older_open)[:4]:  # in-progress intentions woken (design 4.6)
                 take(entry)
+            if older_open:
+                by_id = {e["id"]: e for e in older_open}
+                lex_open = _rank_entity_lexical(
+                    queries,
+                    list(by_id),
+                    {eid: lex_text(e) for eid, e in by_id.items()},
+                )
+                for eid in lex_open[:2]:
+                    take(by_id[eid])
             for entry in near(older):  # any earlier step woken, other sessions included
-                if len(chosen) >= MAX_CANDIDATES:
+                if len(chosen) >= MAX_CANDIDATES - 4:
                     break
                 take(entry)
+            rem_older = [e for e in older if e["id"] not in chosen]
+            if rem_older and len(chosen) < MAX_CANDIDATES:
+                by_id = {e["id"]: e for e in rem_older}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_id),
+                    {eid: lex_text(e) for eid, e in by_id.items()},
+                ):
+                    if len(chosen) >= MAX_CANDIDATES:
+                        break
+                    take(by_id[eid])
         elif queries and older:
-            terms = set().union(*(set(lexical_tokens(t)) for t in queries))
-            scored = sorted(
-                older, key=lambda e: -len(terms & set(lexical_tokens(e["text"])))
-            )
-            for entry in [e for e in scored if terms & set(lexical_tokens(e["text"]))][:12]:
-                take(entry)
+            older_open = [e for e in day[:-6] if e["id"] not in chosen]
+            if older_open:
+                by_open = {e["id"]: e for e in older_open}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_open),
+                    {eid: lex_text(e) for eid, e in by_open.items()},
+                )[:4]:
+                    take(by_open[eid])
+            rem_older = [e for e in older if e["id"] not in chosen]
+            by_id = {e["id"]: e for e in rem_older}
+            for eid in _rank_entity_lexical(
+                queries,
+                list(by_id),
+                {eid: lex_text(e) for eid, e in by_id.items()},
+            )[:12]:
+                take(by_id[eid])
         steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
         tz = timedelta(minutes=info["tz"])
         lang = info["lang"]
@@ -1390,7 +1482,8 @@ class MemoryRuntime:
                 f"{ref} [{when_prefix}{where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
             )
-        return {"steps": lines, "known": known}
+        return {"steps": lines, "known": known,
+                "open_refs": [f"N{i}" for i, entry in enumerate(steps, 1) if entry["open"]]}
 
     @staticmethod
     def _plain_sb(memory) -> str:
@@ -1400,9 +1493,15 @@ class MemoryRuntime:
 
     @staticmethod
     def _matter_text(memory) -> str:
-        attrs = dict(memory.attributes)
+        attrs = dict(getattr(memory, "attributes", None) or ())
         matter = str(attrs.get("matter") or "").strip()
         return matter if matter else MemoryRuntime._plain_sb(memory)
+
+    @staticmethod
+    def _wake_lex_text(memory) -> str:
+        plain = MemoryRuntime._plain_sb(memory)
+        matter = MemoryRuntime._matter_text(memory)
+        return f"{matter} {plain}" if matter and matter != plain else plain
 
     def _stretch_item(self, memory, user_id: str) -> dict:
         return {"text": self._plain_sb(memory), "time": self._span_of(memory, user_id)}
@@ -1540,12 +1639,7 @@ class MemoryRuntime:
             previous = session
 
         standalone = {}
-        if len(open_mems) == 1 and sbs_breaks[0]:
-            # Its own SB is its summary. It can be taken up independently in a later stretch.
-            standalone[open_mems[0].memory_id] = open_t
-            known.pop(open_t)
-            live.pop(open_t)
-            open_t, open_sbs = None, []
+        closes_singleton = len(open_mems) == 1 and sbs_breaks[0]
 
         flush_closed = not tail
         ci = self.config.compile_input or {}
@@ -1555,6 +1649,9 @@ class MemoryRuntime:
             sbs_breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
         ):
             self.stretch_skipped_no_bp += 1
+            if closes_singleton:
+                standalone[open_mems[0].memory_id] = open_t
+                open_t, open_sbs = None, []
             threads = [None] * len(committed)
             summaries = {}
             for group in carried_stretches(sbs_breaks, len(open_sbs), flush_closed):
@@ -1580,6 +1677,10 @@ class MemoryRuntime:
                 "candidates": [[] for _ in committed],
                 "raw": {},
             }
+        if closes_singleton:
+            # Still eligible as an independent earlier step, and as the o1 setter in this call.
+            known.pop(open_t)
+            live.pop(open_t)
         _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
             scope, user_id, committed, mine, node_of=node_of, known=known, live=live
         )
@@ -1640,11 +1741,8 @@ class MemoryRuntime:
             for i in s["sbs"]:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
-        if open_t and got.get("open_summary"):  # cut as one with the window: it closed there
-            if len(open_mems) == 1:
-                standalone[open_mems[0].memory_id] = open_t
-            else:
-                summaries[open_t] = got["open_summary"]
+        if open_t and len(open_mems) > 1 and got.get("open_summary"):
+            summaries[open_t] = got["open_summary"]
         # a course of one SB that closed and takes nothing up: no stretch, no summary
         for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
             if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
@@ -1670,6 +1768,9 @@ class MemoryRuntime:
             ]
             if valid:
                 open_settles[setter.memory_id] = valid
+        if (len(open_mems) == 1 and (closes_singleton or got.get("open_summary"))
+                and not any(s["joins_open"] for s in got["stretches"])):
+            standalone[open_mems[0].memory_id] = open_t
         return {
             "threads": threads,
             "summaries": summaries,
@@ -1689,10 +1790,20 @@ class MemoryRuntime:
             "raw": {},
         }
 
-    def _progress_candidates(self, tree, node_of: dict[str, str], anchors: list, *, at: datetime):
+    def _progress_candidates(
+        self,
+        tree,
+        node_of: dict[str, str],
+        anchors: list,
+        *,
+        at: datetime,
+        max_woken: int = 12,
+        min_vec_sim: float = 0.20,
+    ):
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
+        has_clock = hasattr(self, "_timed")
         anchor_end = None
-        if anchors and all(self._timed(a) for a in anchors):
+        if has_clock and anchors and all(self._timed(a) for a in anchors):
             ev_times = [t for a in anchors if (t := self._evidence_time(a)) is not None]
             anchor_end = max(ev_times) if ev_times else None
         day = [
@@ -1708,27 +1819,85 @@ class MemoryRuntime:
                 and self._said_at(dated[b]) > anchor_end
             )
         ]
-        progress = day[-10:]
-        if self.embedding is not None and len(day) > 10 and anchors:
+        if len(day) <= 10 and max_woken >= max(0, len(day) - 6):
+            return dated, day[-10:]
+        if not anchors or max_woken <= 0 or len(day) <= 6:
+            return dated, day[-6:]
+
+        old_ids = day[:-6]
+        wake_fn = getattr(self, "_matter_text", self._plain_sb)
+        lex_fn = getattr(self, "_wake_lex_text", wake_fn)
+        anchor_lex = [lex_fn(m) for m in anchors]
+        old_lex = {b: lex_fn(dated[b]) for b in old_ids}
+        lex_ranked = _rank_entity_lexical(anchor_lex, old_ids, old_lex)
+
+        vec_ranked: list[str] = []
+        if self.embedding is not None:
             import numpy as np
 
-            new = [self._plain_sb(m) for m in anchors]
-            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
-            missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
+            new_texts = [wake_fn(m) for m in anchors]
+            old_texts = {b: wake_fn(dated[b]) for b in old_ids}
+            missing = [
+                x
+                for x in dict.fromkeys([*new_texts, *old_texts.values()])
+                if x not in self._vectors
+            ]
             if missing:
                 got = yield (self._embed_texts, missing)
                 self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[x]) for x in new], axis=0)
 
-            def close(b: str) -> float:
-                v = np.array(self._vectors[old[b]])
-                return float(v @ q) / (float(np.linalg.norm(v) * np.linalg.norm(q)) or 1.0)
+            def _unit(rows):
+                mat = np.asarray(rows, dtype=float)
+                return mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-12)
 
-            woken = set(sorted(old, key=lambda b: -close(b))[:4])
-            progress = [b for b in day if b in woken or b in day[-6:]]
+            q_valid = [x for x in new_texts if x in self._vectors]
+            if q_valid:
+                q_mat = _unit([self._vectors[x] for x in q_valid])
+                o_mat = _unit([self._vectors[old_texts[b]] for b in old_ids])
+                sims = q_mat @ o_mat.T
+                orders = [
+                    [int(j) for j in np.argsort(-row) if float(row[j]) >= min_vec_sim]
+                    for row in sims
+                ]
+                max_depth = max((len(r) for r in orders), default=0)
+                seen_vec: set[str] = set()
+                for rank in range(max_depth):
+                    for row_order in orders:
+                        if rank < len(row_order):
+                            cand = old_ids[row_order[rank]]
+                            if cand not in seen_vec:
+                                seen_vec.add(cand)
+                                vec_ranked.append(cand)
+
+        if self.embedding is None:
+            woken_list = lex_ranked[:max_woken]
+        else:
+            k_lex = min(max(2, max_woken // 3), max_woken) if max_woken >= 4 else 1
+            k_vec = max(0, max_woken - k_lex)
+            woken_list = list(vec_ranked[:k_vec])
+            woken_set = set(woken_list)
+            for b in lex_ranked:
+                if len(woken_list) >= k_vec + k_lex:
+                    break
+                if b not in woken_set:
+                    woken_set.add(b)
+                    woken_list.append(b)
+            for pool_extra in (vec_ranked[k_vec:], lex_ranked):
+                for b in pool_extra:
+                    if len(woken_list) >= max_woken:
+                        break
+                    if b not in woken_set:
+                        woken_set.add(b)
+                        woken_list.append(b)
+
+        woken = set(woken_list)
+        recent = set(day[-6:])
+        progress = [b for b in day if b in woken or b in recent]
         return dated, progress
 
-    def _grow_moves(self, scope, blocks, committed, placement: dict, at: datetime) -> None:
+    def _grow_moves(
+        self, scope, blocks, committed, placement: dict, at: datetime, *, open_refs, first_at,
+    ) -> None:
         """Placement "moves": every SB becomes a step; its links are step 1's (user 11-11),
         carried on the compiled blocks. An SB with no links stands alone - nothing joins it
         to its neighbour by default. Older journals carry placement's "after" instead."""
@@ -1737,10 +1906,11 @@ class MemoryRuntime:
         after, settles = placement.get("after", []), placement.get("settles", [])
         step1_links = placement.get("links") == "step1"
         refs_map = {**placement.get("refs", {}), **placement.get("known", {})}
+        tree = self.tree_for(scope)
         known_steps: dict[str, object] = {}
         if step1_links:  # N id -> the step's memory, for the fork-copy check below
-            lines_store = self.tree_for(scope).lines
-            for ref, node in refs_map.items():
+            lines_store = tree.lines
+            for ref, node in placement.get("known", {}).items():
                 if not ref.startswith("N"):
                     continue
                 try:
@@ -1748,6 +1918,20 @@ class MemoryRuntime:
                 except KeyError:  # a stale mapping never breaks the compile
                     continue
         lines = []
+        updates = {}
+        # Step 2 numbers its own IN PROGRESS list. Only resolved SB ids can be merged.
+        stretch_refs = placement.get("refs", {}) if step1_links else refs_map
+
+        def stretch_targets(refs, before):
+            for ref in refs:
+                if ref.startswith("b") and ref[1:].isdecimal() and 0 < int(ref[1:]) <= before:
+                    yield committed[int(ref[1:]) - 1].memory_id
+                elif ref in stretch_refs:
+                    try:
+                        yield tree.lines.get_node(stretch_refs[ref]).block_id
+                    except KeyError:
+                        continue
+
         for i, (block, memory) in enumerate(zip(blocks, committed, strict=True)):
             happened = block.lines[0].committed if block.lines else True
             # new compiles: only step 1's links, empty means alone; older journals: placement's
@@ -1792,28 +1976,22 @@ class MemoryRuntime:
             if part is not None:  # what step 1 put it under, in the words: it is a part of that
                 refs = [part] + [r for r in refs if r != part]
             refs = refs or [None]
-            valid_settles = []
-            for s_ref in settles[i] if i < len(settles) else ():
-                s_target = None
-                if (
-                    s_ref.startswith("b")
-                    and s_ref[1:].isdigit()
-                    and 0 < int(s_ref[1:]) <= i
-                ):
-                    s_target = committed[int(s_ref[1:]) - 1]
-                elif s_ref.startswith("N") and (s_node := refs_map.get(s_ref)):
-                    try:
-                        s_target = self.core.canonical.get(
-                            self.tree_for(scope).lines.get_node(s_node).block_id
-                        )
-                    except KeyError:
-                        s_target = None
-                if s_target is not None and not self._can_settle(memory, s_target):
-                    self.tree_failures.append(
-                        f"{memory.memory_id}: refused backdated settle {s_ref}"
+            targets = set(stretch_targets(settles[i], i)) if i < len(settles) else set()
+            for r in block.settles:
+                if r.startswith("b") and r[1:].isdecimal() and 0 < int(r[1:]) <= i:
+                    j = int(r[1:]) - 1
+                    if blocks[j].lines and not blocks[j].lines[0].committed:
+                        targets.add(committed[j].memory_id)
+                elif (prior := known_steps.get(r)) is not None:
+                    pending = (
+                        r in open_refs
+                        if open_refs is not None
+                        else tree.tense.confirmed(prior.memory_id, first_at) is False
                     )
-                    continue
-                valid_settles.append(s_ref)
+                    if pending:
+                        targets.add(prior.memory_id)
+            if targets:
+                updates[memory.memory_id] = targets
             lines.append(
                 BlockLines(
                     memory.memory_id,
@@ -1821,30 +1999,51 @@ class MemoryRuntime:
                         Attachment(None, r, happened, None, part=r is not None and r == part)
                         for r in refs
                     ),
-                    tuple(valid_settles),
                 )
             )
-        tree = self.tree_for(scope)
         result = tree.apply(lines, refs_map, at, open_matters=False)
         if result.failures:  # a refused relation never loses a Block; counted, logged
             self.tree_failures.extend(result.failures)
             log.warning("Path A relation(s) refused: %s", "; ".join(result.failures)[:500])
         for by_id, s_refs in (placement.get("open_settles") or {}).items():
-            by_mem = self.core.canonical.get(by_id)
-            if by_mem is None:
+            updates.setdefault(by_id, set()).update(stretch_targets(s_refs, 0))
+        for by_id, targets in updates.items():
+            setter = self.core.canonical.get(by_id)
+            if setter is not None and setter.scope == scope:
+                self._settle_updates(tree, setter, targets, fallback_at=at)
+
+    def _settle_updates(self, tree, setter, targets, *, fallback_at=None):
+        attrs = dict(setter.attributes)
+        if not allows_settlement(attrs.get("holder", ""), attrs.get("stance", "")):
+            return
+        refs = setter.provenance.source_refs
+        own = (self._pointers.get(setter.memory_id) or {}).get("own")
+        if not any(
+            (own is None or (r.record_id in own and own[r.record_id] != []))
+            and (m := self.source.message_by_record(r.record_id)) is not None
+            and m.role == "user"
+            for r in refs
+        ):
+            return
+        for target_id in targets:
+            target = self.core.canonical.get(target_id)
+            if target is None or target.scope != setter.scope or target_id == setter.memory_id:
                 continue
-            for r in s_refs:
-                node_id = refs_map.get(r)
-                if not node_id:
-                    continue
-                try:
-                    target_id = tree.lines.get_node(node_id).block_id
-                except KeyError:
-                    continue
-                target_mem = self.core.canonical.get(target_id)
-                if target_mem is None or not self._can_settle(by_mem, target_mem):
-                    continue
-                tree.settle(target_id, by=by_mem, fallback_at=at)
+            if not self._can_settle(setter, target):
+                self.tree_failures.append(
+                    f"{setter.memory_id}: refused backdated settle {target_id}"
+                )
+                continue
+            same_session = target.provenance.source_refs[0].session_id == refs[0].session_id
+            if not same_session and self._same_step(
+                {"keys": self._fork_keys(target)},
+                {"keys": self._fork_keys(setter)},
+            ):
+                continue
+            if not tree.settle(target_id, by=setter, fallback_at=fallback_at):
+                self.tree_failures.append(
+                    f"{setter.memory_id}: refused backdated settle {target_id}"
+                )
 
     def close_open_stretches(self, user_id: str):
         """Finalize already-compiled members. No raw window or new SB is created."""
@@ -1872,7 +2071,7 @@ class MemoryRuntime:
                     (r.occurred_at for m in memories for r in m.provenance.source_refs),
                     default=datetime.now(UTC),
                 )
-                dated, progress = yield from self._progress_candidates(
+                _, progress = yield from self._progress_candidates(
                     tree, all_nodes, memories, at=at_close
                 )
                 opened = [self._stretch_item(m, user_id) for m in memories]
@@ -1896,13 +2095,12 @@ class MemoryRuntime:
                     if not (0 <= idx < len(memories)):
                         continue
                     setter = memories[idx]
-                    for k in ks:
-                        if not (0 <= k < len(progress)):
-                            continue
-                        target_id = progress[k]
-                        if not self._can_settle(setter, dated[target_id]):
-                            continue
-                        tree.settle(target_id, by=setter, fallback_at=at_close)
+                    self._settle_updates(
+                        tree,
+                        setter,
+                        {progress[k] for k in ks if 0 <= k < len(progress)},
+                        fallback_at=at_close,
+                    )
                 origins, taken_in = {}, {}
                 if result.get("open_from") is not None:
                     self._record_stretch_origin(
@@ -1974,7 +2172,9 @@ class MemoryRuntime:
                     for item in _within(
                         [
                             i
-                            for i in self._line_read(scope, user_id.strip(), text[:4096])
+                            for i in self._line_read(
+                                scope, user_id.strip(), text[:4096], single_item=top_k == 1
+                            )
                             if i["content"].strip()
                         ],
                         # a decision note is fitted in by RuntimeHost.search only when there is
@@ -2379,6 +2579,14 @@ class MemoryRuntime:
         places = self.source.places(user_id)
         session_at = self.source.session_times(user_id)
 
+        @cache
+        def direct_settlers(block: str) -> tuple[str, ...]:
+            return tuple(
+                b for b in tree.tense.settled_by(block, now)
+                if b != block and (m := self.core.canonical.get(b)) is not None
+                and m.scope == scope and m.lifecycle is MemoryLifecycle.ACTIVE and m.content
+            )
+
         def step(block: str) -> line_read.Step:
             if block not in steps:
                 memory = self.core.canonical.get(block)
@@ -2402,7 +2610,7 @@ class MemoryRuntime:
                 )
                 on = nodes(block)
                 later = []
-                for by in tree.tense.settled_by(block, now):
+                for by in direct_settlers(block):
                     m = self.core.canonical.get(by)
                     got = (
                         []
@@ -2436,6 +2644,27 @@ class MemoryRuntime:
                     stance=str(attrs.get("stance") or ""),
                 )
             return steps[block]
+
+        @cache
+        def successors(block: str) -> list[str]:
+            """Keep direct settlements and terminal updates within four explicit edges."""
+            frontier = set(direct_settlers(block))
+            keep = frontier.copy()
+            visited = {block, *frontier}
+            for _ in range(3):
+                following = set()
+                for b in frontier:
+                    kids = direct_settlers(b)
+                    if kids:
+                        following.update(kids)
+                    else:
+                        keep.add(b)
+                frontier = following - visited
+                if not frontier:
+                    break
+                visited.update(frontier)
+            keep.update(frontier)
+            return sorted(keep, key=lambda b: (*line_read._order(step(b)), b))
 
         def sources(block: str) -> list[str]:
             memory = self.core.canonical.get(block)
@@ -2481,7 +2710,7 @@ class MemoryRuntime:
             "pointers": self._pointers.get,
             "threads": lambda: self.source.threads(user_id),
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
-            "successors": lambda block: tree.tense.settled_by(block, now),
+            "successors": successors,
             "pasted": self._pasted,
         }
 
@@ -2744,6 +2973,7 @@ class MemoryRuntime:
                         if b not in found:
                             found.add(b)
                             hit_blocks.append(b)
+            found.update(s for b in direct_found for s in fns["successors"](b))
             if not policy.told_finds and found:
                 ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
                 sub_ai = (
@@ -2784,7 +3014,9 @@ class MemoryRuntime:
             "is_ai_rec": _is_ai_rec,
         }
 
-    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
+    def _line_read_pieces(
+        self, scope, user_id: str, text: str, policy, *, single_item=False
+    ) -> list[dict]:
         """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
         brings its SB by the index. Down: an SB that was found brings the person's own words it
         points to. By the message's nature: the assistant's words are not given, its SB says
@@ -2879,10 +3111,11 @@ class MemoryRuntime:
             hit_blocks=hit_blocks,
             extra_skeleton=extra_skeleton,
             tree_of=tree_of,
+            single_item=single_item,
             **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
         )
 
-    def _line_read(self, scope, user_id: str, text: str) -> list[dict]:
+    def _line_read(self, scope, user_id: str, text: str, *, single_item=False) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
         plus raw snippets. Owner thread: reads the source, canonical and Line stores."""
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
@@ -2890,7 +3123,7 @@ class MemoryRuntime:
 
         policy = self._read_policy()
         if self.config.raw_pieces:
-            return self._line_read_pieces(scope, user_id, text, policy)
+            return self._line_read_pieces(scope, user_id, text, policy, single_item=single_item)
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
         # (LCE shares P1's evidence: what the Lines do not cover is still given, as P1 gives it)
         pool = self._raw_records(user_id, text, policy)
@@ -3019,6 +3252,7 @@ class MemoryRuntime:
             lang=self.language_of(user_id),
             policy=policy,
             hit_blocks=hit_blocks,
+            single_item=single_item,
             **fns,
         )
 
