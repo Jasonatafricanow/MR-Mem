@@ -1,6 +1,7 @@
 """Explicit vectors only: Qdrant owns derived points, never canonical Memory."""
 
 import json
+import logging
 import threading
 from dataclasses import asdict
 from pathlib import Path
@@ -24,6 +25,8 @@ from mr_mem.memory.retrieval import (
     RetrievedMemoryCandidate,
 )
 from mr_mem.memory.store import CanonicalMemoryStore, scope_json
+
+log = logging.getLogger(__name__)
 
 
 class QdrantIndex:
@@ -65,6 +68,7 @@ class QdrantIndex:
         self._rows: dict[str, list[int]] | None = None
         self._logic_rows: dict[str, list[int]] | None = None
         self._rows_lock = threading.Lock()
+        self._pending_logic: dict[str, CommittedMemory] = {}
 
     def _local(self) -> Any:
         """Qdrant's local-mode collection (qdrant-client 1.19 internals); raises when remote."""
@@ -167,8 +171,62 @@ class QdrantIndex:
             if n is not None and n not in rows:
                 rows.append(n)
 
+    def upsert_logic(self, memory: CommittedMemory) -> bool:
+        """Best-effort upsert of optional V_logic, isolated from primary canonical/matter writes."""
+        attrs = dict(memory.attributes)
+        logic_text = str(attrs.get("logic") or "").strip()
+        if not logic_text:
+            self._pending_logic.pop(memory.memory_id, None)
+            return True
+        scope = scope_json(memory.scope)
+        try:
+            self._ensure_logic_collection()
+            logic_vec = validate_vector(self._embedding.embed(logic_text), self.identity)
+            logic_pid = self.logic_point_id(memory.memory_id)
+            logic_payload = self._logic_metadata | {
+                "mr_memory_id": memory.memory_id,
+                "mr_scope": scope,
+                "mr_logic": logic_text,
+                "mr_holder": str(attrs.get("holder") or ""),
+                "mr_stance": str(attrs.get("stance") or ""),
+            }
+            self._client.upsert(
+                self.logic_collection,
+                points=[
+                    self._models.PointStruct(
+                        id=logic_pid,
+                        vector=list(logic_vec),
+                        payload=logic_payload,
+                    )
+                ],
+                wait=True,
+            )
+            self._logic_scope_upserted(scope, logic_pid)
+        except Exception as exc:  # noqa: BLE001 - optional subspace never blocks primary writes
+            self._pending_logic[memory.memory_id] = memory
+            log.warning(
+                "optional V_logic upsert deferred for %s: %s", memory.memory_id, str(exc)[:200]
+            )
+            return False
+        self._pending_logic.pop(memory.memory_id, None)
+        return True
+
+    def retry_pending_logic(self, scope: Any = None) -> int:
+        """Retry deferred optional V_logic upserts (filtered to ``scope`` when given)."""
+        if not self._pending_logic:
+            return 0
+        target_scope = None if scope is None else scope_json(scope)
+        recovered = 0
+        for mem in list(self._pending_logic.values()):
+            if target_scope is not None and scope_json(mem.scope) != target_scope:
+                continue
+            if self.upsert_logic(mem):
+                recovered += 1
+        return recovered
+
     def logic_vectors_for_scope(self, scope: Any) -> dict[str, tuple[float, ...]]:
         """Return stored underlying-logic vectors (memory_id -> V_logic) for one scope."""
+        self.retry_pending_logic(scope)
         if not self._client.collection_exists(self.logic_collection):
             return {}
         target_scope = scope_json(scope)
@@ -224,6 +282,7 @@ class QdrantIndex:
 
     def search_logic(self, query: MemoryRetrievalQuery) -> tuple[RetrievedMemoryCandidate, ...]:
         """Search the underlying-logic subspace (`memory_logic`) for structural matches."""
+        self.retry_pending_logic(query.scope)
         if query.limit == 0 or not self._client.collection_exists(self.logic_collection):
             return ()
         vector = validate_vector(self._embedding.embed(query.text), self.identity)
@@ -435,33 +494,10 @@ class QdrantProjectionWriter:
                 ],
                 wait=True,
             )
-            logic_text = str(attrs.get("logic") or "").strip()
-            if logic_text:
-                index._ensure_logic_collection()
-                logic_vec = validate_vector(index._embedding.embed(logic_text), index.identity)
-                logic_pid = index.logic_point_id(memory.memory_id)
-                logic_payload = index._logic_metadata | {
-                    "mr_memory_id": memory.memory_id,
-                    "mr_scope": scope,
-                    "mr_logic": logic_text,
-                    "mr_holder": str(attrs.get("holder") or ""),
-                    "mr_stance": str(attrs.get("stance") or ""),
-                }
-                index._client.upsert(
-                    index.logic_collection,
-                    points=[
-                        index._models.PointStruct(
-                            id=logic_pid,
-                            vector=list(logic_vec),
-                            payload=logic_payload,
-                        )
-                    ],
-                    wait=True,
-                )
-                index._logic_scope_upserted(scope, logic_pid)
         except Exception as exc:
             raise RetrievalProviderUnavailable("Qdrant projection failed") from exc
         index._scope_upserted(scope, point_id)
+        index.upsert_logic(memory)
         return point_id
 
 

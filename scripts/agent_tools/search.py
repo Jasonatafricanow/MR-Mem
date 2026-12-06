@@ -98,11 +98,15 @@ class Session:
         fits = (
             got is not None
             and len(got[1]) >= len(self.rows)
-            and all(r[1] == m["role"] for r, m in zip(self.rows, got[1]))
+            and all(r[1] == m["role"] for r, m in zip(self.rows, got[1], strict=False))
         )
         self.file = got[0] if fits else None
-        self.line = {r[2]: m["line"] for r, m in zip(self.rows, got[1])} if fits else {}
-        self.words = {r[0]: m["content"] for r, m in zip(self.rows, got[1])} if fits else {}
+        self.line = (
+            {r[2]: m["line"] for r, m in zip(self.rows, got[1], strict=False)} if fits else {}
+        )
+        self.words = (
+            {r[0]: m["content"] for r, m in zip(self.rows, got[1], strict=False)} if fits else {}
+        )
 
 
 class Live:
@@ -181,7 +185,7 @@ class History:
                     unit_rows(s.rt._embed_texts([m.content for m in active])),
                 )
                 firsts = unit_rows(s.rt._embed_texts([m.content.split("\n")[0] for m in active]))
-                for m, v in zip(active, firsts):
+                for m, v in zip(active, firsts, strict=True):
                     self.owner[m.memory_id] = n
                     self.first_line[m.memory_id] = v
             for t, x in s.rt.source.threads(USER).items():  # thread ids restart in every session
@@ -190,7 +194,8 @@ class History:
         for f in dict.fromkeys(r["source"]["file"] for r in written):
             self.add_written([r for r in written if r["source"]["file"] == f])
         print(
-            f"opened {len(self.sessions)} sessions, {len(self.first_line)} SBs in {time.time() - started:.0f}s",
+            f"opened {len(self.sessions)} sessions, {len(self.first_line)} SBs "
+            f"in {time.time() - started:.0f}s",
             file=sys.stderr,
         )
 
@@ -239,7 +244,7 @@ class History:
         return s.fns
 
     def place(self, n: int, at):
-        """A session's (1, seq) as (the session's number in the whole history, its line in its file)."""
+        """A session's (1, seq) as (session number in history, line in its file)."""
         return None if at is None else (n + 1, self.sessions[n].line.get(at[1], at[1]))
 
     def search(self, query: str, tokens: int = TOKENS) -> dict:
@@ -323,7 +328,7 @@ class History:
 
     @staticmethod
     def where(s) -> str:
-        """The session's file as it is now (it may have been archived or compressed since opening)."""
+        """The session's file as it is now (it may have been archived or compressed)."""
         if s.file is None:
             return f"{s.dir / 'aml_source.sqlite'}（原文件对不上，#后是消息序号）"
         now = origin.current(s.file)

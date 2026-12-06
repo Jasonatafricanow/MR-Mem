@@ -351,8 +351,8 @@ def test_prompts_include_nb_spec_and_from_to_rules() -> None:
 
 def test_runtime_session_boundary_triggers_stretch_and_tracks_metrics(tmp_path: Path) -> None:
     # Window 1 (session s1, 2 SBs, no break, tail=True) -> 0 stretch calls
-    # Window 2 (session s2, 1 SB, no break in Step 1, tail=True) -> session switch sets break[0]=True
-    #   with n_open=2 -> sequence index 2 >= 2 -> triggers 1 stretch call!
+    # Window 2 (session s2, 1 SB, no break in Step 1, tail=True) -> session switch sets
+    #   break[0]=True with n_open=2 -> sequence index 2 >= 2 -> triggers 1 stretch call!
     w1_step1 = (
         "ANALYSIS\n人与助手。\nM1：新：讨论 A\nM3：新：讨论 B\nJSON:\n"
         + json.dumps(
@@ -426,9 +426,17 @@ def test_runtime_session_boundary_triggers_stretch_and_tracks_metrics(tmp_path: 
         "request_id": "r1",
         "messages": [
             {"role": "user", "content": "我们先看事项 A", "timestamp": t0_ms},
-            {"role": "assistant", "content": "好的，事项 A 的建议如下。", "timestamp": t0_ms + 60_000},
+            {
+                "role": "assistant",
+                "content": "好的，事项 A 的建议如下。",
+                "timestamp": t0_ms + 60_000,
+            },
             {"role": "user", "content": "再看事项 B", "timestamp": t0_ms + 120_000},
-            {"role": "assistant", "content": "好的，事项 B 这样处理。", "timestamp": t0_ms + 180_000},
+            {
+                "role": "assistant",
+                "content": "好的，事项 B 这样处理。",
+                "timestamp": t0_ms + 180_000,
+            },
         ],
     }
     rt.add(req1)
@@ -436,7 +444,7 @@ def test_runtime_session_boundary_triggers_stretch_and_tracks_metrics(tmp_path: 
     assert rt.stretch_skipped_no_bp == 1
     assert len(backend.calls) == 1
 
-    # Add Window 2 (4 messages in session s2 -> compiles with tail=True; session switch sets break[0]=True)
+    # Add Window 2 (4 messages in s2 -> compiles with tail=True; session switch sets break[0]=True)
     req2 = {
         "user_id": "u1",
         "session_id": "s2",

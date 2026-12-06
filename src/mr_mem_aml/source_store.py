@@ -64,6 +64,9 @@ def user_scope(user_id: str) -> Scope:
     return Scope(ScopeDomain.USER, user_id=user_id)
 
 
+PAYLOAD_HASH_VERSION = "v2:"
+
+
 def payload_hash(payload: dict) -> str:
     canonical = {
         "user_id": payload["user_id"],
@@ -73,6 +76,40 @@ def payload_hash(payload: dict) -> str:
     return hashlib.sha256(
         json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
+
+
+def legacy_payload_hashes(payload: dict, *, raw_messages: list | None = None) -> set[str]:
+    """Compatible unversioned hashes for DBs written before v2 speaker normalization."""
+    out = {payload_hash(payload)}
+    no_speaker = [{k: v for k, v in m.items() if k != "speaker"} for m in payload["messages"]]
+    out.add(
+        payload_hash(
+            {
+                "user_id": payload["user_id"],
+                "session_id": payload["session_id"],
+                "messages": no_speaker,
+            }
+        )
+    )
+    if raw_messages is not None and len(raw_messages) == len(no_speaker):
+        raw_stripped = []
+        for base, raw in zip(no_speaker, raw_messages, strict=True):
+            item = dict(base)
+            if isinstance(raw, dict) and isinstance(raw.get("speaker"), str):
+                spk = raw["speaker"].strip()
+                if spk:
+                    item["speaker"] = spk
+            raw_stripped.append(item)
+        out.add(
+            payload_hash(
+                {
+                    "user_id": payload["user_id"],
+                    "session_id": payload["session_id"],
+                    "messages": raw_stripped,
+                }
+            )
+        )
+    return out
 
 
 class AmlSourceStore:
@@ -163,6 +200,13 @@ class AmlSourceStore:
             )
         if "speaker" not in columns:
             self._conn.execute("ALTER TABLE messages ADD COLUMN speaker TEXT NOT NULL DEFAULT ''")
+        else:
+            placeholders = ",".join("?" * len(_GENERIC_SPEAKERS))
+            self._conn.execute(
+                "UPDATE messages SET speaker='' WHERE speaker<>'' AND "
+                f"LOWER(TRIM(speaker)) IN ({placeholders})",
+                tuple(_GENERIC_SPEAKERS),
+            )
         self._conn.commit()
         self._time_given: dict[str, bool] = {}
 
@@ -171,16 +215,25 @@ class AmlSourceStore:
 
     # -- write --------------------------------------------------------
 
-    def put_request(self, payload: dict, *, received_at: datetime) -> str:
+    def put_request(
+        self, payload: dict, *, received_at: datetime, raw_messages: list | None = None
+    ) -> str:
         """Store raw messages once. Returns the request status."""
-        digest = payload_hash(payload)
+        digest = PAYLOAD_HASH_VERSION + payload_hash(payload)
         with self._lock:
             row = self._conn.execute(
                 "SELECT payload_hash,status FROM requests WHERE request_id=?",
                 (payload["request_id"],),
             ).fetchone()
             if row is not None:
-                if row[0] != digest:
+                stored = row[0]
+                if stored.startswith(PAYLOAD_HASH_VERSION):
+                    matched = stored == digest
+                else:
+                    matched = stored in legacy_payload_hashes(
+                        payload, raw_messages=raw_messages
+                    )
+                if not matched:
                     raise RequestConflict("request_id replayed with different content")
                 return row[1]
             seq = self._conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages").fetchone()[0]
@@ -480,27 +533,32 @@ class AmlSourceStore:
                         f"m.seq IN ({','.join('?' * len(part))}) AND EXISTS (SELECT 1 FROM "
                         "messages o WHERE o.user_id=m.user_id AND o.session_id<>m.session_id "
                         "AND o.seq<m.seq AND o.occurred_at=m.occurred_at AND o.role=m.role "
-                        "AND o.content=m.content)",
+                        "AND o.speaker=m.speaker AND o.content=m.content)",
                         [user_id, *part],
                     )
                 )
         return out
 
     def session_keys(self, user_id: str, sessions, before_seq: int) -> set[tuple]:
-        """(role, words, given time) of these sessions' messages stored before ``before_seq``:
+        """(role, speaker, words, given time) of these sessions' messages before ``before_seq``:
         what a session holds, its repeat of a parent's start included."""
         sessions = list(sessions)
         if not sessions:
             return set()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT role, content, occurred_at, time_given FROM messages WHERE user_id=? AND "
-                f"seq<? AND session_id IN ({','.join('?' * len(sessions))})",
+                "SELECT role, speaker, content, occurred_at, time_given FROM messages "
+                f"WHERE user_id=? AND seq<? AND session_id IN ({','.join('?' * len(sessions))})",
                 [user_id, before_seq, *sessions],
             ).fetchall()
         return {
-            (r, c, datetime.fromisoformat(t).isoformat() if g is None or g else None)
-            for r, c, t, g in rows
+            (
+                r,
+                named_speaker(spk),
+                c,
+                datetime.fromisoformat(t).isoformat() if g is None or g else None,
+            )
+            for r, spk, c, t, g in rows
         }
 
     def seqs_of(self, record_ids) -> list[int]:
@@ -510,10 +568,11 @@ class AmlSourceStore:
         with self._lock:
             for k in range(0, len(ids), 500):
                 part = ids[k : k + 500]
+                placeholders = ",".join("?" * len(part))
                 out += [
                     r[0]
                     for r in self._conn.execute(
-                        f"SELECT seq FROM messages WHERE record_id IN ({','.join('?' * len(part))})",
+                        f"SELECT seq FROM messages WHERE record_id IN ({placeholders})",
                         part,
                     )
                 ]
@@ -552,6 +611,24 @@ class AmlSourceStore:
                 (user_id,),
             ).fetchone()
         return int(row[0]) if row else 0
+
+    def compiled_seq_ranges(self, user_id: str) -> tuple[tuple[int, int], ...]:
+        """(first_seq, last_seq) of completed windows that actually ran semantic compilation."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT first_seq, last_seq, compiled FROM windows "
+                "WHERE user_id=? AND status='done' ORDER BY first_seq",
+                (user_id,),
+            ).fetchall()
+        ranges: list[tuple[int, int]] = []
+        for first_seq, last_seq, raw_json in rows:
+            data = json.loads(raw_json)
+            if data.get("raw_only"):
+                continue
+            if not data.get("blocks") and "assembly" not in data and not data.get("copy"):
+                continue
+            ranges.append((int(first_seq), int(last_seq)))
+        return tuple(ranges)
 
     def record_meta(self, user_id: str) -> dict[str, tuple[str, str, int]]:
         """record_id -> (role, named_speaker, seq) for fast in-memory filtering during search."""

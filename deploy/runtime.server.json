@@ -22,6 +22,7 @@
   },
   "search_mode": "path_a",
   "raw_base": true,
+  "raw_pieces": true,
   "append_options": true,
   "skip_rejected_compiles": true,
   "keep_raw_on_compile_failure": true,

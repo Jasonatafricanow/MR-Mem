@@ -419,8 +419,51 @@ def test_consecutive_pasted_document_chunks_coalesce_without_mid_sentence_header
         relevance=lambda _: 0.9,
     )
     content = items[0]["content"]
-    assert "[S1 #1 - S1 #3 Person] [Attached / pasted text]" in content
+    assert "[S1 #1 - S1 #2 Person] [Attached / pasted text]" in content
+    assert "[S1 #1 - S1 #3 Person]" not in content
     assert "Invoice #10 - 2025 posters final payment - $5,600 Sent invoice" in content
+    assert "[S1 #3 Person] Please reconstruct the schedule." in content
+    assert content.count("[Attached / pasted text]") == 1
+
+
+def test_pasted_attachment_never_swallows_adjacent_user_correction():
+    msgs = {
+        "c1": lr.RawMessage("Invoice #42 total due: $40", "user", None, (1, 1)),
+        "c2": lr.RawMessage("Invoice is wrong, I paid $25", "user", None, (1, 2)),
+    }
+    steps = {
+        "inv": lr.Step("The person pastes an invoice and corrects the amount", None, True, (1, 1))
+    }
+    ptr = {
+        "chars": True,
+        "own": {"c2": [(0, len(msgs["c2"].text))]},
+        "parts": [],
+        "pasted": {"c1": [(0, len(msgs["c1"].text))]},
+    }
+    pasted_map = {"c1": [(0, len(msgs["c1"].text))], "c2": []}
+    items = lr.compose(
+        "invoice paid $40 $25",
+        ["inv"],
+        ["c1", "c2"],
+        hit_chars={"c1": [(0, len(msgs["c1"].text))], "c2": [(0, len(msgs["c2"].text))]},
+        step=steps.__getitem__,
+        sources=lambda _: ["c1", "c2"],
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(
+            raw_of_sb="hits", sb_raw=True, raw_under_sb=True, marks=False, assistant="told"
+        ),
+        pointers=lambda _: ptr,
+        pasted=lambda r: pasted_map.get(r, ()),
+        blocks_of=lambda _: ["inv"],
+        relevance=lambda _: 0.9,
+    )
+    content = items[0]["content"]
+    assert "[S1 #1 Person] [Attached / pasted text]\nInvoice #42 total due: $40" in content
+    assert "[S1 #2 Person] Invoice is wrong, I paid $25" in content
+    assert "[S1 #1 - S1 #2 Person]" not in content
     assert content.count("[Attached / pasted text]") == 1
 
 
@@ -450,12 +493,21 @@ def test_blank_summary_stretch_uses_plain_line_header_instead_of_empty_part_summ
     assert "[A part of a line" not in items[0]["content"]
 
 
-@pytest.mark.parametrize(("stance", "ai_given"), [("hypothetical", False), ("claim", True)])
+@pytest.mark.parametrize(
+    ("holder", "stance", "ai_given"),
+    [
+        ("self", "hypothetical", False),
+        ("assistant", "claim", False),
+        ("other", "claim", False),
+        ("self", "critique", True),
+        ("self", "claim", True),
+    ],
+)
 def test_holder_and_stance_suppress_subordinate_assistant_raw_on_hypothetical_or_other_sbs(
-    tmp_path: Path, stance: str, ai_given: bool
+    tmp_path: Path, holder: str, stance: str, ai_given: bool
 ):
     class StanceCompiler(LiveBackend):
-        """Step 1: the person's message and the reply are one SB of the given stance."""
+        """Step 1: the person's message and the reply are one SB of the given holder/stance."""
 
         def complete(self, prompt: str) -> str:
             if _SBS.search(prompt):
@@ -466,7 +518,7 @@ def test_holder_and_stance_suppress_subordinate_assistant_raw_on_hypothetical_or
                     "text": "The person poses a contact form case; the assistant names a tier",
                     "matter": "Contact form setup",
                     "logic": None,
-                    "holder": "self",
+                    "holder": holder,
                     "stance": stance,
                     "when": "before",
                     "status": "confirmed",
@@ -522,8 +574,13 @@ def test_holder_and_stance_suppress_subordinate_assistant_raw_on_hypothetical_or
         res = rt.search({"user_id": "u1", "query": "contact form Formspree tier", "top_k": 20})
         text = "\n".join(i["content"] for i in res["data"])
         assert "Suppose hypothetically" in text
-        # a hypothetical SB keeps the assistant's words out; an ordinary one still gives them
+        # a hypothetical/other SB keeps the assistant's words out; critique/claim still gives them
         assert ("Formspree Gold enterprise tier" in text) is ai_given
+        _, d_hits, _ = rt.decision_hits(
+            {"user_id": "u1", "query": "contact form Formspree tier"}
+        )
+        d_text = "\n".join(h.content for h in d_hits)
+        assert ("Formspree Gold enterprise tier" in d_text) is ai_given
     finally:
         rt.close()
 

@@ -1038,7 +1038,8 @@ def compose(
             body = text[len(prefix) :] if text.startswith(prefix) else None
             can_merge = (
                 body is not None
-                and m.role == "user"
+                and body.startswith(pasted_tag)
+                and is_human(m)
                 and m.place is not None
                 and "pasted text here," not in body
                 and "贴进来的文字" not in body
@@ -1049,7 +1050,7 @@ def compose(
                 and groups[-1][0][2] is not None
                 and groups[-1][0][2].startswith(pasted_tag)
                 and groups[-1][-1][2] is not None
-                and groups[-1][-1][0].role == "user"
+                and who_of(groups[-1][-1][0]) == who_of(m)
                 and groups[-1][-1][0].place is not None
                 and groups[-1][-1][0].place[0] == m.place[0]
                 and groups[-1][-1][0].place[1] + 1 == m.place[1]
