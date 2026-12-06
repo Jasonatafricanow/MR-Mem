@@ -47,6 +47,10 @@ class RuntimeConfig:
     # and
     # yields no Blocks, so Add answers 200 as the AML contract requires; counted, never silent.
     keep_raw_on_compile_failure: bool = False
+    # Non-transport compile failures (content refusal or exhausted format retries) are marked
+    # 'deferred' in windows so the cursor moves on without head-of-line blocking, and can be
+    # retried later via `mr-mem-aml backfill`.
+    defer_failed_windows: bool = True
     # Search first compiles what is left of that user's history (the tail window an Add has not
     # closed);
     # AML never calls flush, and Search may run 30 minutes.
