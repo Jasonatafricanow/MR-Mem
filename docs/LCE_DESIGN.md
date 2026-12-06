@@ -468,6 +468,11 @@ AML 成绩是平台答题模型读我们的列表后答对与否。R@k（只认�
     6. **【实验中】跨段逻辑发现接口 `discover_logic` / `/discover`**：按「`V_logic` 高相似 + `V_matter` 低相似」检索跨领域同构点对。
     7. **【实验中】逻辑检索臂 `logic_k`（配 `logic_min_sim`）**：默认关闭（`logic_k=0`；`dev_1105` 早期双子空间逻辑臂单遍 44.8 vs 基线 50.0）。
   - **已确认回正的冻结基线（2026-12-06）**：①冻结 §1 明确同一具体主张／一问一答／紧接着的直接赞同或反驳／微事件跨多轮仍归为一个 SB，推进到新独立论点、新具体案例／经历、新因果解释或新行动抉择时另起新 SB；②冻结 §2 保留 12-03 确认的“高维向量空间嵌套找位置”原则，三处空间尺度与分工细则退回 `【待确认】`，编译每窗至多 2 次调用；③`moves.py` 第一步规则 9 恢复“同属一个大项目不算承接”（项目收拢归 Tree，`after` 只接同一件具体事项的推进或重提）。
+  - **【实验中】选择性读出 `v2` 与视界门控证据森林（2026-12-06 续，已随 `dev` 合流，详见 `docs/SELECTIVE_READOUT_AND_FOREST_1206.md`）**：
+    - **加性垄断缓解 MMR（`mmr_lambda=0.72`）与局部因果时间序（`chronology="auto"`）**：永不驱逐 `rrf_ranked[:sbs]` 顶层锚点，仅在单一段占据 `>= 3` 席时尾部追加至多 2 个跨段锚点；`chronology="auto"` 对显式时间顺序问句按时间排核心段、普通问句仅在因果/承接/归段连通块内按时间排而保持独立段相关性序；预算分配改为相关性优先并保护 `standing`/`rank #0`/`settled_tails`；`by_stretch` 下的 1-gap `between` 桥接仅允许显式 `settled_by` 或 `_rel >= 0.65 * max_found_rel`。
+    - **子句限定 + 向量确认的只读遗忘密封（`forgotten_targets`）与采纳陷阱问句守卫（`tight_question_ai`）**：仅凭 `FORGOT` SB 首行人类子句并叠加向量确认（`sim >= 0.76` / `0.85`）在读出层密封旧原话（不动物理存储），零误封中性偏好；仅对显式询问用户采纳决定的问句收紧未采纳问句 SB 的助手原话挂载。
+    - **CSLS + 2-hop Kruskal 无毛球证据森林与 200K 视界门控（`pathb_mode="forest"`, `pathb_min_history_chars=200000`）**：在 `V_matter` 上用 CSLS 抑制高维中心枢纽并用 2-hop 特异性 PPR + 1-swap Kruskal 构树（百万字符无上限探针 `0` 毛球，最大单树 `21` SB），默认类字段保持 `pathb_skeleton_chars=0`，部署/示例配置开启 `3500` 字符预算且仅在用户历史 `>= 200K` 字符、显式时间顺序问句或直接锚点 `< 5` 时触发；`compact` 档继续沿用 `pathb_mode="legacy", pathb_min_history_chars=0` 服务中小型本地库跨周救援。
+    - **按 `(user_id, user_generation)` 有界读出缓存**：缓存 `canonical.get`、消息/时间、范围向量、`_owners`、遗忘密封集合与历史长度，实测 PM2 中位查询延迟从 `4.22s` 降至 `0.225s–0.558s`。
 
 ---
 
