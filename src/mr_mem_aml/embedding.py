@@ -14,40 +14,30 @@ from __future__ import annotations
 
 import json
 import os
-import ssl
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from mr_mem.memory.embedding import EmbeddingIdentity
-
-
-def _ssl_context() -> ssl.SSLContext | None:
-    """Use certifi CA bundle when SSL_CERT_FILE/SSL_CERT_DIR are unset and certifi is installed."""
-    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
-        return None
-    try:
-        import certifi
-
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:  # noqa: BLE001 - fall back to system default CA store
-        return None
+from mr_mem_aml._http import _ssl_context as _ssl_context
+from mr_mem_aml._http import _urlopen
 
 
 def _post(url: str, body: dict, headers: dict[str, str], timeout: float, attempts: int) -> dict:
     data = json.dumps(body).encode("utf-8")
-    ctx = _ssl_context()
     last = ""
     for attempt in range(1, attempts + 1):
         request = urllib.request.Request(
             url, data=data, method="POST", headers={"Content-Type": "application/json", **headers}
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout, context=ctx) as response:
+            with _urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last = f"HTTP {exc.code}: {exc.read()[:300].decode('utf-8', 'replace')}"
+            if exc.code in (401, 403) and "Authorization" not in headers:
+                last += ' (configure "api_key_env", e.g. "EMBEDDING_API_KEY")'
             if exc.code in (400, 401, 403, 404, 422):
                 break
         except Exception as exc:  # noqa: BLE001 - transport retry boundary
@@ -160,7 +150,9 @@ class OpenAICompatibleEmbedding:
             low_base = base_url.lower()
             if os.environ.get("EMBEDDING_API_KEY"):
                 api_key_env = "EMBEDDING_API_KEY"
-            elif "dashscope" in low_base and os.environ.get("DASHSCOPE_API_KEY"):
+            elif ("dashscope" in low_base or "aliyuncs.com" in low_base) and os.environ.get(
+                "DASHSCOPE_API_KEY"
+            ):
                 api_key_env = "DASHSCOPE_API_KEY"
             elif "api.openai.com" in low_base and os.environ.get("OPENAI_API_KEY"):
                 api_key_env = "OPENAI_API_KEY"
@@ -196,12 +188,16 @@ class OpenAICompatibleEmbedding:
                             self._cache.put(text, vector)
         return [out[t] for t in texts]
 
-    def _request_many(self, texts: list[str]) -> list[tuple[float, ...]]:
-        if len(texts) == 1:
-            return [self._request(texts[0])]
+    def _auth_headers(self) -> dict[str, str]:
         headers = dict(self.headers)
         if self.api_key_env:
             headers["Authorization"] = f"Bearer {_key(self.api_key_env)}"
+        return headers
+
+    def _request_many(self, texts: list[str]) -> list[tuple[float, ...]]:
+        if len(texts) == 1:
+            return [self._request(texts[0])]
+        headers = self._auth_headers()
         body: dict = {"model": self.model, "input": texts}
         if self.send_dimensions:
             body["dimensions"] = self._identity.dimension
@@ -227,9 +223,7 @@ class OpenAICompatibleEmbedding:
         return vector
 
     def _request(self, text: str) -> tuple[float, ...]:
-        headers = dict(self.headers)
-        if self.api_key_env:
-            headers["Authorization"] = f"Bearer {_key(self.api_key_env)}"
+        headers = self._auth_headers()
         body: dict = {"model": self.model, "input": text}
         if self.send_dimensions:  # only models that support shortening (e.g. text-embedding-3)
             body["dimensions"] = self._identity.dimension

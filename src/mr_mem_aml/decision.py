@@ -28,6 +28,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from mr_mem_aml._http import _ssl_context as _ssl_context
+from mr_mem_aml._http import _urlopen
+
 log = logging.getLogger(__name__)
 
 KINDS = {
@@ -153,7 +156,7 @@ class DecisionBypass:
                 raise TimeoutError("decision concurrency wait exceeded deadline")
             delay = min(8, 2**attempt)
             try:
-                with urllib.request.urlopen(
+                with _urlopen(
                     request, timeout=min(self.timeout, self._remaining())
                 ) as response:
                     return json.loads(response.read())["answers"]

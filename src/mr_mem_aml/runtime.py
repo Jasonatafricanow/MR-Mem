@@ -2509,6 +2509,12 @@ class MemoryRuntime:
         top_k = payload.get("top_k", 100)
         if type(top_k) is not int or not 1 <= top_k <= 100:
             raise InvalidRequest("top_k must be an integer in [1, 100]")
+        profile = payload.get("profile")
+        if profile is not None and profile not in ("compact", "aml"):
+            raise InvalidRequest("profile must be 'compact' or 'aml'")
+        max_tokens = payload.get("max_tokens")
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+            raise InvalidRequest("max_tokens must be a positive integer")
         include_standing = payload.get("include_standing", True)
         if type(include_standing) is not bool:
             raise InvalidRequest("include_standing must be a boolean")
@@ -2520,6 +2526,8 @@ class MemoryRuntime:
         policy_overrides: dict = {}
         if not include_standing:
             policy_overrides["standing_mode"] = "off"
+        if max_tokens is not None:
+            policy_overrides["readout_tokens"] = max_tokens
         if readout_tokens is not None:
             policy_overrides["readout_tokens"] = readout_tokens
         selected = mode or self.config.search_mode
@@ -2550,6 +2558,7 @@ class MemoryRuntime:
                                 user_id.strip(),
                                 text[:4096],
                                 single_item=top_k == 1,
+                                profile=profile,
                                 policy_overrides=policy_overrides or None,
                             )
                             if i["content"].strip()
@@ -2820,13 +2829,15 @@ class MemoryRuntime:
         ]
         return question, hits, self.language_of(user_id)
 
-    def _read_policy(self):
+    def _read_policy(self, *, profile: str | None = None):
         """line_read's policy; times on the person's clock (tz_minutes) unless it sets its own."""
         from mr_mem_aml.line_read import LineReadPolicy
 
-        return LineReadPolicy.of(
-            {"tz_minutes": self.config.tz_minutes, **(self.config.line_read or {})}
-        )
+        base_cfg = self.config.line_read or {}
+        if profile is not None:
+            tz = base_cfg.get("tz_minutes", self.config.tz_minutes)
+            return LineReadPolicy.of({"tz_minutes": tz, "profile": profile})
+        return LineReadPolicy.of({"tz_minutes": self.config.tz_minutes, **base_cfg})
 
     def _raw_records(self, user_id: str, text: str, policy) -> list[str]:
         """The raw search's messages in order (a message split into units counts once), as many
@@ -3126,7 +3137,7 @@ class MemoryRuntime:
             return m is not None and m.role == "assistant" and not m.speaker
 
         def _is_compiled_ai_filler(r: str) -> bool:
-            if not _is_ai_rec(r) or self._blocks_by_record.get(r) or not compiled_ranges:
+            if not _is_ai_rec(r) or not compiled_ranges:
                 return False
             info = meta.get(r)
             seq = info[2] if info is not None else (self.source.seqs_of([r]) or [0])[0]
@@ -3196,6 +3207,9 @@ class MemoryRuntime:
         ai_finders: list[str] = []
         ai_priority_records: list[str] = []
         ai_priority_joint: list[str] = []
+        ai_rare_records: list[str] = []
+        ai_rare_bs: list[str] = []
+        rare_owners: dict[str, list[str]] = {}
         ai_top_joint: list[str] = []
         ai_per_rec: dict[str, int] = {}
         ai_per_sb: dict[str, int] = {}
@@ -3259,6 +3273,73 @@ class MemoryRuntime:
                         for jb in elig_bs:
                             if jb not in ai_top_joint:
                                 ai_top_joint.append(jb)
+            if policy.ai_rare_finds and mixed_units:
+                import re
+
+                special_q = {
+                    tok.strip().casefold()
+                    for tok in (
+                        *re.findall(r"\d+(?:[.,:/-]\d+)*[%‰℃°]?", text),
+                        *re.findall(
+                            r"[「『\"'“‘`]\s*([^「『\"'”’`]{1,24}?)\s*[」』\"'”’`]", text
+                        ),
+                        *(
+                            w
+                            for w in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,}", text)
+                            if w.casefold() not in line_read._QUERY_STOPWORDS
+                        ),
+                    )
+                    if tok.strip()
+                    and (len(tok.strip()) >= 2 or any(ch in tok for ch in "%‰℃°"))
+                }
+                lexical_q = {
+                    t
+                    for t in lexical_tokens(text)
+                    if len(t) >= 2 and t not in line_read._QUERY_STOPWORDS
+                }
+                human_low = "\n".join(u.text for u, _ in finder_units[: policy.raw_k]).casefold()
+                human_toks = {
+                    t for u, _ in finder_units[: policy.raw_k] for t in lexical_tokens(u.text)
+                }
+                miss_special = {t for t in special_q if t not in human_low}
+                miss_lexical = {t for t in lexical_q if t not in human_toks}
+                if miss_special or miss_lexical:
+                    rare_per_rec: dict[str, int] = {}
+                    rare_per_sb: dict[str, int] = {}
+                    for unit, _ in mixed_units[:10]:
+                        r = unit.record_id
+                        u_owners = self._owners(unit)
+                        if not (_is_ai_rec(r) and u_owners):
+                            continue
+                        elig_rare = [
+                            b
+                            for b in u_owners
+                            if _sb_holder_stance(b)[0] != "other"
+                            and _sb_holder_stance(b)[1] != "hypothetical"
+                            and rare_per_sb.get(b, 0) < 2
+                        ]
+                        if not elig_rare or rare_per_rec.get(r, 0) >= 2:
+                            continue
+                        u_low = unit.text.casefold()
+                        hit_rare = any(t in u_low for t in miss_special) or (
+                            bool(miss_lexical)
+                            and bool(miss_lexical & set(lexical_tokens(unit.text)))
+                        )
+                        if not hit_rare:
+                            continue
+                        rare_per_rec[r] = rare_per_rec.get(r, 0) + 1
+                        for b in elig_rare:
+                            rare_per_sb[b] = rare_per_sb.get(b, 0) + 1
+                            if b not in ai_rare_bs:
+                                ai_rare_bs.append(b)
+                            if b not in ai_top_joint:
+                                ai_top_joint.append(b)
+                        _record_unit(unit)
+                        if r not in ai_rare_records:
+                            ai_rare_records.append(r)
+                        rare_owners[r] = list(
+                            dict.fromkeys([*rare_owners.get(r, []), *elig_rare])
+                        )
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -3325,17 +3406,21 @@ class MemoryRuntime:
             for b in line_read.rank_blocks(
                 records
                 if policy.told_finds
-                else list(dict.fromkeys([*ai_priority_records, *finders])),
-                lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b) and _sb_allows_ai_raw(b)]
-                if r in ai_prio_set
-                else owners.get(r, ()),
+                else list(dict.fromkeys([*ai_priority_records, *ai_rare_records, *finders])),
+                lambda r: rare_owners[r]
+                if r in rare_owners
+                else (
+                    [b for b in owners.get(r, ()) if _is_human_sb(b) and _sb_allows_ai_raw(b)]
+                    if r in ai_prio_set
+                    else owners.get(r, ())
+                ),
                 sb_hits,
                 policy.rrf_k,
                 stretch_hits=stretch_hits,
                 logic_hits=logic_hits,
                 assistant_records=()
                 if policy.told_finds
-                else [r for r in ai_finders if r not in ai_prio_set],
+                else [r for r in ai_finders if r not in ai_prio_set and r not in rare_owners],
                 assistant_blocks=lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b)],
             )
             if self.core.canonical.get(b) is not None
@@ -3378,6 +3463,7 @@ class MemoryRuntime:
             list(
                 dict.fromkeys(
                     [
+                        *ai_rare_bs,
                         *human_hit_bs[:3],
                         *ai_priority_joint,
                         *human_hit_bs[3:],
@@ -3388,6 +3474,8 @@ class MemoryRuntime:
             if policy.hit_anchors
             else []
         )
+        if policy.hit_anchor_k > 0 and policy.anchors != "hits":
+            hit_blocks = hit_blocks[: policy.hit_anchor_k]
         direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
         found = set(direct_found)
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
@@ -3596,6 +3684,7 @@ class MemoryRuntime:
         text: str,
         *,
         single_item=False,
+        profile: str | None = None,
         policy_overrides: dict | None = None,
     ) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
@@ -3603,7 +3692,7 @@ class MemoryRuntime:
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
         from mr_mem_aml import line_read
 
-        policy = self._read_policy()
+        policy = self._read_policy(profile=profile)
         if policy_overrides:
             policy = replace(policy, **policy_overrides)
         if self.config.raw_pieces:
@@ -3722,6 +3811,8 @@ class MemoryRuntime:
                 )
             ]
         )
+        if fused_blocks is None and policy.hit_anchor_k > 0 and policy.anchors != "hits":
+            hit_blocks = list(dict.fromkeys(hit_blocks))[: policy.hit_anchor_k]
         return line_read.compose_within(
             text,
             ranked,
