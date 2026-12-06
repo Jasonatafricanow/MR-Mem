@@ -1,0 +1,46 @@
+{
+  "data_dir": "data",
+  "compiler": {
+    "type": "openai",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "model": "qwen2.5:14b-instruct",
+    "json_mode": false,
+    "max_tokens": 16000,
+    "timeout": 900
+  },
+  "embedding": {
+    "type": "fastembed",
+    "model": "BAAI/bge-small-zh-v1.5",
+    "dimension": 512,
+    "model_dir": "models/bge-small-zh-v1.5"
+  },
+  "search_mode": "path_a",
+  "raw_base": true,
+  "raw_pieces": true,
+  "keep_raw_on_compile_failure": true,
+  "defer_failed_windows": true,
+  "compile_before_search": true,
+  "scene": "chat",
+  "compile_input": {
+    "assistant_head": 600,
+    "blocks": true,
+    "max_open_stretch": 12
+  },
+  "compile_window": {
+    "soft": 40000,
+    "hard": 80000,
+    "measure": "chars",
+    "max_messages": 200,
+    "gap_minutes": 120
+  },
+  "compile_concurrency": 2,
+  "line_read": {
+    "raw_k": 30,
+    "sb_k": 30,
+    "sbs": 16,
+    "raw_under_sb": true
+  },
+  "tz_minutes": 480,
+  "host": "127.0.0.1",
+  "port": 8765
+}

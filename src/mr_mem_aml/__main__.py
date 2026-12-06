@@ -10,6 +10,13 @@ import time
 
 from mr_mem_aml.config import RuntimeConfig
 
+# fetch-model presets: local FastEmbed (ONNX) models, no hosted embedding API needed
+MODEL_PRESETS = {
+    "en": ("BAAI/bge-small-en-v1.5", 384),
+    "zh": ("BAAI/bge-small-zh-v1.5", 512),
+    "multilingual": ("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", 384),
+}
+
 
 def _check(config: RuntimeConfig, *, check_decision: bool = False) -> int:
     """Preflight every working condition before a long evaluation run."""
@@ -107,7 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         help="backfill: JSON with a compiler spec (or {\"compiler\": {...}}) to recompile with",
     )
     parser.add_argument("--user", help="backfill: only this user_id")
-    parser.add_argument("--model", default="BAAI/bge-small-en-v1.5", help="fetch-model")
+    parser.add_argument("--model", default=None,
+                        help="fetch-model: a FastEmbed model name (overrides --preset)")
+    parser.add_argument("--preset", choices=sorted(MODEL_PRESETS), default="en",
+                        help="fetch-model: en | zh | multilingual local embedding model")
     parser.add_argument("--dir", help="fetch-model: target directory for model files")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--check-decision", action="store_true",
@@ -118,8 +128,15 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("fetch-model needs --dir")
         from mr_mem_aml.embedding import fetch_fastembed_model
 
-        path = fetch_fastembed_model(args.model, args.dir)
-        print(json.dumps({"model": args.model, "model_dir": str(path)}, indent=1))
+        model = args.model or MODEL_PRESETS[args.preset][0]
+        dimension = None if args.model else MODEL_PRESETS[args.preset][1]
+        path = fetch_fastembed_model(model, args.dir)
+        print(json.dumps(
+            {"model": model, "model_dir": str(path), "dimension": dimension,
+             "embedding": {"type": "fastembed", "model": model, "dimension": dimension,
+                           "model_dir": str(path)}},
+            indent=1,
+        ))
         return 0
     if not args.config:
         parser.error(f"{args.command} needs --config")

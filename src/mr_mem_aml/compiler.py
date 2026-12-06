@@ -110,11 +110,14 @@ class CommandBackend:
         timeout: float = 600,
         attempts: int = 4,
         stream_json: bool = False,
+        env: dict[str, str] | None = None,
     ) -> None:
         if not argv:
             raise ValueError("command argv must be nonempty")
         self.argv, self.timeout, self.attempts = list(argv), timeout, attempts
         self.stream_json = stream_json
+        # extra environment for the CLI (e.g. CODEX_MODEL, a relay's cache dir), over ours
+        self.env = {**os.environ, **{k: str(v) for k, v in env.items()}} if env else None
 
     def _stream(self, prompt: str) -> subprocess.CompletedProcess:
         """``--output-format stream-json``: agy prints its final ``result`` event and
@@ -127,6 +130,7 @@ class CommandBackend:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=self.env,
         )
         timer = threading.Timer(self.timeout, proc.kill)
         timer.start()
@@ -165,6 +169,7 @@ class CommandBackend:
                 errors="replace",
                 timeout=self.timeout,
                 check=False,
+                env=self.env,
             )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "prompt.txt"
@@ -182,6 +187,7 @@ class CommandBackend:
                 errors="replace",
                 timeout=self.timeout,
                 check=False,
+                env=self.env,
             )
 
     # Agent CLIs act on instructions they read; the conversation being compiled is

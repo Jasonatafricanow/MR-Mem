@@ -20,6 +20,11 @@ from mr_mem.contracts import Scope, ScopeDomain
 from mr_mem.memory.source import SourceRef
 
 NAMESPACE = "aml"
+# a message no journaled window's [first_seq, last_seq] holds (alias m for messages)
+_UNCOVERED = (
+    "NOT EXISTS (SELECT 1 FROM windows w WHERE w.user_id=m.user_id "
+    "AND w.first_seq<=m.seq AND w.last_seq>=m.seq)"
+)
 _GENERIC_SPEAKERS = frozenset(
     {"user", "assistant", "system", "ai", "agent", "bot", "model", "human", "person"}
 )
@@ -156,6 +161,8 @@ class AmlSourceStore:
                 compiled TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'compiled'
             );
+            CREATE INDEX IF NOT EXISTS windows_range
+                ON windows(user_id, first_seq, last_seq);
             CREATE TABLE IF NOT EXISTS threads (
                 user_id TEXT NOT NULL,
                 thread_id TEXT NOT NULL,
@@ -482,26 +489,29 @@ class AmlSourceStore:
         """(characters, messages) of a user's messages no compile window has taken yet."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT COALESCE(SUM(LENGTH(content)),0), COUNT(*) FROM messages WHERE user_id=? "
-                "AND seq > (SELECT COALESCE(MAX(last_seq),0) FROM windows WHERE user_id=?)",
-                (user_id, user_id),
+                "SELECT COALESCE(SUM(LENGTH(content)),0), COUNT(*) FROM messages m "
+                f"WHERE m.user_id=? AND {_UNCOVERED}",
+                (user_id,),
             ).fetchone()
         return int(row[0]), int(row[1])
 
-    def pending(self, user_id: str) -> tuple[tuple[int, RawMessage], ...]:
-        """(seq, message) of a user's messages no compile window has taken yet."""
+    def pending(
+        self, user_id: str, within: tuple[int, int] | None = None
+    ) -> tuple[tuple[int, RawMessage], ...]:
+        """(seq, message) of a user's messages no compile window covers yet ([first_seq,
+        last_seq] of each journaled window): with episodes compiled side by side, a later one
+        may be journaled before an earlier one, so the highest last_seq is no cursor.
+        ``within``: only seqs in that range (one episode)."""
+        lo, hi = within or (0, 2**62)
+        clause = f"m WHERE m.user_id=? AND m.seq BETWEEN ? AND ? AND {_UNCOVERED} ORDER BY m.seq"
         with self._lock:
-            done = self._conn.execute(
-                "SELECT COALESCE(MAX(last_seq),0) FROM windows WHERE user_id=?", (user_id,)
-            ).fetchone()[0]
             seqs = [
                 r[0]
                 for r in self._conn.execute(
-                    "SELECT seq FROM messages WHERE user_id=? AND seq>? ORDER BY seq",
-                    (user_id, done),
+                    f"SELECT m.seq FROM messages {clause}", (user_id, lo, hi)
                 )
             ]
-        rows = self._select("WHERE user_id=? AND seq>? ORDER BY seq", (user_id, done))
+        rows = self._select(clause, (user_id, lo, hi))
         return tuple(zip(seqs, rows, strict=True))
 
     def seqs_between(self, user_id: str, first_seq: int, last_seq: int) -> tuple[int, ...]:
@@ -686,8 +696,7 @@ class AmlSourceStore:
     def users_with_pending(self) -> tuple[str, ...]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT m.user_id FROM messages m WHERE m.seq > COALESCE(("
-                "SELECT MAX(w.last_seq) FROM windows w WHERE w.user_id=m.user_id),0) "
+                f"SELECT DISTINCT m.user_id FROM messages m WHERE {_UNCOVERED} "
                 "UNION SELECT user_id FROM windows WHERE status='compiled'"
             ).fetchall()
         return tuple(sorted(r[0] for r in rows))
