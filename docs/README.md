@@ -12,6 +12,7 @@
 | [LCE_DESIGN.md](LCE_DESIGN.md) | 设计稿 v8：核心模型、读出（图书馆双向索引、助手降权）、容易犯的错，每条设计都标了实现状态 | 现行 |
 | [DEVLOG.md](DEVLOG.md) | 研究开发日志：每个阶段做了什么、放弃了什么、为什么 | 现行 |
 | [LCE_HANDOFF_1201.md](LCE_HANDOFF_1201.md) | 12-01 阶段交接笔记：Line 形态、Tree 空间收拢与双向索引现状盘点 | 记录（12-01） |
+| [FIELD_POSTMORTEM_1206.md](FIELD_POSTMORTEM_1206.md) | 12-06 外部真实语料烟测复盘：否掉三版扩架构方案，回到源码修补分词、锚点排队与常驻块三个小卡口 | 记录（12-06） |
 | [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | AML 2026 第二轮技术报告：系统结构、开发测量、正式评测和复盘 | 记录（10-31 – 11-02） |
 
 ## 结构与边界
