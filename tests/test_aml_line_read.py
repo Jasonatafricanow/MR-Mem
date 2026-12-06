@@ -741,3 +741,93 @@ def test_an_earlier_version_found_brings_the_step_that_replaced_it():
     )
     shown = "\n".join(i["content"] for i in items)
     assert "date on Thursday" in shown and "date moved to Sunday" in shown
+
+
+def test_standing_max_chars_caps_volume_and_prioritizes_query_relevant_items():
+    t0 = datetime(2026, 11, 1, 9, 0)
+    steps: dict[str, lr.Step] = {
+        "main": lr.Step("The person plans the SQLite backup schedule", t0, True, (2, 1)),
+        "f1": lr.Step("The person asked to forget the old office address", t0, True, (1, 1)),
+    }
+    msgs: dict[str, lr.RawMessage] = {
+        "rm": lr.RawMessage("Run SQLite backups every Friday night.", "user", t0, (2, 1)),
+        "rf": lr.RawMessage("Please forget my old office address.", "user", t0, (1, 1)),
+    }
+    src: dict[str, list[str]] = {"main": ["rm"], "f1": ["rf"]}
+    standing_ids = ["f1"]
+    for i in range(12):
+        sid = f"st_{i}"
+        rid = f"rs_{i}"
+        topic = "SQLite table formatting" if i == 3 else f"generic preference topic {i}"
+        steps[sid] = lr.Step(f"The person enforces {topic} rule #{i}", t0, True, (1, i + 2))
+        msgs[rid] = lr.RawMessage(
+            f"Detailed standing guideline #{i} on {topic}: " + ("keep concise output. " * 22),
+            "user",
+            t0,
+            (1, i + 2),
+        )
+        src[sid] = [rid]
+        standing_ids.append(sid)
+
+    # Confirm uncapped standing exceeds 5,000 chars
+    uncapped = lr.compose(
+        "SQLite backup formatting",
+        ["main"],
+        ["rm"],
+        step=steps.__getitem__,
+        sources=src.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(
+            standing_max_chars=0, forget_scope=True, sb_raw=True, raw_under_sb=True, marks=False
+        ),
+        standing=standing_ids,
+        blocks_of=lambda r: [b for b, rs in src.items() if r in rs],
+    )
+    assert len(uncapped[0]["content"]) > 5000
+
+    # Capped standing stays within standing_max_chars and prioritizes query-relevant + forget items
+    capped = lr.compose(
+        "SQLite backup formatting",
+        ["main"],
+        ["rm"],
+        step=steps.__getitem__,
+        sources=src.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(
+            standing_max_chars=1200,
+            forget_scope=True,
+            sb_raw=True,
+            raw_under_sb=True,
+            marks=False,
+        ),
+        standing=standing_ids,
+        blocks_of=lambda r: [b for b, rs in src.items() if r in rs],
+    )
+    st_content = capped[0]["content"]
+    assert capped[0]["id"] == "standing"
+    assert len(st_content) <= 1200
+    assert "forget the old office address" in st_content
+    assert "SQLite table formatting" in st_content
+
+    # standing_mode="relevant" drops id="standing" completely when nothing matches (no forget)
+    relevant_empty = lr.compose(
+        "unrelated astronomy question",
+        ["main"],
+        ["rm"],
+        step=steps.__getitem__,
+        sources=src.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy(standing_mode="relevant", marks=False),
+        standing=[s for s in standing_ids if s != "f1"],
+        blocks_of=lambda r: [b for b, rs in src.items() if r in rs],
+    )
+    assert all(i["id"] != "standing" for i in relevant_empty)

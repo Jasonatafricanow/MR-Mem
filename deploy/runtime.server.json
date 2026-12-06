@@ -63,6 +63,7 @@
     "told_finds": false,
     "thread_span": true,
     "forget_scope": true,
+    "standing_max_chars": 1200,
     "sb_raw": true,
     "raw_under_sb": true,
     "readout_tokens": 110000

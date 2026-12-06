@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Protocol
 
 from mr_mem_aml import moves as move_mode
+from mr_mem_aml.embedding import _ssl_context
 from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
@@ -307,13 +308,14 @@ class OpenAICompatibleBackend:
         payload.update(self.extra_body)
         body = json.dumps(payload).encode("utf-8")
         headers = self._headers()
+        ctx = _ssl_context()
         last = ""
         transport = False
         for attempt in range(1, self.attempts + 1):
             request = urllib.request.Request(self.url, data=body, method="POST", headers=headers)
             wait = min(2**attempt, 60)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with urllib.request.urlopen(request, timeout=self.timeout, context=ctx) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 content = data["choices"][0]["message"]["content"]
                 if isinstance(content, str) and content.strip():
@@ -513,6 +515,7 @@ class SemanticCompiler:
 
     def _ask_json(self, prompt: str, check, extract=move_mode.extract_json, *, stage="step1"):
         last = ""
+        errors: list[str] = []
         retry = prompt
         for _ in range(self.attempts):
             with self._calls_lock:
@@ -526,8 +529,12 @@ class SemanticCompiler:
                 return data
             except (ValueError, TypeError) as exc:
                 last = str(exc)
+                if last not in errors:
+                    errors.append(last)
+                prior = [e for e in errors if e != last]
+                keep = f"; also keep fixing: {' | '.join(prior)}" if prior else ""
                 retry = (
-                    prompt + f"\n\nYour previous output was invalid ({last}). "
+                    prompt + f"\n\nYour previous output was invalid ({last}{keep}). "
                     "Return the complete answer again in the requested format."
                 )
         raise CompileError(f"invalid compiler output after {self.attempts} attempts: {last}")
@@ -562,8 +569,13 @@ class SemanticCompiler:
         for p in paras:
             if move_mode.is_code(p):
                 shown.append(p[:200].rstrip() + "\n```" if len(p) > 200 else p)
+            elif len(p) > share:
+                tail_n = max(1, share // 3)
+                head_n = share - tail_n
+                piece = p[:head_n].rstrip() + " … " + p[-tail_n:].lstrip()
+                shown.append(re.sub(r"\n[ \t]*\n+", "\n", piece))
             else:
-                shown.append(p[:share].rstrip() + " …" if len(p) > share else p)
+                shown.append(re.sub(r"\n[ \t]*\n+", "\n", p))
         short = "\n\n".join(shown)
         if len(move_mode.paragraphs(short)) == len(paras):
             return short

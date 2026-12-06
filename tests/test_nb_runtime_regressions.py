@@ -1162,3 +1162,108 @@ def test_episode_wave_starts_oldest_first(tmp_path):
         assert started == [f"会话{k}" for k in range(5)]
     finally:
         host.close()
+
+
+def test_single_newline_split_offsets_and_ask_json_accumulates_distinct_retry_errors(
+    tmp_path, monkeypatch
+):
+    from mr_mem_aml.embedding import OpenAICompatibleEmbedding, _ssl_context
+    from mr_mem_aml.raw_arm import RAW_PART_CHARS, reply_parts
+
+    # 1. Single-newline long message splitting keeps exact piece_spans and _read_blocks parity
+    lines = [
+        f"第{i}项排期核对：确认下游服务灰度切流比例与监控告警阈值，"
+        f"回滚开关核心结论数值 {100 + i}。"
+        for i in range(1, 18)
+    ]
+    long_single = "\n".join(lines)
+    assert len(long_single) >= 700 and "\n\n" not in long_single
+    paras = moves.paragraphs(long_single)
+    assert len(paras) >= 2
+    spans = moves.piece_spans(long_single)
+    assert len(spans) == len(paras)
+    for (s, e), p in zip(spans, paras, strict=True):
+        assert long_single[s:e] == p
+
+    parts = reply_parts(long_single, [(0, len(long_single))])
+    assert len(parts) >= 2
+    assert sum(e - b for b, e in parts[0]) >= RAW_PART_CHARS
+
+    comp_blocks = SemanticCompiler(FakeBackend([]), assistant_head=220, blocks=True)
+    short = comp_blocks._read_blocks(long_single)
+    assert len(moves.paragraphs(short)) == len(paras)
+    assert "117" in short  # tail value preserved
+
+    # 2. _ask_json retains BOTH 1st (Cross-turn SB) and 2nd (reused claim) errors on 3rd attempt
+    mixed = "人订座并顺带取消快递包裹。"
+    seats = ("M1-M2", "人安排座位。", {})
+    budget = ("M3-M4", "人沿用旧茶点预算。", {})
+    parcel = ("M5-M6", "人要求取消快递。", {})
+    backend = FakeBackend(
+        [
+            step1(("M1-M2,M5-M6", mixed, {}), budget),
+            step1(("M1-M2", mixed, {}), budget, parcel),
+            step1(seats, budget, parcel),
+        ]
+    )
+    rt = runtime(tmp_path, backend, 6)
+    try:
+        res = rt.add(
+            payload(
+                "s",
+                "req_retry",
+                0,
+                "订座位。",
+                "已订。",
+                "茶点沿用旧预算。",
+                "好。",
+                "请取消快递。",
+                "已取消。",
+            )
+        )
+        assert res["blocks"] == 3
+        assert len(backend.calls) == 3
+        third_prompt = backend.calls[2]
+        assert "previous output was invalid" in third_prompt
+        assert "Cross-turn SB" in third_prompt
+        assert "Earlier mixed SB text was reused." in third_prompt
+        assert mixed in third_prompt
+    finally:
+        rt.close()
+
+    # 3. _ssl_context & OpenAICompatibleEmbedding EMBEDDING_API_KEY / DashScope / OpenAI fallback
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-dash-auto")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-auto")
+    dash_emb = OpenAICompatibleEmbedding(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model="text-embedding-v3",
+        dimension=1024,
+    )
+    assert dash_emb.api_key_env == "DASHSCOPE_API_KEY"
+    oa_emb = OpenAICompatibleEmbedding(
+        base_url="https://api.openai.com/v1",
+        model="text-embedding-3-small",
+        dimension=1536,
+    )
+    assert oa_emb.api_key_env == "OPENAI_API_KEY"
+    # EMBEDDING_API_KEY takes priority over OPENAI_API_KEY / DASHSCOPE_API_KEY
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-embed-priority")
+    prio_emb = OpenAICompatibleEmbedding(
+        base_url="https://api.openai.com/v1",
+        model="text-embedding-3-small",
+        dimension=1536,
+    )
+    assert prio_emb.api_key_env == "EMBEDDING_API_KEY"
+    # Local keyless endpoint stays None without error when no env vars are set
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    local_emb = OpenAICompatibleEmbedding(
+        base_url="http://127.0.0.1:11434/v1",
+        model="bge-m3",
+        dimension=1024,
+    )
+    assert local_emb.api_key_env is None
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
+    assert _ssl_context() is None

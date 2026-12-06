@@ -27,8 +27,27 @@ def _is_cjk(char: str) -> bool:
     )
 
 
+def _is_ascii_digit(char: str) -> bool:
+    return "0" <= char <= "9"
+
+
+def _is_numeric_word(chars: list[str]) -> bool:
+    if not chars or chars[-1] == ".":
+        return False
+    dots = 0
+    for ch in chars:
+        if ch == ".":
+            dots += 1
+            if dots > 1:
+                return False
+        elif not _is_ascii_digit(ch):
+            return False
+    return True
+
+
 def lexical_tokens(text: str) -> tuple[str, ...]:
-    """Tokenize Latin/digits as words and CJK runs as full terms plus bigrams."""
+    """Tokenize Latin/digits as words (keeping single decimal points and %/‰ units) and CJK runs
+    as full terms plus bigrams."""
     normalized = unicodedata.normalize("NFKC", text).casefold()
     tokens: list[str] = []
     word: list[str] = []
@@ -50,16 +69,34 @@ def lexical_tokens(text: str) -> tuple[str, ...]:
             tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
         cjk.clear()
 
-    for char in normalized:
+    n = len(normalized)
+    i = 0
+    while i < n:
+        char = normalized[i]
         if _is_cjk(char):
             flush_word()
             cjk.append(char)
+        elif (
+            char == "."
+            and word
+            and "." not in word
+            and all(_is_ascii_digit(ch) for ch in word)
+            and i + 1 < n
+            and _is_ascii_digit(normalized[i + 1])
+        ):
+            word.append(char)
         elif char.isalnum():
             flush_cjk()
             word.append(char)
+        elif char in ("%", "\u2030") and _is_numeric_word(word):
+            num = "".join(word)
+            word.clear()
+            tokens.append(num)
+            tokens.append(num + char)
         else:
             flush_word()
             flush_cjk()
+        i += 1
     flush_word()
     flush_cjk()
     return tuple(tokens)
