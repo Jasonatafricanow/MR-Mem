@@ -13,6 +13,7 @@
 | [DEVLOG.md](DEVLOG.md) | 研究开发日志：每个阶段做了什么、放弃了什么、为什么 | 现行 |
 | [LCE_HANDOFF_1201.md](LCE_HANDOFF_1201.md) | 12-01 阶段交接笔记：Line 形态、Tree 空间收拢与双向索引现状盘点 | 记录（12-01） |
 | [FIELD_POSTMORTEM_1206.md](FIELD_POSTMORTEM_1206.md) | 12-06 外部真实语料烟测复盘：否掉三版扩架构方案，回到源码修补分词、锚点排队与常驻块三个小卡口 | 记录（12-06） |
+| [SELECTIVE_READOUT_AND_FOREST_1206.md](SELECTIVE_READOUT_AND_FOREST_1206.md) | 12-06 跨会话结算验收、真 `V_matter` 重编、1,464 次端到端对照、14 变体消融与视界门控证据森林合流报告 | 记录（12-06） |
 | [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | AML 2026 第二轮技术报告：系统结构、开发测量、正式评测和复盘 | 记录（10-31 – 11-02） |
 
 ## 结构与边界
