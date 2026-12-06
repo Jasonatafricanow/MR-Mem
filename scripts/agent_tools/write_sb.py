@@ -2,11 +2,11 @@
 copy of the raw text: this only finds where each SB is in the agent's own session file and appends
 it to live/sb.jsonl.
 
-An agent knows neither its session file nor line numbers, so each SB names where it starts by quoting
-the opening of a message ("from": a whole short message, or its first words). The session is the most
-recently touched file in which all the quotes are found, in order, after what was already written
-from it. Each SB runs to just before the next one's start; the last runs to the file's last message
-so far. Anything invalid or not found fails the whole write, nothing is appended."""
+An agent knows neither its session file nor line numbers, so each SB names where it starts by
+quoting the opening of a message ("from": a whole short message, or its first words). The session is
+the most recently touched file in which all the quotes are found, in order, after what was already
+written from it. Each SB runs to just before the next one's start; the last runs to the file's last
+message so far. Anything invalid or not found fails the whole write, nothing is appended."""
 
 import json
 import os
@@ -89,7 +89,9 @@ def write(sbs: list[dict]) -> list[dict]:
             "source": {"file": str(path), "first_line": first, "last_line": end},
             "written_at": now,
         }
-        for sb, first, end in zip(sbs, starts, [s - 1 for s in starts[1:]] + [msgs[-1]["line"]])
+        for sb, first, end in zip(
+            sbs, starts, [s - 1 for s in starts[1:]] + [msgs[-1]["line"]], strict=True
+        )
     ]
     STORE.parent.mkdir(exist_ok=True)
     with STORE.open("a", encoding="utf-8") as h:

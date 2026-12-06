@@ -262,6 +262,7 @@ class MemoryRuntime:
         self._at_cache: dict[str, datetime] = {}  # memory id -> when its words were first said
         self._bm25: tuple[int, BM25RetrievalProvider] | None = None
         self._generation = 0
+        self._user_generation: dict[str, int] = {}
         self._vectors: dict[str, tuple[float, ...]] = {}
         self._pathb_cache: dict[tuple, tuple[object, dict[str, int]]] = {}
         self.compile_rejected = 0
@@ -382,6 +383,13 @@ class MemoryRuntime:
             )
         return out
 
+    def _bump_generation(self, user_id: str | None = None) -> None:
+        self._generation += 1
+        if user_id is not None:
+            self._user_generation[user_id] = self._user_generation.get(user_id, 0) + 1
+            for k in [k for k in self._pathb_cache if k[0] == user_id]:
+                del self._pathb_cache[k]
+
     def _evidence_time(self, memory):
         """Newest message time the source actually gave for this Block, else None."""
         times = [
@@ -390,6 +398,15 @@ class MemoryRuntime:
             if self.source.time_given(ref.record_id)
         ]
         return max(times) if times else None
+
+    def _said_source_time(self, memory):
+        """Earliest message time the source actually gave for this Block, else None."""
+        times = [
+            ref.occurred_at
+            for ref in memory.provenance.source_refs
+            if self.source.time_given(ref.record_id)
+        ]
+        return min(times) if times else None
 
     def _link_blocks(self, memory) -> None:
         for ref in memory.provenance.source_refs:
@@ -464,11 +481,10 @@ class MemoryRuntime:
             if record in self._pieced:
                 self.raw.remove_record(record)
                 self._pieced.discard(record)
+                raw_label = m.speaker or ("User" if m.role == "user" else "Assistant")
                 units += [
                     RawUnit(f"raw:{record}:{k}", m.user_id, piece, record, m.occurred_at)
-                    for k, piece in enumerate(
-                        split_content(f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}")
-                    )
+                    for k, piece in enumerate(split_content(f"{raw_label}: {m.content}"))
                 ]
             # a long reply is indexed by its paragraphs, still under its SBs: a hit is then the
             # paragraphs the question is on, which is all of the assistant's words the readout gives
@@ -487,7 +503,7 @@ class MemoryRuntime:
             self.raw.remove_record(record)
             units = [u for u in units if u.record_id != record]
             self._pieced.add(record)
-            label = "User" if m.role == "user" else "Assistant"
+            label = m.speaker or ("User" if m.role == "user" else "Assistant")
             taken = [s for spans in pieces if spans is not None for s in spans]
             if None not in pieces:  # what no SB points to: still raw evidence, with no SB
                 left = _without([[0, len(m.content)]], [list(s) for s in taken], m.content)
@@ -560,6 +576,7 @@ class MemoryRuntime:
                 products=self.core.products,
                 fingerprint=self.compiler.version,
                 evidence_time=self._evidence_time,
+                said_time=self._said_source_time,
                 tz_minutes=self.config.tz_minutes,
             )
         return self._trees[key]
@@ -778,9 +795,12 @@ class MemoryRuntime:
     def prepare_add(self, payload: object) -> AddJob | dict:
         """Owner thread: persist raw text once; return a response or a compile job."""
         request = validate_add(payload)
+        raw_msgs = payload.get("messages") if isinstance(payload, dict) else None
         rid = request["request_id"]
         try:
-            status = self.source.put_request(request, received_at=datetime.now(UTC))
+            status = self.source.put_request(
+                request, received_at=datetime.now(UTC), raw_messages=raw_msgs
+            )
         except RequestConflict as exc:
             raise ConflictingReplay(str(exc)) from exc
         if status == "done":
@@ -800,10 +820,10 @@ class MemoryRuntime:
             return job.compiled
         if job.window is not None and job.window[0] in self._copy_windows:
             self.compile_copies += 1  # a fork's repeat of messages compiled elsewhere: raw only
-            return self._journal(job, (), len(job.messages))
+            return self._journal(job, (), len(job.messages), copy=True)
         if job.window is not None and job.window[0] in self._capped_windows:
             self.compile_capped += 1  # past the user's cap: raw only, no model call
-            return self._journal(job, (), len(job.messages))
+            return self._journal(job, (), len(job.messages), raw_only=True)
         known_lines = dict(job.known_lines or {})
         if "link_pool" in known_lines:  # the candidates are picked here, off the owner thread
             try:
@@ -844,7 +864,7 @@ class MemoryRuntime:
                     str(exc)[:300],
                 )
                 self.compile_failed_kept_raw += 1
-                return self._journal(job, (), len(job.messages))
+                return self._journal(job, (), len(job.messages), raw_only=True)
             if self.config.skip_rejected_compiles and "rejected the request" in str(exc):
                 # The provider permanently refuses this input (e.g. content
                 # moderation). Raw evidence stays stored and searchable; this
@@ -855,19 +875,30 @@ class MemoryRuntime:
                     str(exc)[:300],
                 )
                 self.compile_rejected += 1
-                return self._journal(job, (), len(job.messages))
+                return self._journal(job, (), len(job.messages), raw_only=True)
             raise CompileFailed(str(exc)) from exc
         if known_lines.get("known"):  # N id -> node id, journaled so the links can be replayed
             trace["known"] = known_lines["known"]
         return self._journal(job, blocks, kept, trace)
 
     def _journal(
-        self, job: AddJob, blocks, kept: int | None = None, trace: dict | None = None
+        self,
+        job: AddJob,
+        blocks,
+        kept: int | None = None,
+        trace: dict | None = None,
+        *,
+        raw_only: bool = False,
+        copy: bool = False,
     ) -> dict:
         data = blocks_to_json(blocks, self.compiler.version)
         data["kept"] = len(job.messages) if kept is None else kept
         data["tail"] = job.window[2] or data["kept"] < len(job.messages)
         data["archive"] = bool(job.archive) and data["kept"] == len(job.messages)
+        if raw_only:
+            data["raw_only"] = True
+        if copy:
+            data["copy"] = True
         if trace:  # kept for audit and replay, never ingested
             data["assembly"] = trace
         return data
@@ -918,22 +949,28 @@ class MemoryRuntime:
         committed = self._admit(scope, wid, blocks)
         if self.embedding is not None and committed:
             # the SB index embeds each SB's matter (or content fallback) plus optional logic:
-            # fetched here in one batch off the owner thread into the embedding cache, so the
-            # projection below reads them locally instead of holding the owner thread
+            # fetched here in batches off the owner thread into the embedding cache, keeping
+            # optional logic isolated so a logic embedding fault never drops primary prefetch
+            matter_prefetch = []
+            logic_prefetch = []
+            for m in committed:
+                attrs = dict(m.attributes)
+                mt = str(attrs.get("matter") or "").strip()
+                matter_prefetch.append(mt if mt else m.content)
+                lg = str(attrs.get("logic") or "").strip()
+                if lg:
+                    logic_prefetch.append(lg)
             try:
-                prefetch = []
-                for m in committed:
-                    attrs = dict(m.attributes)
-                    mt = str(attrs.get("matter") or "").strip()
-                    prefetch.append(mt if mt else m.content)
-                    lg = str(attrs.get("logic") or "").strip()
-                    if lg:
-                        prefetch.append(lg)
-                yield (self._embed_texts, list(dict.fromkeys(prefetch)))
+                yield (self._embed_texts, list(dict.fromkeys(matter_prefetch)))
             except Exception as exc:  # noqa: BLE001 - the projection embeds them itself, slower
-                log.warning("SB vectors for %s not prefetched: %s", wid, str(exc)[:200])
-        self._project()
-        self._generation += 1
+                log.warning("SB matter vectors for %s not prefetched: %s", wid, str(exc)[:200])
+            if logic_prefetch:
+                try:
+                    yield (self._embed_texts, list(dict.fromkeys(logic_prefetch)))
+                except Exception as exc:  # noqa: BLE001 - optional subspace never blocks commit
+                    log.warning("SB logic vectors for %s not prefetched: %s", wid, str(exc)[:200])
+        self._project([m.memory_id for m in committed], scope=scope)
+        self._bump_generation(user_id)
         at = max(m.occurred_at for m in job.messages[:kept])
         placement = compiled.get("placement")
         if placement is None and not committed:
@@ -965,7 +1002,7 @@ class MemoryRuntime:
                 }
             self.source.add_to_window(wid, "placement", placement)
         self._grow_moves(scope, blocks, committed, placement, at)
-        if placement.get("threads"):
+        if placement.get("threads") or placement.get("standalone") or placement.get("summaries"):
             self.source.put_threads(
                 user_id,
                 wid,
@@ -974,7 +1011,7 @@ class MemoryRuntime:
                     **placement.get("taken_in", {}),
                     **{
                         m.memory_id: t
-                        for m, t in zip(committed, placement["threads"], strict=True)
+                        for m, t in zip(committed, placement.get("threads") or (), strict=True)
                         if t
                     },
                 },
@@ -982,6 +1019,7 @@ class MemoryRuntime:
                 placement.get("origins", {}),
                 standalone=placement.get("standalone", {}),
             )
+            self._bump_generation(user_id)
         if self.embedding is not None:
             # the texts a Search ranks by (each SB's matter/first line, each stretch summary),
             # embedded here in one batch off the owner thread: left to the Search, they were
@@ -1040,7 +1078,7 @@ class MemoryRuntime:
             )
         return committed
 
-    def _project(self) -> None:
+    def _project(self, memory_ids: list[str] | None = None, *, scope=None) -> None:
         if self.index is None:
             return
         from mr_mem.memory.projection import ProjectionWorker
@@ -1048,12 +1086,34 @@ class MemoryRuntime:
         worker = ProjectionWorker(
             self.core.canonical.projection_queue(), self.index.writer(), target=self.index.target
         )
+        if memory_ids is not None:
+            remaining = list(dict.fromkeys(memory_ids))
+            if remaining:
+                while True:
+                    succeeded, failed = worker.run_once(limit=64, memory_ids=remaining)
+                    if failed:
+                        raise RetryableError(
+                            "dense projection failed; request not yet searchable"
+                        )
+                    if not succeeded:
+                        break
+            if scope is not None:
+                same_scope = [
+                    m.memory_id
+                    for m in self.core.canonical.load_all()
+                    if m.scope == scope
+                ]
+                if same_scope:
+                    worker.run_once(limit=64, memory_ids=same_scope)
+                self.index.retry_pending_logic(scope)
+            return
         while True:
             succeeded, failed = worker.run_once(limit=64)
             if failed:
                 raise RetryableError("dense projection failed; request not yet searchable")
             if not succeeded:
-                return
+                break
+        self.index.retry_pending_logic(scope)
 
     def _span_of(self, memory, user_id: str) -> str:
         """The time range of an SB's messages (message time, from the raw's own stamps; with no
@@ -1082,7 +1142,12 @@ class MemoryRuntime:
         keys = self._keys_cache.get(memory.memory_id)
         if keys is None:
             keys = frozenset(
-                (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
+                (
+                    m.role,
+                    m.speaker,
+                    m.content,
+                    m.occurred_at.isoformat() if m.time_given else None,
+                )
                 for r in memory.provenance.source_refs
                 if (m := self.source.message_by_record(r.record_id)) is not None
             )
@@ -1108,7 +1173,12 @@ class MemoryRuntime:
         if not window:
             return own  # not journaled yet: not cached, asked again once it is
         keys = frozenset(
-            (m.role, m.content, m.occurred_at.isoformat() if m.time_given else None)
+            (
+                m.role,
+                m.speaker,
+                m.content,
+                m.occurred_at.isoformat() if m.time_given else None,
+            )
             for m in window
         )
         out = keys if len(own) >= 0.5 * len(keys) else own
@@ -1146,6 +1216,17 @@ class MemoryRuntime:
 
     def _timed(self, memory) -> bool:
         return any(self.source.time_given(r.record_id) for r in memory.provenance.source_refs)
+
+    def _can_settle(self, setter, target) -> bool:
+        """Reject self-settle and backward-in-time settlements when both have source clocks."""
+        if setter.memory_id == target.memory_id:
+            return False
+        if self._timed(setter) and self._timed(target):
+            by_ev = self._evidence_time(setter)
+            target_at = self._said_source_time(target)
+            if by_ev is not None and target_at is not None:
+                return by_ev >= target_at
+        return not self._said_after(target, setter)
 
     def _link_pool(self, user_id: str, scope, messages) -> dict:
         """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
@@ -1570,7 +1651,12 @@ class MemoryRuntime:
                 threads[threads.index(t)] = None
                 del summaries[t]
         settles = [
-            [ref(progress[k]) for k in got["settles"].get(i, [])] for i in range(len(committed))
+            [
+                ref(progress[k])
+                for k in got["settles"].get(i, [])
+                if 0 <= k < len(progress) and self._can_settle(committed[i], dated[progress[k]])
+            ]
+            for i in range(len(committed))
         ]
         open_settles: dict[str, list[str]] = {}
         for idx, ks in (got.get("open_settles") or {}).items():
@@ -1580,8 +1666,7 @@ class MemoryRuntime:
             valid = [
                 ref(progress[k])
                 for k in ks
-                if progress[k] != setter.memory_id
-                and not self._said_after(dated[progress[k]], setter)
+                if 0 <= k < len(progress) and self._can_settle(setter, dated[progress[k]])
             ]
             if valid:
                 open_settles[setter.memory_id] = valid
@@ -1606,13 +1691,22 @@ class MemoryRuntime:
 
     def _progress_candidates(self, tree, node_of: dict[str, str], anchors: list, *, at: datetime):
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
+        anchor_end = None
+        if anchors and all(self._timed(a) for a in anchors):
+            ev_times = [t for a in anchors if (t := self._evidence_time(a)) is not None]
+            anchor_end = max(ev_times) if ev_times else None
         day = [
             b
             for b in sorted(dated, key=lambda b: (dated[b].occurred_at, b))
             # ahead when said and nothing said since on how it came out: a date that has passed
             # is no evidence that it happened (design 1.3), and the report of how it went is
-            # what settles it
+            # what settles it; future plans stated after a backdated batch are excluded
             if tree.confirmed(node_of[b], at) is False
+            and not (
+                anchor_end is not None
+                and self._timed(dated[b])
+                and self._said_at(dated[b]) > anchor_end
+            )
         ]
         progress = day[-10:]
         if self.embedding is not None and len(day) > 10 and anchors:
@@ -1698,6 +1792,28 @@ class MemoryRuntime:
             if part is not None:  # what step 1 put it under, in the words: it is a part of that
                 refs = [part] + [r for r in refs if r != part]
             refs = refs or [None]
+            valid_settles = []
+            for s_ref in settles[i] if i < len(settles) else ():
+                s_target = None
+                if (
+                    s_ref.startswith("b")
+                    and s_ref[1:].isdigit()
+                    and 0 < int(s_ref[1:]) <= i
+                ):
+                    s_target = committed[int(s_ref[1:]) - 1]
+                elif s_ref.startswith("N") and (s_node := refs_map.get(s_ref)):
+                    try:
+                        s_target = self.core.canonical.get(
+                            self.tree_for(scope).lines.get_node(s_node).block_id
+                        )
+                    except KeyError:
+                        s_target = None
+                if s_target is not None and not self._can_settle(memory, s_target):
+                    self.tree_failures.append(
+                        f"{memory.memory_id}: refused backdated settle {s_ref}"
+                    )
+                    continue
+                valid_settles.append(s_ref)
             lines.append(
                 BlockLines(
                     memory.memory_id,
@@ -1705,7 +1821,7 @@ class MemoryRuntime:
                         Attachment(None, r, happened, None, part=r is not None and r == part)
                         for r in refs
                     ),
-                    tuple(settles[i]) if i < len(settles) else (),
+                    tuple(valid_settles),
                 )
             )
         tree = self.tree_for(scope)
@@ -1717,7 +1833,6 @@ class MemoryRuntime:
             by_mem = self.core.canonical.get(by_id)
             if by_mem is None:
                 continue
-            by_at = max((r.occurred_at for r in by_mem.provenance.source_refs), default=at)
             for r in s_refs:
                 node_id = refs_map.get(r)
                 if not node_id:
@@ -1727,11 +1842,9 @@ class MemoryRuntime:
                 except KeyError:
                     continue
                 target_mem = self.core.canonical.get(target_id)
-                if target_id == by_id or (
-                    target_mem is not None and self._said_after(target_mem, by_mem)
-                ):
+                if target_mem is None or not self._can_settle(by_mem, target_mem):
                     continue
-                tree.tense.settle(target_id, at=by_at, by=by_id)
+                tree.settle(target_id, by=by_mem, fallback_at=at)
 
     def close_open_stretches(self, user_id: str):
         """Finalize already-compiled members. No raw window or new SB is created."""
@@ -1783,16 +1896,13 @@ class MemoryRuntime:
                     if not (0 <= idx < len(memories)):
                         continue
                     setter = memories[idx]
-                    by_at = max(
-                        (r.occurred_at for r in setter.provenance.source_refs), default=at_close
-                    )
                     for k in ks:
-                        target_id = progress[k]
-                        if target_id == setter.memory_id or self._said_after(
-                            dated[target_id], setter
-                        ):
+                        if not (0 <= k < len(progress)):
                             continue
-                        tree.tense.settle(target_id, at=by_at, by=setter.memory_id)
+                        target_id = progress[k]
+                        if not self._can_settle(setter, dated[target_id]):
+                            continue
+                        tree.settle(target_id, by=setter, fallback_at=at_close)
                 origins, taken_in = {}, {}
                 if result.get("open_from") is not None:
                     self._record_stretch_origin(
@@ -1810,7 +1920,7 @@ class MemoryRuntime:
                         log.warning(
                             "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
                         )
-            self._generation += 1
+            self._bump_generation(user_id)
 
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of every user's history (or only ``user_id``'s), tail
@@ -1821,6 +1931,8 @@ class MemoryRuntime:
                 self.finish_add(job, self.compile_job(job))
                 windows += 1
             self._drive_steps(self.close_open_stretches(user))
+            if self.index is not None:
+                self.index.retry_pending_logic(user_scope(user))
         return {"status": "ok", "windows": windows}
 
     # -- Search ---------------------------------------------------------
@@ -1960,10 +2072,38 @@ class MemoryRuntime:
         def _sb_card(mid: str) -> dict:
             mem = self.core.canonical.get(mid)
             if mem is None:
-                return {"id": mid}
+                return {"id": mid, "source_refs": [], "own_spans": {}}
             attrs = dict(mem.attributes)
             refs = mem.provenance.source_refs
             ev_at = self._evidence_time(mem)
+            ptr = self._pointers.get(mid) or {}
+            if "own" in ptr:
+                own_spans = {
+                    r: (
+                        None
+                        if sp is None
+                        else [list(x) if isinstance(x, tuple | list) else x for x in sp]
+                    )
+                    for r, sp in (ptr.get("own") or {}).items()
+                }
+            elif mid in self._spans:
+                own_spans = {
+                    r: [list(x) if isinstance(x, tuple | list) else x for x in sp]
+                    for r, sp in self._spans[mid].items()
+                }
+            else:
+                own_spans = {}
+            source_refs = [
+                {
+                    "source_namespace": r.source_namespace,
+                    "session_id": r.session_id,
+                    "record_id": r.record_id,
+                    "occurred_at": r.occurred_at.isoformat(),
+                    **({"revision": r.revision} if r.revision is not None else {}),
+                    **({"fingerprint": r.fingerprint} if r.fingerprint is not None else {}),
+                }
+                for r in refs
+            ]
             return {
                 "id": mid,
                 "session_id": refs[0].session_id if refs else "",
@@ -1975,14 +2115,25 @@ class MemoryRuntime:
                 "content": mem.content,
                 "stretch_id": unit_of.get(mid, ""),
                 "stretch_summary": summary_of.get(mid, ""),
+                "source_refs": source_refs,
+                "own_spans": own_spans,
             }
 
         q_str = (query or "").strip()
         if not q_str:
+            sb_order: dict[str, int] = {}
+            for mid in logic_vecs:
+                if mid not in matter_vecs:
+                    continue
+                mem = self.core.canonical.get(mid)
+                if mem is not None:
+                    seqs = self.source.seqs_of(r.record_id for r in mem.provenance.source_refs)
+                    sb_order[mid] = min(seqs) if seqs else 0
             bridges = cross_domain_logic_pairs(
                 matter_vecs,
                 logic_vecs,
                 unit_of=unit_of,
+                sb_order=sb_order,
                 min_logic_sim=float(min_logic_sim),
                 max_matter_sim=float(max_matter_sim),
                 top_k=top_k,
@@ -2038,23 +2189,54 @@ class MemoryRuntime:
     def decision_hits(self, payload: dict) -> tuple[str, list, str]:
         """For the decision bypass: the question, its raw hits as messages (search order), and the
         person's language. Owner thread: reads the raw index and the source store."""
+        from mr_mem_aml import line_read
         from mr_mem_aml.decision import Message
 
         # the same raw hits the readout gave (its search text, options included, and its raw_k),
         # so a note speaks of the evidence handed over, not of another search
         user_id, question = payload["user_id"].strip(), payload["query"].strip()
+        if self.raw is None:
+            return question, [], self.language_of(user_id)
         text = question
         options = payload.get("options")
         if self.config.append_options and options:
             text = text + "\n" + "\n".join(str(o) for o in options)
+        q_text = text[:4096]
         policy = self._read_policy()
-        records = self._raw_records(user_id, text[:4096], policy)[: self.decision.hits]
+        limit = self.decision.hits if self.decision is not None else 30
+        if self.config.raw_pieces or not policy.told_finds:
+            sel = self._select_piece_hits(user_scope(user_id), user_id, q_text, policy)
+            records = sel["given"][:limit]
+            chars = sel["chars"]
+            is_ai_rec = sel["is_ai_rec"]
+            hits = []
+            for r in records:
+                m = self.source.message_by_record(r)
+                if m is None:
+                    continue
+                content = (
+                    line_read.cut_chars(m.content, chars[r])
+                    if self.config.raw_pieces and is_ai_rec(r) and chars.get(r) is not None
+                    else m.content
+                )
+                hits.append(
+                    Message(
+                        m.role,
+                        content,
+                        r,
+                        m.occurred_at.isoformat() if self.source.time_given(r) else None,
+                        speaker=m.speaker,
+                    )
+                )
+            return question, hits, self.language_of(user_id)
+        records = self._raw_records(user_id, q_text, policy)[:limit]
         hits = [
             Message(
                 m.role,
                 m.content,
                 r,
                 m.occurred_at.isoformat() if self.source.time_given(r) else None,
+                speaker=m.speaker,
             )
             for r in records
             if (m := self.source.message_by_record(r)) is not None
@@ -2303,12 +2485,8 @@ class MemoryRuntime:
             "pasted": self._pasted,
         }
 
-    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
-        """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
-        brings its SB by the index. Down: an SB that was found brings the person's own words it
-        points to. By the message's nature: the assistant's words are not given, its SB says
-        what it said; pasted text is left out. The stretch summaries nearest the question lift
-        their SBs (where in the history to look)."""
+    def _select_piece_hits(self, scope, user_id: str, text: str, policy) -> dict:
+        """Shared upward/subordinate evidence selection for piece readout and decision_hits."""
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
         from mr_mem_aml import line_read
 
@@ -2331,7 +2509,7 @@ class MemoryRuntime:
         # told_finds off: the assistant's words are down-weighted — they never compete with the
         # person's own words inside the upward finder pool, and find no SB on their own; at most
         # top-ranked assistant pieces inside raw_k (<= 2 per reply) hang under an SB already found.
-        compiled_upto = self.source.last_compiled_seq(user_id)
+        compiled_ranges = self.source.compiled_seq_ranges(user_id)
         meta = self.source.record_meta(user_id)
 
         def _is_ai_rec(r: str) -> bool:
@@ -2342,11 +2520,11 @@ class MemoryRuntime:
             return m is not None and m.role == "assistant" and not m.speaker
 
         def _is_compiled_ai_filler(r: str) -> bool:
-            if not _is_ai_rec(r) or self._blocks_by_record.get(r) or compiled_upto <= 0:
+            if not _is_ai_rec(r) or self._blocks_by_record.get(r) or not compiled_ranges:
                 return False
             info = meta.get(r)
             seq = info[2] if info is not None else (self.source.seqs_of([r]) or [0])[0]
-            return 0 < seq <= compiled_upto
+            return any(lo <= seq <= hi for lo, hi in compiled_ranges)
 
         def _is_human_sb(b: str) -> bool:
             mem = self.core.canonical.get(b)
@@ -2376,7 +2554,7 @@ class MemoryRuntime:
 
         def _sb_allows_ai_raw(b: str) -> bool:
             holder, stance = _sb_holder_stance(b)
-            if holder in ("assistant", "other") or stance in ("hypothetical", "critique"):
+            if holder in ("assistant", "other") or stance == "hypothetical":
                 return False
             if b not in hu_chars_cache:
                 mem = self.core.canonical.get(b)
@@ -2550,9 +2728,6 @@ class MemoryRuntime:
             else []
         )
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
-            # hit_anchors: words the raw search found are given under their SB whatever the
-            # ranking makes of that SB. The SB is how the words are found and read, not a gate on
-            # them: one that says nothing of a fact mentioned in passing (as designed) ranks low
             direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
             found = set(direct_found)
             if not policy.converge and best:
@@ -2597,14 +2772,44 @@ class MemoryRuntime:
                             told.add(r)
                             given.append(r)
             given = [r for r in given if r in ownerless or found & set(owners[r])]
+        return {
+            "ranked": ranked,
+            "given": given,
+            "chars": chars,
+            "ownerless": ownerless,
+            "hit_blocks": hit_blocks,
+            "owners": owners,
+            "fns": fns,
+            "policy": policy,
+            "is_ai_rec": _is_ai_rec,
+        }
+
+    def _line_read_pieces(self, scope, user_id: str, text: str, policy) -> list[dict]:
+        """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
+        brings its SB by the index. Down: an SB that was found brings the person's own words it
+        points to. By the message's nature: the assistant's words are not given, its SB says
+        what it said; pasted text is left out. The stretch summaries nearest the question lift
+        their SBs (where in the history to look)."""
+        from mr_mem_aml import line_read
+
+        sel = self._select_piece_hits(scope, user_id, text, policy)
+        ranked = sel["ranked"]
+        given = sel["given"]
+        chars = sel["chars"]
+        ownerless = sel["ownerless"]
+        hit_blocks = sel["hit_blocks"]
+        owners = sel["owners"]
+        fns = sel["fns"]
+        policy = sel["policy"]
         extra_skeleton: list[str] = []
         tree_of = None
         if policy.pathb_skeleton_chars > 0 and self.index is not None:
             from mr_mem_aml.pathb import build_two_scale_space, select_skeleton
 
+            user_gen = self._user_generation.get(user_id, 0)
             cache_key = (
                 user_id,
-                self._generation,
+                user_gen,
                 policy.pathb_sb_k,
                 policy.pathb_sb_min_sim,
                 policy.pathb_stretch_k,
@@ -2628,6 +2833,8 @@ class MemoryRuntime:
                     stretch_k=policy.pathb_stretch_k,
                     stretch_min_sim=policy.pathb_stretch_min_sim,
                 )
+                if len(self._pathb_cache) >= 64:
+                    self._pathb_cache.pop(next(iter(self._pathb_cache)), None)
                 self._pathb_cache[cache_key] = (space, sb_order)
             else:
                 space, sb_order = cached
@@ -2717,7 +2924,7 @@ class MemoryRuntime:
                     if self.source.time_given(r)
                     else "unknown"
                 )
-                who = "User" if m.role == "user" else "Assistant"
+                who = m.speaker or ("User" if m.role == "user" else "Assistant")
                 cards.append(
                     f"时间: {at}"
                     + chr(10)
