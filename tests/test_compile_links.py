@@ -463,7 +463,9 @@ def test_the_paragraph_mode_prompt_keeps_the_link_rule(lang):
     # next heading and took rule 9 with it, so no SB was ever linked in that mode
     from mr_mem_aml.moves import TOPIC_BLOCKS_RULE, step1_prompt_topic
 
-    p = step1_prompt_topic(lang, [{"role": "user", "text": "x", "time": ""}], [], True, ["N1 [t] y"])
+    p = step1_prompt_topic(
+        lang, [{"role": "user", "text": "x", "time": ""}], [], True, ["N1 [t] y"]
+    )
     assert TOPIC_BLOCKS_RULE[lang].strip() in p
     assert ("9. after 写" if lang == "zh" else "9. after:") in p
     assert "N1 [t] y" in p

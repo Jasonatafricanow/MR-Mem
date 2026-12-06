@@ -1,13 +1,14 @@
-"""MR-Mem's search and write as MCP tools, on 127.0.0.1 (11-09). One long-running process: opening the
-34 compiled sessions takes 20 s, too long for every agent start. Runs on the thread that opened them:
-each runtime answers only there. The tools are async on purpose: the SDK runs a plain function on a
-worker thread, an async one on the event loop's thread, which is the one that opened them.
+"""MR-Mem's search and write as MCP tools, on 127.0.0.1 (11-09). One long-running process:
+opening the 34 compiled sessions takes 20 s, too long for every agent start. Runs on the thread
+that opened them: each runtime answers only there. The tools are async on purpose: the SDK runs a
+plain function on a worker thread, an async one on the event loop's thread, which is the one that
+opened them.
 
-Every call is logged to usage.jsonl beside the written SBs (what was asked, how big the answer was, errors), to see how
-agents actually use the tools.
+Every call is logged to usage.jsonl beside the written SBs (what was asked, how big the answer
+was, errors), to see how agents actually use the tools.
 
 usage: mcp_search.py [port]     (default 8771, path /mcp)
-Environment: MRMEM_WORK_DIR, MRMEM_LIVE_DIR, MRMEM_USER and the embedding key of the compiled runtime.json."""
+Environment: MRMEM_WORK_DIR, MRMEM_LIVE_DIR, MRMEM_USER and the embedding key of runtime.json."""
 
 import json
 import sys
@@ -44,9 +45,9 @@ def logged(tool: str, args: dict, call):
 async def search(query: str, tokens: int = history.TOKENS) -> str:
     """Search the person's past work sessions with their agents (decisions, corrections, what was
     tried and why). Returns the matters found, each with the original words under it. A place reads
-    "S7 #8686": line 8686 of session S7's file; the files are listed at the end. One call gives both,
-    no follow-up needed. `tokens` limits the size of the answer: the least relevant parts are left
-    out first. The default suits most questions."""
+    "S7 #8686": line 8686 of session S7's file; the files are listed at the end. One call gives
+    both, no follow-up needed. `tokens` limits the size of the answer: the least relevant parts are
+    left out first. The default suits most questions."""
 
     def call():
         got = h.search(query, tokens)
@@ -62,8 +63,8 @@ async def search(query: str, tokens: int = history.TOKENS) -> str:
 @mcp.tool()
 async def write(sbs: list[dict]) -> str:
     """Record what this conversation has been about, from what you already understand; no need to
-    re-read anything. One item per matter being talked about, in order: {"from": the opening words of
-    the message where the matter starts, copied exactly, enough to be unique; "text": one or two
+    re-read anything. One item per matter being talked about, in order: {"from": the opening words
+    of the message where the matter starts, copied exactly, enough to be unique; "text": one or two
     sentences, every point the person made first, in their tone, then what you answered or did, only
     what actually happened; details stay in the original words; "when": "before" if it has already
     happened or been settled, "after" if still ahead; "status": "confirmed", "likely", "negated" or
@@ -74,8 +75,9 @@ async def write(sbs: list[dict]) -> str:
         records = write_sb.write(sbs)
         h.add_written(records)
         first, last = records[0]["source"], records[-1]["source"]
+        span = f"{first['first_line']}-{last['last_line']}"
         return (
-            f"wrote {len(records)} SBs from {first['file']}, lines {first['first_line']}-{last['last_line']}",
+            f"wrote {len(records)} SBs from {first['file']}, lines {span}",
             {
                 "file": first["file"],
                 "first_line": first["first_line"],

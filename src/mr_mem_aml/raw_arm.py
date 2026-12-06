@@ -72,10 +72,14 @@ GAP = chr(10) * 2  # between paragraphs
 
 
 def _pieces(pairs):
-    """(index of the message, unit text) per unit, from (role, content) in request order."""
+    """(index of the message, unit text) per unit, from (role, content[, speaker]) in order."""
+    from mr_mem_aml.source_store import named_speaker
+
     seen: set[str] = set()
-    for n, (role, content) in enumerate(pairs):
-        label = "User" if role == "user" else "Assistant"
+    for n, item in enumerate(pairs):
+        role, content = item[0], item[1]
+        spk = named_speaker(item[2]) if len(item) > 2 else ""
+        label = spk or ("User" if role == "user" else "Assistant")
         for piece in split_content(f"{label}: {content}"):
             if piece not in seen:
                 seen.add(piece)
@@ -139,9 +143,13 @@ def reply_parts(content: str, regions) -> list[tuple[tuple[int, int], ...]]:
 def units_for(request_id: str, messages, split: int = 0) -> list[RawUnit]:
     """P1 unit construction for one Add request (messages in request order); with ``split``, a
     long message as its parts (_parts)."""
+    from mr_mem_aml.source_store import named_speaker
+
     if not split:
         out: list[RawUnit] = []
-        for n, piece in _pieces((m.role, m.content) for m in messages):
+        for n, piece in _pieces(
+            (m.role, m.content, getattr(m, "speaker", "")) for m in messages
+        ):
             message = messages[n]
             out.append(
                 RawUnit(
@@ -155,7 +163,8 @@ def units_for(request_id: str, messages, split: int = 0) -> list[RawUnit]:
         return out
     out = []
     for message in messages:
-        label = "User" if message.role == "user" else "Assistant"
+        spk = named_speaker(getattr(message, "speaker", ""))
+        label = spk or ("User" if message.role == "user" else "Assistant")
         for text, paras in _parts(message.content, split):
             for piece in split_content(f"{label}: {text}"):
                 out.append(
@@ -173,7 +182,10 @@ def units_for(request_id: str, messages, split: int = 0) -> list[RawUnit]:
 
 def unit_texts(messages: list[dict]) -> list[str]:
     """The texts ``add`` embeds for the units of an Add's validated messages."""
-    return [p[:DENSE_MAX_CHARS] for _, p in _pieces((m["role"], m["content"]) for m in messages)]
+    return [
+        p[:DENSE_MAX_CHARS]
+        for _, p in _pieces((m["role"], m["content"], m.get("speaker", "")) for m in messages)
+    ]
 
 
 class _UserIndex:
