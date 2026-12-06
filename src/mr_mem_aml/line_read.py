@@ -94,6 +94,54 @@ STAMP = re.compile(
 TOLD = {"zh": "助手对人说", "en": "Agent told the person"}
 LATER = {"zh": "（后来有了结果，见 {}）", "en": "(later settled, see {})"}
 
+PROFILES: dict[str, dict[str, object]] = {
+    "aml": {
+        "raw_k": 30,
+        "sb_k": 30,
+        "sbs": 16,
+        "code_diff": True,
+        "reach": 3,
+        "extend": 32,
+        "assistant": "told",
+        "raw_fill": 0,
+        "thread_k": 60,
+        "thread_sbs": 0,
+        "marks": False,
+        "raw_of_sb": "hits",
+        "hit_anchors": True,
+        "told_finds": False,
+        "thread_span": True,
+        "forget_scope": True,
+        "sb_raw": True,
+        "raw_under_sb": True,
+        "readout_tokens": 110000,
+    },
+    "compact": {
+        "by_stretch": True,
+        "raw_k": 20,
+        "sb_k": 20,
+        "sbs": 6,
+        "hit_anchors": True,
+        "hit_anchor_k": 6,
+        "assistant": "told",
+        "told_finds": False,
+        "ai_rare_finds": True,
+        "marks": False,
+        "raw_of_sb": "hits",
+        "sb_raw": True,
+        "raw_under_sb": True,
+        "thread_span": True,
+        "forget_scope": True,
+        "standing_mode": "relevant",
+        "standing_max_chars": 800,
+        "code_diff": True,
+        "adopted_ai_max_chars": 360,
+        "pathb_skeleton_chars": 1200,
+        "pathb_raw_max_chars": 240,
+        "readout_tokens": 1800,
+    },
+}
+
 
 @dataclass(frozen=True, slots=True)
 class LineReadPolicy:
@@ -130,6 +178,9 @@ class LineReadPolicy:
     # past ``sbs``: without a fill a hit whose SB ranks below ``sbs`` was lost (2026-10-31, BEAM:
     # 128 of the person's 1800 top-30 hits, 12 in the top 10; 2026-12-04 Hydrogen 100k/500k)
     hit_anchors: bool = True
+    # >0: cap how many raw-hit SBs from ``hit_blocks`` are promoted as raw-carrying anchors; the
+    # remaining ``raw_k`` hits still participate in ``rank_blocks`` RRF ranking (0 = uncapped).
+    hit_anchor_k: int = 0
     # >0: the stretches whose summaries are nearest the question lift their SBs (design: the
     # summary is for finding where in the history to look); this many stretches
     thread_locate: int = 0
@@ -148,6 +199,10 @@ class LineReadPolicy:
     # words, the SB texts and the summaries do); its paragraphs hit are hung under an SB found
     # (production configs set told_finds=false; dataclass default stays True for piece tests)
     told_finds: bool = True
+    # True: when told_finds=False, unlock upward penetration for compiled assistant pieces that
+    # hit a query content/numeric/rare token appearing 0 times in human finder hits (excluding
+    # hypothetical/other SBs), weighting them 1.0x in rank_blocks and taking only the hit piece.
+    ai_rare_finds: bool = False
     # each SB shown carries the words it projects (its pointers' paragraphs or characters) inside
     # its own item, beside the raw hits: an SB is a projection, not a record, and the details a
     # question asks for stay in the words (BEAM holdout 11-02: 91% of the gold messages reached an
@@ -216,6 +271,10 @@ class LineReadPolicy:
     pathb_stretch_min_sim: float = 0.72
     pathb_tree_seeds: int = 2
     pathb_backfill: bool = False
+    # >0: allow Path B spatial skeleton human SBs (``extra_skeleton``) to carry a short human raw
+    # quote up to this many characters per SB (total across the query <= pathb_skeleton_chars // 2)
+    # so cross-week figures/details omitted from SB stems still survive readout (0 = skeleton only).
+    pathb_raw_max_chars: int = 0
     # >0: optional legacy safety net keeping short/medium user messages whole (still stripping
     # pasted blocks) instead of slicing to own-spans; default 0 preserves strict fragment readout.
     user_full_under: int = 0
@@ -223,14 +282,28 @@ class LineReadPolicy:
     # SBs whose underlying relational pattern matches the query (above `logic_min_sim`) via RRF.
     logic_k: int = 0
     logic_min_sim: float = 0.45
+    # >0: under assistant="told" (without sb_raw_assistant), allow a found human decision/plan/
+    # fact/claim/critique SB (holder in ("self", "peer")) to carry at most one adopted assistant
+    # excerpt up to this many characters (0 disables).
+    adopted_ai_max_chars: int = 360
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
-        policy = cls(**(value or {}))
+        raw = dict(value or {})
+        profile = raw.pop("profile", None)
+        if profile is not None:
+            if profile not in PROFILES:
+                raise ValueError("line_read profile must be 'aml' or 'compact'")
+            raw = {**PROFILES[profile], **raw}
+        policy = cls(**raw)
         if min(policy.raw_k, policy.sb_k, policy.sbs) < 1:
             raise ValueError("line_read needs positive raw_k, sb_k, sbs")
         if policy.logic_k < 0 or not 0.0 <= policy.logic_min_sim < 1.0:
             raise ValueError("line_read needs logic_k >= 0 and logic_min_sim in [0, 1)")
+        if policy.adopted_ai_max_chars < 0:
+            raise ValueError("line_read adopted_ai_max_chars must be >= 0")
+        if policy.hit_anchor_k < 0 or policy.pathb_raw_max_chars < 0:
+            raise ValueError("line_read hit_anchor_k and pathb_raw_max_chars must be >= 0")
         if policy.assistant not in ("step", "told", "told_raw"):
             raise ValueError("line_read assistant must be 'step', 'told' or 'told_raw'")
         if policy.anchors not in ("ranked", "hits"):
@@ -591,7 +664,12 @@ def compose(
     top = list(ranked[: policy.sbs]) if policy.anchors == "ranked" or not hit_blocks else []
     # ``hit_blocks``: the SB of each raw hit, in raw-search order
     if policy.hit_anchors or policy.anchors == "hits":
-        top = list(dict.fromkeys([*top, *hit_blocks]))
+        hb = (
+            list(dict.fromkeys(hit_blocks))[: policy.hit_anchor_k]
+            if policy.hit_anchor_k > 0 and policy.anchors != "hits"
+            else hit_blocks
+        )
+        top = list(dict.fromkeys([*top, *hb]))
     # an earlier version stays findable but is not to be applied (user 11-10): a step later
     # settled (done, called off, replaced by a new arrangement) brings the step that settled it,
     # as one the search found, so the two are read together in the order they were said
@@ -1188,11 +1266,91 @@ def compose(
         return merged_out
 
     carried: set[str] = set(raw_records) | standing_raw_records  # raw hits given anyway
+    adopted_ai_sbs: set[str] = set()
     if single_item and policy.by_stretch and policy.sb_raw and not policy.raw_under_sb:
         # A separately listed raw hit would be clipped after the sole line item.
         carried.difference_update(
             r for b in settled_tails for r in sources(b) if r not in standing_raw_records
         )
+
+    def _trim_chars(text: str, limit: int) -> str:
+        s = text.strip()
+        if len(s) <= limit:
+            return s
+        return s[: max(1, limit - 1)].rstrip() + "…"
+
+    def _is_adopted_anchor(b: str) -> bool:
+        if b not in found:
+            return False
+        s = step(b)
+        return s.holder in ("self", "peer") and s.stance in ("fact", "claim", "plan", "critique")
+
+    def _sb_human_chars(b: str) -> int:
+        ptr = pointers(b)
+        total = 0
+        seen_r: set[str] = set()
+        if ptr is not None:
+            for d in [ptr["own"], *ptr["parts"]]:
+                for r, p in d.items():
+                    if r in seen_r or p == []:
+                        continue
+                    mh = message(r)
+                    if mh is None or not is_human(mh):
+                        continue
+                    seen_r.add(r)
+                    p_sp = pasted(r) if mh.role == "user" else ()
+                    if p is None:
+                        txt = (
+                            own_words(mh.text, None, p_sp, lang)
+                            if mh.role == "user"
+                            else mh.text.strip()
+                        )
+                    elif ptr.get("chars"):
+                        txt = (
+                            own_words(mh.text, p, p_sp, lang)
+                            if mh.role == "user"
+                            else cut_chars(mh.text, p)
+                        )
+                    else:
+                        txt = cut(mh.text, {tuple(x) if isinstance(x, list) else x for x in p})
+                    total += len(txt)
+        else:
+            for r in sources(b):
+                if r in seen_r:
+                    continue
+                mh = message(r)
+                if mh is None or not is_human(mh):
+                    continue
+                seen_r.add(r)
+                p_sp = pasted(r) if mh.role == "user" else ()
+                sp = span(b, r)
+                if sp is None:
+                    txt = (
+                        own_words(mh.text, None, p_sp, lang)
+                        if mh.role == "user"
+                        else mh.text.strip()
+                    )
+                else:
+                    txt = cut(mh.text, set(sp))
+                total += len(txt)
+        return total
+
+    def _pick_adopted_paragraph(sb_text: str, ai_text: str, limit: int) -> str:
+        paras = paragraphs(ai_text)
+        if len(paras) <= 1:
+            return _trim_chars(ai_text, limit)
+        sb_terms = {
+            t for t in lexical_tokens(sb_text) if len(t) > 1 and t not in _QUERY_STOPWORDS
+        }
+        best_p = paras[-1]
+        best_key = (-1, -1)
+        for idx, p in enumerate(paras):
+            ov = len(sb_terms & set(lexical_tokens(p))) if sb_terms else 0
+            key = (ov, idx)
+            if key > best_key:
+                best_key = key
+                best_p = p
+        return _trim_chars(best_p, limit)
 
     def words(chain: list[str]) -> str:
         """policy.sb_raw: the words the steps of ``chain`` point to, in message order, each
@@ -1212,6 +1370,8 @@ def compose(
                 maps.append(ptr["pasted"])
             for d in maps:
                 for record, p in d.items():
+                    if p == []:
+                        continue
                     want.setdefault(record, []).append(("chars" if ptr.get("chars") else "keep", p))
                     pointed.setdefault(record, []).append(block)
         got = sorted(
@@ -1220,37 +1380,123 @@ def compose(
                 for r in want
                 if r not in carried
                 and (m := message(r)) is not None
-                and (policy.sb_raw_assistant or policy.assistant != "told" or is_human(m))
+                and (
+                    policy.sb_raw_assistant
+                    or policy.assistant != "told"
+                    or is_human(m)
+                    or (
+                        policy.adopted_ai_max_chars > 0
+                        and any(_is_adopted_anchor(b) for b in pointed.get(r, ()))
+                    )
+                )
             ),
             key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min),
         )
         raw_hit_set = set(raw_records)
         out = []
         for record, m in got:
-            ps = want[record]
+            is_adopted_ai = (
+                policy.assistant == "told" and not policy.sb_raw_assistant and not is_human(m)
+            )
+            adopter: str | None = None
             is_tail = bool(settled_tails.intersection(pointed[record]))
-            if m.role == "user" and record in tail_spans:
-                ps = [("chars", tail_spans[record])]
-            full_user = (
-                m.role == "user"
-                and record not in tail_spans
-                and policy.user_full_under > 0
-                and len(m.text) <= policy.user_full_under
-            )
-            p_spans = pasted(record) if m.role == "user" else ()
-            sb_pasted_ok = bool(p_spans) and any(
-                _pasted_sb_relevant(b)
-                and (has_emb or any(r in raw_hit_set for r in sources(b)))
-                for b in pointed.get(record, ())
-            )
-            doc_pasted_ok = bool(p_spans) and any(
-                _pasted_sb_relevant(b)
-                and len((pointers(b) or {}).get("pasted") or {}) >= 2
-                and (has_emb or any(r in raw_hit_set for r in sources(b)))
-                for b in pointed.get(record, ())
-            )
-            if any(p is None for _, p in ps):
-                if m.role == "user" and p_spans:
+            if is_adopted_ai:
+                adopters = [
+                    b
+                    for b in pointed.get(record, ())
+                    if _is_adopted_anchor(b) and b not in adopted_ai_sbs
+                ]
+                if not adopters:
+                    continue
+                adopter = max(adopters, key=_rel)
+                b_ptr = pointers(adopter)
+                limit = policy.adopted_ai_max_chars
+                given_ai: str | None = None
+                if b_ptr is not None:
+                    own_map = b_ptr.get("own") or {}
+                    has_sub = False
+                    sub_spans: list = []
+                    is_chars = bool(b_ptr.get("chars"))
+                    if record in own_map:
+                        p_val = own_map[record]
+                        if p_val == []:
+                            continue
+                        if p_val is not None:
+                            has_sub = True
+                            sub_spans.extend(p_val)
+                    if not has_sub:
+                        for d in b_ptr.get("parts") or ():
+                            if record in d and d[record] is not None and d[record] != []:
+                                has_sub = True
+                                sub_spans.extend(d[record])
+                    if has_sub:
+                        raw_ex = (
+                            cut_chars(m.text, [tuple(x) for x in sub_spans])
+                            if is_chars
+                            else cut(
+                                m.text,
+                                {tuple(x) if isinstance(x, list) else x for x in sub_spans},
+                            )
+                        )
+                        given_ai = _trim_chars(raw_ex, limit)
+                    else:
+                        whole_txt = m.text.strip()
+                        if len(whole_txt) <= limit:
+                            given_ai = whole_txt
+                        elif _sb_human_chars(adopter) < 120:
+                            given_ai = _pick_adopted_paragraph(
+                                unmarked(step(adopter).text), m.text, limit
+                            )
+                else:
+                    sp = span(adopter, record)
+                    if sp is not None:
+                        given_ai = _trim_chars(cut(m.text, set(sp)), limit)
+                    else:
+                        whole_txt = m.text.strip()
+                        if len(whole_txt) <= limit:
+                            given_ai = whole_txt
+                        elif _sb_human_chars(adopter) < 120:
+                            given_ai = _pick_adopted_paragraph(
+                                unmarked(step(adopter).text), m.text, limit
+                            )
+                if not given_ai:
+                    continue
+                given = given_ai
+            else:
+                ps = want[record]
+                if m.role == "user" and record in tail_spans:
+                    ps = [("chars", tail_spans[record])]
+                full_user = (
+                    m.role == "user"
+                    and record not in tail_spans
+                    and policy.user_full_under > 0
+                    and len(m.text) <= policy.user_full_under
+                )
+                p_spans = pasted(record) if m.role == "user" else ()
+                sb_pasted_ok = bool(p_spans) and any(
+                    _pasted_sb_relevant(b)
+                    and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                    for b in pointed.get(record, ())
+                )
+                doc_pasted_ok = bool(p_spans) and any(
+                    _pasted_sb_relevant(b)
+                    and len((pointers(b) or {}).get("pasted") or {}) >= 2
+                    and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                    for b in pointed.get(record, ())
+                )
+                if any(p is None for _, p in ps):
+                    if m.role == "user" and p_spans:
+                        left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
+                        given = own_words(
+                            m.text,
+                            None,
+                            p_spans,
+                            lang,
+                            include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
+                        )
+                    else:
+                        given = m.text.strip()
+                elif full_user:
                     left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
                     given = own_words(
                         m.text,
@@ -1259,37 +1505,26 @@ def compose(
                         lang,
                         include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
                     )
+                elif all(kind == "chars" for kind, _ in ps):
+                    use_spans = [tuple(x) for _, p in ps for x in p]
+                    left_sp, _, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
+                    given = own_words(
+                        m.text,
+                        use_spans,
+                        p_spans,
+                        lang,
+                        include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
+                    )
                 else:
-                    given = m.text.strip()
-            elif full_user:
-                left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
-                given = own_words(
-                    m.text,
-                    None,
-                    p_spans,
-                    lang,
-                    include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
-                )
-            elif all(kind == "chars" for kind, _ in ps):
-                use_spans = [tuple(x) for _, p in ps for x in p]
-                left_sp, _, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
-                given = own_words(
-                    m.text,
-                    use_spans,
-                    p_spans,
-                    lang,
-                    include_pasted=doc_pasted_ok or (not left_sp and sb_pasted_ok),
-                )
-            else:
-                given = cut(
-                    m.text,
-                    {
-                        tuple(x) if isinstance(x, list) else x
-                        for kind, p in ps
-                        if kind == "keep"
-                        for x in p
-                    },
-                )
+                    given = cut(
+                        m.text,
+                        {
+                            tuple(x) if isinstance(x, list) else x
+                            for kind, p in ps
+                            if kind == "keep"
+                            for x in p
+                        },
+                    )
             line = f"[{at_m(m)} {who_of(m)}] {given}".replace("[ ", "[", 1)
             cost = estimate_tokens(line)
             protect = bool(tails_left) and not is_tail
@@ -1305,8 +1540,13 @@ def compose(
                 reserve_chars = max(0, reserve_chars - len(line))
                 reserve_tokens = max(0, reserve_tokens - cost)
             carried.add(record)
+            if is_adopted_ai and adopter is not None:
+                adopted_ai_sbs.add(adopter)
             if policy.raw_under_sb:
-                hang(pointed[record], m, line)
+                if is_adopted_ai and adopter is not None:
+                    hanging.setdefault(adopter, []).append((m, line))
+                else:
+                    hang(pointed[record], m, line)
             else:
                 out.append(line)
                 if single_item and is_tail:
@@ -1326,6 +1566,92 @@ def compose(
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
     extra = [b for b in extra_skeleton if b not in seen and b not in found and step(b).text]
+    extra_set = set(extra)
+    pathb_raw_budget = [
+        policy.pathb_skeleton_chars // 2
+        if policy.pathb_skeleton_chars > 0
+        else policy.sb_raw_chars
+    ]
+
+    def pathb_words(extra_chain: list[str]) -> str:
+        """Carry short human raw quotes for Path B spatial skeleton SBs when enabled."""
+        if not extra_chain or policy.pathb_raw_max_chars <= 0 or pathb_raw_budget[0] <= 0:
+            return ""
+        out_lines: list[str] = []
+        for b in extra_chain:
+            if pathb_raw_budget[0] <= 0:
+                break
+            ptr = pointers(b)
+            rec_entries: list[tuple[str, str, object]] = []
+            if ptr is None:
+                for r in sources(b):
+                    rec_entries.append((r, "keep", span(b, r)))
+            else:
+                for d in [ptr["own"], *ptr["parts"]]:
+                    for r, p in d.items():
+                        if p == []:
+                            continue
+                        rec_entries.append((r, "chars" if ptr.get("chars") else "keep", p))
+            picked: list[tuple[str, RawMessage, str]] = []
+            seen_r: set[str] = set()
+            for r, kind, p in rec_entries:
+                if r in seen_r or r in carried:
+                    continue
+                m = message(r)
+                if m is None or not is_human(m):
+                    continue
+                seen_r.add(r)
+                p_spans = pasted(r) if m.role == "user" else ()
+                if p is None:
+                    if m.role == "user" and p_spans:
+                        left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
+                        if not left_sp:
+                            continue
+                        txt = cut_chars(m.text, left_sp)
+                    else:
+                        txt = m.text.strip()
+                elif kind == "chars":
+                    if m.role == "user" and p_spans:
+                        left_sp, _, _ = _split_own_and_pasted(m.text, p, p_spans)
+                        if not left_sp:
+                            continue
+                        txt = cut_chars(m.text, left_sp)
+                    else:
+                        txt = cut_chars(m.text, p)
+                else:
+                    txt = cut(m.text, {tuple(x) if isinstance(x, list) else x for x in p})
+                txt = txt.strip()
+                if txt:
+                    picked.append((r, m, txt))
+            if not picked:
+                continue
+            picked.sort(
+                key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min)
+            )
+            sb_left = policy.pathb_raw_max_chars
+            for r, m, txt in picked:
+                if sb_left <= 0 or pathb_raw_budget[0] <= 0:
+                    break
+                cap = min(sb_left, pathb_raw_budget[0])
+                snippet = _trim_chars(txt, cap)
+                line_txt = f"[{at_m(m)} {who_of(m)}] {snippet}".replace("[ ", "[", 1)
+                cost = estimate_tokens(line_txt)
+                if (
+                    len(snippet) > pathb_raw_budget[0]
+                    or len(line_txt) > carried_budget[0]
+                    or (policy.sb_raw_tokens and cost > carried_tokens[0])
+                ):
+                    continue
+                pathb_raw_budget[0] -= len(snippet)
+                sb_left -= len(snippet)
+                carried_budget[0] -= len(line_txt)
+                carried_tokens[0] -= cost
+                carried.add(r)
+                if policy.raw_under_sb:
+                    hanging.setdefault(b, []).append((m, line_txt))
+                else:
+                    out_lines.append(line_txt)
+        return "\n".join(out_lines)
     shown = (
         set(hits)
         | set(extra)
@@ -1390,6 +1716,14 @@ def compose(
         # only the SBs the search found carry their words; the steps the Line adds around them give
         # their own line (11-08: 50-70 SBs a question carried all their words, 80% of the readout)
         listed = words([b for b in chain if b in found]) if policy.sb_raw else ""
+        if policy.sb_raw and policy.pathb_raw_max_chars > 0 and pathb_raw_budget[0] > 0:
+            extra_listed = pathb_words([b for b in chain if b in extra_set and said(b)])
+            if extra_listed:
+                listed = (
+                    f"{listed}\n{extra_listed}"
+                    if listed
+                    else f"\n{CARRIED[lang]}\n{extra_listed}"
+                )
         # a stretch with no summary yet reads as a plain line, not an empty part header
         pid = part_of.get(chain[0])
         has_part_sum = bool(pid and (known_parts[pid].get("summary") or "").strip())

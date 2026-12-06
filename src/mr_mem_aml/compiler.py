@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Protocol
 
 from mr_mem_aml import moves as move_mode
-from mr_mem_aml.embedding import _ssl_context
+from mr_mem_aml._http import _ssl_context as _ssl_context
+from mr_mem_aml._http import _urlopen
 from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
@@ -293,6 +294,10 @@ class OpenAICompatibleBackend:
             if not key:
                 raise CompileError(f"environment variable {self.api_key_env} is not set")
             headers["Authorization"] = f"Bearer {key}"
+        elif "Authorization" not in headers and "aliyuncs.com" in self.url.lower():
+            key = os.environ.get("DASHSCOPE_API_KEY")
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def complete(self, prompt: str) -> str:
@@ -308,14 +313,13 @@ class OpenAICompatibleBackend:
         payload.update(self.extra_body)
         body = json.dumps(payload).encode("utf-8")
         headers = self._headers()
-        ctx = _ssl_context()
         last = ""
         transport = False
         for attempt in range(1, self.attempts + 1):
             request = urllib.request.Request(self.url, data=body, method="POST", headers=headers)
             wait = min(2**attempt, 60)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout, context=ctx) as response:
+                with _urlopen(request, timeout=self.timeout) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 content = data["choices"][0]["message"]["content"]
                 if isinstance(content, str) and content.strip():
@@ -346,7 +350,14 @@ class OpenAICompatibleBackend:
                         f"compiler endpoint rejected the request: {last}"
                     ) from exc
                 if exc.code in (401, 403, 404):
-                    raise CompileError(f"compiler endpoint rejected the request: {last}") from exc
+                    hint = (
+                        ' (configure "api_key_env", e.g. "DASHSCOPE_API_KEY")'
+                        if exc.code in (401, 403) and not self.api_key_env
+                        else ""
+                    )
+                    raise CompileError(
+                        f"compiler endpoint rejected the request: {last}{hint}"
+                    ) from exc
                 transport = exc.code == 429 or exc.code >= 500
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if retry_after and retry_after.strip().isdigit():
