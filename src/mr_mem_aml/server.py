@@ -9,7 +9,10 @@ Concurrency model:
   The model call dominates Add latency, so different users compile concurrently,
   bounded by ``compile_concurrency``.
 - Requests of one ``user_id`` are serialized end to end, so each chunk compiles
-  with the context and known lines its predecessors produced.
+  with the context and known lines its predecessors produced. A backlog that spans several
+  episodes (session changes, long pauses) is compiled episode by episode side by side, at most
+  ``compile_concurrency`` at once (a sliding wave): each episode runs its whole step 1 + step 2,
+  its own windows in order.
 
 ``X-MRMem-Search-Mode: baseline|path_a`` overrides the configured read mode per
 request, so one compiled dataset can be evaluated in both modes.
@@ -101,6 +104,11 @@ class RuntimeHost:
             from mr_mem_aml.runtime import _echo
 
             request, blocks = job.request, 0
+            if self._run_episodes(request["user_id"], final=False):
+                # the episodes took the backlog: what is due now starts after them
+                job = self.call(
+                    runtime._window_job, request["user_id"], final=False, request=request
+                )
             while job is not None:
                 try:
                     with self._compile_slots:
@@ -122,6 +130,50 @@ class RuntimeHost:
         threads, summaries) off it, each under a compile slot, so users place in parallel and
         calls that need nothing of each other go together."""
         return self._drive_steps(self.runtime.finish_steps(job, compiled))
+
+    def _run_episodes(self, user: str, final: bool) -> int:
+        """A backlog of two or more episodes (runtime.plan_episodes): each episode compiled on
+        its own, whole step 1 + step 2, its windows in order, up to compile_concurrency
+        episodes at once - a sliding wave, the next one starting as one ends. The step 1 prompt
+        and its STEPS stay as they are; an episode just sees the earlier steps compiled by
+        then. Called under the user's lock. Returns the number of windows compiled."""
+        runtime = self.runtime
+        episodes = self.call(runtime.plan_episodes, user, final)
+        if len(episodes) < 2:
+            return 0
+
+        def run(episode) -> int:
+            done = 0
+            while (
+                job := self.call(
+                    runtime._window_job, user, final=True, archive=True,
+                    within=episode, parallel=True,
+                )
+            ) is not None:
+                with self._compile_slots:
+                    compiled = runtime.compile_job(job)
+                self._finish(job, compiled)
+                done += 1
+            return done
+
+        workers = min(len(episodes), max(1, runtime.config.compile_concurrency))
+        windows, failures = 0, []
+        with ThreadPoolExecutor(workers, thread_name_prefix="mr-mem-episode") as pool:
+            for future in [pool.submit(run, e) for e in episodes]:
+                try:
+                    windows += future.result()
+                except Exception as exc:  # noqa: BLE001 - the other episodes still finish
+                    failures.append(exc)
+        for exc in failures:
+            if isinstance(exc, CompileTransient):
+                raise exc
+        for exc in failures:
+            if not isinstance(exc, CompileFailed):
+                raise exc
+        for exc in failures:  # raw stays searchable; the episode's rest goes to the next pass
+            runtime.window_failures += 1
+            log.warning("episode of %s not compiled yet: %s", user, str(exc)[:300])
+        return windows
 
     def _drive_steps(self, steps):
         sent, thrown = None, None
@@ -260,6 +312,7 @@ class RuntimeHost:
                 final, state["final"], state["again"] = state["final"], False, False
             try:
                 with self._user_lock({"user_id": user}):
+                    self._run_episodes(user, final)
                     while (
                         job := self.call(runtime._window_job, user, final=final, archive=False)
                     ) is not None:
@@ -354,6 +407,7 @@ class RuntimeHost:
         windows = 0
         for user in users:
             with self._user_lock({"user_id": user}):
+                windows += self._run_episodes(user, final=True)
                 while (
                     job := self.call(runtime._window_job, user, final=True, archive=True)
                 ) is not None:

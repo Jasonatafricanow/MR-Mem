@@ -983,3 +983,111 @@ def test_backfill_recompiles_deferred_window_without_future_leak(tmp_path):
         assert host.health()["windows_deferred"] == 0
     finally:
         host.close()
+
+
+# --- P1: episodes compiled side by side, no tail across a session boundary ------------------
+
+
+class _ConcurrentBackend:
+    """Answers step 1 and step 2 by prompt, sleeping in each call, and counts how many calls
+    are in flight at once."""
+
+    def __init__(self, delay: float = 0.15) -> None:
+        import re
+        import threading
+
+        self._re = re
+        self._lock = threading.Lock()
+        self.delay, self.active, self.peak, self.calls = delay, 0, 0, 0
+
+    def complete(self, prompt: str) -> str:
+        with self._lock:
+            self.active += 1
+            self.calls += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            time.sleep(self.delay)
+            if "SBS" in prompt and "stretches" in prompt:
+                summary = "前因无，人谈一事。"
+                return json.dumps(
+                    {"stretches": [{"sbs": "s1-s2", "closed": True, "summary": summary}]},
+                    ensure_ascii=False,
+                )
+            topics = self._re.findall(r"人\] (会话\d+)", prompt)
+            topic = topics[-1] if topics else "会话"
+            return step1(("M1-M2", f"人谈{topic}甲。", {}), ("M3-M4", f"人谈{topic}乙。", {}))
+        finally:
+            with self._lock:
+                self.active -= 1
+
+
+def test_single_user_multi_session_parallel_windows(tmp_path):
+    backend = _ConcurrentBackend()
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": 100, "hard": 100, "measure": "messages"},
+        compile_concurrency=4,
+        raw_base=True,
+        raw_pieces=True,
+    )
+    host = RuntimeHost(
+        lambda: MemoryRuntime(config, compiler=SemanticCompiler(backend, blocks=True, attempts=3))
+    )
+    try:
+        for k in range(8):
+            said = (f"会话{k}问一。", "好。", f"会话{k}问二。", "好。")
+            assert host.add(payload(f"s{k}", f"r{k}", 10 * k, *said))["blocks"] == 0
+        assert host.flush("u")["windows"] == 8
+        assert backend.peak == 4  # compile_concurrency, all of it, for one user
+        assert backend.calls == 16  # one step 1 and one step 2 per episode
+        rt = host.runtime
+        with rt.source._lock:
+            rows = rt.source._conn.execute(
+                "SELECT window_id, first_seq, last_seq, compiled, status FROM windows"
+            ).fetchall()
+        assert len(rows) == 8
+        for _, first, last, compiled, status in rows:
+            data = json.loads(compiled)
+            assert status == "done" and data["tail"] is False and data["archive"] is True
+            sessions = {m.session_id for m in rt.source.messages_between("u", first, last)}
+            assert len(sessions) == 1  # no window takes in another session's messages
+        threads = rt.source.threads("u")
+        assert len(threads) == 8 and all(x["summary"] for x in threads.values())
+        for x in threads.values():  # no stretch crosses a session
+            members = [host.call(rt.core.canonical.get, b) for b in x["members"]]
+            assert len({m.provenance.source_refs[0].session_id for m in members}) == 1
+        assert not rt.source.pending("u")
+    finally:
+        host.close()
+
+
+def test_window_ending_at_session_change_keeps_no_tail(tmp_path):
+    first = step1(("M1-M2", "人谈甲。", {}), ("M3-M4", "人谈乙。", {}))
+    close = {"stretches": [{"sbs": "s1-s2", "closed": True, "summary": "前因无，人谈甲乙。"}]}
+    backend = FakeBackend([first, json.dumps(close, ensure_ascii=False)])
+    rt = MemoryRuntime(
+        RuntimeConfig(
+            data_dir=tmp_path,
+            compiler={"type": "command", "argv": ["unused"]},
+            compile_window={"soft": 4, "hard": 8, "measure": "messages"},
+            raw_base=True,
+            raw_pieces=True,
+        ),
+        compiler=SemanticCompiler(backend, blocks=True, attempts=3),
+    )
+    try:
+        rt.add(payload("a", "ra", 0, "甲？", "好。", "乙？", "好。"))
+        assert rt.compiler.backend_calls() == {"step1": 0, "stretch": 0}
+        rt.add(payload("b", "rb", 10, "丙？", "好。", "丁？", "好。"))
+        # the session-a window closes its episode: no tail held, its stretch closed here
+        assert rt.compiler.backend_calls() == {"step1": 1, "stretch": 1}
+        first_seq = rt.source.seqs_between("u", 0, 2**62)[0]
+        status, data = rt.source.window(f"u:w{first_seq}")
+        assert status == "done" and data["tail"] is False and data["archive"] is True
+        assert data["kept"] == 4
+        (group,) = rt.source.threads("u").values()
+        assert group["summary"] == "前因无，人谈甲乙。"
+        assert len(rt.source.pending("u")) == 4  # session b waits for its own window
+    finally:
+        rt.close()

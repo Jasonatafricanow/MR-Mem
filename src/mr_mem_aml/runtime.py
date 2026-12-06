@@ -125,6 +125,9 @@ class AddJob:
     archive: bool = False
     # backfill of a deferred window: step 2 sees only what was said before the window
     backfill: bool = False
+    # one episode (a session or a stretch of it after a long pause) compiled beside others:
+    # its step 2 carries on only a stretch of its own session
+    parallel: bool = False
 
 
 class _SystemClock:
@@ -138,6 +141,7 @@ def build_backend(spec: dict):
             spec["argv"],
             timeout=spec.get("timeout", 600),
             stream_json=spec.get("stream_json", False),
+            env=spec.get("env"),
         )
     return OpenAICompatibleBackend(
         base_url=spec["base_url"],
@@ -745,6 +749,42 @@ class MemoryRuntime:
             return max(1, max(i for i in range(n + 1) if size[i] <= hard))
         return n if final and n else None
 
+    def _episode_break(self, prev, nxt) -> bool:
+        """A session change, or a long pause (compile_window.gap_minutes) at a turn boundary:
+        an episode ends. A reply that comes after the pause still answers the message before
+        it, so a pause inside a turn ends nothing."""
+        if nxt.session_id != prev.session_id:
+            return True
+        gap = self.config.compile_window.get("gap_minutes", 120) * 60
+        if not (
+            prev.time_given
+            and nxt.time_given
+            and (nxt.occurred_at - prev.occurred_at).total_seconds() >= gap
+        ):
+            return False
+        if self.config.scene == "work":  # after the person's feedback, before the next report
+            return prev.role == "user" and nxt.role != "user"
+        return nxt.role == "user" and prev.role != "user"  # the person speaks again
+
+    def plan_episodes(self, user_id: str, final: bool) -> list[tuple[int, int]]:
+        """Owner thread: the backlog cut into episodes ([first_seq, last_seq], at session
+        changes and long pauses), each compiled on its own - whole step 1 and step 2, its windows
+        in order - beside the others. Not ``final``: the last episode may still go on and is
+        left to the ordinary windows. Nothing while a journaled window waits to be applied."""
+        if self.source.open_window(user_id) is not None:
+            return []
+        pending = self.source.pending(user_id)
+        if not pending:
+            return []
+        episodes, start = [], 0
+        for i in range(1, len(pending)):
+            if self._episode_break(pending[i - 1][1], pending[i][1]):
+                episodes.append((pending[start][0], pending[i - 1][0]))
+                start = i
+        if final:
+            episodes.append((pending[start][0], pending[-1][0]))
+        return episodes
+
     def _window_job(
         self,
         user_id: str,
@@ -752,11 +792,15 @@ class MemoryRuntime:
         final: bool,
         archive: bool | None = None,
         request: dict | None = None,
+        within: tuple[int, int] | None = None,
+        parallel: bool = False,
     ) -> AddJob | None:
-        """Owner thread: the next due compile window of a user, if any."""
+        """Owner thread: the next due compile window of a user, if any. ``within``: only the
+        messages of one episode (plan_episodes), compiled beside other episodes."""
         archive = final if archive is None else archive
         request = request or {"request_id": None, "user_id": user_id, "session_id": None}
-        journaled = self.source.open_window(user_id)
+        # another episode's window may be journaled and not yet applied: never take it over
+        journaled = None if within is not None else self.source.open_window(user_id)
         if journaled is not None:  # crash between journal and apply: apply it
             wid, first, last, compiled = journaled
             messages = self.source.messages_between(user_id, first, last)
@@ -769,7 +813,7 @@ class MemoryRuntime:
             archive_flag = compiled.get("archive", not tail)
             window = (wid, seqs, tail)
             return AddJob(request, messages, (), {}, compiled, window, archive=archive_flag)
-        pending = self.source.pending(user_id)
+        pending = self.source.pending(user_id, within)
         # a forked session repeats its parent's messages (same role, words and time): those
         # were compiled where they were first stored, so a run of them is a window of raw
         # text only; what the fork goes on to say is compiled with them as CONTEXT and links
@@ -786,6 +830,7 @@ class MemoryRuntime:
                 {},
                 None,
                 (f"{user_id}:w{seqs[0]}", seqs, False),
+                parallel=parallel,
             )
         cut = next((i for i, (s, _) in enumerate(pending) if s in repeated), None)
         if cut is not None:  # copies come next: what is before them is a window of its own
@@ -796,12 +841,23 @@ class MemoryRuntime:
             return None
         seqs = tuple(seq for seq, _ in pending[:end])
         messages = tuple(m for _, m in pending[:end])
-        carry = not (final and end == len(pending))  # the last window keeps its tail
-        closes_archive = bool(archive) and end == len(pending)
+        # the next message waiting already starts another session or comes after a long pause:
+        # this window ends its episode - no tail held back for a session that is over, and its
+        # stretches close here instead of hanging open into the next session
+        episode_end = end < len(pending) and self._episode_break(
+            pending[end - 1][1], pending[end][1]
+        )
+        carry = not ((final and end == len(pending)) or episode_end)
+        closes_archive = (bool(archive) and end == len(pending)) or episode_end
         cap = int(self.config.compile_window.get("max_chars_per_user") or 0)
         if cap and (user_id in self._capped or self.source.chars_before(user_id, seqs[0]) >= cap):
             # a user's history past the cap keeps its raw text only (searchable as P1 is):
             # compile cost is every token read, and a few histories hold most of the tokens
+            if user_id not in self._capped:
+                log.warning(
+                    "user %s passed compile_window.max_chars_per_user=%d: the rest of the "
+                    "history keeps its raw text only (no SBs)", user_id, cap,
+                )
             self._capped.add(user_id)
             self._capped_windows.add(f"{user_id}:w{seqs[0]}")
         known = {"language": self.language_of(user_id)}
@@ -815,6 +871,7 @@ class MemoryRuntime:
             None,
             (f"{user_id}:w{seqs[0]}", seqs, carry),
             archive=closes_archive,
+            parallel=parallel,
         )
 
     def language_of(self, user_id: str) -> str:
@@ -1035,7 +1092,10 @@ class MemoryRuntime:
             placement = {}
             if compiled.get("deferred_reason"):
                 # step 1 deferred: the stretch left open before it must not wait across the gap
-                placement["sealed"] = self._seal_open_stretch(user_id, wid, last_seq, set())
+                placement["sealed"] = self._seal_open_stretch(
+                    user_id, wid, last_seq, set(),
+                    session=job.messages[0].session_id if job.parallel else None,
+                )
             self.source.add_to_window(wid, "placement", placement)
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
             is_archive = compiled.get(
@@ -1045,6 +1105,7 @@ class MemoryRuntime:
                 placement = yield from self._stretch(
                     user_id, scope, compiled, committed, at, tail=not is_archive,
                     before_seq=seqs[0] if job.backfill else None,
+                    session=job.messages[0].session_id if job.parallel else None,
                 )
             except CompileTransient:
                 raise  # the window stays 'compiled': the retry applies it (open_window)
@@ -1066,7 +1127,8 @@ class MemoryRuntime:
                     # the stretch left open before this window is sealed, so the bad o1..on
                     # never flow into the next window's step 2
                     "sealed": [] if job.backfill else self._seal_open_stretch(
-                        user_id, wid, last_seq, {m.memory_id for m in committed}
+                        user_id, wid, last_seq, {m.memory_id for m in committed},
+                        session=job.messages[0].session_id if job.parallel else None,
                     ),
                 }
                 if defer:
@@ -1122,16 +1184,23 @@ class MemoryRuntime:
         return {"window": wid, "messages": kept, "blocks": len(committed)}
 
     def _seal_open_stretch(
-        self, user_id: str, wid: str, last_seq: int, exclude: set[str]
+        self, user_id: str, wid: str, last_seq: int, exclude: set[str],
+        *, session: str | None = None,
     ) -> list[dict]:
         """Close every stretch left open (no summary) whose members are not this window's: one
         member stands alone again; more get a placeholder summary that `backfill` overwrites.
-        A window that failed must not hand its open o1..on on to the next one."""
+        A window that failed must not hand its open o1..on on to the next one. ``session``
+        (episodes compiled side by side): only that session's stretches - the others belong to
+        episodes still under way."""
         sealed: list[dict] = []
         for t, x in self.source.threads(user_id).items():
             if x["summary"] or set(x["members"]) & exclude:
                 continue
             mems = [m for b in x["members"] if (m := self.core.canonical.get(b)) is not None]
+            if session is not None and not (
+                mems and mems[-1].provenance.source_refs[-1].session_id == session
+            ):
+                continue
             receipt = f"seal:{wid}"
             if len(mems) < 2:
                 self.source.put_threads(
@@ -1146,6 +1215,12 @@ class MemoryRuntime:
         if sealed:
             self._bump_generation(user_id)
         return sealed
+
+    def _thread_session(self, thread: dict) -> str | None:
+        for b in reversed(thread["members"]):
+            if (m := self.core.canonical.get(b)) is not None:
+                return m.provenance.source_refs[-1].session_id
+        return None
 
     def _first_seq(self, memory_id: str) -> int:
         memory = self.core.canonical.get(memory_id)
@@ -1680,6 +1755,7 @@ class MemoryRuntime:
         tail: bool = True,
         before_seq: int | None = None,
         open_override: dict | None = None,
+        session: str | None = None,
     ):
         """layer2 "stretches" (docs/LCE_FROZEN.md): one call cuts the window's SBs into
         stretches, summarizes the closed ones once, says which earlier stretch one takes up
@@ -1711,6 +1787,8 @@ class MemoryRuntime:
                 live.pop(open_t, None)
         else:
             open_ = [t for t, x in live.items() if not x["summary"]]
+            if session is not None:  # side by side: only a stretch of this session carries on
+                open_ = [t for t in open_ if self._thread_session(live[t]) == session]
             open_t = max(open_, key=lambda t: live[t]["last_seq"]) if open_ else None
             open_ids = list(live[open_t]["members"]) if open_t else []
         open_mems = [m for b in open_ids if (m := self.core.canonical.get(b)) is not None]
