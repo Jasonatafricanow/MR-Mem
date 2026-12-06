@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Protocol
 
 from mr_mem_aml import moves as move_mode
+from mr_mem_aml._http import _ssl_context as _ssl_context
+from mr_mem_aml._http import _urlopen
 from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
@@ -292,6 +294,10 @@ class OpenAICompatibleBackend:
             if not key:
                 raise CompileError(f"environment variable {self.api_key_env} is not set")
             headers["Authorization"] = f"Bearer {key}"
+        elif "Authorization" not in headers and "aliyuncs.com" in self.url.lower():
+            key = os.environ.get("DASHSCOPE_API_KEY")
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def complete(self, prompt: str) -> str:
@@ -313,7 +319,7 @@ class OpenAICompatibleBackend:
             request = urllib.request.Request(self.url, data=body, method="POST", headers=headers)
             wait = min(2**attempt, 60)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with _urlopen(request, timeout=self.timeout) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 content = data["choices"][0]["message"]["content"]
                 if isinstance(content, str) and content.strip():
@@ -344,7 +350,14 @@ class OpenAICompatibleBackend:
                         f"compiler endpoint rejected the request: {last}"
                     ) from exc
                 if exc.code in (401, 403, 404):
-                    raise CompileError(f"compiler endpoint rejected the request: {last}") from exc
+                    hint = (
+                        ' (configure "api_key_env", e.g. "DASHSCOPE_API_KEY")'
+                        if exc.code in (401, 403) and not self.api_key_env
+                        else ""
+                    )
+                    raise CompileError(
+                        f"compiler endpoint rejected the request: {last}{hint}"
+                    ) from exc
                 transport = exc.code == 429 or exc.code >= 500
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if retry_after and retry_after.strip().isdigit():
@@ -513,6 +526,7 @@ class SemanticCompiler:
 
     def _ask_json(self, prompt: str, check, extract=move_mode.extract_json, *, stage="step1"):
         last = ""
+        errors: list[str] = []
         retry = prompt
         for _ in range(self.attempts):
             with self._calls_lock:
@@ -526,8 +540,12 @@ class SemanticCompiler:
                 return data
             except (ValueError, TypeError) as exc:
                 last = str(exc)
+                if last not in errors:
+                    errors.append(last)
+                prior = [e for e in errors if e != last]
+                keep = f"; also keep fixing: {' | '.join(prior)}" if prior else ""
                 retry = (
-                    prompt + f"\n\nYour previous output was invalid ({last}). "
+                    prompt + f"\n\nYour previous output was invalid ({last}{keep}). "
                     "Return the complete answer again in the requested format."
                 )
         raise CompileError(f"invalid compiler output after {self.attempts} attempts: {last}")
@@ -562,8 +580,13 @@ class SemanticCompiler:
         for p in paras:
             if move_mode.is_code(p):
                 shown.append(p[:200].rstrip() + "\n```" if len(p) > 200 else p)
+            elif len(p) > share:
+                tail_n = max(1, share // 3)
+                head_n = share - tail_n
+                piece = p[:head_n].rstrip() + " … " + p[-tail_n:].lstrip()
+                shown.append(re.sub(r"\n[ \t]*\n+", "\n", piece))
             else:
-                shown.append(p[:share].rstrip() + " …" if len(p) > share else p)
+                shown.append(re.sub(r"\n[ \t]*\n+", "\n", p))
         short = "\n\n".join(shown)
         if len(move_mode.paragraphs(short)) == len(paras):
             return short

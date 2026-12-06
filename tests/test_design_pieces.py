@@ -585,5 +585,403 @@ def test_holder_and_stance_suppress_subordinate_assistant_raw_on_hypothetical_or
         rt.close()
 
 
+def test_joint_assistant_unique_token_ranks_into_top_k_while_pure_ai_stays_silent(tmp_path: Path):
+    import re
+
+    class JointAndNoiseCompiler(LiveBackend):
+        def complete(self, prompt: str) -> str:
+            if _SBS.search(prompt):
+                return super().complete(prompt)
+            if "记住偏好：所有报表用表格输出" in prompt:
+                sbs = [
+                    {
+                        "turns": "M1",
+                        "text": "人要求所有报表默认使用表格格式输出",
+                        "holder": "self",
+                        "stance": "plan",
+                        "when": "before",
+                        "status": "confirmed",
+                        "standing": True,
+                    }
+                ]
+                return "ANALYSIS: st\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M1"
+            if "好，按这个费率和权限执行" in prompt:
+                sbs = [
+                    {
+                        "turns": "M1-M2",
+                        "text": "人确认采用助手建议的通道结算方案",
+                        "holder": "self",
+                        "stance": "plan",
+                        "when": "before",
+                        "status": "confirmed",
+                        "standing": False,
+                    },
+                    {
+                        "turns": "M3",
+                        "text": "助手单独补充了内部测试档位",
+                        "holder": "assistant",
+                        "stance": "claim",
+                        "when": "before",
+                        "status": "confirmed",
+                        "standing": False,
+                    },
+                ]
+                return "ANALYSIS: ok\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M3"
+            m = re.search(r"干扰讨论#(\d+)", prompt)
+            idx = m.group(1) if m else "0"
+            sbs = [
+                {
+                    "turns": "M1",
+                    "text": f"人提到日常费率接口方案杂项#{idx}",
+                    "holder": "self",
+                    "stance": "claim",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ]
+            return "ANALYSIS: n\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M1"
+
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 1, "hard": 2, "measure": "messages"},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={
+            "raw_k": 30,
+            "sb_k": 30,
+            "sbs": 16,
+            "by_stretch": True,
+            "told_finds": False,
+            "assistant": "told",
+            "raw_of_sb": "hits",
+            "hit_anchors": True,
+            "raw_under_sb": True,
+            "sb_raw": True,
+            "marks": False,
+        },
+    )
+    rt = MemoryRuntime(
+        config, compiler=SemanticCompiler(JointAndNoiseCompiler(), scene="chat", blocks=True)
+    )
+    try:
+        base_ts = 1_700_000_000_000
+        # Standing instruction occupying slot 0
+        rt.add(
+            {
+                "request_id": "req-st",
+                "user_id": "u1",
+                "session_id": "sess-st",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "记住偏好：所有报表用表格输出",
+                        "timestamp": base_ts,
+                    }
+                ],
+            }
+        )
+        # 16 human distractor sessions sharing generic words ("费率", "接口", "方案")
+        for i in range(16):
+            rt.add(
+                {
+                    "request_id": f"req-noise-{i}",
+                    "user_id": "u1",
+                    "session_id": f"sess-noise-{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"干扰讨论#{i}：普通费率与接口方案例行复盘说明。",
+                            "timestamp": base_ts + (i + 1) * 60_000,
+                        }
+                    ],
+                }
+            )
+        # Joint SB: only assistant mentions "0.12‰" and "只读"; M3 is pure-assistant SB
+        rt.add(
+            {
+                "request_id": "req-target",
+                "user_id": "u1",
+                "session_id": "sess-target",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "好，按这个费率和权限执行",
+                        "timestamp": base_ts + 20 * 60_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "已确认：通道手续费率 0.12‰，生产查询接口设为只读。",
+                        "timestamp": base_ts + 20 * 60_000 + 10_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "纯助手补充：测试环境虚设费率 9.99‰。",
+                        "timestamp": base_ts + 20 * 60_000 + 20_000,
+                    },
+                ],
+            }
+        )
+        rt.flush()
+
+        res = rt.search({"user_id": "u1", "query": "费率 接口 0.12‰ 只读", "top_k": 8})
+        assert len(res["data"]) <= 8
+        assert res["data"][0]["id"] == "standing"
+        text = "\n".join(i["content"] for i in res["data"])
+        assert "0.12‰" in text and "只读" in text
+
+        # Pure-assistant SB alone stays silent even on its exact token
+        pure_res = rt.search({"user_id": "u1", "query": "9.99‰ 虚设费率", "top_k": 8})
+        pure_text = "\n".join(i["content"] for i in pure_res["data"])
+        assert "9.99‰" not in pure_text
+    finally:
+        rt.close()
+
+
+def test_sub_ai_fetches_orphan_adjacent_assistant_reply_without_crossing_owned_sb(tmp_path: Path):
+    class OrphanReplyCompiler(LiveBackend):
+        def complete(self, prompt: str) -> str:
+            if _SBS.search(prompt):
+                return super().complete(prompt)
+            # M1 (user question) compiled alone; M2 (assistant reply) left orphan (no SB)!
+            # M3 (user) and M4 (assistant) each have their own distinct SB.
+            sbs = [
+                {
+                    "turns": "M1",
+                    "text": "人询问缓存熔断阈值配置",
+                    "holder": "self",
+                    "stance": "question",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+                {
+                    "turns": "M3",
+                    "text": "人确认数据库迁移排期",
+                    "holder": "self",
+                    "stance": "plan",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+                {
+                    "turns": "M4",
+                    "text": "助手列出迁移校验脚本清单",
+                    "holder": "assistant",
+                    "stance": "fact",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+            ]
+            return "ANALYSIS: o\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M4"
+
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 4, "hard": 8, "measure": "messages"},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={
+            "raw_k": 5,
+            "sb_k": 5,
+            "sbs": 2,
+            "by_stretch": True,
+            "told_finds": False,
+            "assistant": "told",
+            "raw_of_sb": "hits",
+            "hit_anchors": True,
+            "raw_under_sb": True,
+            "sb_raw": True,
+            "marks": False,
+        },
+    )
+    rt = MemoryRuntime(
+        config, compiler=SemanticCompiler(OrphanReplyCompiler(), scene="chat", blocks=True)
+    )
+    try:
+        rt.add(
+            {
+                "request_id": "req-o",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "缓存熔断阈值具体定在多少？",
+                        "timestamp": 1_700_000_000_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "缓存熔断阈值定为 3.5%，触发后自动降级。",
+                        "timestamp": 1_700_000_060_000,
+                    },
+                    {
+                        "role": "user",
+                        "content": "数据库迁移排期定在周五晚。",
+                        "timestamp": 1_700_000_120_000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "数据库迁移校验脚本：运行 verify_schema.py 检查索引。",
+                        "timestamp": 1_700_000_180_000,
+                    },
+                ],
+            }
+        )
+        rt.flush()
+
+        # Orphan seq+1 assistant reply is fetched under human question SB via sub_ai
+        q_res = rt.search({"user_id": "u1", "query": "缓存熔断阈值", "top_k": 10})
+        q_text = "\n".join(i["content"] for i in q_res["data"])
+        assert "缓存熔断阈值定为 3.5%" in q_text
+
+        # Owned independent assistant SB (M4) is NOT cross-pulled onto M3
+        db_res = rt.search({"user_id": "u1", "query": "数据库迁移排期", "top_k": 10})
+        db_text = "\n".join(i["content"] for i in db_res["data"])
+        assert "数据库迁移排期定在周五晚" in db_text
+        assert "verify_schema.py" not in db_text
+    finally:
+        rt.close()
+
+
+def test_search_per_request_include_standing_and_readout_tokens_override(tmp_path: Path):
+    from mr_mem_aml.runtime import InvalidRequest
+
+    class StandingAndWorkCompiler(LiveBackend):
+        def complete(self, prompt: str) -> str:
+            if _SBS.search(prompt):
+                return super().complete(prompt)
+            if "偏好使用深色主题和等宽字体" in prompt:
+                sbs = [
+                    {
+                        "turns": "M1",
+                        "text": "人偏好编辑器使用深色主题与等宽字体",
+                        "holder": "self",
+                        "stance": "plan",
+                        "when": "before",
+                        "status": "confirmed",
+                        "standing": True,
+                    }
+                ]
+                return "ANALYSIS: st\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M1"
+            sbs = [
+                {
+                    "turns": "M1",
+                    "text": "人记录服务压测与容量评估细节",
+                    "holder": "self",
+                    "stance": "fact",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ]
+            return "ANALYSIS: w\nJSON:\n" + json.dumps(sbs, ensure_ascii=False) + "\nSTOP: M1"
+
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        compile_window={"soft": 1, "hard": 2, "measure": "messages"},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={
+            "raw_k": 10,
+            "sb_k": 10,
+            "sbs": 4,
+            "by_stretch": True,
+            "told_finds": False,
+            "assistant": "told",
+            "raw_of_sb": "hits",
+            "hit_anchors": True,
+            "raw_under_sb": True,
+            "sb_raw": True,
+            "marks": False,
+            "readout_tokens": 110000,
+        },
+    )
+    rt = MemoryRuntime(
+        config, compiler=SemanticCompiler(StandingAndWorkCompiler(), scene="chat", blocks=True)
+    )
+    try:
+        base_ts = 1_700_000_000_000
+        rt.add(
+            {
+                "request_id": "req-st",
+                "user_id": "u1",
+                "session_id": "s-st",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "以后默认偏好使用深色主题和等宽字体来排版代码。",
+                        "timestamp": base_ts,
+                    }
+                ],
+            }
+        )
+        for i in range(4):
+            rt.add(
+                {
+                    "request_id": f"req-w{i}",
+                    "user_id": "u1",
+                    "session_id": f"s-w{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"压测批次#{i}：服务压测与容量评估详细日志，"
+                            + "记录各节点并发吞吐与内存水位基线数据。" * 15,
+                            "timestamp": base_ts + (i + 1) * 60_000,
+                        }
+                    ],
+                }
+            )
+        rt.flush()
+
+        # Default includes standing at slot 0
+        default_res = rt.search({"user_id": "u1", "query": "服务压测容量评估", "top_k": 5})
+        assert any(i["id"] == "standing" for i in default_res["data"])
+
+        # Per-request include_standing=False & readout_tokens=1200 omits standing and bounds tokens
+        off_res = rt.search(
+            {
+                "user_id": "u1",
+                "query": "服务压测容量评估",
+                "top_k": 5,
+                "include_standing": False,
+                "readout_tokens": 1200,
+            }
+        )
+        assert all(i["id"] != "standing" for i in off_res["data"])
+        total_toks = sum(lr.estimate_tokens(i["content"]) for i in off_res["data"])
+        assert total_toks <= 1400
+
+        # Directly querying the preference still recalls it as a normal line: item
+        pref_res = rt.search(
+            {
+                "user_id": "u1",
+                "query": "深色主题 等宽字体",
+                "top_k": 5,
+                "include_standing": False,
+                "readout_tokens": 1200,
+            }
+        )
+        assert all(i["id"] != "standing" for i in pref_res["data"])
+        line_items = [i for i in pref_res["data"] if i["id"].startswith("line:")]
+        assert any("深色主题" in i["content"] for i in line_items)
+
+        # Invalid types raise InvalidRequest (HTTP 400)
+        with pytest.raises(InvalidRequest, match="include_standing"):
+            rt.search({"user_id": "u1", "query": "q", "include_standing": "no"})
+        with pytest.raises(InvalidRequest, match="readout_tokens"):
+            rt.search({"user_id": "u1", "query": "q", "readout_tokens": -1})
+        with pytest.raises(InvalidRequest, match="readout_tokens"):
+            rt.search({"user_id": "u1", "query": "q", "readout_tokens": True})
+    finally:
+        rt.close()
+
+
 
 

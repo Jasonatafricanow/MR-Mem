@@ -245,7 +245,32 @@ def paragraphs(text: str) -> list[str]:
             cur = []
     if cur:
         out.append("\n".join(cur))
-    return out if len(out) >= 2 else [text.strip()]
+    if len(out) >= 2:
+        return out
+    stripped = text.strip()
+    if len(out) == 1 and "```" not in text and len(stripped) >= 240:
+        line_spans = [
+            (m.start(), m.end())
+            for m in re.finditer(r"[^\r\n]+", text)
+            if m.group(0).strip()
+        ]
+        if len(line_spans) >= 2:
+            spans: list[tuple[int, int]] = []
+            blk_s, blk_e = line_spans[0]
+            for ls, le in line_spans[1:]:
+                if blk_e - blk_s >= 280:
+                    spans.append((blk_s, blk_e))
+                    blk_s, blk_e = ls, le
+                else:
+                    blk_e = le
+            spans.append((blk_s, blk_e))
+            if len(spans) >= 2 and spans[-1][1] - spans[-1][0] < 100:
+                prev_s, _ = spans[-2]
+                _, last_e = spans.pop()
+                spans[-1] = (prev_s, last_e)
+            if len(spans) >= 2:
+                return [text[s:e] for s, e in spans]
+    return [stripped]
 
 
 def is_code(paragraph: str) -> bool:
@@ -1573,10 +1598,20 @@ def check_step1_chat(
                 if rejected_claims is not None:
                     rejected_claims.add(sb["situation"].rsplit(" [", 1)[0])
                 raise ValueError("An SB crosses sessions. Compile each session's turns separately.")
-    if rejected_claims and any(
-        sb["situation"].rsplit(" [", 1)[0] in rejected_claims for sb in sbs
-    ):
-        raise ValueError("Earlier mixed SB text was reused. Rewrite it from the corrected sources.")
+    if rejected_claims:
+        reused = next(
+            (
+                txt
+                for sb in sbs
+                if (txt := sb["situation"].rsplit(" [", 1)[0]) in rejected_claims
+            ),
+            None,
+        )
+        if reused is not None:
+            raise ValueError(
+                "Earlier mixed SB text was reused. Rewrite it from the corrected sources "
+                f'(reused: "{reused[:80]}").'
+            )
     if required_sources and texts:
         missing = {
             i for i, _, _ in coverage_gaps(sbs, roles[:done], texts[:done], words=3, cjk_chars=4)

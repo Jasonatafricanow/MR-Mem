@@ -86,3 +86,24 @@ def test_hyde_is_only_used_as_sparse_recall_fallback():
     result = provider.search(MemoryRetrievalQuery(memory().scope, "q", limit=3))
     assert [item.memory_id for item in result] == ["m1", "m2", "m3"]
     assert expander.calls == ["q"]
+
+
+def test_bm25_preserves_decimal_and_percent_permille_tokens():
+    toks = lexical_tokens("结果 0.12‰ 正常 3.5%")
+    assert "0.12" in toks and "0.12‰" in toks
+    assert "3.5" in toks and "3.5%" in toks
+    assert "1.2.3" not in lexical_tokens("version 1.2.3")
+    assert lexical_tokens("MacBook M4 / ORA-00942") == ("macbook", "m4", "ora", "00942")
+
+    exact = memory("m_rate", content="通道手续费标准为 0.12‰，折扣 3.5%")
+    noise = replace(
+        memory("m_noise", content="今天 12 点开会，状态 0 异常"),
+        sync=replace(memory("m_noise").sync, idempotency_key="m_noise"),
+    )
+    provider = BM25RetrievalProvider((exact, noise))
+    assert [
+        c.memory_id for c in provider.search(MemoryRetrievalQuery(exact.scope, "0.12‰", limit=5))
+    ] == ["m_rate"]
+    assert [
+        c.memory_id for c in provider.search(MemoryRetrievalQuery(exact.scope, "0.12", limit=5))
+    ] == ["m_rate"]
