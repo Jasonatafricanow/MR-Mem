@@ -6,8 +6,8 @@
 3. 再读 `LCE_DESIGN.md`（v8）。其中部分段落已过期，标了〔11-10〕；和冻结定义冲突时，以冻结定义为准。
 
 逐条实验结果在两份文档里：
-- `C:\projects\mrmem-eval\local\LCE_OPEN_ITEMS.md`，记到 6.93；
-- `C:\projects\mrmem-eval\local\struct_evidence_1113.md`，记到 §52。
+- `mrmem-eval/local/LCE_OPEN_ITEMS.md`，记到 6.93；
+- `mrmem-eval/local/struct_evidence_1113.md`，记到 §52。
 
 上一份交接是 `mrmem-eval/local/HANDOFF_1108.md`。
 
@@ -26,12 +26,12 @@ LCE 的目标是让记忆"知道就是知道，不知道就是不知道"。
 
 | 位置 | 内容 | 远端状态 |
 |---|---|---|
-| `C:\projects\MR-Mem-pathA`，分支 `dev` | 在线编译和读出的主线。11-23 起全量编译历史用的就是它 | 比远端多 1 个提交：`e993b14`（agent_steps），未推 |
+| MR-Mem 主仓库，分支 `dev` | 在线编译和读出的主线。11-23 起全量编译历史用的就是它 | 比远端多 1 个提交：`e993b14`（agent_steps），未推 |
 | 同上，未提交 | `docs/LCE_DESIGN.md` 11-18 加的 28 行（§4.2、§4.4.1 的核对）；本文件 | 未提交 |
 | 同上，未提交，属于别的会话，**别动** | `docs/AML.md`、`src/mr_mem_aml/server.py`、`tests/test_aml_runtime.py`、`run_dev_v3.sh` | 未提交 |
-| `C:\projects\w\MR-Mem-design`，分支 `test/design-1113` | 11-11～11-18 的结构实验（见下方说明） | 比 dev 多 24 个提交，**从没推过** |
+| 独立工作树 `MR-Mem-design`，分支 `test/design-1113` | 11-11～11-18 的结构实验（见下方说明） | 比 dev 多 24 个提交，**从没推过** |
 | `feat/up-index`（2 个提交）、`feat/compile-links`（10 个提交） | 11-13 的向上索引、编译时连线 | 只在本地，没推 |
-| `C:\projects\mrmem-eval\local` | 全部评测脚本、证据文档、`history_1123` 的编译产物 | **不是 git 仓库，没有任何备份** |
+| 本地评测归档 `mrmem-eval/local` | 全部评测脚本、证据文档、`history_1123` 的编译产物 | 独立本地归档，不随公开代码仓发布 |
 | NAS 上的 `mrmem-vector`（8880） | 11-23～11-30 编好并合并过的会话历史 | 线上在用 |
 
 `test/design-1113` 上的实验：
@@ -313,7 +313,7 @@ LCE 的目标是让记忆"知道就是知道，不知道就是不知道"。
 | `mrmem-eval/local/struct_evidence_1113.md` | 11-13～11-18 的证据；§46–§52 是召回拆解和 SB 粒度 |
 | `mrmem-eval/local/struct_1113/` | 本轮脚本（见下方说明） |
 | `mrmem-eval/local/history_1123/` | 全量历史编译和合并（见下方说明） |
-| `C:\projects\atlas\docs\方案_MR-Mem会话编译接入Atlas.md` | 编译结果接入 Atlas 做可视化的方案 |
+| `atlas/docs/方案_MR-Mem会话编译接入Atlas.md`（外部仓库） | 编译结果接入 Atlas 做可视化的方案 |
 
 `struct_1113/` 里的脚本按用途分：
 - 证据分布：`support_scan`、`spread`、`why_rank`；
