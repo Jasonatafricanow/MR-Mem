@@ -200,6 +200,8 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 
 ## Architecture
 
+One-page map (module dependencies, interface contracts, pitfalls already hit): [ARCHITECTURE.md](ARCHITECTURE.md).
+
 MR-Mem is a sidecar: when a host already keeps the conversation, the host's store stays the
 authority for the raw text and MR-Mem keeps only what it compiled, with references back.
 Standalone (as in AML) it keeps the raw messages itself. The boundaries — what MR-Mem owns,
