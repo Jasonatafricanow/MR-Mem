@@ -1091,3 +1091,74 @@ def test_window_ending_at_session_change_keeps_no_tail(tmp_path):
         assert len(rt.source.pending("u")) == 4  # session b waits for its own window
     finally:
         rt.close()
+
+
+def test_command_timeouts_are_transient_never_deferred(tmp_path):
+    import sys
+
+    from mr_mem_aml.compiler import CommandBackend, CompileError, CompileTransportError
+
+    slow = CommandBackend([sys.executable, "-c", "import time; time.sleep(5)"],
+                          timeout=0.5, attempts=1)
+    with pytest.raises(CompileTransportError):
+        slow.complete("x")
+    # the relay's own timeout: it exits non-zero saying so
+    said = "codex relay (m/low) failed: timeout after 600s"
+    relay = CommandBackend(
+        [sys.executable, "-c", f"import sys; sys.exit({said!r})"],
+        attempts=1,
+    )
+    with pytest.raises(CompileTransportError):
+        relay.complete("x")
+    broken = CommandBackend([sys.executable, "-c", "import sys; sys.exit('unknown flag --x')"],
+                            attempts=1)
+    with pytest.raises(CompileError) as caught:
+        broken.complete("x")
+    assert not isinstance(caught.value, CompileTransportError)
+
+    class Busy:
+        def complete(self, prompt):
+            raise CompileTransportError("compiler command failed: timeout")
+
+    from mr_mem_aml.runtime import CompileTransient
+
+    rt = runtime(tmp_path, Busy(), 2)
+    try:
+        with pytest.raises(CompileTransient):
+            rt.add(payload("s", "r", 0, "订座。", "好。"))
+        assert not rt.source.deferred_windows("u")  # not taken for a bad window
+        assert rt.source.pending("u")  # still waiting for the retry
+    finally:
+        rt.close()
+
+
+def test_episode_wave_starts_oldest_first(tmp_path):
+    backend = _ConcurrentBackend(delay=0.01)
+    started: list[str] = []
+    answer = backend.complete
+
+    def recording(prompt):
+        if not ("SBS" in prompt and "stretches" in prompt):
+            started.append(backend._re.findall(r"人\] (会话\d+)", prompt)[-1])
+        return answer(prompt)
+
+    backend.complete = recording
+    config = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": 100, "hard": 100, "measure": "messages"},
+        compile_concurrency=1,
+        raw_base=True,
+        raw_pieces=True,
+    )
+    host = RuntimeHost(
+        lambda: MemoryRuntime(config, compiler=SemanticCompiler(backend, blocks=True, attempts=3))
+    )
+    try:
+        for k in range(5):
+            said = (f"会话{k}问一。", "好。", f"会话{k}问二。", "好。")
+            host.add(payload(f"s{k}", f"r{k}", 10 * k, *said))
+        assert host.flush("u")["windows"] == 5
+        assert started == [f"会话{k}" for k in range(5)]
+    finally:
+        host.close()

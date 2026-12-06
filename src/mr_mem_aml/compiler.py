@@ -82,6 +82,15 @@ class CompletionBackend(Protocol):
     def complete(self, prompt: str) -> str: ...
 
 
+# a CLI's own failure text that means "try again later" (codex_relay: "timeout after 600s")
+_TRANSIENT_CLI = re.compile(
+    r"timed?[ _-]?out|\b429\b|rate[ _-]?limit|too many requests|"
+    r"\b50[0-4]\b|service unavailable|bad gateway|connection (?:reset|refused|aborted)|"
+    r"temporarily unavailable",
+    re.I,
+)
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -132,7 +141,13 @@ class CommandBackend:
             errors="replace",
             env=self.env,
         )
-        timer = threading.Timer(self.timeout, proc.kill)
+        fired: list[bool] = []
+
+        def expire() -> None:
+            fired.append(True)
+            proc.kill()
+
+        timer = threading.Timer(self.timeout, expire)
         timer.start()
         answer, status = "", "no result event"
         try:
@@ -152,6 +167,8 @@ class CommandBackend:
         finally:
             timer.cancel()
             _kill_tree(proc)
+        if fired and not answer:  # killed at our timeout: transient, never a bad window
+            raise subprocess.TimeoutExpired(self.argv, self.timeout)
         return subprocess.CompletedProcess(self.argv, 0 if answer else 1, answer, status)
 
     def _run(self, prompt: str) -> subprocess.CompletedProcess:
@@ -202,7 +219,7 @@ class CommandBackend:
 
     def complete(self, prompt: str) -> str:
         last = ""
-        timed_out = False
+        timed_out = False  # any attempt ran into the timeout (ours or the CLI's own)
         prompt = self.PREAMBLE + prompt
         for attempt in range(1, self.attempts + 1):
             try:
@@ -211,12 +228,13 @@ class CommandBackend:
                 last = "timeout"
                 timed_out = True
             else:
-                timed_out = False
                 if result.returncode == 0 and result.stdout.strip():
                     return result.stdout
                 last = (result.stderr or result.stdout or "")[-2000:]
+                timed_out = timed_out or bool(_TRANSIENT_CLI.search(last))
             time.sleep(min(2**attempt, 30))
         if timed_out:
+            # a loaded machine or a busy endpoint: retried later (503), never deferred
             raise CompileTransportError(f"compiler command failed: {last}")
         raise CompileError(f"compiler command failed: {last}")
 

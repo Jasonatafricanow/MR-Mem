@@ -158,8 +158,12 @@ class RuntimeHost:
 
         workers = min(len(episodes), max(1, runtime.config.compile_concurrency))
         windows, failures = 0, []
+        # oldest first: the pool hands out queued episodes in submission (FIFO) order, so each
+        # episode that starts later sees the cross-session STEPS and settles candidates the
+        # earlier ones have already stored
+        ordered = sorted(episodes, key=lambda e: e[0])
         with ThreadPoolExecutor(workers, thread_name_prefix="mr-mem-episode") as pool:
-            for future in [pool.submit(run, e) for e in episodes]:
+            for future in [pool.submit(run, e) for e in ordered]:
                 try:
                     windows += future.result()
                 except Exception as exc:  # noqa: BLE001 - the other episodes still finish
