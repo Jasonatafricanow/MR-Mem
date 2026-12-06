@@ -98,6 +98,7 @@ class Message:
     content: str
     record_id: str = ""
     occurred_at: str | None = None
+    speaker: str = ""
 
 
 _SLOTS = threading.Semaphore(16)  # System One takes about 20 calls a second per workspace
@@ -264,8 +265,9 @@ class DecisionBypass:
 
     @staticmethod
     def _shown(m: Message) -> str:
-        # as measured (2026-10-31): the role and the words, no ids or times added
-        return f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}"
+        # as measured (2026-10-31): the role/speaker and the words, no ids or times added
+        who = m.speaker or ("User" if m.role == "user" else "Assistant")
+        return f"{who}: {m.content}"
 
     def _contradiction(self, question: str, hits: list[Message], lang: str) -> str | None:
         # the person's messages only: the model sometimes takes the assistant's words for theirs.

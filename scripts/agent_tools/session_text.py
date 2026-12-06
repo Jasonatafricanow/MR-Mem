@@ -1,5 +1,5 @@
-"""The cleaning a session transcript goes through before compile, so that a message read back from the
-original file reads as it was compiled: noise stripped, secrets redacted, pasted text marked.
+"""The cleaning a session transcript goes through before compile, so that a message read back from
+the original file reads as it was compiled: noise stripped, secrets redacted, pasted text marked.
 INC_RE / EXC_RE keep a corpus about one project apart from turns about other projects."""
 
 from __future__ import annotations

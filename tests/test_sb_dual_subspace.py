@@ -32,7 +32,11 @@ class _SubspaceTestEmbedding:
         v0 = 1.0 if ("看车" in t or "二手车" in t or "车商" in t or "车主" in t) else 0.0
         v1 = 1.0 if ("网关" in t or "api" in t or "套壳" in t or "算力" in t) else 0.0
         v2 = 1.0 if ("拉面" in t or "午饭" in t or "咖喱" in t) else 0.0
-        v3 = 1.0 if ("垄断" in t or "双向抽成" in t or "渠道信息差" in t or "真实履约" in t) else 0.0
+        v3 = (
+            1.0
+            if ("垄断" in t or "双向抽成" in t or "渠道信息差" in t or "真实履约" in t)
+            else 0.0
+        )
         if v0 == v1 == v2 == v3 == 0.0:
             return (0.1, 0.1, 0.1, 0.1)
         return (v0, v1, v2, v3)
@@ -134,7 +138,9 @@ def test_qdrant_dual_subspace_and_cross_domain_logic_discovery(tmp_path: Path) -
                 },
                 {
                     "turns": "M5-M6",
-                    "text": "人批评套壳 API 网关不提供算力调度却抽成，愿为真实网关容灾付费，助手同意。",
+                    "text": (
+                        "人批评套壳 API 网关不提供算力调度却抽成，愿为真实网关容灾付费，助手同意。"
+                    ),
                     "matter": "批评套壳 API 网关无算力增值却加价抽成，愿为网关高可用调度付费",
                     "logic": "反对凭借渠道信息差垄断进行双向抽成，认可按真实履约价值付费",
                     "holder": "self",
@@ -212,11 +218,23 @@ def test_qdrant_dual_subspace_and_cross_domain_logic_discovery(tmp_path: Path) -
                 "user_id": "u1",
                 "session_id": "s1",
                 "messages": [
-                    {"role": "user", "content": "看车还要收费，车商垄断信息两头吃，真服务我愿给钱", "timestamp": 1700000000000},
-                    {"role": "assistant", "content": "确实信息不对称。", "timestamp": 1700000001000},
+                    {
+                        "role": "user",
+                        "content": "看车还要收费，车商垄断信息两头吃，真服务我愿给钱",
+                        "timestamp": 1700000000000,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "确实信息不对称。",
+                        "timestamp": 1700000001000,
+                    },
                     {"role": "user", "content": "中午去吃了一碗拉面。", "timestamp": 1700000100000},
                     {"role": "assistant", "content": "挺好。", "timestamp": 1700000101000},
-                    {"role": "user", "content": "那些套壳API网关没算力调度还抽水，真做容灾我愿付费", "timestamp": 1700000200000},
+                    {
+                        "role": "user",
+                        "content": "那些套壳API网关没算力调度还抽水，真做容灾我愿付费",
+                        "timestamp": 1700000200000,
+                    },
                     {"role": "assistant", "content": "同意。", "timestamp": 1700000201000},
                 ],
             }
@@ -226,7 +244,7 @@ def test_qdrant_dual_subspace_and_cross_domain_logic_discovery(tmp_path: Path) -
         scope = user_scope("u1")
         matter_vecs = rt.index.vectors_for_scope(scope)
         logic_vecs = rt.index.logic_vectors_for_scope(scope)
-        # All 3 SBs have V_matter; ONLY the 2 principle-bearing SBs have V_logic (ramen SB excluded!)
+        # All 3 SBs have V_matter; only the 2 principle-bearing SBs have V_logic (ramen excluded)
         assert len(matter_vecs) == 3
         assert len(logic_vecs) == 2
 
@@ -235,7 +253,7 @@ def test_qdrant_dual_subspace_and_cross_domain_logic_discovery(tmp_path: Path) -
         attrs_by_id = {m.memory_id: dict(m.attributes) for m in all_mems}
         assert sum(1 for a in attrs_by_id.values() if "logic" in a) == 2
 
-        # Cross-domain discovery finds (housing SB, API gateway SB) with logic_sim=1.0, matter_sim=0.0!
+        # Cross-domain discovery finds (housing SB, API gateway SB) with logic_sim=1.0, matter=0.0
         bridges = cross_domain_logic_pairs(
             matter_vecs, logic_vecs, min_logic_sim=0.8, max_matter_sim=0.3
         )
@@ -378,7 +396,9 @@ def test_cross_domain_pairs_skip_same_stretch_and_discover_endpoint_plus_logic_k
             [
                 {
                     "turns": "M1-M2",
-                    "text": "人批评套壳 API 网关不提供算力调度却抽成，愿为真实网关容灾付费，助手同意。",
+                    "text": (
+                        "人批评套壳 API 网关不提供算力调度却抽成，愿为真实网关容灾付费，助手同意。"
+                    ),
                     "matter": "批评套壳 API 网关无算力增值却加价抽成，愿为网关高可用调度付费",
                     "logic": "反对凭借渠道信息差垄断进行双向抽成，认可按真实履约价值付费",
                     "holder": "self",
@@ -391,16 +411,6 @@ def test_cross_domain_pairs_skip_same_stretch_and_discover_endpoint_plus_logic_k
             ensure_ascii=False,
         )
         + "\nSTOP: M2"
-    )
-    stretch_s1 = json.dumps(
-        {
-            "stretches": [
-                {"sbs": "s1", "from": None, "closed": True, "summary": "前因无，人质疑二手车商双向收费。"},
-                {"sbs": "s2", "from": None, "closed": True, "summary": "前因无，人记录午饭吃拉面。"},
-            ],
-            "settles": {},
-        },
-        ensure_ascii=False,
     )
 
     cfg_path = tmp_path / "runtime_discover.json"
@@ -450,7 +460,11 @@ def test_cross_domain_pairs_skip_same_stretch_and_discover_endpoint_plus_logic_k
                 "user_id": "u1",
                 "session_id": "sess-housing",
                 "messages": [
-                    {"role": "user", "content": "看车还要收费，二手车商靠车源独家两头吃", "timestamp": 1700000000000},
+                    {
+                        "role": "user",
+                        "content": "看车还要收费，二手车商靠车源独家两头吃",
+                        "timestamp": 1700000000000,
+                    },
                     {"role": "assistant", "content": "确实。", "timestamp": 1700000001000},
                     {"role": "user", "content": "中午去吃了一碗拉面。", "timestamp": 1700000100000},
                     {"role": "assistant", "content": "好吃吗？", "timestamp": 1700000101000},
@@ -475,7 +489,11 @@ def test_cross_domain_pairs_skip_same_stretch_and_discover_endpoint_plus_logic_k
                 "user_id": "u1",
                 "session_id": "sess-gateway",
                 "messages": [
-                    {"role": "user", "content": "套壳API网关无算力调度还加价抽水", "timestamp": 1700000200000},
+                    {
+                        "role": "user",
+                        "content": "套壳API网关无算力调度还加价抽水",
+                        "timestamp": 1700000200000,
+                    },
                     {"role": "assistant", "content": "同意。", "timestamp": 1700000201000},
                 ],
             }

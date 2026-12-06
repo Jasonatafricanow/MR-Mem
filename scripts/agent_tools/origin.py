@@ -91,7 +91,7 @@ def current(path: Path) -> Path | None:
 
 
 def messages(stem: str) -> tuple[Path, list[dict]] | None:
-    """(original file, its messages in compile order with line numbers), or None if the file is gone."""
+    """(original file, messages in compile order with line numbers), or None if gone."""
     path = find_file(stem)
     if path is None:
         return None
@@ -101,7 +101,7 @@ def messages(stem: str) -> tuple[Path, list[dict]] | None:
 
 
 def read(path: Path) -> list[dict]:
-    """A session file's messages with line numbers, whatever project it is about; [] if it is gone."""
+    """A session file's messages with line numbers, whatever project it is about; [] if gone."""
     now = current(path)
     if now is None:
         return []
@@ -120,7 +120,7 @@ def recent_files(n: int) -> list[Path]:
 
 
 def _codex_subagent(path: Path) -> bool:
-    """Codex keeps its subagents' sessions (guardian reviews) beside the person's, with their words."""
+    """Codex keeps its subagents' sessions (guardian reviews) beside the person's."""
     if not _is_codex(path):
         return False
     with path.open(encoding="utf-8", errors="replace") as h:

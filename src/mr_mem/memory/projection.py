@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -45,11 +46,31 @@ class ProjectionQueue:
             (f"projection-{identity}", memory_id, target),
         )
 
-    def pending(self, limit: int, *, target: str | None = None) -> tuple[ProjectionIntent, ...]:
+    def pending(
+        self,
+        limit: int,
+        *,
+        target: str | None = None,
+        memory_ids: Sequence[str] | None = None,
+    ) -> tuple[ProjectionIntent, ...]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
         if target is not None:
             require_non_empty(target, "target")
+        if memory_ids is not None:
+            ids = tuple(dict.fromkeys(memory_ids))
+            if not ids:
+                return ()
+            placeholders = ",".join("?" * len(ids))
+            return tuple(
+                ProjectionIntent(*row)
+                for row in self.__conn.execute(
+                    "SELECT * FROM projection_intents WHERE status != 'succeeded' "
+                    f"AND (? IS NULL OR target=?) AND memory_id IN ({placeholders}) "
+                    "ORDER BY intent_id LIMIT ?",
+                    (target, target, *ids, limit),
+                )
+            )
         return tuple(
             ProjectionIntent(*row)
             for row in self.__conn.execute(
@@ -161,10 +182,12 @@ class ProjectionWorker:
             validate_queue(queue)
         self._target = target
 
-    def run_once(self, *, limit: int = 32) -> tuple[int, int]:
+    def run_once(
+        self, *, limit: int = 32, memory_ids: Sequence[str] | None = None
+    ) -> tuple[int, int]:
         """Return success/failure counts; each pending intent attempted at most once."""
         succeeded = failed = 0
-        for intent in self._queue.pending(limit, target=self._target):
+        for intent in self._queue.pending(limit, target=self._target, memory_ids=memory_ids):
             self._queue.begin_attempt(intent.intent_id)
             memory = self._queue.get(intent.memory_id)
             if memory is None:

@@ -265,14 +265,19 @@ class LogicBridgeCandidate:
     separation_gain: float
 
 
+MAX_DISCOVER_NODES = 512
+
+
 def cross_domain_logic_pairs(
     matter_vecs: Mapping[str, Sequence[float] | np.ndarray],
     logic_vecs: Mapping[str, Sequence[float] | np.ndarray],
     *,
     unit_of: Mapping[str, str] | None = None,
+    sb_order: Mapping[str, int] | None = None,
     min_logic_sim: float = 0.40,
     max_matter_sim: float = 0.58,
     top_k: int = 20,
+    max_nodes: int = MAX_DISCOVER_NODES,
 ) -> list[LogicBridgeCandidate]:
     """Find SB pairs with strong alignment in V_logic yet distinct surface domains in V_matter.
 
@@ -282,8 +287,16 @@ def cross_domain_logic_pairs(
       are skipped so intra-episode continuity never crowds out cross-episode bridges.
     - Pairs sharing the same concrete topic (`matter_sim > max_matter_sim`) are filtered out
       because ordinary `V_matter` retrieval already links them.
+    - Caps pairwise scan at `max_nodes` most recent SBs so query-less `/discover` never allocates
+      unbounded O(N^2) matrices on the storage thread.
     """
     ids = sorted(i for i in logic_vecs if i in matter_vecs)
+    if max_nodes > 0 and len(ids) > max_nodes:
+        if sb_order is not None:
+            ids = sorted(ids, key=lambda i: (sb_order.get(i, 0), i))[-max_nodes:]
+        else:
+            ids = ids[-max_nodes:]
+        ids.sort()
     if len(ids) < 2 or top_k < 1:
         return []
 
@@ -297,24 +310,23 @@ def cross_domain_logic_pairs(
     l_sim = l_mat @ l_mat.T
     m_sim = m_mat @ m_mat.T
 
+    mask = np.triu((l_sim >= min_logic_sim) & (m_sim <= max_matter_sim), k=1)
+    ii, jj = np.nonzero(mask)
     cands: list[LogicBridgeCandidate] = []
-    n = len(ids)
-    for i in range(n):
-        ua = unit_of.get(ids[i], "") if unit_of is not None else ""
-        for j in range(i + 1, n):
-            if ua and unit_of is not None and ua == unit_of.get(ids[j], ""):
-                continue
-            ls = float(l_sim[i, j])
-            ms = float(m_sim[i, j])
-            if ls >= min_logic_sim and ms <= max_matter_sim:
-                cands.append(
-                    LogicBridgeCandidate(
-                        left_id=ids[i],
-                        right_id=ids[j],
-                        logic_sim=ls,
-                        matter_sim=ms,
-                        separation_gain=ls - ms,
-                    )
-                )
+    for i_idx, j_idx in zip(ii.tolist(), jj.tolist(), strict=True):
+        ua = unit_of.get(ids[i_idx], "") if unit_of is not None else ""
+        if ua and unit_of is not None and ua == unit_of.get(ids[j_idx], ""):
+            continue
+        ls = float(l_sim[i_idx, j_idx])
+        ms = float(m_sim[i_idx, j_idx])
+        cands.append(
+            LogicBridgeCandidate(
+                left_id=ids[i_idx],
+                right_id=ids[j_idx],
+                logic_sim=ls,
+                matter_sim=ms,
+                separation_gain=ls - ms,
+            )
+        )
     cands.sort(key=lambda c: (-c.logic_sim, -c.separation_gain, c.left_id, c.right_id))
     return cands[:top_k]

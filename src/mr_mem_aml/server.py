@@ -359,6 +359,10 @@ class RuntimeHost:
                     self._finish(job, compiled)
                     windows += 1
                 self._drive_steps(runtime.close_open_stretches(user))
+                if runtime.index is not None:
+                    from mr_mem_aml.source_store import user_scope
+
+                    self.call(runtime.index.retry_pending_logic, user_scope(user))
         return {"status": "ok", "windows": windows}
 
     def health(self) -> dict:
