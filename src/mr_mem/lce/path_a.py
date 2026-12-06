@@ -33,7 +33,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mr_mem.contracts import Scope
@@ -141,18 +141,26 @@ class TenseStore:
 
     def settle(self, memory_id: str, *, at: datetime, by: str) -> None:
         with self.conn:
+            # A replay can encounter a legacy window-end timestamp for the same evidence.
+            self.conn.execute(
+                "DELETE FROM settled WHERE memory_id = ? AND by_memory_id = ? AND settled_at <> ?",
+                (memory_id, by, at.isoformat()),
+            )
             self.conn.execute(
                 "INSERT OR IGNORE INTO settled VALUES (?, ?, ?)", (memory_id, at.isoformat(), by)
             )
 
-    def side(self, memory_id: str, now: datetime, content: str) -> str | None:
-        """Which side of the terminator at message time ``now``; None when not on a line."""
+    def side(
+        self, memory_id: str, now: datetime, content: str, tz: timedelta = timedelta(0)
+    ) -> str | None:
+        """Which side of the terminator at message time ``now``; None when not on a line.
+        ``tz``: the offset from UTC of the clock the content states its times on."""
         row = self.conn.execute(
             "SELECT happened FROM said WHERE memory_id = ?", (memory_id,)
         ).fetchone()
         if row is None:
             return None
-        if row[0] or ((end := stated_end(content)) is not None and end <= now):
+        if row[0] or ((end := stated_end(content)) is not None and end - tz <= now):
             return PAST
         settled = self.conn.execute(
             "SELECT 1 FROM settled WHERE memory_id = ? AND settled_at <= ? LIMIT 1",
@@ -162,14 +170,16 @@ class TenseStore:
 
     def settled_by(self, memory_id: str, now: datetime) -> list[str]:
         """The Blocks that settled this one by ``now``, in order."""
-        return [
-            r[0]
-            for r in self.conn.execute(
-                "SELECT by_memory_id FROM settled WHERE memory_id = ? AND settled_at <= ? "
-                "ORDER BY settled_at",
-                (memory_id, now.isoformat()),
+        return list(
+            dict.fromkeys(
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT by_memory_id FROM settled WHERE memory_id = ? AND settled_at <= ? "
+                    "ORDER BY settled_at, by_memory_id",
+                    (memory_id, now.isoformat()),
+                )
             )
-        ]
+        )
 
     def confirmed(self, memory_id: str, now: datetime) -> bool | None:
         """Said as happened, or settled by a later Block by ``now``. Unlike ``side``, a stated time
@@ -202,8 +212,12 @@ class PathATree:
         products: MemoryProductStore,
         fingerprint: str,
         evidence_time: EvidenceTime | None = None,
+        said_time: EvidenceTime | None = None,
+        tz_minutes: int = 0,
     ) -> None:
         self.scope = scope
+        # the times stated in the content are on the person's clock: this offset from UTC
+        self.tz = timedelta(minutes=tz_minutes)
         self.canonical = canonical
         self.products = products
         base = scope_root(root, scope)
@@ -212,7 +226,9 @@ class PathATree:
         self.tense = TenseStore(base / "tense.sqlite")
         self.rejections = RejectionStore(base / "rejections.sqlite")
         self.view = LineGraphView(store=self.lines, read_state=self._state)
+        self._has_evidence_clock = evidence_time is not None
         self.evidence_time = evidence_time or (lambda memory: memory.occurred_at)
+        self._said_time = said_time
 
     def close(self) -> None:
         self.lines.close()
@@ -249,10 +265,50 @@ class PathATree:
     def side(self, node_id: str, now: datetime) -> str | None:
         block_id = self.lines.get_node(node_id).block_id
         memory = self.canonical.get(block_id)
-        return self.tense.side(block_id, now, "" if memory is None else memory.content)
+        return self.tense.side(block_id, now, "" if memory is None else memory.content, self.tz)
 
     def confirmed(self, node_id: str, now: datetime) -> bool | None:
         return self.tense.confirmed(self.lines.get_node(node_id).block_id, now)
+
+    def settle(
+        self,
+        target_id: str,
+        *,
+        by: CommittedMemory,
+        fallback_at: datetime | None = None,
+    ) -> bool:
+        """Record settlement at the setter's evidence time; reject backdated settlements."""
+        if target_id == by.memory_id:
+            return False
+        target_mem = self.canonical.get(target_id)
+        if target_mem is None:
+            return False
+        if self._has_evidence_clock:
+            by_ev = self.evidence_time(by)
+            target_start = (
+                self._said_time(target_mem)
+                if self._said_time is not None
+                else self.evidence_time(target_mem)
+            )
+            if by_ev is not None and target_start is not None and by_ev < target_start:
+                return False
+            by_at = by_ev or max(
+                (r.occurred_at for r in by.provenance.source_refs),
+                default=fallback_at or by.occurred_at,
+            )
+        else:
+            by_at = max(
+                (r.occurred_at for r in by.provenance.source_refs),
+                default=fallback_at or by.occurred_at,
+            )
+            target_start = min(
+                (r.occurred_at for r in target_mem.provenance.source_refs),
+                default=target_mem.occurred_at,
+            )
+            if by_at < target_start:
+                return False
+        self.tense.settle(target_id, at=by_at, by=by.memory_id)
+        return True
 
     # -- compile input -----------------------------------------------------
 
@@ -398,7 +454,9 @@ class PathATree:
                 if target is None:
                     result.failures.append(f"{block.memory_id}: cannot settle {ref}")
                     continue
-                self.tense.settle(target, at=at, by=memory.memory_id)
+                if not self.settle(target, by=memory, fallback_at=at):
+                    result.failures.append(f"{block.memory_id}: refused backdated settle {ref}")
+                    continue
                 result.settled += 1
             lines = []  # only refs to an earlier place: no cycle, no made-up id (design 4.2)
             for line in block.lines:

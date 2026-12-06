@@ -9,22 +9,27 @@
 ![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 
 **A memory system that keeps what was said as the authority and what it understood as a
-traceable projection.** MR-Mem stores every message as raw evidence, compiles the
-conversation into semantic blocks (**SB**s — one thing being talked about), links the blocks
-into **Lines** (how a matter moved on) and cuts Lines into **stretches**, each summarized
-once as cause → who → when → what → outcome. A question is answered from that structure:
-raw hits lead to their SBs, the SBs to their stretches, and each SB brings back the exact
-words it was compiled from. Nothing the compiler wrote replaces the source; every projection
-can be followed back to it.
+traceable projection.** MR-Mem stores every message as raw evidence, compiles conversations
+into **minimal complete semantic blocks** (**SB**s — enough context to avoid taking words out
+of context without collapsing distinct turns of an argument into a stretch summary; secondary
+numbers, code and dates stay in the raw text), and projects each SB into a dual-subspace
+point cloud: `V_matter` (proposition stripped of conversational framing) and sparse `V_logic`
+(domain-agnostic causal, contractual or strategic relational patterns). Windows close at
+natural breakpoints, cutting progression into **stretches** summarized once as
+cause → who → when → what → outcome, while two-scale spatial geometry (fine SB mutual-kNN +
+closed stretch centroids, zero LLM calls) gathers cross-session threads. Questions are
+answered through **SB ↔ raw bidirectional pointers**: raw piece hits resolve upward to their
+SBs, hit SBs pull back exact source spans (`own`, `pasted` attachments and `standing`
+preferences), assistant verbosity is down-weighted before retrieval pool truncation, and
+named human peers in group chats stay intact.
 
 ```text
-raw messages ──BM25 + vectors (RRF)──▶ raw evidence      (P1 baseline)
-   │ compile in windows, closing at natural breakpoints
+raw messages (human / named peers / down-weighted AI) ──BM25 + vectors (RRF)──▶ raw evidence (P1)
+   │ compile in natural-breakpoint windows (≤ 2 calls/window), slicing spans & two-way pointers
    ▼
-SB: one matter talked about ── carries pointers to its words
-   │ links: "this step carries that one on"
-   ▼
-Line ──▶ stretches with cause → who → when → what → outcome   (LCE)
+SB: minimal complete unit ◀──two-way index (own / pasted / standing)──▶ exact raw spans
+   ├─▶ V_matter (propositional) ──▶ stretches (cause→who→when→what→outcome) ──▶ Line / Tree (Path B)
+   └─▶ V_logic (sparse relational) ──▶ cross-domain structural discovery (/discover, logic_k)
 ```
 
 **One example, end to end** (message text made up; field names and the note text are the real ones from [`compiler.py`](src/mr_mem_aml/compiler.py), [`line_read.py`](src/mr_mem_aml/line_read.py) and [`decision.py`](src/mr_mem_aml/decision.py)):
@@ -43,16 +48,17 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 
 | | |
 |---|---|
-| **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)), then public BEAM, PersonaMem-v2 and CLBench sets locally |
-| **What is on `main`** | The submitted version plus the post-competition changes measured as gains: SBs carried with their linked steps, message times written into the readout, and precise readout (only the SBs the search found carry their words; dev set 37.1 → 43.1, stable over two answer passes) |
+| **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)), plus public BEAM, PersonaMem-v2, CLBench and CLBench-Life locally |
+| **What is on `main`** | The submitted version plus the first wave of measured post-competition gains: SBs carried with their linked steps, message years written into the readout, and precise readout (dev set 37.1 → 43.1, stable over two answer passes) |
+| **What is on `dev`** | Unified LCE & bidirectional precise readout: calibrated SB granularity with `V_matter` / `V_logic` dual subspaces, `/discover` cross-domain pattern discovery, natural-breakpoint stretch gating, multi-speaker interleaved chats, two-scale spatial skeleton (Path B), and full two-way pointer completion + assistant down-weighting (**33/33 = 100%** deterministic gold raw delivery, −72% long-chat AI noise, **53.45** overall / **60.00** clean E2E on fixed `gemini-4-hydrogen-low` vs P1 36.21 / 42.00, zero recompilation) |
 | **How it got here** | [Research log](docs/DEVLOG.md) — what was built, what was dropped and why |
 | **Design** | [Frozen definitions](docs/LCE_FROZEN.md) · [LCE design](docs/LCE_DESIGN.md) · [technical report](docs/TECHNICAL_REPORT.md) · [configuration guide](docs/CONFIG_GUIDE.md) |
 
 | Branch | What it holds |
 |---|---|
-| `main` | The version above |
+| `main` | The submitted version plus the first post-competition baseline |
 | `feat/aml-20261013` | The AML submission, frozen |
-| `dev` | Ongoing work; experimental switches default off |
+| `dev` | Active trunk (dual-subspace point cloud, two-way precise readout, assistant down-weighting, spatial gathering; experimental switches default off) |
 
 Scores are development measurements on public data and one official run, not independent
 validation.
@@ -85,7 +91,7 @@ final figure.
 | | Submitted configuration |
 |---|---|
 | Suite size | Textual Memory track: 6,000+ evaluation instances, about 300M tokens ([official description](https://github.com/AML-memory/agent-memory-leaderboard)) |
-| Compiler | DeepSeek v4.1 flash (1017), 2 calls per window |
+| Compiler | DeepSeek v4.1 flash (1017), at most 2 calls per window |
 | Embeddings | qwen3.7-text-embedding-flash, cached locally |
 | Spend | compiler about ¥130 + embeddings about ¥5 ≈ **¥135** (about ¥0.45 per million tokens of the suite) |
 | Run | a free cloud instance (7.8 GB RAM), 31 h 39 min |
@@ -97,48 +103,55 @@ not from doing less:
   compile time (SBs, stretch summaries); Search hands over those products instead of having
   a model reread the raw text for every question.
 - **An SB carries the gist; details stay in the source.** An SB says who did what about
-  which matter; numbers, code and steps are not copied in but reached by index. Compiler
-  output stays short (BEAM held-out set: 660k input tokens produce 40k output tokens).
-- **Windows close at natural breakpoints, two calls each.** One call cuts SBs; one cuts
-  stretches and writes each closed stretch's summary once, never rewritten.
+  which matter; numbers, code and steps are not copied in but reached by two-way index.
+  Compiler output stays short (BEAM held-out set: 660k input tokens produce 40k output tokens).
+- **Windows close at natural breakpoints, at most two calls each.** Step 1 cuts SBs and raw
+  spans; Step 2 runs only when a natural breakpoint or open-stretch soft cap is reached and
+  writes each closed stretch's summary once, never rewritten.
 - **Search calls no compiler model.** Readout is retrieval plus following the index;
   embeddings are cached by text hash, so restarts and repeated text cost nothing.
 
-**What it cost, and the fix after the run**
+**Post-competition evolution: from source recovery to bidirectional precise readout (`main` → `dev`)**
 
-The cheap compiler left marks: stretch summaries sometimes carry an old plan's numbers,
-and knowledge-update questions pick the old value. But the post-mortem found the main loss
-on explicit recall was in the readout: nine in ten gold evidence items reached the readout,
-only four in ten as the original words; the rest arrived only as an SB's gist (the
-submitted readout gave only the raw hits, and SBs reached through Lines or stretches
-carried no source words, [technical report §5.2](docs/TECHNICAL_REPORT.md)). After the run,
-SBs return with the words they point to. The compilation is unchanged and the cost barely
-moves:
+Post-mortem analysis showed the main loss on explicit recall was in readout: nine in ten gold
+evidence items reached the readout, but only four in ten arrived as original words
+([technical report §5.2](docs/TECHNICAL_REPORT.md)). Two stages addressed this without
+increasing compile cost:
 
-| Local public data (no evaluation data used) | Submitted | After | P1, top 100 raw |
-|---|---|---|---|
-| BEAM 100K held-out: gold evidence present as original words | 51.8% | **89.4%** | 79.4% |
-| PersonaMem-v2 32K: same | 65.9% | **98.2%** | |
+1. **Source recovery and anchor precision (on `main`):** Anchor SBs return with the source
+   words they point to while Line-extended steps stay single-line. Gold raw delivery rose
+   from 51.8% → **89.4%** on BEAM 100K held-out (P1 top 100: 79.4%) and 65.9% → **98.2%** on
+   PersonaMem-v2 32K.
+2. **Dual-subspace geometry, complete two-way pointers and assistant down-weighting (on `dev`):**
+   - **Structure & spatial layer:** Calibrated SBs as minimal complete semantic units,
+     separated `V_matter` (removing conversational framing anisotropy) from sparse `V_logic`
+     (enabling `/discover` across stretches sharing underlying causal or strategic patterns),
+     added zero-LLM two-scale spatial gathering (Path B), and added multi-speaker interleaved
+     conversation support.
+   - **Precise readout & AI down-weighting:** Normalized generic speaker tags so assistant
+     turns are pre-filtered before retrieval pool truncation, reconnected downward pointers
+     for `pasted` documents (coalescing consecutive chunks cleanly) and `standing`
+     preferences, and prevented defective prior AI turns from polluting document-rich human
+     SBs. Across four heterogeneous dev suites (BEAM 500K, PM2 128K, CLBench, CLBench-Life;
+     zero recompilations, fixed `gemini-4-hydrogen-low` reader), deterministic gold raw
+     delivery reached **33/33 (100%)** (vs P1@10 63.6%, P1@30 81.8%), long-chat AI raw noise
+     dropped **72%**, and E2E score reached **53.45** overall / **60.00** on clean items (vs
+     P1 36.21 / 42.00).
 
-This is evidence recall, not answer score. The answer-score gain is still being measured:
-precise readout moved the dev set 37.1 → 43.1 (stable over two answer passes); the other
-changes stayed within answer noise ([research log](docs/DEVLOG.md)).
-
-**Known limits.** 59.78 is the platform's re-score of the submitted run; the fix above was
-made after the run and is not in that number, so its effect on the answer score waits for
-the next AML round. The weakest areas in the preliminary sub-scores (the leaderboard does not
+**Known limits.** 59.78 is the platform's re-score of the submitted run; the post-competition
+changes above were made after the run and are not in that number, so their effect on the
+answer score waits for the next AML round. The weakest areas in the preliminary sub-scores (the leaderboard does not
 publish all of them) are personalization and care (E, 47.21: preference following 48.42,
 background and health 46.28) and deletion and forgetting (D3, 20.00): explicit standing instructions are pinned,
 but health context and implicit preferences stay in ordinary gist-only SBs (without attached
 source text in the submitted run), and forget requests are only split out by keyword rather
 than filtered out of retrieval. Details in [technical report §4.1 and §6.4](docs/TECHNICAL_REPORT.md).
 
-**Reading the result.** 59.78 is 2.5 points from the top five, and both governance
-sub-scores are among the leaders; the spend is a public, reproducible number. Most entries
-have not published their cost, so no cost-effectiveness optimum is claimed here — just one
-point others can compare against: the Full track for ¥135, with code and configuration on
-[`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013).
-Re-runs are welcome, and so are other teams' cost figures.
+**Reading the result.** 59.78 on AML Full is 2.5 points from the top five, and both governance
+sub-scores are among the leaders; the spend is a public, reproducible number (¥135 for the
+Full track, code and configuration on
+[`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)).
+No cost-effectiveness optimum is claimed here — just one concrete point for comparison.
 
 
 ## Start here
@@ -181,8 +194,8 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 |---|---|
 | `src/mr_mem/memory` | MemoryCore: canonical semantic memory, admission through SourceRefs, BM25 / vector / RRF retrieval, Threads |
 | `src/mr_mem/integrations`, `src/mr_mem/lce` | Path A: mature Threads and complete cognition handed to LCE Lines; one unified read path |
-| `src/mr_mem_aml` | The AML service: raw store, compiler (SBs, stretches), Line tree, readout (`line_read.py`), HTTP server |
-| `tests/` | Contract tests for the above |
+| `src/mr_mem_aml` | The AML service: raw & two-way pointer store, natural-breakpoint gated compiler (dual-subspace `matter`/`logic` SBs, stretches), Line tree & two-scale spatial gathering, precise readout (`line_read.py`), HTTP server (`/add`, `/search`, `/discover`, `/admin/flush`, `/health`) |
+| `tests/` | Contract and regression tests for the above |
 | `docs/` | Design, decisions, reports — start from the [documentation map](docs/README.md) |
 
 ## Architecture

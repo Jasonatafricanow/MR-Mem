@@ -22,6 +22,7 @@
   },
   "search_mode": "path_a",
   "raw_base": true,
+  "raw_pieces": true,
   "append_options": true,
   "skip_rejected_compiles": true,
   "keep_raw_on_compile_failure": true,
@@ -35,14 +36,14 @@
   "scene": "chat",
   "compile_input": {
     "assistant_head": 600,
-    "blocks": true
+    "blocks": true,
+    "max_open_stretch": 12
   },
   "compile_window": {
     "soft": 40000,
     "hard": 80000,
     "measure": "chars",
-    "max_messages": 200,
-    "max_chars_per_user": 10000000
+    "max_messages": 200
   },
   "compile_concurrency": 8,
   "line_read": {
@@ -59,6 +60,7 @@
     "marks": false,
     "raw_of_sb": "hits",
     "hit_anchors": true,
+    "told_finds": false,
     "thread_span": true,
     "forget_scope": true,
     "sb_raw": true,

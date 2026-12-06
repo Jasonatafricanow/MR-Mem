@@ -9,7 +9,10 @@ Concurrency model:
   The model call dominates Add latency, so different users compile concurrently,
   bounded by ``compile_concurrency``.
 - Requests of one ``user_id`` are serialized end to end, so each chunk compiles
-  with the context and known lines its predecessors produced.
+  with the context and known lines its predecessors produced. A backlog that spans several
+  episodes (session changes, long pauses) is compiled episode by episode side by side, at most
+  ``compile_concurrency`` at once (a sliding wave): each episode runs its whole step 1 + step 2,
+  its own windows in order.
 
 ``X-MRMem-Search-Mode: baseline|path_a`` overrides the configured read mode per
 request, so one compiled dataset can be evaluated in both modes.
@@ -29,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import (
     CompileFailed,
+    CompileTransient,
     ConflictingReplay,
     InvalidRequest,
     MemoryRuntime,
@@ -100,11 +104,18 @@ class RuntimeHost:
             from mr_mem_aml.runtime import _echo
 
             request, blocks = job.request, 0
+            if self._run_episodes(request["user_id"], final=False):
+                # the episodes took the backlog: what is due now starts after them
+                job = self.call(
+                    runtime._window_job, request["user_id"], final=False, request=request
+                )
             while job is not None:
                 try:
                     with self._compile_slots:
                         compiled = runtime.compile_job(job)
                     blocks += self._finish(job, compiled)["blocks"]
+                except CompileTransient:
+                    raise  # 503 with Retry-After; never 200 over a window left half done
                 except CompileFailed as exc:
                     runtime.window_failures += 1
                     log.warning("window %s not compiled yet: %s", job.window[0], str(exc)[:300])
@@ -118,7 +129,57 @@ class RuntimeHost:
         """runtime.finish_steps: its store work on the owner thread, its model calls (step 2,
         threads, summaries) off it, each under a compile slot, so users place in parallel and
         calls that need nothing of each other go together."""
-        steps = self.runtime.finish_steps(job, compiled)
+        return self._drive_steps(self.runtime.finish_steps(job, compiled))
+
+    def _run_episodes(self, user: str, final: bool) -> int:
+        """A backlog of two or more episodes (runtime.plan_episodes): each episode compiled on
+        its own, whole step 1 + step 2, its windows in order, up to compile_concurrency
+        episodes at once - a sliding wave, the next one starting as one ends. The step 1 prompt
+        and its STEPS stay as they are; an episode just sees the earlier steps compiled by
+        then. Called under the user's lock. Returns the number of windows compiled."""
+        runtime = self.runtime
+        episodes = self.call(runtime.plan_episodes, user, final)
+        if len(episodes) < 2:
+            return 0
+
+        def run(episode) -> int:
+            done = 0
+            while (
+                job := self.call(
+                    runtime._window_job, user, final=True, archive=True,
+                    within=episode, parallel=True,
+                )
+            ) is not None:
+                with self._compile_slots:
+                    compiled = runtime.compile_job(job)
+                self._finish(job, compiled)
+                done += 1
+            return done
+
+        workers = min(len(episodes), max(1, runtime.config.compile_concurrency))
+        windows, failures = 0, []
+        # oldest first: the pool hands out queued episodes in submission (FIFO) order, so each
+        # episode that starts later sees the cross-session STEPS and settles candidates the
+        # earlier ones have already stored
+        ordered = sorted(episodes, key=lambda e: e[0])
+        with ThreadPoolExecutor(workers, thread_name_prefix="mr-mem-episode") as pool:
+            for future in [pool.submit(run, e) for e in ordered]:
+                try:
+                    windows += future.result()
+                except Exception as exc:  # noqa: BLE001 - the other episodes still finish
+                    failures.append(exc)
+        for exc in failures:
+            if isinstance(exc, CompileTransient):
+                raise exc
+        for exc in failures:
+            if not isinstance(exc, CompileFailed):
+                raise exc
+        for exc in failures:  # raw stays searchable; the episode's rest goes to the next pass
+            runtime.window_failures += 1
+            log.warning("episode of %s not compiled yet: %s", user, str(exc)[:300])
+        return windows
+
+    def _drive_steps(self, steps):
         sent, thrown = None, None
         while True:
             try:
@@ -255,7 +316,10 @@ class RuntimeHost:
                 final, state["final"], state["again"] = state["final"], False, False
             try:
                 with self._user_lock({"user_id": user}):
-                    while (job := self.call(runtime._window_job, user, final=final)) is not None:
+                    self._run_episodes(user, final)
+                    while (
+                        job := self.call(runtime._window_job, user, final=final, archive=False)
+                    ) is not None:
                         with self._compile_slots:
                             compiled = runtime.compile_job(job)
                         self._finish(job, compiled)
@@ -297,7 +361,11 @@ class RuntimeHost:
                 self.flush(payload["user_id"])  # nothing to do once the history is compiled
         self._warm(payload)
         found = self.call(runtime.search, payload, mode=mode)
-        if runtime.decision is not None and (mode or runtime.config.search_mode) == "path_a":
+        if (
+            runtime.decision is not None
+            and runtime.decision.notes
+            and (mode or runtime.config.search_mode) == "path_a"
+        ):
             # the decision model's calls off the owner thread; the hits read on it
             question, hits, lang = self.call(runtime.decision_hits, payload)
             note = runtime.decision.note(question, hits, lang)
@@ -314,36 +382,81 @@ class RuntimeHost:
                 )
         return found
 
+    def discover(self, payload: object) -> dict:
+        runtime = self.runtime
+        if (
+            runtime.config.compile_before_search
+            and isinstance(payload, dict)
+            and isinstance(payload.get("user_id"), str)
+        ):
+            if self._background:
+                idle = (
+                    self._kick(payload["user_id"], final=True)
+                    if self._background.get("search_closes_tail", True)
+                    else self._compiling(payload["user_id"])
+                )
+                if idle is not None:
+                    idle.wait(float(self._background.get("search_wait", 15)))
+            else:
+                self.flush(payload["user_id"])
+        self._warm(payload)
+        return self.call(runtime.discover_logic, payload)
+
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of one user's history (or every user's), tail included: as Add does,
         under that user's lock with the model call off the owner thread, so a user still adding
         is never compiled from two threads at once."""
         runtime = self.runtime
-        users = [user_id] if user_id else list(self.call(runtime.source.users_with_pending))
+        users = [user_id] if user_id else list(self.call(runtime.source.users_to_flush))
         windows = 0
         for user in users:
             with self._user_lock({"user_id": user}):
-                while (job := self.call(runtime._window_job, user, final=True)) is not None:
+                windows += self._run_episodes(user, final=True)
+                while (
+                    job := self.call(runtime._window_job, user, final=True, archive=True)
+                ) is not None:
                     with self._compile_slots:
                         compiled = runtime.compile_job(job)
                     self._finish(job, compiled)
                     windows += 1
+                self._drive_steps(runtime.close_open_stretches(user))
+                if runtime.index is not None:
+                    from mr_mem_aml.source_store import user_scope
+
+                    self.call(runtime.index.retry_pending_logic, user_scope(user))
         return {"status": "ok", "windows": windows}
 
     def health(self) -> dict:
         runtime = self.runtime
         config = runtime.config
+        deferred = self.call(runtime.source.deferred_windows)
         return {
             "status": "ok",
             "search_mode": config.search_mode,
             "dense": runtime.index is not None,
             "hyde": config.hyde,
             "compile_concurrency": config.compile_concurrency,
+            # windows refused or failing validation, passed over until `mr-mem-aml backfill`
+            "windows_deferred": len(deferred),
+            "windows_deferred_list": [
+                {
+                    "window": w,
+                    "user_id": u,
+                    "first_seq": f,
+                    "last_seq": last,
+                    "stage": "step2" if (c.get("placement") or {}).get("degraded_stretch")
+                    else "step1",
+                    "reason": c.get("deferred_reason", "")[:200],
+                }
+                for w, u, f, last, c in deferred[:50]
+            ],
             # compiles that failed after their retries (e.g. output cut at max_tokens) and kept
             # only their raw text, and those the endpoint refused: 0 window_failures alone hid them
             "compile_failed_kept_raw": runtime.compile_failed_kept_raw,
             "compile_rejected": runtime.compile_rejected,
             "compile_capped": runtime.compile_capped,
+            "stretch_calls": runtime.stretch_calls,
+            "stretch_skipped_no_bp": runtime.stretch_skipped_no_bp,
             "decision": runtime.decision.health() if runtime.decision else {"configured": False},
             "background_compile": (
                 {
@@ -447,6 +560,8 @@ def make_handler(host: RuntimeHost, token: str | None):
                     return done(host.add(payload))
                 if route == "/search":
                     return done(host.search(payload, self.headers.get("X-MRMem-Search-Mode")))
+                if route == "/discover":
+                    return done(host.discover(payload))
                 if route == "/admin/flush":
                     return self._send(200, host.flush())
                 return self._send(404, {"error": "not found"})
@@ -480,6 +595,14 @@ def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
     token = os.environ.get(config.auth_token_env) if config.auth_token_env else None
     if config.auth_token_env and not (token and token.strip()):
         raise ValueError("configured authentication environment variable is missing or empty")
+    # No-auth mode is a local development contract, never a public listener.
+    import ipaddress
+    try:
+        loopback = ipaddress.ip_address(config.host).is_loopback
+    except ValueError:
+        loopback = config.host.lower() == "localhost"
+    if not token and not loopback:
+        raise ValueError("non-loopback listeners require auth_token_env authentication")
     return _Server((config.host, config.port), make_handler(host, token))
 
 
