@@ -683,3 +683,222 @@ def test_tail_raw_uses_same_character_and_token_pools(together, raw_under):
     assert "Friday" in bounded and line_read.estimate_tokens(bounded) <= 150
     also_hit = render(10000, raw_hits=["change"])
     assert also_hit.count("A waits until Friday.") == 1 and "B is done" not in also_hit
+
+
+def _drive_gen(gen):
+    sent = None
+    while True:
+        try:
+            call = gen.send(sent)
+        except StopIteration as done:
+            return done.value
+        fn, *args = call
+        sent = fn(*args)
+
+
+def test_progress_candidates_per_anchor_dewrapped_and_split_entity_slots():
+    from mr_mem_aml.runtime import _entity_tokens
+
+    assert "A" in _entity_tokens("A 服务迁到 NAS")
+    assert "a" not in _entity_tokens("have a coffee")
+    assert "fnos" in _entity_tokens("冷备切到 fnOS 阵列")
+
+    base = datetime(2026, 3, 1, tzinfo=UTC)
+    recent = [f"recent_{i}" for i in range(6)]
+    tree_open = SimpleNamespace(confirmed=lambda *_: False)
+
+    # 1. Equal 4-slot check on 1A + 3B window + de-wrapped matter cache reuse (0 embed misses)
+    old_1a3b = ["A_plan", "B_1", "B_2", "B_3", "B_4", "unrel"]
+    keys_1 = old_1a3b + recent
+    matter_of = {
+        "A_plan": "A 服务迁到 NAS",
+        "B_1": "B 任务一",
+        "B_2": "B 任务二",
+        "B_3": "B 任务三",
+        "B_4": "B 任务四",
+        "unrel": "无关事项",
+        **{r: r for r in recent},
+    }
+    mem_1 = {
+        k: SimpleNamespace(
+            memory_id=k,
+            content=f"人计划处理 {matter_of[k]}。",
+            attributes=(("matter", matter_of[k]),),
+            occurred_at=base + timedelta(days=i),
+        )
+        for i, k in enumerate(keys_1)
+    }
+    q_matters = ["A 延到周五", "B 进展一", "B 进展二", "B 进展三"]
+    anchors_1 = [
+        SimpleNamespace(content=f"人汇报 {q}。", attributes=(("matter", q),))
+        for q in q_matters
+    ]
+    vec_1 = {matter_of[k]: (0.0, 1.0) for k in keys_1}
+    vec_1.update({q: (0.0, 1.0) for q in q_matters})
+    vec_1[matter_of["A_plan"]] = (1.0, 0.0)
+    vec_1[matter_of["unrel"]] = (-1.0, 0.0)
+    vec_1["A 延到周五"] = (1.0, 0.0)
+
+    misses = []
+    rt_1 = SimpleNamespace(
+        core=SimpleNamespace(canonical=mem_1),
+        embedding=True,
+        _vectors=dict(vec_1),
+        _embed_texts=lambda xs: misses.extend(xs) or [(0.0, 1.0) for _ in xs],
+        _matter_text=MemoryRuntime._matter_text,
+        _plain_sb=MemoryRuntime._plain_sb,
+        _wake_lex_text=MemoryRuntime._wake_lex_text,
+    )
+    _, woken_4 = _drive_gen(
+        MemoryRuntime._progress_candidates(
+            rt_1,
+            tree_open,
+            {k: k for k in keys_1},
+            anchors_1,
+            at=base + timedelta(days=40),
+            max_woken=4,
+        )
+    )
+    assert "A_plan" in woken_4 and "unrel" not in woken_4
+    assert misses == []  # de-wrapped matter hits _vectors directly without re-embedding plain_sb
+
+    # 2. Single-char uppercase 'A' recalled at cosine 0 without matching lowercase English 'a'
+    old_a = ["plan_A", "english_a", *[f"maint_{i}" for i in range(4)]]
+    keys_a = old_a + recent
+    texts_a = {
+        "plan_A": "计划迁 A 服务",
+        "english_a": "have a coffee",
+        **{f"maint_{i}": f"常规巡检{i}" for i in range(4)},
+        **{r: r for r in recent},
+    }
+    mem_a = {
+        k: SimpleNamespace(
+            memory_id=k,
+            content=texts_a[k],
+            attributes=(("matter", texts_a[k]),),
+            occurred_at=base + timedelta(days=i),
+        )
+        for i, k in enumerate(keys_a)
+    }
+    vec_a = {texts_a[k]: (0.0, 1.0) for k in keys_a}
+    vec_a["计划迁 A 服务"] = (1.0, 0.0)
+    vec_a["have a coffee"] = (1.0, 0.0)
+    q_a = "A 延到周五 and grab a snack"
+    vec_a[q_a] = (0.0, 1.0)
+    rt_a = SimpleNamespace(
+        core=SimpleNamespace(canonical=mem_a),
+        embedding=True,
+        _vectors=vec_a,
+        _embed_texts=lambda xs: [(0.0, 1.0) for _ in xs],
+        _matter_text=MemoryRuntime._matter_text,
+        _plain_sb=MemoryRuntime._plain_sb,
+        _wake_lex_text=MemoryRuntime._wake_lex_text,
+    )
+    _, prog_a = _drive_gen(
+        MemoryRuntime._progress_candidates(
+            rt_a,
+            tree_open,
+            {k: k for k in keys_a},
+            [SimpleNamespace(content=q_a, attributes=())],
+            at=base + timedelta(days=40),
+        )
+    )
+    assert "plan_A" in prog_a and "english_a" not in prog_a
+
+    # 3. Rare entity 'fnOS' rescued via dedicated lexical slot despite 12 high-cosine competitors
+    cand_13 = [f"vec_cand_{i:02d}" for i in range(12)] + ["fnos_plan"]
+    keys_13 = cand_13 + recent
+    texts_13 = {
+        **{f"vec_cand_{i:02d}": f"高频常规任务{i:02d}" for i in range(12)},
+        "fnos_plan": "冷备切到 fnOS 存储池",
+        **{r: r for r in recent},
+    }
+    q_13 = ["fnOS 周五迁移"] + [f"锚点查询{i}" for i in range(1, 6)]
+    vec_13 = {}
+    for idx in range(6):
+        q_vec = [0.0] * 7
+        q_vec[idx] = 1.0
+        vec_13[q_13[idx]] = tuple(q_vec)
+        c1 = [0.0] * 7
+        c1[idx], c1[6] = 0.8, 0.6
+        c2 = [0.0] * 7
+        c2[idx], c2[6] = 0.6, 0.8
+        vec_13[texts_13[f"vec_cand_{2 * idx:02d}"]] = tuple(c1)
+        vec_13[texts_13[f"vec_cand_{2 * idx + 1:02d}"]] = tuple(c2)
+    vec_13[texts_13["fnos_plan"]] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    for r in recent:
+        vec_13[r] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    mem_13 = {
+        k: SimpleNamespace(
+            memory_id=k,
+            content=texts_13[k],
+            attributes=(("matter", texts_13[k]),),
+            occurred_at=base + timedelta(days=i),
+        )
+        for i, k in enumerate(keys_13)
+    }
+    rt_13 = SimpleNamespace(
+        core=SimpleNamespace(canonical=mem_13),
+        embedding=True,
+        _vectors=vec_13,
+        _embed_texts=lambda xs: [(0.0,) * 7 for _ in xs],
+        _matter_text=MemoryRuntime._matter_text,
+        _plain_sb=MemoryRuntime._plain_sb,
+        _wake_lex_text=MemoryRuntime._wake_lex_text,
+    )
+    _, prog_13 = _drive_gen(
+        MemoryRuntime._progress_candidates(
+            rt_13,
+            tree_open,
+            {k: k for k in keys_13},
+            [SimpleNamespace(content=q, attributes=(("matter", q),)) for q in q_13],
+            at=base + timedelta(days=40),
+            max_woken=12,
+        )
+    )
+    woken_only = [b for b in prog_13 if b in cand_13]
+    assert len(woken_only) == 12
+    assert "fnos_plan" in woken_only
+
+
+def test_link_steps_wakes_rare_entity_open_plan_across_sessions(tmp_path):
+    rt = make_runtime(tmp_path, FakeBackend([]))
+    try:
+        base = datetime(2026, 3, 1, tzinfo=UTC)
+        pool = {}
+        # 1 older open plan on 'A' + 1 older open plan on 'fnOS' + 10 filler open plans
+        items = [
+            ("old_A", "计划把 A 服务迁到机房", True),
+            ("old_en_a", "have a coffee break", True),
+            ("old_fnos", "计划切到 fnOS 存储阵列", True),
+            *[(f"open_{i}", f"常规待办事项编号{i:02d}", True) for i in range(8)],
+        ]
+        for idx, (eid, txt, is_open) in enumerate(items):
+            pool[eid] = {
+                "id": eid,
+                "node": f"node:{eid}",
+                "text": txt,
+                "matter": txt,
+                "at": base + timedelta(days=idx),
+                "timed": True,
+                "keys": frozenset({eid}),
+                "session": f"s_{idx}",
+                "mine": False,
+                "open": is_open,
+            }
+        got = rt._link_steps(
+            {
+                "pool": pool,
+                "sessions": {"s_now"},
+                "queries": ["A 改到周五，另外 fnOS 迁完了 and grab a snack"],
+                "tz": 0,
+                "lang": "zh",
+            }
+        )
+        known_nodes = set(got["known"].values())
+        assert "node:old_A" in known_nodes
+        assert "node:old_fnos" in known_nodes
+        assert "node:old_en_a" not in known_nodes
+    finally:
+        rt.close()
+

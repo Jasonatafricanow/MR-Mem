@@ -28,6 +28,7 @@ from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
 from mr_mem.contracts import Scope
 from mr_mem.integrations.path_a_read import PathAReader, RawHit
 from mr_mem.memory.providers.bm25 import BM25RetrievalProvider
+from mr_mem.memory.providers.bm25 import entity_tokens as _entity_tokens
 from mr_mem.memory.providers.hybrid import (
     HybridRRFProvider,
     HyDEAugmentedProvider,
@@ -57,6 +58,32 @@ log = logging.getLogger("mr_mem_aml")
 # recent ones, those in progress, and each of the person's messages' nearest ones
 MAX_CANDIDATES = 60
 ORIGIN = "mr-mem-aml"
+
+
+def _rank_entity_lexical(
+    queries: list[str] | tuple[str, ...],
+    candidate_ids: list[str] | tuple[str, ...],
+    candidate_texts: dict[str, str],
+) -> list[str]:
+    """Rank candidates by inverse document frequency sum over shared _entity_tokens."""
+    if not queries or not candidate_ids:
+        return []
+    q_tokens = {t for q in queries if q for t in _entity_tokens(q)}
+    if not q_tokens:
+        return []
+    cand_toks = {b: set(_entity_tokens(candidate_texts[b])) for b in candidate_ids}
+    df: dict[str, int] = {}
+    for toks in cand_toks.values():
+        for tok in toks:
+            df[tok] = df.get(tok, 0) + 1
+    scored: list[tuple[float, int, int, str]] = []
+    for idx, b in enumerate(candidate_ids):
+        shared = q_tokens & cand_toks[b]
+        if shared:
+            idf_sum = sum(1.0 / df[tok] for tok in shared if df.get(tok))
+            scored.append((-idf_sum, -len(shared), idx, b))
+    scored.sort()
+    return [b for _, _, _, b in scored]
 
 
 class RetryableError(RuntimeError):
@@ -1277,10 +1304,12 @@ class MemoryRuntime:
             keys = self._fork_keys(memory)
             if not keys:
                 continue
+            text_plain = STAMP.sub("", memory.content.split("\n")[0]).strip()
             pool[memory.memory_id] = {
                 "id": memory.memory_id,
                 "node": node_of[memory.memory_id],
-                "text": STAMP.sub("", memory.content.split("\n")[0]).strip(),
+                "text": text_plain,
+                "matter": self._matter_text(memory),
                 "at": at,
                 # the source gave no time: "at" is only the order (when it was taken in)
                 "timed": any(
@@ -1342,15 +1371,29 @@ class MemoryRuntime:
         # themselves, no summary); with no embedding, the person's words are matched lexically
         queries = info["queries"]
         older = [e for e in pool.values() if e["id"] not in chosen]
+
+        def wake_text(entry: dict) -> str:
+            return str(entry.get("matter") or entry["text"])
+
+        def lex_text(entry: dict) -> str:
+            mt = str(entry.get("matter") or "").strip()
+            tx = entry["text"]
+            return f"{mt} {tx}" if mt and mt != tx else tx
+
         if self.embedding is not None and queries and older:
             import numpy as np
 
             # the older in-progress steps are ranked too, and some of them may be chosen already
-            texts = [*queries, *(e["text"] for e in older), *(e["text"] for e in day[:-6])]
+            texts = [
+                *queries,
+                *(wake_text(e) for e in older),
+                *(wake_text(e) for e in day[:-6]),
+            ]
             missing = [t for t in dict.fromkeys(texts) if t and t not in self._vectors]
             if missing:
                 got = self._embed_texts(missing)
                 self._vectors.update(zip(missing, got, strict=True))
+
             def unit(rows):
                 m = np.array(rows, dtype=float)
                 return m / np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
@@ -1362,24 +1405,63 @@ class MemoryRuntime:
                 of the person's messages (a pasted report) is not crowded out by the rest."""
                 if not entries:
                     return []
-                sims = q @ unit([self._vectors[e["text"]] for e in entries]).T
+                sims = q @ unit([self._vectors[wake_text(e)] for e in entries]).T
                 order = [np.argsort(-row)[:3] for row in sims]
-                return list({id(entries[j]): entries[j] for rank in range(3) for row in order
-                             if rank < len(row) for j in [row[rank]]}.values())
+                return list(
+                    {
+                        id(entries[j]): entries[j]
+                        for rank in range(3)
+                        for row in order
+                        if rank < len(row)
+                        for j in [row[rank]]
+                    }.values()
+                )
 
-            for entry in near(day[:-6])[:4]:  # in-progress intentions woken (design 4.6)
+            older_open = day[:-6]
+            for entry in near(older_open)[:4]:  # in-progress intentions woken (design 4.6)
                 take(entry)
+            if older_open:
+                by_id = {e["id"]: e for e in older_open}
+                lex_open = _rank_entity_lexical(
+                    queries,
+                    list(by_id),
+                    {eid: lex_text(e) for eid, e in by_id.items()},
+                )
+                for eid in lex_open[:2]:
+                    take(by_id[eid])
             for entry in near(older):  # any earlier step woken, other sessions included
-                if len(chosen) >= MAX_CANDIDATES:
+                if len(chosen) >= MAX_CANDIDATES - 4:
                     break
                 take(entry)
+            rem_older = [e for e in older if e["id"] not in chosen]
+            if rem_older and len(chosen) < MAX_CANDIDATES:
+                by_id = {e["id"]: e for e in rem_older}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_id),
+                    {eid: lex_text(e) for eid, e in by_id.items()},
+                ):
+                    if len(chosen) >= MAX_CANDIDATES:
+                        break
+                    take(by_id[eid])
         elif queries and older:
-            terms = set().union(*(set(lexical_tokens(t)) for t in queries))
-            scored = sorted(
-                older, key=lambda e: -len(terms & set(lexical_tokens(e["text"])))
-            )
-            for entry in [e for e in scored if terms & set(lexical_tokens(e["text"]))][:12]:
-                take(entry)
+            older_open = [e for e in day[:-6] if e["id"] not in chosen]
+            if older_open:
+                by_open = {e["id"]: e for e in older_open}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_open),
+                    {eid: lex_text(e) for eid, e in by_open.items()},
+                )[:4]:
+                    take(by_open[eid])
+            rem_older = [e for e in older if e["id"] not in chosen]
+            by_id = {e["id"]: e for e in rem_older}
+            for eid in _rank_entity_lexical(
+                queries,
+                list(by_id),
+                {eid: lex_text(e) for eid, e in by_id.items()},
+            )[:12]:
+                take(by_id[eid])
         steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
         tz = timedelta(minutes=info["tz"])
         lang = info["lang"]
@@ -1411,9 +1493,15 @@ class MemoryRuntime:
 
     @staticmethod
     def _matter_text(memory) -> str:
-        attrs = dict(memory.attributes)
+        attrs = dict(getattr(memory, "attributes", None) or ())
         matter = str(attrs.get("matter") or "").strip()
         return matter if matter else MemoryRuntime._plain_sb(memory)
+
+    @staticmethod
+    def _wake_lex_text(memory) -> str:
+        plain = MemoryRuntime._plain_sb(memory)
+        matter = MemoryRuntime._matter_text(memory)
+        return f"{matter} {plain}" if matter and matter != plain else plain
 
     def _stretch_item(self, memory, user_id: str) -> dict:
         return {"text": self._plain_sb(memory), "time": self._span_of(memory, user_id)}
@@ -1702,10 +1790,20 @@ class MemoryRuntime:
             "raw": {},
         }
 
-    def _progress_candidates(self, tree, node_of: dict[str, str], anchors: list, *, at: datetime):
+    def _progress_candidates(
+        self,
+        tree,
+        node_of: dict[str, str],
+        anchors: list,
+        *,
+        at: datetime,
+        max_woken: int = 12,
+        min_vec_sim: float = 0.20,
+    ):
         dated = {b: m for b in node_of if (m := self.core.canonical.get(b)) is not None}
+        has_clock = hasattr(self, "_timed")
         anchor_end = None
-        if anchors and all(self._timed(a) for a in anchors):
+        if has_clock and anchors and all(self._timed(a) for a in anchors):
             ev_times = [t for a in anchors if (t := self._evidence_time(a)) is not None]
             anchor_end = max(ev_times) if ev_times else None
         day = [
@@ -1721,24 +1819,80 @@ class MemoryRuntime:
                 and self._said_at(dated[b]) > anchor_end
             )
         ]
-        progress = day[-10:]
-        if self.embedding is not None and len(day) > 10 and anchors:
+        if len(day) <= 10 and max_woken >= max(0, len(day) - 6):
+            return dated, day[-10:]
+        if not anchors or max_woken <= 0 or len(day) <= 6:
+            return dated, day[-6:]
+
+        old_ids = day[:-6]
+        wake_fn = getattr(self, "_matter_text", self._plain_sb)
+        lex_fn = getattr(self, "_wake_lex_text", wake_fn)
+        anchor_lex = [lex_fn(m) for m in anchors]
+        old_lex = {b: lex_fn(dated[b]) for b in old_ids}
+        lex_ranked = _rank_entity_lexical(anchor_lex, old_ids, old_lex)
+
+        vec_ranked: list[str] = []
+        if self.embedding is not None:
             import numpy as np
 
-            new = [self._plain_sb(m) for m in anchors]
-            old = {b: self._plain_sb(dated[b]) for b in day[:-6]}
-            missing = [x for x in dict.fromkeys([*new, *old.values()]) if x not in self._vectors]
+            new_texts = [wake_fn(m) for m in anchors]
+            old_texts = {b: wake_fn(dated[b]) for b in old_ids}
+            missing = [
+                x
+                for x in dict.fromkeys([*new_texts, *old_texts.values()])
+                if x not in self._vectors
+            ]
             if missing:
                 got = yield (self._embed_texts, missing)
                 self._vectors.update(zip(missing, got, strict=True))
-            q = np.mean([np.array(self._vectors[x]) for x in new], axis=0)
 
-            def close(b: str) -> float:
-                v = np.array(self._vectors[old[b]])
-                return float(v @ q) / (float(np.linalg.norm(v) * np.linalg.norm(q)) or 1.0)
+            def _unit(rows):
+                mat = np.asarray(rows, dtype=float)
+                return mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-12)
 
-            woken = set(sorted(old, key=lambda b: -close(b))[:4])
-            progress = [b for b in day if b in woken or b in day[-6:]]
+            q_valid = [x for x in new_texts if x in self._vectors]
+            if q_valid:
+                q_mat = _unit([self._vectors[x] for x in q_valid])
+                o_mat = _unit([self._vectors[old_texts[b]] for b in old_ids])
+                sims = q_mat @ o_mat.T
+                orders = [
+                    [int(j) for j in np.argsort(-row) if float(row[j]) >= min_vec_sim]
+                    for row in sims
+                ]
+                max_depth = max((len(r) for r in orders), default=0)
+                seen_vec: set[str] = set()
+                for rank in range(max_depth):
+                    for row_order in orders:
+                        if rank < len(row_order):
+                            cand = old_ids[row_order[rank]]
+                            if cand not in seen_vec:
+                                seen_vec.add(cand)
+                                vec_ranked.append(cand)
+
+        if self.embedding is None:
+            woken_list = lex_ranked[:max_woken]
+        else:
+            k_lex = min(max(2, max_woken // 3), max_woken) if max_woken >= 4 else 1
+            k_vec = max(0, max_woken - k_lex)
+            woken_list = list(vec_ranked[:k_vec])
+            woken_set = set(woken_list)
+            for b in lex_ranked:
+                if len(woken_list) >= k_vec + k_lex:
+                    break
+                if b not in woken_set:
+                    woken_set.add(b)
+                    woken_list.append(b)
+            for pool_extra in (vec_ranked[k_vec:], lex_ranked):
+                for b in pool_extra:
+                    if len(woken_list) >= max_woken:
+                        break
+                    if b not in woken_set:
+                        woken_set.add(b)
+                        woken_list.append(b)
+
+        woken = set(woken_list)
+        recent = set(day[-6:])
+        progress = [b for b in day if b in woken or b in recent]
         return dated, progress
 
     def _grow_moves(
@@ -1880,7 +2034,8 @@ class MemoryRuntime:
                     f"{setter.memory_id}: refused backdated settle {target_id}"
                 )
                 continue
-            if target.provenance.source_refs[0].session_id != refs[0].session_id and self._same_step(
+            same_session = target.provenance.source_refs[0].session_id == refs[0].session_id
+            if not same_session and self._same_step(
                 {"keys": self._fork_keys(target)},
                 {"keys": self._fork_keys(setter)},
             ):
