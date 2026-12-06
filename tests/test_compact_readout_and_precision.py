@@ -872,3 +872,88 @@ def test_ssl_context_certifi_fallback_and_dashscope_key_autodetect(monkeypatch):
     assert isinstance(ctx, _CertifiCtx)
     assert seen_cafile == [None, "/fake/certifi/cacert.pem"]
 
+
+def test_per_request_profile_layers_over_config_line_read_preserving_non_profile_keys(
+    tmp_path: Path,
+):
+    cfg = RuntimeConfig(
+        data_dir=tmp_path / "data",
+        compiler={"type": "command", "argv": ["x"]},
+        raw_base=True,
+        raw_pieces=True,
+        tz_minutes=480,
+        line_read={
+            "raw_k": 30,
+            "sb_k": 30,
+            "sbs": 16,
+            "thread_k": 60,
+            "logic_k": 4,
+            "logic_min_sim": 0.42,
+            "user_full_under": 1200,
+        },
+    )
+    rt = MemoryRuntime(cfg, compiler=SemanticCompiler(LiveBackend(), scene="chat", blocks=True))
+    try:
+        # Per-request profile="compact" layers compact overrides ON TOP of config.line_read,
+        # preserving non-profile keys like logic_k, logic_min_sim, tz_minutes, user_full_under
+        compact_pol = rt._read_policy(profile="compact")
+        assert compact_pol.logic_k == 4
+        assert compact_pol.logic_min_sim == pytest.approx(0.42)
+        assert compact_pol.tz_minutes == 480
+        assert compact_pol.user_full_under == 1200
+        assert compact_pol.by_stretch is True
+        assert compact_pol.sbs == 6
+        assert compact_pol.hit_anchor_k == 6
+        assert compact_pol.thread_k == 0
+        assert compact_pol.ai_rare_finds is True
+        assert compact_pol.standing_mode == "relevant"
+        assert compact_pol.standing_max_chars == 800
+        assert compact_pol.readout_tokens == 1800
+        assert compact_pol.pathb_skeleton_chars == 1200
+        assert compact_pol.pathb_raw_max_chars == 240
+
+        # Switching to profile="aml" from a compact-configured runtime still preserves logic_k
+        # while cleanly resetting compact-specific keys
+        rt.config = RuntimeConfig(
+            data_dir=tmp_path / "data",
+            compiler={"type": "command", "argv": ["x"]},
+            raw_base=True,
+            raw_pieces=True,
+            tz_minutes=480,
+            line_read={"profile": "compact", "logic_k": 4},
+        )
+        aml_pol = rt._read_policy(profile="aml")
+        assert aml_pol.logic_k == 4
+        assert aml_pol.tz_minutes == 480
+        assert aml_pol.by_stretch is False
+        assert aml_pol.ai_rare_finds is False
+        assert aml_pol.standing_mode == "all"
+        assert aml_pol.readout_tokens == 110000
+        assert aml_pol.pathb_skeleton_chars == 0
+
+        # End-to-end search() layers: config.line_read -> profile="compact" -> per-request overrides
+        seen_policies: list[lr.LineReadPolicy] = []
+        orig_pieces = rt._line_read_pieces
+
+        def spy_pieces(scope, user_id, text, policy, *, single_item=False):
+            seen_policies.append(policy)
+            return orig_pieces(scope, user_id, text, policy, single_item=single_item)
+
+        rt._line_read_pieces = spy_pieces  # type: ignore[method-assign]
+        rt.search(
+            {
+                "user_id": "u1",
+                "query": "check layered policy",
+                "profile": "compact",
+                "include_standing": False,
+                "max_tokens": 900,
+            }
+        )
+        assert len(seen_policies) == 1
+        eff = seen_policies[0]
+        assert eff.logic_k == 4
+        assert eff.by_stretch is True
+        assert eff.standing_mode == "off"
+        assert eff.readout_tokens == 900
+    finally:
+        rt.close()

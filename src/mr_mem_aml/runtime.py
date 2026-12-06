@@ -2830,13 +2830,20 @@ class MemoryRuntime:
         return question, hits, self.language_of(user_id)
 
     def _read_policy(self, *, profile: str | None = None):
-        """line_read's policy; times on the person's clock (tz_minutes) unless it sets its own."""
-        from mr_mem_aml.line_read import LineReadPolicy
+        """line_read's policy; times on the person's clock (tz_minutes) unless it sets its own.
+        When a single search request passes ``profile``, layer ``PROFILES[profile]`` on top of
+        ``config.line_read`` so non-profile settings (e.g. ``logic_k``, ``logic_min_sim``,
+        ``tz_minutes``) are preserved rather than wiped."""
+        from mr_mem_aml.line_read import PROFILES, LineReadPolicy
 
-        base_cfg = self.config.line_read or {}
+        base_cfg = dict(self.config.line_read or {})
         if profile is not None:
-            tz = base_cfg.get("tz_minutes", self.config.tz_minutes)
-            return LineReadPolicy.of({"tz_minutes": tz, "profile": profile})
+            if profile not in PROFILES:
+                raise ValueError("line_read profile must be 'aml' or 'compact'")
+            base_cfg.pop("profile", None)
+            return LineReadPolicy.of(
+                {"tz_minutes": self.config.tz_minutes, **base_cfg, **PROFILES[profile]}
+            )
         return LineReadPolicy.of({"tz_minutes": self.config.tz_minutes, **base_cfg})
 
     def _raw_records(self, user_id: str, text: str, policy) -> list[str]:
