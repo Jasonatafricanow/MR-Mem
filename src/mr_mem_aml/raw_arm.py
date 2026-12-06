@@ -118,13 +118,27 @@ def reply_parts(content: str, regions) -> list[tuple[tuple[int, int], ...]]:
 
     paras: list[tuple[int, int]] = []
     for a, z in regions:
+        chunk = content[a:z]
+        reg_paras: list[tuple[int, int]] = []
         at = a
-        for gap in re.finditer(r"\n[ \t]*\n\s*", content[a:z]):
+        for gap in re.finditer(r"\n[ \t]*\n\s*", chunk):
             if content[at : a + gap.start()].strip():
-                paras.append((at, a + gap.start()))
+                reg_paras.append((at, a + gap.start()))
             at = a + gap.end()
         if content[at:z].strip():
-            paras.append((at, z))
+            reg_paras.append((at, z))
+        if len(reg_paras) == 1 and "```" not in chunk and z - a > RAW_PART_CHARS and "\n" in chunk:
+            line_paras: list[tuple[int, int]] = []
+            lat = a
+            for nl in re.finditer(r"\r?\n+", chunk):
+                if content[lat : a + nl.start()].strip():
+                    line_paras.append((lat, a + nl.start()))
+                lat = a + nl.end()
+            if content[lat:z].strip():
+                line_paras.append((lat, z))
+            if len(line_paras) >= 2:
+                reg_paras = line_paras
+        paras.extend(reg_paras)
     out: list[list[tuple[int, int]]] = []
     cur: list[tuple[int, int]] = []
     for p in paras:

@@ -189,6 +189,11 @@ class LineReadPolicy:
     # the person's requests to forget, given apart from the other standing instructions under a
     # line saying each covers only what it names
     forget_scope: bool = False
+    # standing block cap and filter: standing_max_chars=0 disables the cap; standing_mode is
+    # "all" (always include), "relevant" (only query-matching rest items; forget always kept),
+    # or "off" (omit id="standing").
+    standing_max_chars: int = 1800
+    standing_mode: str = "all"
     # > 0 with a decision model configured: it keeps the raw hits it is at least this sure hold
     # something for the question, however many (none kept: the search's best). For the low end
     # only: its scores sit in 0.1-0.88, and above 0.2 it drops evidence (11-08, LCE_OPEN_ITEMS 5.38)
@@ -232,6 +237,10 @@ class LineReadPolicy:
             raise ValueError("line_read anchors must be 'ranked' or 'hits'")
         if not (0 <= policy.raw_near < 1 and 0 <= policy.judge < 1 and 0 <= policy.fuse_near < 1):
             raise ValueError("line_read raw_near, judge and fuse_near must be in [0, 1)")
+        if policy.standing_max_chars < 0:
+            raise ValueError("line_read standing_max_chars must be >= 0")
+        if policy.standing_mode not in ("all", "relevant", "off"):
+            raise ValueError("line_read standing_mode must be 'all', 'relevant' or 'off'")
         return policy
 
 
@@ -622,8 +631,23 @@ def compose(
         )
 
     standing_raw_records: set[str] = set()
-    if standing:
+    if standing and policy.standing_mode != "off":
         chain = sorted(standing, key=lambda b: (*_order(step(b)), b))
+        q_st_terms = {
+            t for t in lexical_tokens(question) if len(t) > 1 and t not in _QUERY_STOPWORDS
+        }
+
+        def _st_has_overlap(b: str) -> bool:
+            if not q_st_terms:
+                return False
+            if q_st_terms & set(lexical_tokens(unmarked(step(b).text))):
+                return True
+            for r in sources(b):
+                mh = message(r)
+                if mh is not None and is_human(mh):
+                    if q_st_terms & set(lexical_tokens(mh.text)):
+                        return True
+            return False
 
         def said_as(b: str) -> str:
             return f"[{at_b(b)}] {unmarked(step(b).text)}".replace("[ ", "[", 1).replace(
@@ -636,85 +660,139 @@ def compose(
         forget = [
             b for b in chain if policy.forget_scope and FORGOT.search(step(b).text.split("\n")[0])
         ]
-        rest = [b for b in chain if b not in forget]
-        standing_raw_lines: list[str] = []
-        if rest and policy.sb_raw and policy.raw_under_sb:
-            st_spans: dict[str, list | None] = {}
-            st_sb_chars: dict[str, int] = {}
-            for b in rest:
-                b_len = len(unmarked(step(b).text))
-                ptr = pointers(b)
-                if ptr is None:
-                    for r in sources(b):
-                        st_spans[r] = None
-                        st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
-                    continue
-                for d in [ptr["own"], *ptr["parts"]]:
-                    for r, p in d.items():
-                        st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
-                        if p is None or st_spans.get(r, []) is None or not ptr.get("chars"):
-                            st_spans[r] = None
-                        else:
-                            st_spans.setdefault(r, []).extend(tuple(x) for x in p)
-            st_msgs = sorted(
-                (
-                    (r, m)
-                    for r in st_spans
-                    if (m := message(r)) is not None and is_human(m)
-                ),
-                key=lambda x: (
-                    x[1].place is None,
-                    x[1].place or (0, 0),
-                    x[1].time or datetime.min,
-                ),
-            )
-            for r, m in st_msgs:
-                p_sp = pasted(r) if m.role == "user" else ()
-                sp_r = st_spans[r]
-                if sp_r is not None and m.text:
-                    cov = 0
-                    cur_s, cur_e = -1, -1
-                    for a, b_ in sorted(tuple(x) for x in sp_r):
-                        if a <= cur_e:
-                            cur_e = max(cur_e, b_)
-                        else:
-                            if cur_e > cur_s:
-                                cov += cur_e - cur_s
-                            cur_s, cur_e = a, b_
-                    if cur_e > cur_s:
-                        cov += cur_e - cur_s
-                    if cov * 20 >= len(m.text) * 17:
-                        sp_r = None
-                given_st = own_words(m.text, sp_r, p_sp, lang)
-                if len(given_st) > st_sb_chars.get(r, 0) + 60:
-                    standing_raw_lines.append(
-                        f"[{at_m(m)} {who_of(m)}] {given_st}".replace("[ ", "[", 1)
-                    )
-                standing_raw_records.add(r)
-            for b in rest:
-                for r in sources(b):
-                    if (m := message(r)) is not None and not is_human(m):
-                        standing_raw_records.add(r)
-        text = "\n".join(
-            [
-                *(
-                    [STANDING[lang], *map(said_as, rest), *standing_raw_lines]
-                    if rest
-                    else []
-                ),
-                *([FORGET[lang], *map(said_as, forget)] if forget else []),
+        all_rest = [b for b in chain if b not in forget]
+        if policy.standing_mode == "relevant":
+            rest = [
+                b for b in all_rest if _st_has_overlap(b) or float(relevance(b) or 0.0) >= 0.38
             ]
-        )
-        items.append(
-            {
-                "id": "standing",
-                "kind": "line",
-                "content": text,
-                "score": float(len(top) + 1),
-                "occurred_at": step(chain[-1]).time,
-            }
-        )
-        seen = set(chain)
+        else:
+            rest = list(all_rest)
+
+        if rest or forget:
+            standing_raw_entries: list[tuple[set[str], str]] = []
+            if rest and policy.sb_raw and policy.raw_under_sb:
+                st_spans: dict[str, list | None] = {}
+                st_sb_chars: dict[str, int] = {}
+                st_owners: dict[str, set[str]] = {}
+                for b in rest:
+                    b_len = len(unmarked(step(b).text))
+                    ptr = pointers(b)
+                    if ptr is None:
+                        for r in sources(b):
+                            st_spans[r] = None
+                            st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
+                            st_owners.setdefault(r, set()).add(b)
+                        continue
+                    for d in [ptr["own"], *ptr["parts"]]:
+                        for r, p in d.items():
+                            st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
+                            st_owners.setdefault(r, set()).add(b)
+                            if p is None or st_spans.get(r, []) is None or not ptr.get("chars"):
+                                st_spans[r] = None
+                            else:
+                                st_spans.setdefault(r, []).extend(tuple(x) for x in p)
+                st_msgs = sorted(
+                    (
+                        (r, m)
+                        for r in st_spans
+                        if (m := message(r)) is not None and is_human(m)
+                    ),
+                    key=lambda x: (
+                        x[1].place is None,
+                        x[1].place or (0, 0),
+                        x[1].time or datetime.min,
+                    ),
+                )
+                for r, m in st_msgs:
+                    p_sp = pasted(r) if m.role == "user" else ()
+                    sp_r = st_spans[r]
+                    if sp_r is not None and m.text:
+                        cov = 0
+                        cur_s, cur_e = -1, -1
+                        for a, b_ in sorted(tuple(x) for x in sp_r):
+                            if a <= cur_e:
+                                cur_e = max(cur_e, b_)
+                            else:
+                                if cur_e > cur_s:
+                                    cov += cur_e - cur_s
+                                cur_s, cur_e = a, b_
+                        if cur_e > cur_s:
+                            cov += cur_e - cur_s
+                        if cov * 20 >= len(m.text) * 17:
+                            sp_r = None
+                    given_st = own_words(m.text, sp_r, p_sp, lang)
+                    if len(given_st) > st_sb_chars.get(r, 0) + 60:
+                        standing_raw_entries.append(
+                            (
+                                st_owners.get(r, set()),
+                                f"[{at_m(m)} {who_of(m)}] {given_st}".replace("[ ", "[", 1),
+                            )
+                        )
+
+            def _render_st(k_rest: list[str], k_raw: list[str]) -> str:
+                return "\n".join(
+                    [
+                        *([STANDING[lang], *map(said_as, k_rest), *k_raw] if k_rest else []),
+                        *([FORGET[lang], *map(said_as, forget)] if forget else []),
+                    ]
+                )
+
+            emitted_rest = list(rest)
+            standing_raw_lines = [ln for _, ln in standing_raw_entries]
+            text = _render_st(emitted_rest, standing_raw_lines)
+            cap = policy.standing_max_chars
+            if cap > 0 and len(text) > cap:
+                forget_txt = (
+                    "\n".join([FORGET[lang], *map(said_as, forget)]) if forget else ""
+                )
+                order_idx = {b: idx for idx, b in enumerate(rest)}
+                ranked_rest = sorted(
+                    rest,
+                    key=lambda b: (
+                        int(_st_has_overlap(b)),
+                        float(relevance(b) or 0.0),
+                        order_idx[b],
+                    ),
+                    reverse=True,
+                )
+                kept_rest_set: set[str] = set()
+                base_overhead = len(forget_txt) + (1 if forget_txt else 0)
+                used = base_overhead + (len(STANDING[lang]) if ranked_rest else 0)
+                for b in ranked_rest:
+                    s_line = said_as(b)
+                    add = 1 + len(s_line)
+                    if used + add <= cap:
+                        kept_rest_set.add(b)
+                        used += add
+                emitted_rest = [b for b in rest if b in kept_rest_set]
+                kept_raw: list[str] = []
+                if emitted_rest:
+                    used = len(_render_st(emitted_rest, []))
+                    for owners_b, raw_ln in standing_raw_entries:
+                        if not (owners_b & kept_rest_set):
+                            continue
+                        if used + 1 + len(raw_ln) <= cap:
+                            kept_raw.append(raw_ln)
+                            used += 1 + len(raw_ln)
+                text = _render_st(emitted_rest, kept_raw)
+                if len(text) > cap:
+                    text = text[: max(1, cap - 1)].rstrip() + "…"
+            emitted_standing = [*emitted_rest, *forget]
+            if emitted_standing and text.strip():
+                for b in emitted_rest:
+                    for r in sources(b):
+                        if message(r) is not None:
+                            standing_raw_records.add(r)
+                items.append(
+                    {
+                        "id": "standing",
+                        "kind": "line",
+                        "content": text,
+                        "score": float(len(top) + 1),
+                        "occurred_at": step(emitted_standing[-1]).time,
+                    }
+                )
+                seen = set(emitted_standing)
 
     def line(
         b: str, whole: bool = True
@@ -897,6 +975,17 @@ def compose(
         # A raw hit without a usable SB must survive even when optional fill is off.
         for record in uncompiled_records:
             take_hit(record)
+        # Orphan adjacent assistant replies hosted by a chosen anchor SB via sub_ai.
+        if hit_chars is not None:
+            top_set = set(top)
+            for record in raw_records:
+                if (
+                    record in hit_chars
+                    and record not in chars
+                    and record not in keep
+                    and any(b in top_set for b in blocks_of(record))
+                ):
+                    take_hit(record)
         # by the structure (fuse_near) under "told": an SB brings the person's words it points
         # to; of the assistant's only the parts the question hit inside the chosen SBs (the
         # person's own text can sit only there, e.g. their email repeated before it is polished;

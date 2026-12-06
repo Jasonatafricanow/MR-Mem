@@ -2509,6 +2509,19 @@ class MemoryRuntime:
         top_k = payload.get("top_k", 100)
         if type(top_k) is not int or not 1 <= top_k <= 100:
             raise InvalidRequest("top_k must be an integer in [1, 100]")
+        include_standing = payload.get("include_standing", True)
+        if type(include_standing) is not bool:
+            raise InvalidRequest("include_standing must be a boolean")
+        readout_tokens = payload.get("readout_tokens")
+        if readout_tokens is not None and (
+            type(readout_tokens) is not int or readout_tokens < 0
+        ):
+            raise InvalidRequest("readout_tokens must be a non-negative integer")
+        policy_overrides: dict = {}
+        if not include_standing:
+            policy_overrides["standing_mode"] = "off"
+        if readout_tokens is not None:
+            policy_overrides["readout_tokens"] = readout_tokens
         selected = mode or self.config.search_mode
         if selected not in ("path_a", "baseline"):
             raise InvalidRequest("mode must be path_a or baseline")
@@ -2533,7 +2546,11 @@ class MemoryRuntime:
                         [
                             i
                             for i in self._line_read(
-                                scope, user_id.strip(), text[:4096], single_item=top_k == 1
+                                scope,
+                                user_id.strip(),
+                                text[:4096],
+                                single_item=top_k == 1,
+                                policy_overrides=policy_overrides or None,
                             )
                             if i["content"].strip()
                         ],
@@ -3155,15 +3172,34 @@ class MemoryRuntime:
                         if not _is_ai_rec(sr.record_id):
                             m = self.source.message_by_record(sr.record_id)
                             if m is not None:
-                                tot += len(m.content)
+                                p_spans = self._pasted(sr.record_id)
+                                p_len = 0
+                                if p_spans:
+                                    cur_s, cur_e = -1, -1
+                                    for a, z in sorted(tuple(x) for x in p_spans):
+                                        if a <= cur_e:
+                                            cur_e = max(cur_e, z)
+                                        else:
+                                            if cur_e > cur_s:
+                                                p_len += cur_e - cur_s
+                                            cur_s, cur_e = a, z
+                                    if cur_e > cur_s:
+                                        p_len += cur_e - cur_s
+                                own_len = max(0, len(m.content) - p_len)
+                                if own_len == 0 and m.content:
+                                    own_len = 1
+                                tot += own_len
                     hu_chars_cache[b] = tot
-            return 0 < hu_chars_cache[b] <= 2500
+            return 0 < hu_chars_cache[b] <= 4000
 
         finders: list[str] = []
         ai_finders: list[str] = []
+        ai_priority_records: list[str] = []
+        ai_priority_joint: list[str] = []
         ai_top_joint: list[str] = []
         ai_per_rec: dict[str, int] = {}
         ai_per_sb: dict[str, int] = {}
+        orphan_ai_host: dict[str, tuple[str, ...]] = {}
         mixed_units: list = []
         if policy.told_finds:
             for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
@@ -3184,6 +3220,14 @@ class MemoryRuntime:
                 if unit.record_id not in finders:
                     finders.append(unit.record_id)
                 _record_unit(unit)
+            q_specific = {
+                t
+                for t in lexical_tokens(text)
+                if len(t) >= 2 and t not in line_read._QUERY_STOPWORDS
+            }
+            human_top_terms = {
+                t for u, _ in finder_units[:5] for t in lexical_tokens(u.text)
+            }
             mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
             for m_idx, (unit, _) in enumerate(mixed_units):
                 r = unit.record_id
@@ -3198,12 +3242,23 @@ class MemoryRuntime:
                 for b in elig_bs:
                     ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
                 _record_unit(unit)
-                if m_idx < policy.raw_k and r not in ai_finders:
-                    ai_finders.append(r)
-                if m_idx < 3:
+                is_priority = m_idx < 3 and (
+                    m_idx == 0
+                    or bool((q_specific & set(lexical_tokens(unit.text))) - human_top_terms)
+                )
+                if is_priority:
+                    if r not in ai_priority_records:
+                        ai_priority_records.append(r)
                     for jb in elig_bs:
-                        if jb not in ai_top_joint:
-                            ai_top_joint.append(jb)
+                        if jb not in ai_priority_joint:
+                            ai_priority_joint.append(jb)
+                else:
+                    if m_idx < policy.raw_k and r not in ai_finders:
+                        ai_finders.append(r)
+                    if m_idx < 3:
+                        for jb in elig_bs:
+                            if jb not in ai_top_joint:
+                                ai_top_joint.append(jb)
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -3264,16 +3319,23 @@ class MemoryRuntime:
                 ]
                 for t in best[: policy.thread_locate]
             ]
+        ai_prio_set = set(ai_priority_records)
         ranked = [
             b
             for b in line_read.rank_blocks(
-                records if policy.told_finds else finders,
-                lambda r: owners.get(r, ()),
+                records
+                if policy.told_finds
+                else list(dict.fromkeys([*ai_priority_records, *finders])),
+                lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b) and _sb_allows_ai_raw(b)]
+                if r in ai_prio_set
+                else owners.get(r, ()),
                 sb_hits,
                 policy.rrf_k,
                 stretch_hits=stretch_hits,
                 logic_hits=logic_hits,
-                assistant_records=() if policy.told_finds else ai_finders,
+                assistant_records=()
+                if policy.told_finds
+                else [r for r in ai_finders if r not in ai_prio_set],
                 assistant_blocks=lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b)],
             )
             if self.core.canonical.get(b) is not None
@@ -3311,14 +3373,24 @@ class MemoryRuntime:
         told = {r for r in records if r not in person and owners[r]}
         given = [r for r in records if r in person or r in ownerless or r in told]
         hits = records if policy.told_finds else finders
+        human_hit_bs = list(dict.fromkeys(b for r in hits for b in owners[r]))
         hit_blocks = (
-            [*([b for r in hits for b in owners[r]]), *ai_top_joint]
+            list(
+                dict.fromkeys(
+                    [
+                        *human_hit_bs[:3],
+                        *ai_priority_joint,
+                        *human_hit_bs[3:],
+                        *ai_top_joint,
+                    ]
+                )
+            )
             if policy.hit_anchors
             else []
         )
+        direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
+        found = set(direct_found)
         if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
-            direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
-            found = set(direct_found)
             if not policy.converge and best:
                 m0 = [
                     b
@@ -3333,34 +3405,69 @@ class MemoryRuntime:
                         if b not in found:
                             found.add(b)
                             hit_blocks.append(b)
-            found.update(s for b in direct_found for s in fns["successors"](b))
-            if not policy.told_finds and found:
-                ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
-                sub_ai = (
-                    self.raw.search(
-                        user_id,
-                        text,
-                        min(max(policy.raw_k * 2, 20), 100),
-                        allow=lambda u: _is_ai_rec(u.record_id)
-                        and bool(ai_ok_direct & set(self._owners(u))),
-                    )
-                    if ai_ok_direct
-                    else []
-                )
-                for unit, _ in sub_ai:
-                    r = unit.record_id
-                    matched_bs = [b for b in self._owners(unit) if b in ai_ok_direct]
-                    if not matched_bs:
+        found.update(s for b in direct_found for s in fns["successors"](b))
+        if not policy.told_finds and found:
+            ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
+            if ai_ok_direct:
+                places_map = self.source.places(user_id)
+                by_place = {pos: rec for rec, pos in places_map.items()}
+                for b in ai_ok_direct:
+                    mem = self.core.canonical.get(b)
+                    if mem is None:
                         continue
-                    elig_bs = [b for b in matched_bs if ai_per_sb.get(b, 0) < 2]
-                    if elig_bs and ai_per_rec.get(r, 0) < 2:
-                        ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
-                        for b in elig_bs:
-                            ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
-                        _record_unit(unit)
-                        if r not in given:
-                            told.add(r)
-                            given.append(r)
+                    refs = [sr.record_id for sr in mem.provenance.source_refs]
+                    if any(_is_ai_rec(r) for r in refs):
+                        continue
+                    hu_places = [
+                        places_map[r]
+                        for r in refs
+                        if not _is_ai_rec(r) and r in places_map
+                    ]
+                    if not hu_places:
+                        continue
+                    sess_num, last_seq = max(hu_places, key=lambda x: x[1])
+                    r_next = by_place.get((sess_num, last_seq + 1))
+                    if (
+                        r_next is not None
+                        and _is_ai_rec(r_next)
+                        and not self._blocks_by_record.get(r_next)
+                    ):
+                        orphan_ai_host.setdefault(r_next, (b,))
+            sub_ai = (
+                self.raw.search(
+                    user_id,
+                    text,
+                    min(max(policy.raw_k * 2, 20), 100),
+                    allow=lambda u: _is_ai_rec(u.record_id)
+                    and bool(
+                        ai_ok_direct
+                        & (set(self._owners(u)) | set(orphan_ai_host.get(u.record_id, ())))
+                    ),
+                )
+                if ai_ok_direct
+                else []
+            )
+            for unit, _ in sub_ai:
+                r = unit.record_id
+                u_bs = list(
+                    dict.fromkeys([*self._owners(unit), *orphan_ai_host.get(r, ())])
+                )
+                matched_bs = [b for b in u_bs if b in ai_ok_direct]
+                if not matched_bs:
+                    continue
+                elig_bs = [b for b in matched_bs if ai_per_sb.get(b, 0) < 2]
+                if elig_bs and ai_per_rec.get(r, 0) < 2:
+                    ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
+                    for b in elig_bs:
+                        ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
+                    _record_unit(unit)
+                    for b in elig_bs:
+                        if b not in owners[r]:
+                            owners[r].append(b)
+                    if r not in given:
+                        told.add(r)
+                        given.append(r)
+        if policy.by_stretch:
             given = [r for r in given if r in ownerless or found & set(owners[r])]
         return {
             "ranked": ranked,
@@ -3369,6 +3476,7 @@ class MemoryRuntime:
             "ownerless": ownerless,
             "hit_blocks": hit_blocks,
             "owners": owners,
+            "orphan_ai_host": orphan_ai_host,
             "fns": fns,
             "policy": policy,
             "is_ai_rec": _is_ai_rec,
@@ -3391,6 +3499,7 @@ class MemoryRuntime:
         ownerless = sel["ownerless"]
         hit_blocks = sel["hit_blocks"]
         owners = sel["owners"]
+        orphan_ai_host = sel["orphan_ai_host"]
         fns = sel["fns"]
         policy = sel["policy"]
         extra_skeleton: list[str] = []
@@ -3472,16 +3581,31 @@ class MemoryRuntime:
             extra_skeleton=extra_skeleton,
             tree_of=tree_of,
             single_item=single_item,
-            **{**fns, "blocks_of": lambda r: owners.get(r, self._blocks_by_record.get(r, ()))},
+            **{
+                **fns,
+                "blocks_of": lambda r: orphan_ai_host[r]
+                if r in orphan_ai_host
+                else owners.get(r, self._blocks_by_record.get(r, ())),
+            },
         )
 
-    def _line_read(self, scope, user_id: str, text: str, *, single_item=False) -> list[dict]:
+    def _line_read(
+        self,
+        scope,
+        user_id: str,
+        text: str,
+        *,
+        single_item=False,
+        policy_overrides: dict | None = None,
+    ) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
         plus raw snippets. Owner thread: reads the source, canonical and Line stores."""
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
         from mr_mem_aml import line_read
 
         policy = self._read_policy()
+        if policy_overrides:
+            policy = replace(policy, **policy_overrides)
         if self.config.raw_pieces:
             return self._line_read_pieces(scope, user_id, text, policy, single_item=single_item)
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
