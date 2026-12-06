@@ -1670,8 +1670,10 @@ STRETCH = {
         "2. 段里的 SB 不必挨着：中间插进别的事，之后又回到原来的话题，前后是同一段（sbs 写 "
         "s1-s3,s5-s6）。和前后哪个话题都没有关系的 SB 不放进任何段，不要为了凑齐硬塞。一个 SB "
         "最多在一段里。段里的先后不代表 SB 之间有连线。\n"
-        "3. o1、o2……是上次回答结束时还在谈的那一段，不拆开，都写在同一段里：后面的 s 接着谈这件"
-        "事，就写进这一段；后面的 s 谈的是别的事，这一段就只有 o，已经收口。\n"
+        "3. o1、o2……是上一窗暂未收口的步骤：若仍在谈同一件事，合在同一段里（后续 s 接着谈就并入 "
+        "o1-s...，后续 s 换题就把 o1-o... 单独收口写 summary）；若 o 内部已经换了独立话题，"
+        "按真实换题处拆成多段并给已离开的前段写 summary，孤立无关的单块可省略，"
+        "但不能把全部 o 漏掉。\n"
         "4. closed：话题已经离开这一段，填 true 并写摘要。只有到最后还在谈的那一段可以填 false，"
         "不写摘要，等它收口时再写。\n"
         "\n"
@@ -1691,7 +1693,7 @@ STRETCH = {
         "不算，人只是再问一次也不算。\n"
         "\n"
         "只输出 JSON：\n"
-        '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
+        '{{"stretches":[{{"sbs":"o1-o2,s1-s2","from":null,"closed":true,'
         '"summary":"前因……，谁……，何时……，做了……，后果……"}},'
         '{{"sbs":"s5-s7","from":"T2","closed":false,"summary":""}}],'
         '"settles":{{"s6":["N1"]}}}}\n'
@@ -1724,10 +1726,12 @@ STRETCH = {
         "\"s1-s3,s5-s6\"). An SB that has nothing to do with the matters around it goes into no "
         "stretch: do not force it in to make the list complete. An SB is in one stretch at most. "
         "The order inside a stretch is not a link between its SBs.\n"
-        "3. o1, o2 ... are the stretch the talk was still on when the last answer ended, not "
-        "split: all of them in the same stretch. When the s's that follow go on with that matter "
-        "they are written into it; when they are on something else, that stretch holds only the "
-        "o's and has closed.\n"
+        "3. o1, o2 ... are the steps left unclosed from the previous window: if they are still on "
+        "the same matter, keep them in one stretch (continue into o1-s... if the following s's "
+        "continue it, or close o1-o... with a summary if the s's switch topics); if the o's "
+        "themselves already switched to an independent topic, split them at the actual topic shift "
+        "and supply a summary for each closed preceding stretch; an isolated unrelated single SB "
+        "may be omitted, but do not omit all o's.\n"
         "4. closed: true, with a summary, when the talk has left the stretch. Only the one "
         "stretch the talk is still on at the end may be false, with no summary: it is summarized "
         "when it closes.\n"
@@ -1753,7 +1757,7 @@ STRETCH = {
         "the person's words count, not the assistant saying so, nor the person just asking again.\n"
         "\n"
         "Output only JSON:\n"
-        '{{"stretches":[{{"sbs":"s1-s4","from":null,"closed":true,'
+        '{{"stretches":[{{"sbs":"o1-o2,s1-s2","from":null,"closed":true,'
         '"summary":"Cause ..., who ..., when ..., what ..., result ..."}},'
         '{{"sbs":"s5-s7","from":"T2","closed":false,"summary":""}}],'
         '"settles":{{"s6":["N1"]}}}}\n'
@@ -1886,17 +1890,28 @@ def parse_stretches(
         if (flush_closed or last < max(sessions, default=-1)) and x.get("closed") is not True:
             if len(idx) == 1 and first >= n_open and not x.get("from"):
                 continue  # this isolated SB needs no summary or open stretch
+            if len(idx) == 1 and first < n_open and n_open > 1 and not x.get("from"):
+                continue  # isolated single open SB omitted during split
             raise ValueError(f"close {name(first)}-{name(last)} and supply its summary")
+        if len(idx) == 1 and first < n_open and n_open > 1 and not x.get("from"):
+            continue  # isolated single open SB without from: treat as standalone
         rows.append((sorted(idx), x))
     if n_open:
-        holders = [idx for idx, _ in rows if idx[0] < n_open]
+        holders = [idx for idx, _ in rows if any(i < n_open for i in idx)]
         omitted_singleton = n_open == 1 and breaks and breaks[0] and not holders
-        if not omitted_singleton and (
-            len(holders) != 1 or sum(i < n_open for i in holders[0]) != n_open
-        ):
-            raise ValueError(f"o1-o{n_open} are one stretch: all of them in the same stretch")
+        if not holders and not omitted_singleton:
+            raise ValueError(
+                f"include earlier open SB(s) o1-o{n_open}: close them with a summary or continue "
+                "them into s1..."
+            )
     said_open = [idx for idx, x in rows if not x.get("closed") and idx[-1] >= n_open]
     stays = max(said_open, key=lambda idx: idx[-1]) if said_open else None
+    taken_open = {i for idx, _ in rows for i in idx if i < n_open}
+    omitted_open = [i for i in range(n_open) if i not in taken_open]
+    open_holders = [idx for idx, _ in rows if any(i < n_open for i in idx)]
+    open_split = bool(
+        n_open and (len(open_holders) > 1 or len(taken_open) < n_open)
+    )
     out, open_summary, open_from = [], "", None
     for idx, x in sorted(rows, key=lambda r: r[0][-1]):
         frm = str(x.get("from") or "").strip()
@@ -1904,16 +1919,23 @@ def parse_stretches(
         closed = idx is not stays
         summary = str(x.get("summary") or "").strip()[:2000]
         independent_open = idx == [0] and n_open == 1 and breaks and breaks[0]
+        if idx[-1] < n_open and len(idx) >= 2 and x.get("closed") is not True:
+            raise ValueError(f"close {name(idx[0])}-{name(idx[-1])} and supply its summary")
         if closed and not summary and not independent_open:
             raise ValueError(f"closed stretch {name(idx[0])}-{name(idx[-1])} has no summary")
-        if idx[-1] < n_open:  # the open stretch alone: it closed before the window's SBs
+        if idx[-1] < n_open and not open_split:  # the unsplit open stretch closed before s1
             open_summary = summary
             open_from = k if k is not None and 0 <= k < n_earlier else None
             continue
+        open_idx = [i for i in idx if i < n_open]
+        if idx[-1] < n_open and not open_summary:
+            open_summary = summary
+            open_from = k if k is not None and 0 <= k < n_earlier else None
         out.append(
             {
                 "sbs": [i - n_open for i in idx if i >= n_open],
-                "joins_open": idx[0] < n_open,
+                "open_sbs": open_idx,
+                "joins_open": bool(open_idx),
                 "from": k if k is not None and 0 <= k < n_earlier else None,
                 "closed": closed,
                 "summary": summary if closed else "",
@@ -1941,6 +1963,7 @@ def parse_stretches(
         "stretches": out,
         "open_summary": open_summary,
         "open_from": open_from,
+        "omitted_open": omitted_open,
         "settles": settles,
         "open_settles": open_settles,
     }

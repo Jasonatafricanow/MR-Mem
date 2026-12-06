@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import (
     CompileFailed,
+    CompileTransient,
     ConflictingReplay,
     InvalidRequest,
     MemoryRuntime,
@@ -105,6 +106,8 @@ class RuntimeHost:
                     with self._compile_slots:
                         compiled = runtime.compile_job(job)
                     blocks += self._finish(job, compiled)["blocks"]
+                except CompileTransient:
+                    raise  # 503 with Retry-After; never 200 over a window left half done
                 except CompileFailed as exc:
                     runtime.window_failures += 1
                     log.warning("window %s not compiled yet: %s", job.window[0], str(exc)[:300])
@@ -368,12 +371,27 @@ class RuntimeHost:
     def health(self) -> dict:
         runtime = self.runtime
         config = runtime.config
+        deferred = self.call(runtime.source.deferred_windows)
         return {
             "status": "ok",
             "search_mode": config.search_mode,
             "dense": runtime.index is not None,
             "hyde": config.hyde,
             "compile_concurrency": config.compile_concurrency,
+            # windows refused or failing validation, passed over until `mr-mem-aml backfill`
+            "windows_deferred": len(deferred),
+            "windows_deferred_list": [
+                {
+                    "window": w,
+                    "user_id": u,
+                    "first_seq": f,
+                    "last_seq": last,
+                    "stage": "step2" if (c.get("placement") or {}).get("degraded_stretch")
+                    else "step1",
+                    "reason": c.get("deferred_reason", "")[:200],
+                }
+                for w, u, f, last, c in deferred[:50]
+            ],
             # compiles that failed after their retries (e.g. output cut at max_tokens) and kept
             # only their raw text, and those the endpoint refused: 0 window_failures alone hid them
             "compile_failed_kept_raw": runtime.compile_failed_kept_raw,

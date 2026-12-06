@@ -405,6 +405,49 @@ class AmlSourceStore:
         with self._lock, self._conn:
             self._conn.execute("UPDATE windows SET status='done' WHERE window_id=?", (window_id,))
 
+    def set_window_deferred(self, window_id: str, reason: str) -> None:
+        """A window whose compile was refused or kept failing validation: the cursor moves on
+        (it is never picked up by open_window again); `backfill` retries it later."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT compiled FROM windows WHERE window_id=?", (window_id,)
+            ).fetchone()
+            if row is None:
+                return
+            compiled = json.loads(row[0])
+            compiled["deferred_reason"] = compiled.get("deferred_reason") or reason[:300]
+            self._conn.execute(
+                "UPDATE windows SET compiled=?, status='deferred' WHERE window_id=?",
+                (json.dumps(compiled, ensure_ascii=False, sort_keys=True), window_id),
+            )
+
+    def replace_window(self, window_id: str, compiled: dict) -> None:
+        """Backfill: a deferred window's journal replaced by a new compile, to be applied."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE windows SET compiled=?, status='compiled' WHERE window_id=?",
+                (json.dumps(compiled, ensure_ascii=False, sort_keys=True), window_id),
+            )
+
+    def update_window_json(self, window_id: str, compiled: dict) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE windows SET compiled=? WHERE window_id=?",
+                (json.dumps(compiled, ensure_ascii=False, sort_keys=True), window_id),
+            )
+
+    def deferred_windows(
+        self, user_id: str | None = None
+    ) -> tuple[tuple[str, str, int, int, dict], ...]:
+        """(window_id, user_id, first_seq, last_seq, compiled) of deferred windows, in order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT window_id,user_id,first_seq,last_seq,compiled FROM windows "
+                "WHERE status='deferred' AND (? IS NULL OR user_id=?) ORDER BY user_id, first_seq",
+                (user_id, user_id),
+            ).fetchall()
+        return tuple((r[0], r[1], int(r[2]), int(r[3]), json.loads(r[4])) for r in rows)
+
     def remember_question(self, user_id: str, question: str, at: datetime) -> None:
         """Record that a line was touched at message time ``at``."""
         stamp = at.isoformat()
@@ -607,7 +650,8 @@ class AmlSourceStore:
         """Highest message seq covered by a completed compile window for ``user_id``."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT COALESCE(MAX(last_seq), 0) FROM windows WHERE user_id=? AND status='done'",
+                "SELECT COALESCE(MAX(last_seq), 0) FROM windows WHERE user_id=? "
+                "AND status IN ('done','deferred')",
                 (user_id,),
             ).fetchone()
         return int(row[0]) if row else 0
@@ -617,7 +661,7 @@ class AmlSourceStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT first_seq, last_seq, compiled FROM windows "
-                "WHERE user_id=? AND status='done' ORDER BY first_seq",
+                "WHERE user_id=? AND status IN ('done','deferred') ORDER BY first_seq",
                 (user_id,),
             ).fetchall()
         ranges: list[tuple[int, int]] = []

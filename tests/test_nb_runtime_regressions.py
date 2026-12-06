@@ -124,7 +124,9 @@ def test_exhausted_cross_turn_retries_never_publish_the_bad_claim(tmp_path, keep
         )
         assert not rt.core.load_all()
         assert len(rt.source.request_messages("r")) == 6
-        assert bool(rt.source.pending("u")) is (not keep_raw)
+        # never left at the head of the queue: kept raw, or deferred for backfill
+        assert not rt.source.pending("u")
+        assert len(rt.source.deferred_windows("u")) == 1
     finally:
         rt.close()
 
@@ -810,3 +812,174 @@ def test_multi_speaker_interleaved_chat_preserves_peers_and_merges_threads(tmp_p
         assert joined.count("确实，生理状态决定归因方向") == 1
     finally:
         rt.close()
+
+
+# --- P0: split accumulated o1..on, deferred windows, backfill --------------------------------
+
+
+def _pairs(n, user="问", reply="好。"):
+    out = []
+    for i in range(n):
+        out += [f"{user}{i}。", reply]
+    return out
+
+
+def _turns(n, offset=0, breaks=(), label="事"):
+    return [
+        (f"M{2 * i + 1}-M{2 * i + 2}", f"人谈{label}{offset + i}。",
+         {"break": True} if i in breaks else {})
+        for i in range(n)
+    ]
+
+
+def test_parse_stretches_allows_splitting_accumulated_open_sbs(tmp_path):
+    split = {
+        "stretches": [
+            {"sbs": "o1-o4", "closed": True, "summary": "前因无，人先谈旧事。"},
+            {"sbs": "o5-o9,s1-s2", "closed": True, "summary": "前因无，人转谈新事。"},
+            {"sbs": "s3-s5", "closed": False},
+        ]
+    }
+    breaks = [False, False, True, False, False]
+    got = moves.parse_stretches(split, 5, 0, 0, n_open=9, breaks=breaks)
+    assert [s["open_sbs"] for s in got["stretches"]] == [[0, 1, 2, 3], [4, 5, 6, 7, 8], []]
+    assert [s["sbs"] for s in got["stretches"]] == [[], [0, 1], [2, 3, 4]]
+    assert got["omitted_open"] == []
+    with pytest.raises(ValueError, match="include earlier open SB"):
+        moves.parse_stretches(
+            {"stretches": [
+                {"sbs": "s1-s2", "closed": True, "summary": "前因无。"},
+                {"sbs": "s3-s5", "closed": False},
+            ]},
+            5, 0, 0, n_open=9, breaks=breaks,
+        )
+    with pytest.raises(ValueError, match="close o1-o4"):
+        moves.parse_stretches(
+            {"stretches": [{"sbs": "o1-o4", "closed": False}, *split["stretches"][1:]]},
+            5, 0, 0, n_open=9, breaks=breaks,
+        )
+
+    # through the runtime: nine open SBs, then a window that splits them
+    first = step1(*_turns(9, label="旧"))
+    second = step1(*_turns(9, label="新", breaks={2}))
+    runtime_split = {
+        "stretches": [*split["stretches"][:2], {"sbs": "s3-s9", "closed": False}]
+    }
+    backend = FakeBackend([first, second, json.dumps(runtime_split, ensure_ascii=False)])
+    rt = runtime(tmp_path, backend, 18)
+    try:
+        rt.add(payload("s", "a", 0, *_pairs(9)))
+        (opening,) = rt.source.threads("u").items()
+        open_t, group = opening
+        assert len(group["members"]) == 9 and not group["summary"]
+        rt.add(payload("s", "b", 18, *_pairs(9, user="答")))
+        threads = rt.source.threads("u")
+        assert threads[open_t]["members"] == group["members"][:4]
+        assert threads[open_t]["summary"] == "前因无，人先谈旧事。"
+        moved = f"t:{group['members'][4]}"
+        assert threads[moved]["members"][:5] == group["members"][4:]
+        assert len(threads[moved]["members"]) == 7
+        assert threads[moved]["summary"] == "前因无，人转谈新事。"
+        (tail,) = (x for x in threads.values() if not x["summary"])
+        assert len(tail["members"]) == 7
+    finally:
+        rt.close()
+
+
+def test_stretch_failure_seals_open_stretch_and_never_loops_on_next_add(tmp_path, monkeypatch):
+    import mr_mem_aml.runtime as runtime_module
+
+    gate = runtime_module.has_natural_breakpoint
+    open_seen: list[int] = []
+
+    def spy_gate(breaks, n_open, **kw):
+        open_seen.append(n_open)
+        return gate(breaks, n_open, **kw)
+
+    monkeypatch.setattr(runtime_module, "has_natural_breakpoint", spy_gate)
+    first = step1(*_turns(2, label="旧"))
+    w64 = step1(*_turns(2, label="中", breaks={0}))
+    w65 = step1(*_turns(2, label="后"))
+    w66 = step1(*_turns(2, label="末"))
+    backend = FakeBackend([first, w64, "not json", "still not json", "nope", w65, w66])
+    rt = runtime(tmp_path, backend, 4)
+    try:
+        rt.add(payload("s", "r1", 0, *_pairs(2)))
+        (open_t,) = rt.source.threads("u")
+        rt.add(payload("s", "r64", 4, *_pairs(2, user="中")))
+        assert rt.compiler.backend_calls() == {"step1": 2, "stretch": 3}
+        (deferred,) = rt.source.deferred_windows("u")
+        placement = deferred[4]["placement"]
+        assert placement["degraded_stretch"] and placement["links"] == "step1"
+        assert len(rt.core.load_all()) == 4  # step 1's SBs kept
+        sealed = rt.source.threads("u")[open_t]
+        assert sealed["summary"].startswith("[degraded] ")
+        assert not rt.source.users_to_flush()  # nothing left open behind it
+
+        rt.add(payload("s", "r65", 8, *_pairs(2, user="后")))
+        assert open_seen[-1] == 0  # w65 inherits no o1..on from the failed window
+        rt.add(payload("s", "r66", 12, *_pairs(2, user="末")))
+        assert open_seen[-1] == 2  # only w65's own open stretch
+        # w64 was never asked again
+        assert rt.compiler.backend_calls() == {"step1": 4, "stretch": 3}
+        assert len(rt.source.deferred_windows("u")) == 1
+    finally:
+        rt.close()
+
+
+def test_backfill_recompiles_deferred_window_without_future_leak(tmp_path):
+    w1 = step1(*_turns(2, label="甲"))
+    w3 = step1(*_turns(2, label="丙"))
+    refusal = "抱歉，我无法协助处理这个请求。"
+    rt = runtime(tmp_path, FakeBackend([w1, refusal, w3]), 4)
+    try:
+        rt.add(payload("s", "r1", 0, *_pairs(2)))
+        rt.add(payload("s", "r2", 4, *_pairs(2, user="乙")))
+        rt.add(payload("s", "r3", 8, *_pairs(2, user="丙")))
+        (deferred,) = rt.source.deferred_windows("u")
+        assert "refused" in deferred[4]["deferred_reason"]
+        assert rt.compiler.backend_calls()["step1"] == 3  # the refusal was not retried
+        future = {
+            m.memory_id for m in rt.core.load_all()
+            if m.provenance.source_refs[0].record_id.startswith("r3:")
+        }
+        assert len(future) == 2
+    finally:
+        rt.close()
+
+    w2 = step1(*_turns(2, label="乙"))
+    w2_stretch = {"stretches": [{"sbs": "s1-s2", "closed": True, "summary": "前因无，人谈乙事。"}]}
+    good = SemanticCompiler(
+        FakeBackend([w2, json.dumps(w2_stretch, ensure_ascii=False)]), blocks=True, attempts=3
+    )
+    rt = runtime(tmp_path, FakeBackend([]), 4)
+    seen_pool, seen_nodes = [], []
+    link_pool, earlier = rt._link_pool, rt._earlier_candidates
+
+    def spy_pool(*a, **k):
+        out = link_pool(*a, **k)
+        seen_pool.append(set(out["pool"]))
+        return out
+
+    def spy_earlier(*a, **k):
+        out = yield from earlier(*a, **k)
+        seen_nodes.append((set(out[1]), {m for x in out[2].values() for m in x["members"]}))
+        return out
+
+    rt._link_pool, rt._earlier_candidates = spy_pool, spy_earlier
+    try:
+        assert rt.backfill(compiler=good) == {
+            "status": "ok", "done": [deferred[0]], "deferred": []
+        }
+        assert seen_pool and seen_nodes
+        assert not any(future & pool for pool in seen_pool)
+        assert not any(future & (nodes | members) for nodes, members in seen_nodes)
+        assert rt.source.window(deferred[0])[0] == "done"
+        assert any(x["summary"] == "前因无，人谈乙事。" for x in rt.source.threads("u").values())
+    finally:
+        rt.close()
+    host = RuntimeHost(lambda: runtime(tmp_path, FakeBackend([]), 4))
+    try:
+        assert host.health()["windows_deferred"] == 0
+    finally:
+        host.close()

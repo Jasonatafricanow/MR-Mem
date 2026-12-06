@@ -68,10 +68,45 @@ def _check(config: RuntimeConfig, *, check_decision: bool = False) -> int:
     return 0 if ok else 1
 
 
+def _backfill(config: RuntimeConfig, override: str | None, user: str | None) -> int:
+    """Recompile the windows deferred by refusals or failed validation (see /health)."""
+    from pathlib import Path
+
+    from mr_mem_aml.compiler import SemanticCompiler
+    from mr_mem_aml.runtime import MemoryRuntime, build_backend
+
+    runtime = MemoryRuntime(config)
+    try:
+        compiler = None
+        if override:
+            spec = json.loads(Path(override).read_text(encoding="utf-8"))
+            spec = spec.get("compiler", spec)
+            ci = config.compile_input or {}
+            compiler = SemanticCompiler(
+                build_backend(spec),
+                scene=config.scene,
+                assistant_head=ci.get("assistant_head", 0),
+                agent_steps=bool(ci.get("agent_steps", True)),
+                allow_interleaved=bool(ci.get("allow_interleaved", False)),
+                blocks=bool(ci.get("blocks", config.scene == "chat")),
+                tz_minutes=config.tz_minutes,
+            )
+        result = runtime.backfill(compiler=compiler, user_id=user)
+    finally:
+        runtime.close()
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0 if not result["deferred"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mr-mem-aml")
-    parser.add_argument("command", choices=("serve", "check", "fetch-model"))
-    parser.add_argument("--config", help="runtime JSON (serve, check)")
+    parser.add_argument("command", choices=("serve", "check", "fetch-model", "backfill"))
+    parser.add_argument("--config", help="runtime JSON (serve, check, backfill)")
+    parser.add_argument(
+        "--compiler-override",
+        help="backfill: JSON with a compiler spec (or {\"compiler\": {...}}) to recompile with",
+    )
+    parser.add_argument("--user", help="backfill: only this user_id")
     parser.add_argument("--model", default="BAAI/bge-small-en-v1.5", help="fetch-model")
     parser.add_argument("--dir", help="fetch-model: target directory for model files")
     parser.add_argument("--log-level", default="INFO")
@@ -94,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     config = RuntimeConfig.load(args.config)
     if args.command == "check":
         return _check(config, check_decision=args.check_decision)
+    if args.command == "backfill":
+        return _backfill(config, args.compiler_override, args.user)
     from mr_mem_aml.server import serve
 
     serve(config)

@@ -41,6 +41,8 @@ from mr_mem_aml.compiler import (
     PROMPT_VERSION,
     CommandBackend,
     CompileError,
+    CompileRejectedError,
+    CompileTransportError,
     OpenAICompatibleBackend,
     SemanticCompiler,
     blocks_from_json,
@@ -102,6 +104,15 @@ class CompileFailed(RetryableError):
     """The model call failed; raw text is stored and the request can be retried."""
 
 
+class CompileTransient(CompileFailed):
+    """A transient transport failure (429/5xx/timeout): surfaced as 503, never swallowed."""
+
+
+def _deferrable(exc: BaseException) -> bool:
+    """A refusal or exhausted format retries: retrying the same window now would loop."""
+    return isinstance(exc, CompileRejectedError) or "invalid compiler output" in str(exc)
+
+
 @dataclass(frozen=True)
 class AddJob:
     request: dict
@@ -112,6 +123,8 @@ class AddJob:
     # compile window (design 4.7): (window_id, seqs of its messages, carry allowed)
     window: tuple | None = None
     archive: bool = False
+    # backfill of a deferred window: step 2 sees only what was said before the window
+    backfill: bool = False
 
 
 class _SystemClock:
@@ -308,6 +321,7 @@ class MemoryRuntime:
         self.compile_copies = 0
         self.compile_capped = 0
         self.window_failures = 0
+        self.windows_deferred = 0
         self.stretch_calls = 0
         self.stretch_skipped_no_bp = 0
         # upward link raw record -> Blocks compiled from it
@@ -662,6 +676,8 @@ class MemoryRuntime:
         while job is not None:
             try:
                 blocks += self.finish_add(job, self.compile_job(job))["blocks"]
+            except CompileTransient:
+                raise  # 503: the client retries; never a 200 over a half-compiled window
             except CompileFailed as exc:
                 self.window_failures += 1
                 log.warning("window %s not compiled yet: %s", job.window[0], str(exc)[:300])
@@ -884,6 +900,15 @@ class MemoryRuntime:
                     sum(bool(m["move"]) for m in trace["moves"]),
                 )
         except CompileError as exc:
+            if isinstance(exc, CompileTransportError):
+                raise CompileTransient(str(exc)) from exc
+            if self.config.defer_failed_windows and _deferrable(exc) and job.window is not None:
+                # never left at the head of the queue: the window is journaled as deferred,
+                # the cursor moves on, and `backfill` retries it later (raw stays searchable)
+                log.warning("window deferred: %s: %s", job.window[0], str(exc)[:300])
+                data = self._journal(job, (), len(job.messages), raw_only=True)
+                data["deferred_reason"] = str(exc)[:300]
+                return data
             if self.config.keep_raw_on_compile_failure:
                 log.warning(
                     "compile failed, kept raw only: %s: %s",
@@ -1002,11 +1027,15 @@ class MemoryRuntime:
         self._bump_generation(user_id)
         at = max(m.occurred_at for m in job.messages[:kept])
         placement = compiled.get("placement")
+        last_seq = seqs[min(kept, len(seqs)) - 1]
         if placement is None and not committed:
             # no SB (capped, or a compile that kept raw only): nothing to place. Going on,
             # the stretch step averaged no vectors once a user had 8 closed stretches and
             # failed the window every time it was retried
             placement = {}
+            if compiled.get("deferred_reason"):
+                # step 1 deferred: the stretch left open before it must not wait across the gap
+                placement["sealed"] = self._seal_open_stretch(user_id, wid, last_seq, set())
             self.source.add_to_window(wid, "placement", placement)
         if placement is None:  # the stretch layer; a journaled one is applied without a model call
             is_archive = compiled.get(
@@ -1015,20 +1044,33 @@ class MemoryRuntime:
             try:
                 placement = yield from self._stretch(
                     user_id, scope, compiled, committed, at, tail=not is_archive,
+                    before_seq=seqs[0] if job.backfill else None,
                 )
+            except CompileTransient:
+                raise  # the window stays 'compiled': the retry applies it (open_window)
             except CompileFailed as exc:
-                if not self.config.keep_raw_on_compile_failure:
+                defer = self.config.defer_failed_windows and _deferrable(exc.__cause__ or exc)
+                if not (defer or self.config.keep_raw_on_compile_failure):
                     raise
                 log.warning(
                     "placement failed, SBs kept without stretches: %s: %s", wid, str(exc)[:300]
                 )
-                self.compile_failed_kept_raw += 1
+                if not defer:
+                    self.compile_failed_kept_raw += 1
                 # step 1's links do not depend on step 2: kept (12-03: 2 windows of beam100k
                 # lost all their links, 3 of them across sessions, when step 2 failed)
                 placement = {
                     "links": "step1",
                     "known": (compiled.get("assembly") or {}).get("known", {}),
+                    "degraded_stretch": True,
+                    # the stretch left open before this window is sealed, so the bad o1..on
+                    # never flow into the next window's step 2
+                    "sealed": [] if job.backfill else self._seal_open_stretch(
+                        user_id, wid, last_seq, {m.memory_id for m in committed}
+                    ),
                 }
+                if defer:
+                    placement["deferred_reason"] = str(exc)[:300]
             self.source.add_to_window(wid, "placement", placement)
         self._grow_moves(
             scope,
@@ -1071,8 +1113,47 @@ class MemoryRuntime:
                     self._vectors.update(zip(missing, got, strict=True))
                 except Exception as exc:  # noqa: BLE001 - a Search embeds them itself, slower
                     log.warning("vectors for %s not prefetched: %s", wid, str(exc)[:200])
-        self.source.set_window_done(wid)
+        reason = compiled.get("deferred_reason") or placement.get("deferred_reason")
+        if reason:
+            self.source.set_window_deferred(wid, reason)
+            self.windows_deferred += 1
+        else:
+            self.source.set_window_done(wid)
         return {"window": wid, "messages": kept, "blocks": len(committed)}
+
+    def _seal_open_stretch(
+        self, user_id: str, wid: str, last_seq: int, exclude: set[str]
+    ) -> list[dict]:
+        """Close every stretch left open (no summary) whose members are not this window's: one
+        member stands alone again; more get a placeholder summary that `backfill` overwrites.
+        A window that failed must not hand its open o1..on on to the next one."""
+        sealed: list[dict] = []
+        for t, x in self.source.threads(user_id).items():
+            if x["summary"] or set(x["members"]) & exclude:
+                continue
+            mems = [m for b in x["members"] if (m := self.core.canonical.get(b)) is not None]
+            receipt = f"seal:{wid}"
+            if len(mems) < 2:
+                self.source.put_threads(
+                    user_id, receipt, last_seq, {}, {},
+                    standalone={b: t for b in x["members"]},
+                )
+                sealed.append({"thread": t, "members": x["members"], "kind": "standalone"})
+            else:
+                text = f"[degraded] {self._plain_sb(mems[0])} -> {self._plain_sb(mems[-1])}"
+                self.source.put_threads(user_id, receipt, last_seq, {}, {t: text})
+                sealed.append({"thread": t, "members": x["members"], "kind": "summary"})
+        if sealed:
+            self._bump_generation(user_id)
+        return sealed
+
+    def _first_seq(self, memory_id: str) -> int:
+        memory = self.core.canonical.get(memory_id)
+        if memory is None:
+            return 0
+        return min(
+            self.source.seqs_of(r.record_id for r in memory.provenance.source_refs) or [0]
+        )
 
     def _admit(self, scope, rid, blocks) -> list:
         admission = self.core.semantic_admission(
@@ -1597,13 +1678,17 @@ class MemoryRuntime:
         at: datetime,
         *,
         tail: bool = True,
+        before_seq: int | None = None,
+        open_override: dict | None = None,
     ):
         """layer2 "stretches" (docs/LCE_FROZEN.md): one call cuts the window's SBs into
         stretches, summarizes the closed ones once, says which earlier stretch one takes up
         again and which steps in progress the person's reports settle. A generator: yields
         its model call as (fn, *args) and gets the result back.
         No links are made here (user 11-11): step 1 wrote each SB's links in its own call;
-        a stretch only closes a course and summarizes it."""
+        a stretch only closes a course and summarizes it.
+        ``before_seq`` (backfill): only SBs said before it are seen, and the open stretch is
+        ``open_override`` (the one this window sealed) or none - later windows never leak in."""
         lang = (compiled.get("assembly") or {}).get("language") or self.language_of(user_id)
         tree = self.tree_for(scope)
         far = datetime(9999, 1, 1, tzinfo=UTC)
@@ -1612,16 +1697,25 @@ class MemoryRuntime:
         for _, node_id, state in tree.nodes(far):
             if state.state_id not in mine:
                 node_of.setdefault(state.state_id, node_id)
+        if before_seq is not None:
+            node_of = {b: n for b, n in node_of.items() if self._first_seq(b) < before_seq}
 
         known = self.source.threads(user_id)
         live = {t: x for t, x in known.items() if any(m in node_of for m in x["members"])}
-        open_ = [t for t, x in live.items() if not x["summary"]]
-        open_t = max(open_, key=lambda t: live[t]["last_seq"]) if open_ else None
-        open_mems = [
-            m
-            for b in (live[open_t]["members"] if open_t else [])
-            if (m := self.core.canonical.get(b)) is not None
-        ]
+        if before_seq is not None:
+            live = {t: x for t, x in live.items() if all(m in node_of for m in x["members"])}
+            open_t = (open_override or {}).get("thread")
+            open_ids = list((open_override or {}).get("members") or ())
+            if open_t:
+                known.pop(open_t, None)
+                live.pop(open_t, None)
+        else:
+            open_ = [t for t, x in live.items() if not x["summary"]]
+            open_t = max(open_, key=lambda t: live[t]["last_seq"]) if open_ else None
+            open_ids = list(live[open_t]["members"]) if open_t else []
+        open_mems = [m for b in open_ids if (m := self.core.canonical.get(b)) is not None]
+        if not open_mems:
+            open_t = None
         open_sbs = [self._stretch_item(m, user_id) for m in open_mems]
 
         raw_blocks = compiled.get("blocks") or []
@@ -1679,8 +1773,8 @@ class MemoryRuntime:
             }
         if closes_singleton:
             # Still eligible as an independent earlier step, and as the o1 setter in this call.
-            known.pop(open_t)
-            live.pop(open_t)
+            known.pop(open_t, None)
+            live.pop(open_t, None)
         _, node_of, live, earlier, earlier_texts = yield from self._earlier_candidates(
             scope, user_id, committed, mine, node_of=node_of, known=known, live=live
         )
@@ -1709,6 +1803,8 @@ class MemoryRuntime:
                 ],
             )
         except CompileError as exc:
+            if isinstance(exc, CompileTransportError):
+                raise CompileTransient(f"stretches: {exc}") from exc
             raise CompileFailed(f"stretches: {exc}") from exc
 
         refs: dict[str, str] = {}
@@ -1726,8 +1822,56 @@ class MemoryRuntime:
         summaries: dict[str, str] = {}
         origins: dict[str, dict] = {}
         taken_in: dict[str, str] = {}
+        omitted_open = [i for i in (got.get("omitted_open") or ()) if 0 <= i < len(open_mems)]
+        open_groups = [s for s in got["stretches"] if s.get("open_sbs")]
+        open_split = bool(
+            open_t
+            and (
+                omitted_open
+                or len(open_groups) > 1
+                or (
+                    len(open_groups) == 1
+                    and len(open_groups[0]["open_sbs"]) < len(open_mems)
+                )
+            )
+        )
+        if open_split:
+            for k in omitted_open:
+                standalone[open_mems[k].memory_id] = open_t
+        kept_open_t = False
         for s in got["stretches"]:
-            first = s["sbs"][0]
+            o_idx = [i for i in (s.get("open_sbs") or ()) if 0 <= i < len(open_mems)]
+            s_idx = s["sbs"]
+            total_len = len(o_idx) + len(s_idx)
+            if open_split and o_idx:
+                if not kept_open_t and total_len >= 2:
+                    t = open_t
+                    kept_open_t = True
+                    if s["from"] is not None:
+                        self._record_stretch_origin(
+                            earlier, s["from"], t, live, node_of, origins, taken_in
+                        )
+                    for i in s_idx:
+                        threads[i] = t
+                    summaries[t] = s["summary"]
+                else:
+                    for k in o_idx:
+                        standalone[open_mems[k].memory_id] = open_t
+                    if total_len >= 2 or s["from"] is not None:
+                        t = f"t:{open_mems[o_idx[0]].memory_id}"
+                        for k in o_idx:
+                            taken_in[open_mems[k].memory_id] = t
+                        if s["from"] is not None:
+                            self._record_stretch_origin(
+                                earlier, s["from"], t, live, node_of, origins, taken_in
+                            )
+                        for i in s_idx:
+                            threads[i] = t
+                        summaries[t] = s["summary"]
+                continue
+            if not s_idx:
+                continue
+            first = s_idx[0]
             if s["joins_open"] and open_t:
                 t = open_t
             else:
@@ -1738,10 +1882,10 @@ class MemoryRuntime:
                     )
             # no links here (user 11-11): step 1 wrote each SB's links; the order inside a
             # stretch is not a link, and "from" is provenance of the summary, not an edge
-            for i in s["sbs"]:
+            for i in s_idx:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
-        if open_t and len(open_mems) > 1 and got.get("open_summary"):
+        if not open_split and open_t and len(open_mems) > 1 and got.get("open_summary"):
             summaries[open_t] = got["open_summary"]
         # a course of one SB that closed and takes nothing up: no stretch, no summary
         for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
@@ -2101,23 +2245,65 @@ class MemoryRuntime:
                         {progress[k] for k in ks if 0 <= k < len(progress)},
                         fallback_at=at_close,
                     )
-                origins, taken_in = {}, {}
-                if result.get("open_from") is not None:
-                    self._record_stretch_origin(
-                        earlier, result["open_from"], thread, live, node_of, origins, taken_in
+                origins, taken_in, standalone_close, summaries_close = {}, {}, {}, {}
+                omitted_close = [
+                    i for i in (result.get("omitted_open") or ()) if 0 <= i < len(memories)
+                ]
+                open_groups = [s for s in result.get("stretches", ()) if s.get("open_sbs")]
+                if omitted_close or len(open_groups) > 1 or (
+                    len(open_groups) == 1 and len(open_groups[0]["open_sbs"]) < len(memories)
+                ):
+                    for k in omitted_close:
+                        standalone_close[memories[k].memory_id] = thread
+                    kept_primary = False
+                    for s in open_groups:
+                        o_idx = [i for i in s["open_sbs"] if 0 <= i < len(memories)]
+                        if not kept_primary and len(o_idx) >= 2:
+                            t = thread
+                            kept_primary = True
+                        else:
+                            for k in o_idx:
+                                standalone_close[memories[k].memory_id] = thread
+                            if len(o_idx) < 2 and s["from"] is None:
+                                continue
+                            t = f"t:{memories[o_idx[0]].memory_id}"
+                            for k in o_idx:
+                                taken_in[memories[k].memory_id] = t
+                        if s["from"] is not None:
+                            self._record_stretch_origin(
+                                earlier, s["from"], t, live, node_of, origins, taken_in
+                            )
+                        summaries_close[t] = s["summary"]
+                    self.source.put_threads(
+                        user_id,
+                        receipt,
+                        last,
+                        taken_in,
+                        summaries_close,
+                        origins,
+                        standalone=standalone_close,
                     )
-                summary = result["open_summary"]
-                self.source.put_threads(
-                    user_id, receipt, last, taken_in, {thread: summary}, origins
-                )
-                if self.embedding is not None and summary and summary not in self._vectors:
-                    try:
-                        got = yield (self._embed_texts, [summary])
-                        self._vectors.update(zip([summary], got, strict=True))
-                    except Exception as exc:  # noqa: BLE001 - a Search embeds it itself, slower
-                        log.warning(
-                            "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
+                    summary_texts = [s for s in summaries_close.values() if s]
+                else:
+                    if result.get("open_from") is not None:
+                        self._record_stretch_origin(
+                            earlier, result["open_from"], thread, live, node_of, origins, taken_in
                         )
+                    summary = result["open_summary"]
+                    self.source.put_threads(
+                        user_id, receipt, last, taken_in, {thread: summary}, origins
+                    )
+                    summary_texts = [summary] if summary else []
+                if self.embedding is not None:
+                    missing = [s for s in summary_texts if s not in self._vectors]
+                    if missing:
+                        try:
+                            got = yield (self._embed_texts, missing)
+                            self._vectors.update(zip(missing, got, strict=True))
+                        except Exception as exc:  # noqa: BLE001 - a Search embeds it itself, slower
+                            log.warning(
+                                "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
+                            )
             self._bump_generation(user_id)
 
     def flush(self, user_id: str | None = None) -> dict:
@@ -2132,6 +2318,102 @@ class MemoryRuntime:
             if self.index is not None:
                 self.index.retry_pending_logic(user_scope(user))
         return {"status": "ok", "windows": windows}
+
+    # -- backfill of deferred windows ---------------------------------------
+
+    def backfill(
+        self, *, compiler: SemanticCompiler | None = None, user_id: str | None = None
+    ) -> dict:
+        """Recompile the deferred windows, oldest first, optionally with another compiler (a
+        stronger or unmoderated one). Each sees only what was said before it: a window behind
+        later ones never takes them in. Done windows are marked 'done'."""
+        saved = self.compiler
+        if compiler is not None:
+            self.compiler = compiler
+        done, still = [], []
+        try:
+            for wid, user, first, last, compiled in self.source.deferred_windows(user_id):
+                try:
+                    ok = self._backfill_window(wid, user, first, last, compiled)
+                except CompileFailed as exc:
+                    log.warning("backfill of %s failed: %s", wid, str(exc)[:300])
+                    ok = False
+                (done if ok else still).append(wid)
+        finally:
+            self.compiler = saved
+        return {"status": "ok", "done": done, "deferred": still}
+
+    def _backfill_window(self, wid: str, user: str, first: int, last: int, compiled: dict) -> bool:
+        scope = user_scope(user)
+        messages = self.source.messages_between(user, first, last)
+        seqs = self.source.seqs_between(user, first, last)
+        if not messages:
+            return False
+        placement = compiled.get("placement") or {}
+        if placement.get("degraded_stretch"):  # step 1 stands: only step 2 again
+            committed = self._admit(scope, wid, blocks_from_json(compiled))
+            at = max(m.occurred_at for m in messages)
+            sealed = [s for s in placement.get("sealed") or () if s.get("kind") == "summary"]
+            new = self._drive_steps(
+                self._stretch(
+                    user, scope, compiled, committed, at, tail=False, before_seq=first,
+                    open_override=sealed[-1] if sealed else None,
+                )
+            )
+            self.source.put_threads(
+                user,
+                f"backfill:{wid}",
+                last,
+                {
+                    **new.get("taken_in", {}),
+                    **{m.memory_id: t for m, t in zip(committed, new["threads"], strict=True) if t},
+                },
+                new.get("summaries", {}),
+                new.get("origins", {}),
+                standalone=new.get("standalone", {}),
+            )
+            tree = self.tree_for(scope)
+            refs = new.get("refs", {})
+
+            def targets(rs):
+                out = set()
+                for r in rs:
+                    try:
+                        out.add(tree.lines.get_node(refs[r]).block_id)
+                    except KeyError:
+                        continue
+                return out
+
+            for memory, rs in zip(committed, new.get("settles") or (), strict=False):
+                if rs:
+                    self._settle_updates(tree, memory, targets(rs), fallback_at=at)
+            for by_id, rs in (new.get("open_settles") or {}).items():
+                setter = self.core.canonical.get(by_id)
+                if setter is not None:
+                    self._settle_updates(tree, setter, targets(rs), fallback_at=at)
+            compiled = {k: v for k, v in compiled.items() if k != "deferred_reason"}
+            compiled["placement"] = {**new, "backfilled": True}
+            self.source.update_window_json(wid, compiled)
+            self.source.set_window_done(wid)
+            self._bump_generation(user)
+            return True
+        # step 1 was deferred: its messages again, step 1 + a self-contained step 2
+        request = {"request_id": None, "user_id": user, "session_id": None}
+        known = {
+            "language": self.language_of(user),
+            "link_pool": self._link_pool(user, scope, messages),
+        }
+        job = AddJob(
+            request, messages, self._context(messages[0]), known, None,
+            (wid, seqs, False), archive=True, backfill=True,
+        )
+        fresh = self.compile_job(job)
+        if fresh.get("deferred_reason"):
+            return False
+        self.source.replace_window(wid, fresh)
+        self.finish_add(job, fresh)
+        state = self.source.window(wid)
+        return state is not None and state[0] == "done"
 
     # -- Search ---------------------------------------------------------
 

@@ -35,6 +35,49 @@ class CompileError(RuntimeError):
     """The compiler could not return a valid proposal."""
 
 
+class CompileRejectedError(CompileError):
+    """The compiler refused the input (content moderation or soft refusal)."""
+
+
+class CompileTransportError(CompileError):
+    """Transient transport failure (HTTP 429/5xx, timeout, connection error)."""
+
+
+_SOFT_REFUSAL_PHRASES = (
+    "无法满足",
+    "无法协助",
+    "无法提供",
+    "不能提供",
+    "拒绝回答",
+    "违反了",
+    "不符合安全",
+    "敏感内容",
+    "内容安全",
+    "抱歉，我无法",
+    "抱歉,我无法",
+    "i cannot",
+    "i can't",
+    "i am unable to",
+    "i'm unable to",
+    "sorry, i cannot",
+    "sorry, i can't",
+    "cannot fulfill",
+    "cannot assist",
+    "against my policy",
+    "content policy",
+    "safety guidelines",
+    "as an ai",
+)
+
+
+def _is_soft_refusal(raw: str) -> bool:
+    text = raw.strip()
+    if not text or "{" in text or "[" in text or "JSON:" in text:
+        return False
+    low = text.lower()
+    return any(phrase in low for phrase in _SOFT_REFUSAL_PHRASES)
+
+
 class CompletionBackend(Protocol):
     def complete(self, prompt: str) -> str: ...
 
@@ -153,17 +196,22 @@ class CommandBackend:
 
     def complete(self, prompt: str) -> str:
         last = ""
+        timed_out = False
         prompt = self.PREAMBLE + prompt
         for attempt in range(1, self.attempts + 1):
             try:
                 result = self._run(prompt)
             except subprocess.TimeoutExpired:
                 last = "timeout"
+                timed_out = True
             else:
+                timed_out = False
                 if result.returncode == 0 and result.stdout.strip():
                     return result.stdout
                 last = (result.stderr or result.stdout or "")[-2000:]
             time.sleep(min(2**attempt, 30))
+        if timed_out:
+            raise CompileTransportError(f"compiler command failed: {last}")
         raise CompileError(f"compiler command failed: {last}")
 
 
@@ -236,6 +284,7 @@ class OpenAICompatibleBackend:
         body = json.dumps(payload).encode("utf-8")
         headers = self._headers()
         last = ""
+        transport = False
         for attempt in range(1, self.attempts + 1):
             request = urllib.request.Request(self.url, data=body, method="POST", headers=headers)
             wait = min(2**attempt, 60)
@@ -262,18 +311,27 @@ class OpenAICompatibleBackend:
                     self.last_finish = data["choices"][0].get("finish_reason")
                     return content
                 last = "empty completion"
+                transport = False
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:500].decode("utf-8", "replace")
                 last = f"HTTP {exc.code}: {detail}"
-                if exc.code in (400, 401, 403, 404, 422):
+                if exc.code in (400, 422):
+                    raise CompileRejectedError(
+                        f"compiler endpoint rejected the request: {last}"
+                    ) from exc
+                if exc.code in (401, 403, 404):
                     raise CompileError(f"compiler endpoint rejected the request: {last}") from exc
+                transport = exc.code == 429 or exc.code >= 500
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if retry_after and retry_after.strip().isdigit():
                     wait = min(int(retry_after), 120)
             except Exception as exc:  # noqa: BLE001 - transport retry boundary
                 last = f"{type(exc).__name__}: {exc}"
+                transport = True
             if attempt < self.attempts:
                 time.sleep(wait)
+        if transport:
+            raise CompileTransportError(f"compiler endpoint failed: {last}")
         raise CompileError(f"compiler endpoint failed: {last}")
 
 
@@ -436,6 +494,8 @@ class SemanticCompiler:
             with self._calls_lock:
                 self._backend_calls[stage] += 1
             raw = self.backend.complete(retry)
+            if _is_soft_refusal(raw):
+                raise CompileRejectedError(f"compiler refused the request: {raw.strip()[:200]}")
             try:
                 data = extract(raw)
                 check(data)
