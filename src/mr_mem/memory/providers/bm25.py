@@ -7,6 +7,7 @@ discarded/rebuilt from canonical Memory at any time.
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
@@ -62,6 +63,27 @@ def lexical_tokens(text: str) -> tuple[str, ...]:
     flush_word()
     flush_cjk()
     return tuple(tokens)
+
+
+_UPPER_SINGLE_ID_RE = re.compile(r"(?<![A-Za-z0-9_'-])[A-Z](?![A-Za-z0-9_'-])")
+_COMPOUND_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+(?![A-Za-z0-9_])"
+)
+_QUOTED_SHORT_ID_RE = re.compile(r"[「『\"'`]\s*([A-Za-z0-9\u4e00-\u9fff]{1,4})\s*[」』\"'`]")
+
+
+def entity_tokens(text: str) -> tuple[str, ...]:
+    """Extract multi-char lexical tokens plus standalone uppercase/quoted short identifiers."""
+    norm = unicodedata.normalize("NFKC", text)
+    out = [t for t in lexical_tokens(norm) if len(t) >= 2]
+    for match in _COMPOUND_ID_RE.finditer(norm):
+        out.append(match.group(0).casefold())
+    for match in _UPPER_SINGLE_ID_RE.finditer(norm):
+        out.append(match.group(0))
+    for match in _QUOTED_SHORT_ID_RE.finditer(norm):
+        tok = match.group(1)
+        out.append(tok if len(tok) == 1 and tok.isupper() else tok.casefold())
+    return tuple(dict.fromkeys(out))
 
 
 @dataclass(frozen=True, slots=True)

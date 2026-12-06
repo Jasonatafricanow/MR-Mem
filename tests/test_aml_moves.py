@@ -93,9 +93,9 @@ def test_prompts_follow_the_language():
 
 
 class TwoStepBackend:
-    """Step 1: one SB per message of the person, about the agent message before it.
-    The stretch layer: one closed stretch over the window's SBs, so they go on one after another
-    on the Line."""
+    """Step 1: one SB per message of the person, about the agent message before it, no links
+    written (the work scene's step 1 does not link; user 11-11). The stretch layer: one open
+    stretch over the window's SBs - it closes the course, it no longer chains the SBs."""
 
     def __init__(self):
         self.calls = {"step1": 0, "stretches": 0}
@@ -154,10 +154,15 @@ def test_step1_and_the_stretch_layer_link_on_the_graph_and_journal(tmp_path):
     try:
         add(rt, "r1", "报告一", "好，继续", "报告二", "改一下格式", "报告三", "可以")
         rt.flush()
-        assert backend.calls["step1"] == backend.calls["stretches"] >= 1
+        assert (
+            backend.calls["step1"] == 2
+            and backend.calls["stretches"] == 1
+            and rt.stretch_skipped_no_bp == 1
+        )
         assert len(rt.core.load_all()) == 3  # one SB per point of the person
         assert all("→ 人：move" in m.content for m in rt.core.load_all())  # Chinese prompt
-        assert edges(tmp_path) >= 2
+        # user 11-11: the stretch order is not a link; step 1 wrote none, so the SBs stand alone
+        assert edges(tmp_path) == 0
         rows = (
             sqlite3.connect(tmp_path / "data" / "aml_source.sqlite")
             .execute("SELECT compiled FROM windows")
@@ -425,6 +430,8 @@ def test_an_answer_that_stops_keeps_only_what_it_compiled_and_says_where():
 
 
 def test_what_the_assistant_says_is_not_confirmed_by_saying_it():
+    # 11-09: the assistant reporting what it has done (before) stays confirmed; anything else it
+    # marks confirmed (future, plans) is only its word and becomes unknown
     from mr_mem_aml import moves as mv
 
     sbs = mv.parse_step1_chat(
@@ -437,18 +444,25 @@ def test_what_the_assistant_says_is_not_confirmed_by_saying_it():
                 "next": [
                     {
                         "turns": "M2",
-                        "text": "The assistant says the cache made it faster",
+                        "text": "The assistant reports it rolled the change back",
                         "when": "before",
                         "status": "confirmed",
-                    }
+                    },
+                    {
+                        "turns": "M3",
+                        "text": "The assistant says the deploy goes out on Friday",
+                        "when": "after",
+                        "status": "confirmed",
+                    },
                 ],
             }
         ],
-        ["user", "assistant"],
+        ["user", "assistant", "assistant"],
     )
     assert [(b["situation"].rsplit(" [", 1)[1], b["happened"]) for b in sbs] == [
         ("confirmed; before]", True),
-        ("unknown; before]", False),
+        ("confirmed; before]", True),
+        ("unknown; after]", False),
     ]
 
 
@@ -606,3 +620,85 @@ def test_block_numbers_cut_the_raw_text_with_compression_on():
     assert second not in seen["prompt"]  # compression still holds
     [(start, end)] = _json.loads(blocks[1].pointers)["own"]["r2"]
     assert raw[start:end] == second
+
+
+def test_the_side_of_the_terminator_follows_when_not_how_sure():
+    from mr_mem_aml import moves as mv
+
+    sbs = mv.parse_step1_chat(
+        [
+            {"turns": "M1", "text": "The person asks which day", "when": "before",
+             "status": "unknown"},
+            {"turns": "M2", "text": "The person did not go", "when": "before",
+             "status": "negated"},
+            {"turns": "M3", "text": "The person plans a date", "when": "after 2026-11-12",
+             "status": "confirmed"},
+            {"turns": "M4", "text": "The person calls the trip off", "when": "after",
+             "status": "negated"},
+        ],
+        ["user"] * 4,
+    )
+    # asked, and did not happen: past; a plan, however sure: ahead; called off: decided
+    assert [b["happened"] for b in sbs] == [True, True, False, True]
+
+
+def test_a_stretch_may_skip_what_is_not_on_its_course():
+    from mr_mem_aml.moves import parse_stretches
+
+    got = parse_stretches(
+        {
+            "stretches": [
+                {"sbs": "s1-s2,s4", "closed": True, "summary": "the work"},
+                {"sbs": "s5", "closed": False},
+            ]
+        },
+        5, 0, 0,
+    )  # s3, a remark on something else, is in no stretch and does not cut the work in two
+    assert [s["sbs"] for s in got["stretches"]] == [[0, 1, 3], [4]]
+    two_open = {"stretches": [{"sbs": "s1", "closed": False}, {"sbs": "s2", "closed": False}]}
+    try:
+        parse_stretches(two_open, 2, 0, 0)  # only the one the talk is still on stays open
+        raise AssertionError("the earlier one needs its summary")
+    except ValueError:
+        pass
+
+
+def test_an_agent_turn_of_many_messages_is_read_as_its_last_one():
+    # Hermes writes a note between tool calls as its own message: step 1 reads only what the turn
+    # ended on, so each step does not become an SB of its own (11-23); steps stay in the raw text
+    from types import SimpleNamespace
+
+    from mr_mem_aml.compiler import SemanticCompiler
+
+    seen = {}
+
+    class Backend:
+        def complete(self, prompt):
+            seen["prompt"] = prompt
+            return (
+                'JSON:\n[{"turns":"M1-M2","text":"The person asks why it is stuck; '
+                'the assistant finds no live deployment","when":"before",'
+                '"status":"confirmed","standing":false}]\nSTOP: M2'
+            )
+
+    def message(role, text, n):
+        return SimpleNamespace(
+            role=role,
+            content=text,
+            session_id="s",
+            record_id=f"r{n}",
+            occurred_at=None,
+            time_given=False,
+        )
+
+    msgs = [
+        message("user", "Why is the simulation stuck?", 1),
+        message("assistant", "Checking the containers first.", 2),
+        message("assistant", "The service runs in docker.", 3),
+        message("assistant", "Found it: there is no live deployment.", 4),
+    ]
+    compiler = SemanticCompiler(Backend(), assistant_head=600, blocks=True, agent_steps=True)
+    blocks = compiler._compile_moves(msgs, (), {"language": "en"}, False, None)
+    assert "no live deployment" in seen["prompt"]
+    assert "Checking the containers" not in seen["prompt"]
+    assert len(blocks) == 1

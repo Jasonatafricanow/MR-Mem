@@ -60,39 +60,132 @@ class RawUnit:
     text: str
     record_id: str
     occurred_at: datetime
+    paras: tuple[int, ...] | None = None  # the paragraphs (1-based) a part of a message holds
+    # a piece of a compiled message (design 5.5): the SBs it belongs to and where it sits in
+    # the message (character spans; None: the whole message)
+    blocks: tuple[str, ...] = ()
+    spans: tuple[tuple[int, int], ...] | None = None
+
+
+RAW_PART_CHARS = 300  # a part of a long message: its paragraphs joined until this long
+GAP = chr(10) * 2  # between paragraphs
 
 
 def _pieces(pairs):
-    """(index of the message, unit text) per unit, from (role, content) in request order."""
+    """(index of the message, unit text) per unit, from (role, content[, speaker]) in order."""
+    from mr_mem_aml.source_store import named_speaker
+
     seen: set[str] = set()
-    for n, (role, content) in enumerate(pairs):
-        label = "User" if role == "user" else "Assistant"
+    for n, item in enumerate(pairs):
+        role, content = item[0], item[1]
+        spk = named_speaker(item[2]) if len(item) > 2 else ""
+        label = spk or ("User" if role == "user" else "Assistant")
         for piece in split_content(f"{label}: {content}"):
             if piece not in seen:
                 seen.add(piece)
                 yield n, piece
 
 
-def units_for(request_id: str, messages) -> list[RawUnit]:
-    """P1 unit construction for one Add request (messages in request order)."""
-    out: list[RawUnit] = []
-    for n, piece in _pieces((m.role, m.content) for m in messages):
-        message = messages[n]
-        out.append(
-            RawUnit(
-                f"raw:{request_id}:{len(out)}",
-                message.user_id,
-                piece,
-                message.record_id,
-                message.occurred_at,
+def _parts(content: str, split: int) -> list[tuple[str, tuple[int, ...] | None]]:
+    """A message as indexed: whole, or when longer than ``split`` its paragraphs (as step 1 and
+    the readout number them) joined in order until each part reaches RAW_PART_CHARS."""
+    from mr_mem_aml.moves import paragraphs
+
+    paras = paragraphs(content) if split and len(content) > split else []
+    if len(paras) < 2:
+        return [(content, None)]
+    out, cur, nums = [], [], []
+    for k, p in enumerate(paras, 1):
+        cur.append(p)
+        nums.append(k)
+        if sum(len(x) for x in cur) >= RAW_PART_CHARS:
+            out.append((GAP.join(cur), tuple(nums)))
+            cur, nums = [], []
+    if cur:  # a short tail joins the part before it
+        if out:
+            text, before = out.pop()
+            out.append((text + GAP + GAP.join(cur), before + tuple(nums)))
+        else:
+            out.append((GAP.join(cur), tuple(nums)))
+    return out
+
+
+def reply_parts(content: str, regions) -> list[tuple[tuple[int, int], ...]]:
+    """A long reply inside ``regions`` (character spans) as its paragraphs, joined in order until
+    each part reaches RAW_PART_CHARS: the spans of each part. So a hit is the paragraphs the
+    question is on, not the whole reply (design 3, 11-09: only the paragraphs hit are given)."""
+    import re
+
+    paras: list[tuple[int, int]] = []
+    for a, z in regions:
+        at = a
+        for gap in re.finditer(r"\n[ \t]*\n\s*", content[a:z]):
+            if content[at : a + gap.start()].strip():
+                paras.append((at, a + gap.start()))
+            at = a + gap.end()
+        if content[at:z].strip():
+            paras.append((at, z))
+    out: list[list[tuple[int, int]]] = []
+    cur: list[tuple[int, int]] = []
+    for p in paras:
+        cur.append(p)
+        if sum(e - b for b, e in cur) >= RAW_PART_CHARS:
+            out.append(cur)
+            cur = []
+    if cur:  # a short tail joins the part before it
+        if out:
+            out[-1] += cur
+        else:
+            out.append(cur)
+    return [tuple(x) for x in out]
+
+
+def units_for(request_id: str, messages, split: int = 0) -> list[RawUnit]:
+    """P1 unit construction for one Add request (messages in request order); with ``split``, a
+    long message as its parts (_parts)."""
+    from mr_mem_aml.source_store import named_speaker
+
+    if not split:
+        out: list[RawUnit] = []
+        for n, piece in _pieces(
+            (m.role, m.content, getattr(m, "speaker", "")) for m in messages
+        ):
+            message = messages[n]
+            out.append(
+                RawUnit(
+                    f"raw:{request_id}:{len(out)}",
+                    message.user_id,
+                    piece,
+                    message.record_id,
+                    message.occurred_at,
+                )
             )
-        )
+        return out
+    out = []
+    for message in messages:
+        spk = named_speaker(getattr(message, "speaker", ""))
+        label = spk or ("User" if message.role == "user" else "Assistant")
+        for text, paras in _parts(message.content, split):
+            for piece in split_content(f"{label}: {text}"):
+                out.append(
+                    RawUnit(
+                        f"raw:{request_id}:{len(out)}",
+                        message.user_id,
+                        piece,
+                        message.record_id,
+                        message.occurred_at,
+                        paras,
+                    )
+                )
     return out
 
 
 def unit_texts(messages: list[dict]) -> list[str]:
     """The texts ``add`` embeds for the units of an Add's validated messages."""
-    return [p[:DENSE_MAX_CHARS] for _, p in _pieces((m["role"], m["content"]) for m in messages)]
+    return [
+        p[:DENSE_MAX_CHARS]
+        for _, p in _pieces((m["role"], m["content"], m.get("speaker", "")) for m in messages)
+    ]
 
 
 class _UserIndex:
@@ -114,6 +207,7 @@ class RawArm:
         self._lock = threading.RLock()
         self._users: dict[str, _UserIndex] = defaultdict(_UserIndex)
         self._by_id: dict[str, RawUnit] = {}
+        self._of_record: dict[str, set[str]] = defaultdict(set)  # message -> its units
         arms = [RetrievalArm("bm25", _Arm(self, self._bm25))]
         if embedding is not None:
             arms.append(RetrievalArm("dense", _Arm(self, self._dense)))
@@ -141,6 +235,10 @@ class RawArm:
             else:
                 matrix = np.asarray([self.embedding.embed(t) for t in texts], dtype=np.float32)
             matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
+        self.add_vectors(fresh, matrix)
+
+    def add_vectors(self, fresh: list[RawUnit], matrix: np.ndarray | None) -> None:
+        """Index units whose unit vectors are already known (``matrix`` row per unit)."""
         with self._lock:
             rows: dict[str, list] = defaultdict(list)
             for n, unit in enumerate(fresh):
@@ -150,6 +248,7 @@ class RawArm:
                 freqs = Counter(lexical_tokens(unit.text))
                 index.units[unit.unit_id] = unit
                 self._by_id[unit.unit_id] = unit
+                self._of_record[unit.record_id].add(unit.unit_id)
                 length = sum(freqs.values())
                 if length:
                     index.lengths[unit.unit_id] = length
@@ -165,42 +264,126 @@ class RawArm:
                     block if index.vectors is None else np.vstack([index.vectors, block])
                 )
 
+    def remove_record(self, record_id: str) -> None:
+        """Take a message's units out (its pieces replace them once it is compiled)."""
+        with self._lock:
+            gone = self._of_record.pop(record_id, set())
+            for user_id in {self._by_id[u].user_id for u in gone if u in self._by_id}:
+                index = self._users[user_id]
+                for unit_id in gone:
+                    unit = index.units.pop(unit_id, None)
+                    if unit is None:
+                        continue
+                    index.lengths.pop(unit_id, None)
+                    for term in set(lexical_tokens(unit.text)):
+                        posting = index.postings.get(term)
+                        if posting is not None:
+                            posting.pop(unit_id, None)
+                            if not posting:
+                                del index.postings[term]
+                if index.vectors is not None and index.ids:
+                    keep = [n for n, u in enumerate(index.ids) if u not in gone]
+                    if len(keep) != len(index.ids):
+                        index.vectors = index.vectors[keep] if keep else None
+                        index.ids = [index.ids[n] for n in keep]
+            for unit_id in gone:
+                self._by_id.pop(unit_id, None)
+
     # -- read -------------------------------------------------------------
 
     def unit(self, unit_id: str) -> RawUnit | None:
         return self._by_id.get(unit_id)
 
-    def _bm25(self, user_id: str, text: str, limit: int) -> list[tuple[str, float]]:
+    def _bm25(
+        self, user_id: str, text: str, limit: int, allow=None
+    ) -> list[tuple[str, float]]:
         index = self._users[user_id]
         terms = tuple(dict.fromkeys(lexical_tokens(text)))
         if not terms or not index.lengths:
             return []
-        n = len(index.lengths)
-        avg = sum(index.lengths.values()) / n
+        if allow is None:
+            lengths = index.lengths
+        else:
+            lengths = {
+                uid: ln
+                for uid, ln in index.lengths.items()
+                if (u := index.units.get(uid)) is not None and allow(u)
+            }
+            if not lengths:
+                return []
+        n = len(lengths)
+        avg = sum(lengths.values()) / n
         scores: dict[str, float] = defaultdict(float)
         for term in terms:
             posting = index.postings.get(term)
             if not posting:
                 continue
-            idf = math.log(1.0 + (n - len(posting) + 0.5) / (len(posting) + 0.5))
+            df = len(posting) if allow is None else sum(1 for uid in posting if uid in lengths)
+            if not df:
+                continue
+            idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
             for unit_id, tf in posting.items():
-                denom = tf + self.k1 * (1.0 - self.b + self.b * index.lengths[unit_id] / avg)
+                if unit_id not in lengths:
+                    continue
+                denom = tf + self.k1 * (1.0 - self.b + self.b * lengths[unit_id] / avg)
                 scores[unit_id] += idf * (tf * (self.k1 + 1.0)) / denom
         return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
-    def _dense(self, user_id: str, text: str, limit: int) -> list[tuple[str, float]]:
+    def _dense(
+        self, user_id: str, text: str, limit: int, allow=None
+    ) -> list[tuple[str, float]]:
         index = self._users[user_id]
         if index.vectors is None or not index.ids:
             return []
         q = np.asarray(self.embedding.embed(text[:DENSE_MAX_CHARS]), dtype=np.float32)
         q /= max(float(np.linalg.norm(q)), 1e-12)
         scores = index.vectors @ q
-        order = np.argsort(-scores, kind="stable")[:limit]
-        return [(index.ids[int(i)], float(scores[int(i)])) for i in order]
+        if allow is None:
+            order = np.argsort(-scores, kind="stable")[:limit]
+            return [(index.ids[int(i)], float(scores[int(i)])) for i in order]
+        allowed_idx = [
+            i
+            for i, uid in enumerate(index.ids)
+            if (u := index.units.get(uid)) is not None and allow(u)
+        ]
+        if not allowed_idx:
+            return []
+        sub_scores = scores[allowed_idx]
+        sub_order = np.argsort(-sub_scores, kind="stable")[:limit]
+        return [(index.ids[allowed_idx[int(j)]], float(sub_scores[int(j)])) for j in sub_order]
 
-    def search(self, user_id: str, text: str, limit: int) -> list[tuple[RawUnit, float]]:
+    def near(self, user_id: str, text: str, share: float) -> list[tuple[RawUnit, float]]:
+        """Every unit whose vector score is at least ``share`` of the best one, best first, as
+        many as there are (BM25's best when there are no vectors)."""
         with self._lock:
             index = self._users[user_id]
+            if index.vectors is None or not index.ids:
+                return [(index.units[u], s) for u, s in self._bm25(user_id, text, 1)]
+            hits = self._dense(user_id, text, len(index.ids))
+            if not hits:
+                return []
+            floor = share * hits[0][1]
+            return [(index.units[u], s) for u, s in hits if s >= floor]
+
+    def search(
+        self, user_id: str, text: str, limit: int, *, allow=None
+    ) -> list[tuple[RawUnit, float]]:
+        with self._lock:
+            index = self._users[user_id]
+            if allow is not None:
+                cand_k = max(limit, self.pool)
+                bm25_hits = self._bm25(user_id, text, cand_k, allow=allow)
+                if self._fused is None or self.embedding is None:
+                    return [(index.units[uid], score) for uid, score in bm25_hits[:limit]]
+                dense_hits = self._dense(user_id, text, cand_k, allow=allow)
+                rrf: dict[str, float] = defaultdict(float)
+                first_seen: dict[str, int] = {}
+                for arm_hits in (bm25_hits, dense_hits):
+                    for rank, (uid, _) in enumerate(arm_hits, 1):
+                        rrf[uid] += 1.0 / (self._fused._rrf_k + rank)
+                        first_seen.setdefault(uid, len(first_seen))
+                ordered = sorted(rrf, key=lambda uid: (-rrf[uid], first_seen[uid]))[:limit]
+                return [(index.units[uid], rrf[uid]) for uid in ordered]
             if self._fused is None:
                 hits = self._bm25(user_id, text, limit)
             else:

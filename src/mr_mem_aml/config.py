@@ -16,6 +16,11 @@ class RuntimeConfig:
     compiler: dict[str, Any]
     search_mode: str = "path_a"  # path_a | baseline
     context_messages: int = 20
+    # the person's offset from UTC in minutes (480: Beijing). The message times the compiler
+    # reads, the stretch layer's time ranges and the dates the terminator compares are the
+    # person's clock, and the readout shows the same unless line_read sets its own: "this
+    # evening" said at 20:02 Beijing was read at 12:02 UTC and written as the day before
+    tz_minutes: int = 0
     embedding: dict[str, Any] | None = None
     hyde: str = "off"  # off | fallback | augmented
     # the completion backend HyDE writes its hypothetical passage with; None: the compiler's
@@ -28,6 +33,12 @@ class RuntimeConfig:
     # Search reads on top of raw-message retrieval (the P1 baseline protocol,
     # raw_arm.py); off = the older Block-retrieval base list.
     raw_base: bool = False
+    # >0: a message longer than this many characters is indexed by its paragraphs (consecutive
+    # ones joined up to RAW_PART_CHARS), so a hit is the part that matched, not the whole message
+    raw_split: int = 0
+    # design 5.5 (user 11-13): a compiled message is indexed by the pieces its SBs point to;
+    # a hit piece brings its SB by lookup, and the readout follows the message's nature
+    raw_pieces: bool = False
     append_options: bool = True  # multiple-choice options appended to the query (P1)
     # A request the compiler endpoint permanently rejects (HTTP 4xx, e.g. content
     # moderation) keeps its raw evidence but yields no Blocks instead of failing Add.
@@ -36,6 +47,10 @@ class RuntimeConfig:
     # and
     # yields no Blocks, so Add answers 200 as the AML contract requires; counted, never silent.
     keep_raw_on_compile_failure: bool = False
+    # Non-transport compile failures (content refusal or exhausted format retries) are marked
+    # 'deferred' in windows so the cursor moves on without head-of-line blocking, and can be
+    # retried later via `mr-mem-aml backfill`.
+    defer_failed_windows: bool = True
     # Search first compiles what is left of that user's history (the tail window an Add has not
     # closed);
     # AML never calls flush, and Search may run 30 minutes.
@@ -80,6 +95,8 @@ class RuntimeConfig:
     decision: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if type(self.tz_minutes) is not int or not -840 <= self.tz_minutes <= 840:
+            raise ValueError("tz_minutes must be an integer in [-840, 840]")
         if self.scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
         if self.line_read is not None:

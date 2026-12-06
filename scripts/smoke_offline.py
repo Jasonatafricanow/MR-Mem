@@ -31,19 +31,41 @@ class DemoCompiler:
             body = _SBS.split(prompt, maxsplit=1)[1]
             opened = len(re.findall(r"^o\d+\b", body, re.M))
             sbs = len(re.findall(r"^s\d+\b", body, re.M))
-            return json.dumps({"stretches": [{"sbs": f"{'o1' if opened else 's1'}-s{sbs}",
-                                              "from": None, "closed": False}], "settles": {}})
-        messages = [m for line in _NEW.split(prompt, maxsplit=1)[1].split("\n")
-                    if (m := _MESSAGE.match(line))]
-        sbs = [{"turns": f"M{m.group(1)}", "text": m.group(3), "when": "before",
-                "status": "confirmed", "standing": False} for m in messages]
+            return json.dumps(
+                {
+                    "stretches": [
+                        {
+                            "sbs": f"{'o1' if opened else 's1'}-s{sbs}",
+                            "from": None,
+                            "closed": False,
+                        }
+                    ],
+                    "settles": {},
+                }
+            )
+        messages = [
+            m
+            for line in _NEW.split(prompt, maxsplit=1)[1].split("\n")
+            if (m := _MESSAGE.match(line))
+        ]
+        sbs = [
+            {
+                "turns": f"M{m.group(1)}",
+                "text": m.group(3),
+                "when": "before",
+                "status": "confirmed",
+                "standing": False,
+            }
+            for m in messages
+        ]
         return "JSON:\n" + json.dumps(sbs) + f"\nSTOP: M{messages[-1].group(1)}"
 
 
 @contextmanager
 def running(config, token):
-    host = RuntimeHost(lambda: MemoryRuntime(
-        config, compiler=SemanticCompiler(DemoCompiler())))
+    host = RuntimeHost(
+        lambda: MemoryRuntime(config, compiler=SemanticCompiler(DemoCompiler()))
+    )
     server = build_server(config, host)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

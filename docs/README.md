@@ -8,9 +8,10 @@
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
-| [LCE_FROZEN.md](LCE_FROZEN.md) | LCE 的冻结定义：原文、SB、Line、段、两条时间轴。改动要先改这里 | 现行 |
-| [LCE_DESIGN.md](LCE_DESIGN.md) | 设计稿 v8：核心模型、读出、容易犯的错，每条设计都标了实现状态 | 现行 |
+| [LCE_FROZEN.md](LCE_FROZEN.md) | LCE 的冻结定义：原文权威、SB 最小完整单元与 `V_matter`/`V_logic` 双子空间、Line 与段、双时间轴、双向精准索引。改动要先改这里 | 现行 |
+| [LCE_DESIGN.md](LCE_DESIGN.md) | 设计稿 v8：核心模型、读出（图书馆双向索引、助手降权）、容易犯的错，每条设计都标了实现状态 | 现行 |
 | [DEVLOG.md](DEVLOG.md) | 研究开发日志：每个阶段做了什么、放弃了什么、为什么 | 现行 |
+| [LCE_HANDOFF_1201.md](LCE_HANDOFF_1201.md) | 12-01 阶段交接笔记：Line 形态、Tree 空间收拢与双向索引现状盘点 | 记录（12-01） |
 | [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | AML 2026 第二轮技术报告：系统结构、开发测量、正式评测和复盘 | 记录（10-31 – 11-02） |
 
 ## 结构与边界
