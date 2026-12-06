@@ -7,5 +7,6 @@
   },
   "embedding": null,
   "search_mode": "path_a",
+  "raw_pieces": true,
   "port": 8765
 }

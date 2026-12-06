@@ -16,6 +16,7 @@
   },
   "hyde": "off",
   "search_mode": "path_a",
+  "raw_pieces": true,
   "context_messages": 20,
   "compile_concurrency": 8,
   "read_policy": {"source_text_for_hits": false},
