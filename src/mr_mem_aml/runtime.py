@@ -2973,25 +2973,60 @@ class MemoryRuntime:
         steps: dict[str, line_read.Step] = {}
         places = self.source.places(user_id)
         session_at = self.source.session_times(user_id)
+        user_gen = self._user_generation.get(user_id, 0)
+        gen_key = (user_id, user_gen)
+        mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
+        mem_map = mem_store.get(gen_key)
+        if mem_map is None:
+            for old_k in [k for k in mem_store if k[0] == user_id]:
+                mem_store.pop(old_k, None)
+            if len(mem_store) >= 64:
+                mem_store.pop(next(iter(mem_store)), None)
+            mem_map = {}
+            mem_store[gen_key] = mem_map
+
+        def _get_mem(mid: str):
+            if mid not in mem_map:
+                mem_map[mid] = self.core.canonical.get(mid)
+            return mem_map[mid]
+
+        msg_store = self.__dict__.setdefault("_msg_gen_cache", {})
+        msg_key = (user_id, user_gen, len(places))
+        msg_map = msg_store.get(msg_key)
+        if msg_map is None:
+            for old_k in [k for k in msg_store if k[0] == user_id]:
+                msg_store.pop(old_k, None)
+            if len(msg_store) >= 64:
+                msg_store.pop(next(iter(msg_store)), None)
+            msg_map = {}
+            msg_store[msg_key] = msg_map
+
+        def _get_msg(record: str):
+            if record not in msg_map:
+                msg_map[record] = (
+                    self.source.message_by_record(record),
+                    self.source.time_given(record),
+                )
+            return msg_map[record]
 
         @cache
         def direct_settlers(block: str) -> tuple[str, ...]:
             return tuple(
                 b for b in tree.tense.settled_by(block, now)
-                if b != block and (m := self.core.canonical.get(b)) is not None
+                if b != block and (m := _get_mem(b)) is not None
                 and m.scope == scope and m.lifecycle is MemoryLifecycle.ACTIVE and m.content
             )
 
         def step(block: str) -> line_read.Step:
             if block not in steps:
-                memory = self.core.canonical.get(block)
+                memory = _get_mem(block)
                 given = (
                     []
                     if memory is None
                     else [
                         r.occurred_at
                         for r in memory.provenance.source_refs
-                        if self.source.time_given(r.record_id)
+                        if _get_msg(r.record_id)[1]
                     ]
                 )
                 at = (
@@ -3006,7 +3041,7 @@ class MemoryRuntime:
                 on = nodes(block)
                 later = []
                 for by in direct_settlers(block):
-                    m = self.core.canonical.get(by)
+                    m = _get_mem(by)
                     got = (
                         []
                         if m is None
@@ -3062,11 +3097,11 @@ class MemoryRuntime:
             return sorted(keep, key=lambda b: (*line_read._order(step(b)), b))
 
         def sources(block: str) -> list[str]:
-            memory = self.core.canonical.get(block)
+            memory = _get_mem(block)
             return [] if memory is None else [r.record_id for r in memory.provenance.source_refs]
 
         def message(record: str):
-            m = self.source.message_by_record(record)
+            m, _tg = _get_msg(record)
             return (
                 None
                 if m is None
@@ -3083,21 +3118,67 @@ class MemoryRuntime:
         standing = [
             b
             for b in self._standing.get(scope, ())
-            if (m := self.core.canonical.get(b)) is not None
+            if (m := _get_mem(b)) is not None
             and m.lifecycle is MemoryLifecycle.ACTIVE
         ]
         question: list = []
+        tok_cache: dict[str, set[str]] = {}
+
+        def _scope_vecs() -> dict:
+            sv_store = self.__dict__.setdefault("_scope_vecs_cache", {})
+            vecs = sv_store.get(gen_key)
+            if vecs is None:
+                for old_k in [k for k in sv_store if k[0] == user_id]:
+                    sv_store.pop(old_k, None)
+                if len(sv_store) >= 64:
+                    sv_store.pop(next(iter(sv_store)), None)
+                vecs = self.index.vectors_for_scope(scope) if self.index is not None else {}
+                sv_store[gen_key] = vecs
+            return vecs
 
         def relevance(block: str) -> float:  # how close the step's matter is to the question
             import numpy as np
 
-            memory = self.core.canonical.get(block)
+            memory = _get_mem(block)
             if memory is None or self.embedding is None:
                 return 0.0
             if not question:
                 question.append(np.array(self._embed_cached(text)))
             q, v = question[0], np.array(self._embed_cached(self._matter_text(memory)))
             return float(q @ v) / (np.linalg.norm(q) * np.linalg.norm(v) or 1)
+
+        def similarity(left: str, right: str) -> float:
+            if left == right:
+                return 1.0
+            vecs = _scope_vecs()
+            vl = vecs.get(left)
+            vr = vecs.get(right)
+            if vl is None and (ml := _get_mem(left)) is not None:
+                vl = self._vectors.get(self._matter_text(ml))
+            if vr is None and (mr := _get_mem(right)) is not None:
+                vr = self._vectors.get(self._matter_text(mr))
+            if vl is not None and vr is not None:
+                import numpy as np
+
+                al, ar = np.asarray(vl, dtype=np.float32), np.asarray(vr, dtype=np.float32)
+                denom = float(np.linalg.norm(al) * np.linalg.norm(ar))
+                return float(al @ ar) / denom if denom > 0.0 else 0.0
+            for x in (left, right):
+                if x not in tok_cache:
+                    st_txt = step(x).text.split("\n")[0]
+                    tok_cache[x] = {
+                        t
+                        for t in lexical_tokens(line_read.STAMP.sub("", st_txt))
+                        if len(t) > 1 and t not in line_read._QUERY_STOPWORDS
+                    }
+            tl, tr = tok_cache[left], tok_cache[right]
+            if len(tl) < 4 or len(tr) < 4:
+                return 0.0
+            return len(tl & tr) / ((len(tl) * len(tr)) ** 0.5)
+
+        all_blocks = list(
+            dict.fromkeys(b for r in places for b in self._blocks_by_record.get(r, ()))
+        )
         return {
             "step": step, "sources": sources, "parents": parents, "children": children,
             "message": message, "standing": standing, "relevance": relevance,
@@ -3107,24 +3188,79 @@ class MemoryRuntime:
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
             "successors": successors,
             "pasted": self._pasted,
+            "similarity": similarity,
+            "all_blocks": all_blocks,
         }
 
     def _select_piece_hits(self, scope, user_id: str, text: str, policy) -> dict:
         """Shared upward/subordinate evidence selection for piece readout and decision_hits."""
+        import collections
+
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
         from mr_mem_aml import line_read
+
+        user_gen = self._user_generation.get(user_id, 0)
+        compiled_ranges = self.source.compiled_seq_ranges(user_id)
+        meta = self.source.record_meta(user_id)
+        gen_key = (user_id, user_gen)
+        meta_key = (user_id, user_gen, len(meta))
+
+        mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
+        mem_map = mem_store.get(gen_key)
+        if mem_map is None:
+            for old_k in [k for k in mem_store if k[0] == user_id]:
+                mem_store.pop(old_k, None)
+            if len(mem_store) >= 64:
+                mem_store.pop(next(iter(mem_store)), None)
+            mem_map = {}
+            mem_store[gen_key] = mem_map
+
+        def _get_mem(mid: str):
+            if mid not in mem_map:
+                mem_map[mid] = self.core.canonical.get(mid)
+            return mem_map[mid]
+
+        owners_store = self.__dict__.setdefault("_owners_gen_cache", {})
+        owners_map = owners_store.get(meta_key)
+        if owners_map is None:
+            for old_k in [k for k in owners_store if k[0] == user_id]:
+                owners_store.pop(old_k, None)
+            if len(owners_store) >= 64:
+                owners_store.pop(next(iter(owners_store)), None)
+            owners_map = {}
+            owners_store[meta_key] = owners_map
+
+        def _owners_fast(unit) -> tuple[str, ...]:
+            uid = unit.unit_id
+            got = owners_map.get(uid)
+            if got is None:
+                blocks = (
+                    unit.blocks
+                    if uid.startswith("piece:")
+                    else self._whole_owners.get(unit.record_id, ())
+                )
+                got = tuple(b for b in blocks if _get_mem(b) is not None)
+                owners_map[uid] = got
+            return got
 
         records: list[str] = []
         owners: dict[str, list[str]] = {}
         chars: dict[str, list | None] = {}
+        sealed_blocks: frozenset[str] = frozenset()
+        sealed_records: frozenset[str] = frozenset()
 
         def _record_unit(unit) -> None:
             r = unit.record_id
+            if r in sealed_records:
+                return
+            u_bs = _owners_fast(unit)
+            if sealed_blocks and u_bs and all(b in sealed_blocks for b in u_bs):
+                return
             if r not in owners:
                 records.append(r)
                 owners[r], chars[r] = [], []
-            for b in self._owners(unit):
-                if b not in owners[r]:
+            for b in u_bs:
+                if b not in sealed_blocks and b not in owners[r]:
                     owners[r].append(b)
             if chars[r] is not None:
                 chars[r] = None if unit.spans is None else chars[r] + list(unit.spans)
@@ -3133,9 +3269,6 @@ class MemoryRuntime:
         # told_finds off: the assistant's words are down-weighted — they never compete with the
         # person's own words inside the upward finder pool, and find no SB on their own; at most
         # top-ranked assistant pieces inside raw_k (<= 2 per reply) hang under an SB already found.
-        compiled_ranges = self.source.compiled_seq_ranges(user_id)
-        meta = self.source.record_meta(user_id)
-
         def _is_ai_rec(r: str) -> bool:
             info = meta.get(r)
             if info is not None:
@@ -3151,7 +3284,7 @@ class MemoryRuntime:
             return any(lo <= seq <= hi for lo, hi in compiled_ranges)
 
         def _is_human_sb(b: str) -> bool:
-            mem = self.core.canonical.get(b)
+            mem = _get_mem(b)
             if mem is None:
                 return False
             return any(
@@ -3165,7 +3298,7 @@ class MemoryRuntime:
 
         def _sb_holder_stance(b: str) -> tuple[str, str]:
             if b not in hs_cache:
-                mem = self.core.canonical.get(b)
+                mem = _get_mem(b)
                 if mem is None:
                     hs_cache[b] = ("", "")
                 else:
@@ -3181,7 +3314,7 @@ class MemoryRuntime:
             if holder in ("assistant", "other") or stance == "hypothetical":
                 return False
             if b not in hu_chars_cache:
-                mem = self.core.canonical.get(b)
+                mem = _get_mem(b)
                 if mem is None:
                     hu_chars_cache[b] = 0
                 else:
@@ -3210,6 +3343,106 @@ class MemoryRuntime:
                     hu_chars_cache[b] = tot
             return 0 < hu_chars_cache[b] <= 4000
 
+        fns = self._read_fns(scope, user_id, text)
+        if policy.forget_scope and fns["standing"]:
+            forget_store = self.__dict__.setdefault("_forget_gen_cache", {})
+            f_key = (user_id, user_gen, len(meta), bool(self.embedding is not None))
+            cached_seal = forget_store.get(f_key)
+            if cached_seal is None:
+                sb_s, rec_s = line_read.forgotten_targets(
+                    fns["standing"],
+                    fns["all_blocks"],
+                    list(meta),
+                    step=fns["step"],
+                    sources=fns["sources"],
+                    pointers=fns["pointers"],
+                    message=fns["message"],
+                    blocks_of=fns["blocks_of"],
+                    similarity=fns["similarity"] if self.embedding is not None else None,
+                )
+                for old_k in [k for k in forget_store if k[0] == user_id]:
+                    forget_store.pop(old_k, None)
+                if len(forget_store) >= 64:
+                    forget_store.pop(next(iter(forget_store)), None)
+                cached_seal = (frozenset(sb_s), frozenset(rec_s))
+                forget_store[f_key] = cached_seal
+            sealed_blocks, sealed_records = cached_seal
+
+        unadopt_q_cache: dict[str, bool] = {}
+        person_tok_cache: dict[str, set[str]] = {}
+        asks_assistant = line_read.query_asks_assistant(text)
+        asks_user_adoption = line_read.query_asks_user_adoption(text)
+        q_subst = line_read.substantive_query_tokens(text, stem_only=False)
+
+        def _person_tokens(b: str) -> set[str]:
+            if b in person_tok_cache:
+                return person_tok_cache[b]
+            toks: set[str] = set()
+            mem = _get_mem(b)
+            if mem is not None:
+                first = line_read.STAMP.sub("", mem.content.split("\n")[0])
+                person_clause = first.split("; the assistant")[0].split("，助手")[0]
+                toks |= line_read.substantive_query_tokens(person_clause, stem_only=False)
+                for sr in mem.provenance.source_refs:
+                    if not _is_ai_rec(sr.record_id):
+                        m = self.source.message_by_record(sr.record_id)
+                        if m is not None:
+                            toks |= line_read.substantive_query_tokens(m.content, stem_only=False)
+            person_tok_cache[b] = toks
+            return toks
+
+        def _is_unadopted_question_sb(b: str) -> bool:
+            if b in unadopt_q_cache:
+                return unadopt_q_cache[b]
+            holder, stance = _sb_holder_stance(b)
+            if holder != "self" or stance != "question":
+                unadopt_q_cache[b] = False
+                return False
+            mem = _get_mem(b)
+            if mem is not None:
+                ai_seqs: list[int] = []
+                hu_seqs: list[int] = []
+                for sr in mem.provenance.source_refs:
+                    rid = sr.record_id
+                    info = meta.get(rid)
+                    seq = info[2] if info is not None else (self.source.seqs_of([rid]) or [0])[0]
+                    if _is_ai_rec(rid):
+                        ai_seqs.append(seq)
+                    elif (info or ("user",))[0] != "system":
+                        hu_seqs.append(seq)
+                if ai_seqs and hu_seqs and max(hu_seqs) > min(ai_seqs):
+                    unadopt_q_cache[b] = False
+                    return False
+            follow = set(fns["successors"](b))
+            c1 = list(fns["children"](b))
+            follow.update(c1)
+            for mid in c1:
+                follow.update(fns["children"](mid))
+            for fb in follow:
+                if fb == b or not _is_human_sb(fb):
+                    continue
+                fh, fs = _sb_holder_stance(fb)
+                if fh not in ("assistant", "other") and fs != "hypothetical":
+                    unadopt_q_cache[b] = False
+                    return False
+            unadopt_q_cache[b] = True
+            return True
+
+        # Adoption-only assistant guard: ordinary queries keep ai_per_sb = 2 intact;
+        # unadopted-question tightening activates strictly on user-adoption commitment traps.
+        def _is_tight_q(b: str) -> bool:
+            return (
+                policy.tight_question_ai
+                and asks_user_adoption
+                and not asks_assistant
+                and _is_unadopted_question_sb(b)
+            )
+
+        def _tight_can_self_anchor(b: str) -> bool:
+            if not _is_tight_q(b):
+                return True
+            return bool(q_subst & _person_tokens(b))
+
         finders: list[str] = []
         ai_finders: list[str] = []
         ai_priority_records: list[str] = []
@@ -3228,9 +3461,14 @@ class MemoryRuntime:
         else:
             def _is_finder_unit(unit) -> bool:
                 r = unit.record_id
+                if r in sealed_records:
+                    return False
+                u_bs = _owners_fast(unit)
+                if sealed_blocks and u_bs and all(b in sealed_blocks for b in u_bs):
+                    return False
                 if not _is_ai_rec(r):
                     return True
-                if self._owners(unit):
+                if u_bs:
                     return False
                 return not _is_compiled_ai_filler(r)
 
@@ -3238,9 +3476,9 @@ class MemoryRuntime:
                 user_id, text, min(max(policy.raw_k * 2, 20), 100), allow=_is_finder_unit
             )
             for unit, _ in finder_units[: policy.raw_k]:
-                if unit.record_id not in finders:
-                    finders.append(unit.record_id)
                 _record_unit(unit)
+                if unit.record_id in owners and unit.record_id not in finders:
+                    finders.append(unit.record_id)
             q_specific = {
                 t
                 for t in lexical_tokens(text)
@@ -3252,32 +3490,37 @@ class MemoryRuntime:
             mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
             for m_idx, (unit, _) in enumerate(mixed_units):
                 r = unit.record_id
-                u_owners = self._owners(unit)
+                if r in sealed_records:
+                    continue
+                u_owners = [b for b in _owners_fast(unit) if b not in sealed_blocks]
                 if not (_is_ai_rec(r) and u_owners):
                     continue
                 joint_bs = [b for b in u_owners if _is_human_sb(b) and _sb_allows_ai_raw(b)]
-                elig_bs = [b for b in joint_bs if ai_per_sb.get(b, 0) < 2]
+                elig_bs = [
+                    b for b in joint_bs if not _is_tight_q(b) and ai_per_sb.get(b, 0) < 2
+                ]
                 if not elig_bs or ai_per_rec.get(r, 0) >= 2:
                     continue
                 ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
                 for b in elig_bs:
                     ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
                 _record_unit(unit)
+                anchor_bs = [jb for jb in elig_bs if _tight_can_self_anchor(jb)]
                 is_priority = m_idx < 3 and (
                     m_idx == 0
                     or bool((q_specific & set(lexical_tokens(unit.text))) - human_top_terms)
                 )
-                if is_priority:
+                if is_priority and anchor_bs:
                     if r not in ai_priority_records:
                         ai_priority_records.append(r)
-                    for jb in elig_bs:
+                    for jb in anchor_bs:
                         if jb not in ai_priority_joint:
                             ai_priority_joint.append(jb)
                 else:
-                    if m_idx < policy.raw_k and r not in ai_finders:
+                    if m_idx < policy.raw_k and anchor_bs and r not in ai_finders:
                         ai_finders.append(r)
                     if m_idx < 3:
-                        for jb in elig_bs:
+                        for jb in anchor_bs:
                             if jb not in ai_top_joint:
                                 ai_top_joint.append(jb)
             if policy.ai_rare_finds and mixed_units:
@@ -3315,7 +3558,9 @@ class MemoryRuntime:
                     rare_per_sb: dict[str, int] = {}
                     for unit, _ in mixed_units[:10]:
                         r = unit.record_id
-                        u_owners = self._owners(unit)
+                        if r in sealed_records:
+                            continue
+                        u_owners = [b for b in _owners_fast(unit) if b not in sealed_blocks]
                         if not (_is_ai_rec(r) and u_owners):
                             continue
                         elig_rare = [
@@ -3323,6 +3568,7 @@ class MemoryRuntime:
                             for b in u_owners
                             if _sb_holder_stance(b)[0] != "other"
                             and _sb_holder_stance(b)[1] != "hypothetical"
+                            and not _is_tight_q(b)
                             and rare_per_sb.get(b, 0) < 2
                         ]
                         if not elig_rare or rare_per_rec.get(r, 0) >= 2:
@@ -3342,7 +3588,7 @@ class MemoryRuntime:
                             if b not in ai_top_joint:
                                 ai_top_joint.append(b)
                         _record_unit(unit)
-                        if r not in ai_rare_records:
+                        if r in owners and r not in ai_rare_records:
                             ai_rare_records.append(r)
                         rare_owners[r] = list(
                             dict.fromkeys([*rare_owners.get(r, []), *elig_rare])
@@ -3369,7 +3615,6 @@ class MemoryRuntime:
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
         )
-        fns = self._read_fns(scope, user_id, text)
         stretch_hits: list[list[str]] = []
         best: list[str] = []
         known_closed: dict[str, dict] = {}
@@ -3417,7 +3662,11 @@ class MemoryRuntime:
                 lambda r: rare_owners[r]
                 if r in rare_owners
                 else (
-                    [b for b in owners.get(r, ()) if _is_human_sb(b) and _sb_allows_ai_raw(b)]
+                    [
+                        b
+                        for b in owners.get(r, ())
+                        if _is_human_sb(b) and _sb_allows_ai_raw(b) and _tight_can_self_anchor(b)
+                    ]
                     if r in ai_prio_set
                     else owners.get(r, ())
                 ),
@@ -3428,10 +3677,15 @@ class MemoryRuntime:
                 assistant_records=()
                 if policy.told_finds
                 else [r for r in ai_finders if r not in ai_prio_set and r not in rare_owners],
-                assistant_blocks=lambda r: [b for b in owners.get(r, ()) if _is_human_sb(b)],
+                assistant_blocks=lambda r: [
+                    b for b in owners.get(r, ()) if _is_human_sb(b) and _tight_can_self_anchor(b)
+                ],
             )
-            if self.core.canonical.get(b) is not None
+            if _get_mem(b) is not None
         ]
+        # Preserve pure pre-MMR RRF ranking for Evidence Forest seeding
+        rrf_ranked = list(ranked)
+        base_sbs = policy.sbs
         if policy.by_stretch and policy.converge:
             # the question is placed on parts of the line; an SB in no part stands for itself
             parts = self.source.threads(user_id)
@@ -3456,9 +3710,52 @@ class MemoryRuntime:
                 for b in dict.fromkeys(
                     m for t in located for m in (parts[t]["members"] if t in parts else [t])
                 )
-                if self.core.canonical.get(b) is not None
+                if _get_mem(b) is not None
             ]
+            rrf_ranked = list(ranked)
             policy = replace(policy, sbs=max(1, len(ranked)))
+            base_sbs = policy.sbs
+        elif (
+            policy.by_stretch
+            and policy.anchors == "ranked"
+            and 0.0 < policy.mmr_lambda < 1.0
+            and len(rrf_ranked) > policy.sbs
+        ):
+            # Additive Monopoly-Relief MMR: never evict any top-`sbs` RRF anchor;
+            # append up to 2 diverse cross-stretch anchors only when a stretch holds >= 3 slots.
+            t_all = self.source.threads(user_id)
+            b_to_t = {b: t for t, x in t_all.items() for b in x.get("members", ())}
+            top_slice = rrf_ranked[: policy.sbs]
+            st_counts = collections.Counter(
+                b_to_t.get(b, "") for b in top_slice if b_to_t.get(b, "")
+            )
+            monopoly = max(st_counts.values(), default=0)
+            if monopoly >= 3:
+                div = line_read.select_diverse_anchors(
+                    rrf_ranked,
+                    policy.sbs,
+                    part_of=lambda b: b_to_t.get(b, ""),
+                    step_text=lambda b: fns["step"](b).text,
+                    similarity=fns["similarity"],
+                    settled_with=fns["successors"],
+                    mmr_lambda=policy.mmr_lambda,
+                    dup_sim=policy.mmr_dup_sim,
+                    rrf_k=policy.rrf_k,
+                )
+                top_set = set(top_slice)
+                extra_div = [b for b in div[: policy.sbs] if b not in top_set][
+                    : min(2, monopoly - 2)
+                ]
+                if extra_div:
+                    extra_set = set(extra_div)
+                    ranked = [
+                        *top_slice,
+                        *extra_div,
+                        *(b for b in rrf_ranked[policy.sbs :] if b not in extra_set),
+                    ]
+                    policy = replace(policy, sbs=policy.sbs + len(extra_div))
+        # Always mark diversified=True and pass precomputed `sealed` to compose_within
+        fns = {**fns, "diversified": True, "sealed": (sealed_blocks, sealed_records)}
         person = {r for r in records if not _is_ai_rec(r)}
         ownerless = [r for r in records if not owners[r] and not _is_compiled_ai_filler(r)]
         # of the assistant's words only the paragraphs hit, under their SB (design 3, 11-09)
@@ -3490,7 +3787,7 @@ class MemoryRuntime:
                 m0 = [
                     b
                     for b in known_closed[best[0]]["members"]
-                    if self.core.canonical.get(b) is not None
+                    if _get_mem(b) is not None
                 ]
                 in_m0 = len(found & set(m0))
                 if (2 <= len(m0) <= 4 and in_m0 >= 2) or (
@@ -3502,12 +3799,12 @@ class MemoryRuntime:
                             hit_blocks.append(b)
         found.update(s for b in direct_found for s in fns["successors"](b))
         if not policy.told_finds and found:
-            ai_ok_direct = {b for b in found if _sb_allows_ai_raw(b)}
+            ai_ok_direct = {b for b in found if b not in sealed_blocks and _sb_allows_ai_raw(b)}
             if ai_ok_direct:
                 places_map = self.source.places(user_id)
                 by_place = {pos: rec for rec, pos in places_map.items()}
                 for b in ai_ok_direct:
-                    mem = self.core.canonical.get(b)
+                    mem = _get_mem(b)
                     if mem is None:
                         continue
                     refs = [sr.record_id for sr in mem.provenance.source_refs]
@@ -3524,6 +3821,7 @@ class MemoryRuntime:
                     r_next = by_place.get((sess_num, last_seq + 1))
                     if (
                         r_next is not None
+                        and r_next not in sealed_records
                         and _is_ai_rec(r_next)
                         and not self._blocks_by_record.get(r_next)
                     ):
@@ -3534,9 +3832,10 @@ class MemoryRuntime:
                     text,
                     min(max(policy.raw_k * 2, 20), 100),
                     allow=lambda u: _is_ai_rec(u.record_id)
+                    and u.record_id not in sealed_records
                     and bool(
                         ai_ok_direct
-                        & (set(self._owners(u)) | set(orphan_ai_host.get(u.record_id, ())))
+                        & (set(_owners_fast(u)) | set(orphan_ai_host.get(u.record_id, ())))
                     ),
                 )
                 if ai_ok_direct
@@ -3544,28 +3843,44 @@ class MemoryRuntime:
             )
             for unit, _ in sub_ai:
                 r = unit.record_id
+                if r in sealed_records:
+                    continue
                 u_bs = list(
-                    dict.fromkeys([*self._owners(unit), *orphan_ai_host.get(r, ())])
+                    dict.fromkeys([*_owners_fast(unit), *orphan_ai_host.get(r, ())])
                 )
-                matched_bs = [b for b in u_bs if b in ai_ok_direct]
+                matched_bs = [
+                    b for b in u_bs if b in ai_ok_direct and b not in sealed_blocks
+                ]
                 if not matched_bs:
                     continue
-                elig_bs = [b for b in matched_bs if ai_per_sb.get(b, 0) < 2]
+                elig_bs = [
+                    b for b in matched_bs if not _is_tight_q(b) and ai_per_sb.get(b, 0) < 2
+                ]
                 if elig_bs and ai_per_rec.get(r, 0) < 2:
                     ai_per_rec[r] = ai_per_rec.get(r, 0) + 1
                     for b in elig_bs:
                         ai_per_sb[b] = ai_per_sb.get(b, 0) + 1
                     _record_unit(unit)
-                    for b in elig_bs:
-                        if b not in owners[r]:
-                            owners[r].append(b)
-                    if r not in given:
-                        told.add(r)
-                        given.append(r)
+                    if r in owners:
+                        for b in elig_bs:
+                            if b not in owners[r]:
+                                owners[r].append(b)
+                        if r not in given:
+                            told.add(r)
+                            given.append(r)
         if policy.by_stretch:
-            given = [r for r in given if r in ownerless or found & set(owners[r])]
+            given = [
+                r
+                for r in given
+                if r not in sealed_records and (r in ownerless or found & set(owners[r]))
+            ]
+        elif sealed_records:
+            given = [r for r in given if r not in sealed_records]
+            ownerless = [r for r in ownerless if r not in sealed_records]
         return {
             "ranked": ranked,
+            "rrf_ranked": rrf_ranked,
+            "base_sbs": base_sbs,
             "given": given,
             "chars": chars,
             "ownerless": ownerless,
@@ -3576,6 +3891,208 @@ class MemoryRuntime:
             "policy": policy,
             "is_ai_rec": _is_ai_rec,
         }
+
+    def _select_pathb(
+        self,
+        scope,
+        user_id: str,
+        text: str,
+        ranked: list[str],
+        hit_blocks: list[str],
+        fns: dict,
+        policy,
+        *,
+        base_sbs: int | None = None,
+    ) -> tuple[list[str], list[str], object]:
+        """Build/reuse CSLS multi-relational space and run horizon-gated Evidence Forest."""
+        if policy.pathb_skeleton_chars <= 0 or self.index is None:
+            return [], [], None
+        from mr_mem_aml import line_read
+        from mr_mem_aml.pathb import (
+            build_two_scale_space,
+            select_evidence_forest,
+            select_skeleton,
+        )
+
+        sbs_limit = base_sbs if base_sbs is not None else policy.sbs
+        direct_found = set(ranked[:sbs_limit]) | set(hit_blocks)
+
+        user_gen = self._user_generation.get(user_id, 0)
+        if (
+            policy.pathb_mode == "forest"
+            and not policy.pathb_backfill
+            and policy.pathb_min_history_chars > 0
+        ):
+            places_map = self.source.places(user_id)
+            hist_store = self.__dict__.setdefault("_hist_chars_cache", {})
+            h_key = (user_id, user_gen, len(places_map))
+            hist_chars = hist_store.get(h_key)
+            if hist_chars is None:
+                for old_k in [k for k in hist_store if k[0] == user_id]:
+                    hist_store.pop(old_k, None)
+                if len(hist_store) >= 64:
+                    hist_store.pop(next(iter(hist_store)), None)
+                hist_chars = sum(
+                    len(m.content)
+                    for rid in places_map
+                    if (m := self.source.message_by_record(rid)) is not None
+                )
+                hist_store[h_key] = hist_chars
+            activate = (
+                hist_chars >= policy.pathb_min_history_chars
+                or line_read.is_chronological_query(text)
+                or len(direct_found) < 5
+            )
+            if not activate:
+                return [], [], None
+
+        cache_key = (
+            user_id,
+            user_gen,
+            policy.pathb_sb_k,
+            policy.pathb_sb_min_sim,
+            policy.pathb_stretch_k,
+            policy.pathb_stretch_min_sim,
+        )
+        cached = self._pathb_cache.get(cache_key)
+        if cached is None:
+            vecs = self.index.vectors_for_scope(scope)
+            sb_order: dict[str, int] = {}
+            sb_texts: dict[str, str] = {}
+            sb_parents_map: dict[str, list[str]] = {}
+            sb_settled_map: dict[str, list[str]] = {}
+            sealed_sbs: set[str] = set()
+            parents_fn = fns["parents"]
+            succ_fn = fns["successors"]
+            for mid in vecs:
+                m = self.core.canonical.get(mid)
+                if m is None:
+                    continue
+                seqs = self.source.seqs_of(r.record_id for r in m.provenance.source_refs)
+                sb_order[mid] = min(seqs) if seqs else 0
+                attrs = dict(m.attributes)
+                first_line = m.content.split("\n")[0]
+                if attrs.get("holder") != "assistant" and line_read.FORGOT.search(first_line):
+                    sealed_sbs.add(mid)
+                snippets: list[str] = [self._wake_lex_text(m)]
+                ptr = self._pointers.get(mid) or {}
+                own_map = ptr.get("own")
+                for ref in m.provenance.source_refs[:2]:
+                    rec_id = ref.record_id
+                    src_msg = self.source.message_by_record(rec_id)
+                    if src_msg is None or src_msg.role != "user":
+                        continue
+                    if own_map is not None:
+                        sp = own_map.get(rec_id)
+                        if sp == []:
+                            continue
+                        raw_part = (
+                            src_msg.content[:320]
+                            if sp is None
+                            else line_read.cut_chars(src_msg.content, sp)[:320]
+                        )
+                    else:
+                        raw_part = src_msg.content[:320]
+                    if raw_part:
+                        snippets.append(raw_part)
+                sb_texts[mid] = " ".join(snippets)
+                ps = [p for p in parents_fn(mid) if p in vecs]
+                if ps:
+                    sb_parents_map[mid] = ps
+                ss = [s for s in succ_fn(mid) if s in vecs]
+                if ss:
+                    sb_settled_map[mid] = ss
+            space = build_two_scale_space(
+                vecs,
+                sb_order,
+                self.source.threads(user_id),
+                sb_k=policy.pathb_sb_k,
+                sb_min_sim=policy.pathb_sb_min_sim,
+                stretch_k=policy.pathb_stretch_k,
+                stretch_min_sim=policy.pathb_stretch_min_sim,
+                sb_texts=sb_texts,
+                sb_parents=sb_parents_map,
+                sb_settled_by=sb_settled_map,
+                sealed_sbs=sealed_sbs,
+            )
+            if len(self._pathb_cache) >= 64:
+                self._pathb_cache.pop(next(iter(self._pathb_cache)), None)
+            self._pathb_cache[cache_key] = (space, sb_order)
+        else:
+            space, sb_order = cached
+
+        found_set = set(direct_found) | {
+            s for b in direct_found for s in fns["successors"](b)
+        }
+
+        def sb_line_len(mid: str) -> int:
+            m = self.core.canonical.get(mid)
+            if m is None:
+                return 0
+            return len(m.content.split("\n")[0]) + 15
+
+        threads_map = self.source.threads(user_id)
+
+        def unit_hdr_len(unit_id: str) -> int:
+            info = threads_map.get(unit_id)
+            if not info:
+                return 0
+            return len(str(info.get("summary") or "")) + 140
+
+        if policy.pathb_mode == "forest" and not policy.pathb_backfill:
+            import numpy as np
+
+            fast_rel = fns["relevance"]
+            if self.embedding is not None and space.vecs:
+                qv = np.asarray(self._embed_cached(text), dtype=np.float32)
+                qn = float(np.linalg.norm(qv))
+                if qn > 0.0:
+                    qv = qv / qn
+                    fast_rel = lambda mid, _qv=qv, _vs=space.vecs, _fb=fns["relevance"]: (  # noqa: E731
+                        float(_qv @ _vs[mid]) if mid in _vs else _fb(mid)
+                    )
+
+            max_prom = policy.pathb_max_promoted if policy.pathb_raw_chars > 0 else 0
+            forest = select_evidence_forest(
+                space,
+                ranked,
+                found_set,
+                sb_line_len,
+                sb_order,
+                char_budget=policy.pathb_skeleton_chars,
+                cross_share=policy.pathb_cross_share,
+                max_promoted=max_prom,
+                unit_header_len=unit_hdr_len,
+                relevance=fast_rel,
+            )
+            promoted_raw: list[str] = []
+            for mid in forest.promoted_raw:
+                mem = self.core.canonical.get(mid)
+                if mem is None:
+                    continue
+                attrs = dict(mem.attributes)
+                if attrs.get("holder") in ("assistant", "other"):
+                    continue
+                if attrs.get("stance") in ("hypothetical",):
+                    continue
+                promoted_raw.append(mid)
+            # Return tree_of=None so compose runs unified chronology="auto" without preemption
+            return forest.selected, promoted_raw, None
+
+        extra_skeleton = select_skeleton(
+            space,
+            ranked,
+            found_set,
+            sb_line_len,
+            sb_order,
+            char_budget=policy.pathb_skeleton_chars,
+            tree_seeds=policy.pathb_tree_seeds,
+            backfill_ranked=policy.pathb_backfill,
+            unit_header_len=unit_hdr_len,
+            relevance=fns["relevance"],
+            mode="legacy",
+        )
+        return extra_skeleton, [], (space.tree_of_sb if extra_skeleton else None)
 
     def _line_read_pieces(
         self, scope, user_id: str, text: str, policy, *, single_item=False
@@ -3589,6 +4106,8 @@ class MemoryRuntime:
 
         sel = self._select_piece_hits(scope, user_id, text, policy)
         ranked = sel["ranked"]
+        rrf_ranked = sel["rrf_ranked"]
+        base_sbs = sel["base_sbs"]
         given = sel["given"]
         chars = sel["chars"]
         ownerless = sel["ownerless"]
@@ -3597,72 +4116,9 @@ class MemoryRuntime:
         orphan_ai_host = sel["orphan_ai_host"]
         fns = sel["fns"]
         policy = sel["policy"]
-        extra_skeleton: list[str] = []
-        tree_of = None
-        if policy.pathb_skeleton_chars > 0 and self.index is not None:
-            from mr_mem_aml.pathb import build_two_scale_space, select_skeleton
-
-            user_gen = self._user_generation.get(user_id, 0)
-            cache_key = (
-                user_id,
-                user_gen,
-                policy.pathb_sb_k,
-                policy.pathb_sb_min_sim,
-                policy.pathb_stretch_k,
-                policy.pathb_stretch_min_sim,
-            )
-            cached = self._pathb_cache.get(cache_key)
-            if cached is None:
-                vecs = self.index.vectors_for_scope(scope)
-                sb_order: dict[str, int] = {}
-                for mid in vecs:
-                    m = self.core.canonical.get(mid)
-                    if m is not None:
-                        seqs = self.source.seqs_of(r.record_id for r in m.provenance.source_refs)
-                        sb_order[mid] = min(seqs) if seqs else 0
-                space = build_two_scale_space(
-                    vecs,
-                    sb_order,
-                    self.source.threads(user_id),
-                    sb_k=policy.pathb_sb_k,
-                    sb_min_sim=policy.pathb_sb_min_sim,
-                    stretch_k=policy.pathb_stretch_k,
-                    stretch_min_sim=policy.pathb_stretch_min_sim,
-                )
-                if len(self._pathb_cache) >= 64:
-                    self._pathb_cache.pop(next(iter(self._pathb_cache)), None)
-                self._pathb_cache[cache_key] = (space, sb_order)
-            else:
-                space, sb_order = cached
-            found_set = set(ranked[: policy.sbs]) | set(hit_blocks)
-
-            def sb_line_len(mid: str) -> int:
-                m = self.core.canonical.get(mid)
-                if m is None:
-                    return 0
-                return len(m.content.split("\n")[0]) + 15
-
-            threads_map = self.source.threads(user_id)
-
-            def unit_hdr_len(unit_id: str) -> int:
-                info = threads_map.get(unit_id)
-                if not info:
-                    return 0
-                return len(str(info.get("summary") or "")) + 140
-
-            extra_skeleton = select_skeleton(
-                space,
-                ranked,
-                found_set,
-                sb_line_len,
-                sb_order,
-                char_budget=policy.pathb_skeleton_chars,
-                tree_seeds=policy.pathb_tree_seeds,
-                backfill_ranked=policy.pathb_backfill,
-                unit_header_len=unit_hdr_len,
-                relevance=fns["relevance"],
-            )
-            tree_of = space.tree_of_sb
+        extra_skeleton, promoted_raw_sbs, tree_of = self._select_pathb(
+            scope, user_id, text, rrf_ranked, hit_blocks, fns, policy, base_sbs=base_sbs
+        )
         return line_read.compose_within(
             text,
             ranked,
@@ -3674,6 +4130,7 @@ class MemoryRuntime:
             policy=policy,
             hit_blocks=hit_blocks,
             extra_skeleton=extra_skeleton,
+            promoted_raw_sbs=promoted_raw_sbs,
             tree_of=tree_of,
             single_item=single_item,
             **{
@@ -3840,14 +4297,33 @@ class MemoryRuntime:
 
 
 def _within(items: list[dict], limit: int) -> list[dict]:
-    """At most ``limit`` items (AML: more than top_k fails the contract). The stretch summaries
-    go first, the furthest from the question first (they come in order of nearness); cutting the
-    tail instead dropped raw hits, the evidence itself (a long history has 60 summaries: with the
-    Line pieces and 30 raw hits, past 100)."""
+    """At most ``limit`` items (AML: more than top_k fails the contract). Evict stretch summaries
+    first (furthest first), then lowest-relevance non-protected items (preserving ``standing``,
+    rank-#0 anchors, and settled-tail groups so chronological ordering never drops latest state
+    updates), falling back to tail eviction only when every remaining item is protected."""
     items = list(items)
     while len(items) > limit:
         far = [n for n, i in enumerate(items) if str(i["id"]).startswith("thread:")]
-        items.pop(far[-1] if far else len(items) - 1)
+        if far:
+            items.pop(far[-1])
+            continue
+        evictable = [
+            n
+            for n, i in enumerate(items)
+            if i.get("id") != "standing" and not i.get("_protect")
+        ]
+        if evictable:
+            victim = max(
+                evictable,
+                key=lambda n: (
+                    items[n].get("_evict_rank", -items[n].get("score", 0.0)),
+                    n,
+                ),
+            )
+            items.pop(victim)
+            continue
+        non_standing = [n for n, i in enumerate(items) if i.get("id") != "standing"]
+        items.pop(non_standing[-1] if non_standing else len(items) - 1)
     return items
 
 

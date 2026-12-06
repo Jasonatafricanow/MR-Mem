@@ -19,10 +19,11 @@ Pure functions over callables, so the graph, the stores and the searches stay wi
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher, unified_diff
 
 from mr_mem.memory.providers.bm25 import lexical_tokens
@@ -89,7 +90,7 @@ FORGOT = re.compile(
 )  # an SB written as a request to forget
 CHANGES = {"zh": "相对 {} 的改动（- 删去，+ 新增）", "en": "changes from {} (- removed, + added)"}
 STAMP = re.compile(
-    r"\[(confirmed|likely|negated|unknown)(?:; [^\]]*)?\]\s*$"
+    r"\[(confirmed|likely|negated|unknown|tentative|unconfirmed)(?:; [^\]]*)?\]\s*$"
 )  # the status a chat SB was said with
 TOLD = {"zh": "助手对人说", "en": "Agent told the person"}
 LATER = {"zh": "（后来有了结果，见 {}）", "en": "(later settled, see {})"}
@@ -115,10 +116,18 @@ PROFILES: dict[str, dict[str, object]] = {
         "ai_rare_finds": False,
         "thread_span": True,
         "forget_scope": True,
+        "chronology": "auto",
+        "mmr_lambda": 0.72,
+        "tight_question_ai": True,
         "standing_mode": "all",
         "standing_max_chars": 1800,
         "adopted_ai_max_chars": 360,
         "pathb_skeleton_chars": 0,
+        "pathb_mode": "forest",
+        "pathb_min_history_chars": 200_000,
+        "pathb_cross_share": 0.60,
+        "pathb_raw_chars": 2400,
+        "pathb_max_promoted": 4,
         "pathb_raw_max_chars": 0,
         "sb_raw": True,
         "raw_under_sb": True,
@@ -145,11 +154,19 @@ PROFILES: dict[str, dict[str, object]] = {
         "raw_under_sb": True,
         "thread_span": True,
         "forget_scope": True,
+        "chronology": "auto",
+        "mmr_lambda": 0.72,
+        "tight_question_ai": True,
         "standing_mode": "relevant",
         "standing_max_chars": 800,
         "code_diff": True,
         "adopted_ai_max_chars": 360,
         "pathb_skeleton_chars": 1200,
+        "pathb_mode": "legacy",
+        "pathb_min_history_chars": 0,
+        "pathb_cross_share": 0.60,
+        "pathb_raw_chars": 0,
+        "pathb_max_promoted": 0,
         "pathb_raw_max_chars": 240,
         "readout_tokens": 1800,
     },
@@ -257,6 +274,17 @@ class LineReadPolicy:
     # the person's requests to forget, given apart from the other standing instructions under a
     # line saying each covers only what it names
     forget_scope: bool = False
+    # scoped chronological ordering: "scoped" keeps independent stretches in relevance order while
+    # ordering steps inside a stretch and across linked settled_by/after/origin chains in time
+    # order; "global" orders anchor stretches chronologically; "auto" enables "global" only when
+    # the question explicitly asks for chronological sequence; "rank" keeps pure rank group order
+    chronology: str = "auto"
+    # submodular cross-stretch MMR diversity on secondary SB anchors (< 1.0 enables diminishing
+    # returns past 2 SBs of one stretch and > mmr_dup_sim unsettled near-duplicates; 1.0 disables)
+    mmr_lambda: float = 0.72
+    mmr_dup_sim: float = 0.88
+    # tighten subordinate assistant raw on unadopted (holder="self", stance="question") SBs
+    tight_question_ai: bool = True
     # standing block cap and filter: standing_max_chars=0 disables the cap; standing_mode is
     # "all" (always include), "relevant" (only query-matching rest items; forget always kept),
     # or "off" (omit id="standing").
@@ -284,6 +312,15 @@ class LineReadPolicy:
     pathb_stretch_min_sim: float = 0.72
     pathb_tree_seeds: int = 2
     pathb_backfill: bool = False
+    pathb_mode: str = "forest"
+    pathb_cross_share: float = 0.60
+    pathb_raw_chars: int = 2400
+    pathb_max_promoted: int = 4
+    # Horizon-adaptive gate (>0): when pathb_skeleton_chars > 0 and pathb_mode == "forest",
+    # activate cross-stretch Evidence Forest once user history reaches this char horizon
+    # (~50K tokens), or on explicit chronological queries / sparse direct anchor hits (< 5 SBs).
+    # Set to 0 to run Evidence Forest unconditionally regardless of history length.
+    pathb_min_history_chars: int = 200_000
     # >0: allow Path B spatial skeleton human SBs (``extra_skeleton``) to carry a short human raw
     # quote up to this many characters per SB (total across the query <= pathb_skeleton_chars // 2)
     # so cross-week figures/details omitted from SB stems still survive readout (0 = skeleton only).
@@ -321,8 +358,20 @@ class LineReadPolicy:
             raise ValueError("line_read assistant must be 'step', 'told' or 'told_raw'")
         if policy.anchors not in ("ranked", "hits"):
             raise ValueError("line_read anchors must be 'ranked' or 'hits'")
+        if policy.chronology not in ("auto", "scoped", "global", "rank"):
+            raise ValueError("line_read chronology must be 'auto', 'scoped', 'global' or 'rank'")
+        if not (0.0 < policy.mmr_lambda <= 1.0 and 0.0 < policy.mmr_dup_sim <= 1.0):
+            raise ValueError("line_read mmr_lambda and mmr_dup_sim must be in (0, 1]")
         if not (0 <= policy.raw_near < 1 and 0 <= policy.judge < 1 and 0 <= policy.fuse_near < 1):
             raise ValueError("line_read raw_near, judge and fuse_near must be in [0, 1)")
+        if policy.pathb_mode not in ("forest", "legacy"):
+            raise ValueError("line_read pathb_mode must be 'forest' or 'legacy'")
+        if not 0.0 <= policy.pathb_cross_share <= 1.0:
+            raise ValueError("line_read pathb_cross_share must be in [0, 1]")
+        if policy.pathb_raw_chars < 0 or policy.pathb_max_promoted < 0:
+            raise ValueError("line_read pathb_raw_chars and pathb_max_promoted must be >= 0")
+        if policy.pathb_min_history_chars < 0:
+            raise ValueError("line_read pathb_min_history_chars must be >= 0")
         if policy.standing_max_chars < 0:
             raise ValueError("line_read standing_max_chars must be >= 0")
         if policy.standing_mode not in ("all", "relevant", "off"):
@@ -626,8 +675,384 @@ def estimate_tokens(text: str) -> int:
     return int((len(text) - wide) / 4 + wide / 1.5)
 
 
+def _norm_dt(dt: datetime) -> datetime:
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
 def _order(s: Step) -> tuple:
-    return (s.place is None, s.place or (0, 0), s.time is None, s.time or datetime.min)
+    eff = s.time if s.time is not None else s.session
+    if eff is not None:
+        return (0, _norm_dt(eff), s.place is None, s.place or (0, 0))
+    return (1, datetime.min, s.place is None, s.place or (0, 0))
+
+
+def _msg_order(m: RawMessage) -> tuple:
+    eff = m.time if m.time is not None else m.session
+    if eff is not None:
+        return (0, _norm_dt(eff), m.place is None, m.place or (0, 0))
+    return (1, datetime.min, m.place is None, m.place or (0, 0))
+
+
+def _chrono_strictly_before(early: Step, late: Step) -> bool:
+    e_eff = early.time if early.time is not None else early.session
+    l_eff = late.time if late.time is not None else late.session
+    if e_eff is not None and l_eff is not None:
+        en, ln = _norm_dt(e_eff), _norm_dt(l_eff)
+        if en != ln:
+            return en < ln
+        if early.place is not None and late.place is not None:
+            return early.place < late.place
+        return False
+    if early.place is not None and late.place is not None:
+        return early.place < late.place
+    return False
+
+
+_OPTION_LINE_RE = re.compile(r"^\s*(?:\([a-hA-H1-8]\)|[a-hA-H1-8][.)])\s+")
+_CHRONO_QUERY_RE = re.compile(
+    r"\bchronological(?:ly)?\b"
+    r"|\b(?:in\s+)?what\s+order\s+(?:did|were|was|do|have|had)\b"
+    r"|\b(?:order|sequence)\s+of\s+(?:the\s+|my\s+|our\s+)?events\b"
+    r"|\bfrom\s+(?:earliest|oldest|first)\s+to\s+(?:latest|newest|most\s+recent|last)\b"
+    r"|\bfrom\s+(?:latest|newest|most\s+recent|last)\s+to\s+(?:earliest|oldest|first)\b"
+    r"|\b(?:order|arrange|sort|list)\s+(?:these|the|all|my|our)\s+events\b"
+    r"|按时间顺序|时间先后顺序|先后顺序|发生顺序|按先后排列|时间线顺序",
+    re.I,
+)
+_ASKS_ASSISTANT_RE = re.compile(
+    r"\b(?:assistant|chatbot|ai)\s+(?:recommend|suggest|explain|advise|propose|mention|list"
+    r"|provide|tell|told|gave|give|show|wrote|write|said|say)"
+    r"|\b(?:what|which)\s+(?:(?:\w+\s+){0,3})did\s+(?:the\s+)?(?:assistant|ai|you)\s+"
+    r"(?:recommend|suggest|explain|advise|propose|mention|list|provide|tell|give|show|write|say)\b"
+    r"|\bdid\s+(?:the\s+)?(?:assistant|ai|you)\s+"
+    r"(?:recommend|suggest|explain|advise|propose|mention|list|provide|tell|give|show|write|say)\b"
+    r"|\b(?:your|assistant'?s)\s+"
+    r"(?:recommendations?|suggestions?|explanations?|advice)\b"
+    r"|\byou\s+(?:recommended|suggested|explained|advised|proposed|listed|provided"
+    r"|told\s+me|gave\s+me|showed\s+me)\b"
+    r"|助手.*(?:建议|推荐|解释|提到|给出|提供|说|列举)"
+    r"|你(?:当时|之前|曾)?(?:建议|推荐|解释|给出|提供|列举)",
+    re.I,
+)
+_ASKS_USER_ADOPTION_RE = re.compile(
+    r"\b(?:did\s+(?:i|we)|which\s+(?:\w+\s+){0,3}did\s+(?:i|we)"
+    r"|what\s+(?:\w+\s+){0,3}did\s+(?:i|we)|how\s+did\s+(?:i|we))\b"
+    r"[^?\n]{0,80}\b(?:choose|chose|decide|decided|adopt|adopted|pick|picked|select|selected"
+    r"|end\s+up\s+(?:using|with|choosing)|settle\s+on|go\s+with|went\s+with"
+    r"|configure|configured|integrate|integrated|implement|implemented"
+    r"|install|installed|subscribe|subscribed)\b"
+    r"|\bdo\s+(?:i|we)\s+(?:currently\s+)?(?:use|subscribe\s+to)\b"
+    r"|(?:我|我们)(?:最终|后来|到底|有没有|是否)?(?:选择|选用|决定用|采用|配置|接入|安装|订阅)",
+    re.I,
+)
+_QUESTION_FILLER_WORDS = frozenset(
+    {
+        "use", "used", "using", "choose", "chose", "chosen", "decide", "decided", "pick",
+        "picked", "adopt", "adopted", "select", "selected", "summarize", "summary", "discussion",
+        "discussed", "conversation", "chat", "talk", "talked", "history", "session", "sessions",
+        "tell", "explain", "describe", "overview", "recap", "main", "key", "points", "details",
+        "based", "according", "configure", "configured", "setup", "set", "end", "ended",
+    }
+)
+_FORGET_META_WORDS = _QUERY_STOPWORDS | frozenset(
+    {
+        "person", "user", "assistant", "agent", "speaker", "ask", "asks", "asked", "asking",
+        "request", "requests", "requested", "tell", "tells", "told", "say", "says", "said",
+        "mention", "mentions", "mentioned", "share", "shares", "shared", "note", "notes", "noted",
+        "state", "states", "stated", "forget", "forgets", "forgot", "forgotten", "forgetting",
+        "ignore", "ignoring", "disregard", "erase", "delete", "remove", "drop", "omit", "avoid",
+        "stop", "bring", "bringing", "earlier", "previous", "previously", "prior", "before",
+        "anymore", "longer", "never", "dont", "don", "please", "want", "wants", "wanted", "like",
+        "likes", "liked", "love", "loves", "loved", "prefer", "prefers", "preferred", "preference",
+        "preferences", "detail", "details", "information", "info", "fact", "facts", "thing",
+        "things", "topic", "topics", "about", "regarding", "concerning", "related", "confirmed",
+        "likely", "unknown", "negated", "happened", "remember", "remembering", "keep", "keeping",
+        "用户", "助手", "要求", "请求", "请", "忘掉", "忘记", "忘了", "忽略", "删除", "抹掉",
+        "不要", "别再", "不再", "以前", "之前", "先前", "刚才", "提到", "说过", "告诉", "喜欢",
+        "偏好", "习惯", "事情", "信息", "细节", "内容", "关于", "相关", "记住",
+    }
+)
+
+
+def question_stem(question: str) -> str:
+    """Return the question text without appended multiple-choice option blocks."""
+    lines: list[str] = []
+    for idx, line in enumerate(question.splitlines()):
+        if idx > 0 and _OPTION_LINE_RE.match(line):
+            break
+        lines.append(line)
+    return "\n".join(lines)[:600]
+
+
+def is_chronological_query(question: str) -> bool:
+    """True only when the question stem explicitly asks for chronological/event ordering."""
+    return bool(_CHRONO_QUERY_RE.search(question_stem(question)))
+
+
+def query_asks_assistant(question: str) -> bool:
+    """True when the question stem asks what the assistant recommended, suggested, or explained."""
+    return bool(_ASKS_ASSISTANT_RE.search(question_stem(question)))
+
+
+def query_asks_user_adoption(question: str) -> bool:
+    """True when the question stem asks what the user chose/adopted/configured (not assistant)."""
+    stem = question_stem(question)
+    if _ASKS_ASSISTANT_RE.search(stem):
+        return False
+    return bool(_ASKS_USER_ADOPTION_RE.search(stem))
+
+
+def substantive_query_tokens(question: str, *, stem_only: bool = True) -> set[str]:
+    src = question_stem(question) if stem_only else question[:4096]
+    return {
+        t
+        for t in lexical_tokens(src)
+        if len(t) > 1 and t not in _QUERY_STOPWORDS and t not in _QUESTION_FILLER_WORDS
+    }
+
+
+def select_diverse_anchors(
+    ranked: Sequence[str],
+    k: int,
+    *,
+    part_of: Callable[[str], str] = lambda _: "",
+    step_text: Callable[[str], str] = lambda _: "",
+    similarity: Callable[[str, str], float] | None = None,
+    settled_with: Callable[[str], Sequence[str]] = lambda _: (),
+    mmr_lambda: float = 0.72,
+    dup_sim: float = 0.88,
+    rrf_k: int = 60,
+    head: int = 2,
+) -> list[str]:
+    """Reorder ``ranked`` so ``ranked[:k]`` balances relevance with cross-stretch submodular
+    diversity, keeping the top ``head`` hits and never penalizing settled updates."""
+    items = list(dict.fromkeys(ranked))
+    if mmr_lambda >= 1.0 or k <= 1 or len(items) <= max(head, 2):
+        return items
+    pool_n = min(len(items), max(k * 3, 24))
+    pool = items[:pool_n]
+    rest_tail = items[pool_n:]
+    keep_head = min(head, k, len(pool))
+    selected = list(pool[:keep_head])
+    remaining = list(enumerate(pool[keep_head:], start=keep_head))
+    linked: dict[str, set[str]] = {b: set(settled_with(b)) - {b} for b in pool}
+    tok_cache: dict[str, set[str]] = {}
+
+    def _is_linked(a: str, b: str) -> bool:
+        return b in linked.get(a, ()) or a in linked.get(b, ())
+
+    def _lex_sim(a: str, b: str) -> float:
+        for x in (a, b):
+            if x not in tok_cache:
+                first = STAMP.sub("", (step_text(x) or "").split("\n")[0])
+                tok_cache[x] = {
+                    t for t in lexical_tokens(first) if len(t) > 1 and t not in _QUERY_STOPWORDS
+                }
+        ta, tb = tok_cache[a], tok_cache[b]
+        if len(ta) < 4 or len(tb) < 4:
+            return 0.0
+        return len(ta & tb) / math.sqrt(len(ta) * len(tb))
+
+    def _sim(a: str, b: str) -> float:
+        if similarity is not None:
+            return float(similarity(a, b))
+        return _lex_sim(a, b)
+
+    stretch_counts: dict[str, int] = {}
+    for s in selected:
+        if st := part_of(s):
+            stretch_counts[st] = stretch_counts.get(st, 0) + 1
+
+    while len(selected) < k and remaining:
+        best_pos = 0
+        best_key = (-1e9, 0)
+        for pos, (orig_idx, cand) in enumerate(remaining):
+            base = (rrf_k + 1.0) / (rrf_k + orig_idx + 1.0)
+            if any(_is_linked(cand, s) for s in selected):
+                red = 0.0
+            else:
+                st = part_of(cand)
+                c = stretch_counts.get(st, 0) if st else 0
+                red_stretch = (
+                    0.0 if c == 0 else (0.10 if c == 1 else min(1.0, 0.75 + 0.12 * (c - 2)))
+                )
+                max_sim = max(
+                    (_sim(cand, s) for s in selected if not _is_linked(cand, s)), default=0.0
+                )
+                red_dup = 1.0 if max_sim > dup_sim else 0.0
+                red = max(red_stretch, red_dup)
+            score = mmr_lambda * base - (1.0 - mmr_lambda) * red
+            cand_key = (score, -orig_idx)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_pos = pos
+        _, chosen = remaining.pop(best_pos)
+        selected.append(chosen)
+        if st := part_of(chosen):
+            stretch_counts[st] = stretch_counts.get(st, 0) + 1
+    return [*selected, *(c for _, c in remaining), *rest_tail]
+
+
+def forgotten_targets(
+    standing: Sequence[str],
+    candidate_blocks: Sequence[str],
+    candidate_records: Sequence[str] = (),
+    *,
+    step: Callable[[str], Step],
+    sources: Callable[[str], Sequence[str]],
+    pointers: Callable[[str], dict | None] = lambda _: None,
+    message: Callable[[str], RawMessage | None] = lambda _: None,
+    blocks_of: Callable[[str], Sequence[str]] = lambda _: (),
+    similarity: Callable[[str, str], float] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Identify earlier SBs and records whose raw words are sealed by an un-reaffirmed standing
+    forget directive. Physical stores remain untouched."""
+    from mr_mem_aml.source_store import named_speaker
+
+    forget_sbs = [
+        b
+        for b in standing
+        if (st := step(b)) is not None and st.text and FORGOT.search(st.text.split("\n")[0])
+    ]
+    if not forget_sbs:
+        return set(), set()
+    forget_set = set(forget_sbs)
+
+    def _is_human_msg(m: RawMessage) -> bool:
+        return m.role == "user" or bool(named_speaker(m.speaker)) or m.role not in (
+            "assistant",
+            "system",
+        )
+
+    def _subst_tokens(text: str) -> set[str]:
+        return {t for t in lexical_tokens(text) if len(t) > 1 and t not in _FORGET_META_WORDS}
+
+    line_tok_cache: dict[str, set[str]] = {}
+    cand_tok_cache: dict[str, set[str]] = {}
+
+    def _line_tokens(b: str) -> set[str]:
+        """Target tokens strictly from the SB's compiled first-line person clause (never pooling
+        unrelated sentences from a multi-topic raw turn)."""
+        if b in line_tok_cache:
+            return line_tok_cache[b]
+        st = step(b)
+        if st is None or not st.text:
+            line_tok_cache[b] = set()
+            return set()
+        first = STAMP.sub("", st.text.split("\n")[0])
+        person_clause = first.split("; the assistant")[0].split("，助手")[0]
+        toks = _subst_tokens(person_clause)
+        line_tok_cache[b] = toks
+        return toks
+
+    def _cand_tokens(b: str) -> set[str]:
+        if b in cand_tok_cache:
+            return cand_tok_cache[b]
+        toks = set(_line_tokens(b))
+        ptr = pointers(b)
+        if ptr and ptr.get("chars") and isinstance(ptr.get("own"), dict):
+            for r, sp in ptr["own"].items():
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    toks |= _subst_tokens(cut_chars(m.text, sp))
+        else:
+            for r in sources(b):
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    toks |= _subst_tokens(m.text)
+        cand_tok_cache[b] = toks
+        return toks
+
+    all_blocks = [
+        b
+        for b in dict.fromkeys([*standing, *candidate_blocks])
+        if (st := step(b)) is not None and st.text
+    ]
+    sealed_blocks: set[str] = set()
+    sealed_records: set[str] = set()
+
+    def _matches(
+        target_toks: set[str],
+        f_sb: str,
+        cand_toks: set[str],
+        cand_b: str | None = None,
+    ) -> bool:
+        shared = target_toks & cand_toks
+        if not shared:
+            return False
+        cov = len(shared) / max(1, len(target_toks))
+        if cand_b is not None and similarity is not None:
+            sim = similarity(cand_b, f_sb)
+            if len(target_toks) >= 2:
+                if len(shared) >= 2 and cov >= 0.60 and sim >= 0.76:
+                    return True
+                return len(shared) >= 1 and sim >= 0.85
+            return len(shared) >= 1 and sim >= 0.82
+        # Pure-lexical path (no dense embedding provider or uncompiled raw record)
+        if len(target_toks) >= 2:
+            min_cov = 0.60 if cand_b is not None else 0.67
+            return len(shared) >= 2 and cov >= min_cov
+        if cand_b is not None:
+            return bool(target_toks & _line_tokens(cand_b))
+        return False
+
+    for f_sb in forget_sbs:
+        f_step = step(f_sb)
+        if f_step is None:
+            continue
+        target_toks = _line_tokens(f_sb)
+        if len(target_toks) < 2 and not any(len(t) >= 4 for t in target_toks):
+            continue
+
+        # Re-affirmation guard: a later human non-forget SB on the same matter un-seals it
+        reaffirmed = False
+        for b in all_blocks:
+            if b in forget_set:
+                continue
+            bs = step(b)
+            if bs is None or FORGOT.search(bs.text.split("\n")[0]):
+                continue
+            if bs.holder in ("assistant", "other") or bs.stance in ("hypothetical", "question"):
+                continue
+            if _chrono_strictly_before(f_step, bs) and _matches(
+                target_toks, f_sb, _cand_tokens(b), b
+            ):
+                reaffirmed = True
+                break
+        if reaffirmed:
+            continue
+
+        for b in all_blocks:
+            if b in forget_set:
+                continue
+            bs = step(b)
+            if bs is not None and _chrono_strictly_before(bs, f_step):
+                if _matches(target_toks, f_sb, _cand_tokens(b), b):
+                    sealed_blocks.add(b)
+
+        for r in candidate_records:
+            if blocks_of(r):
+                continue
+            m = message(r)
+            if m is None:
+                continue
+            m_step = Step(m.text, m.time, True, m.place, (), m.session)
+            if _chrono_strictly_before(m_step, f_step) and _matches(
+                target_toks, f_sb, _subst_tokens(m.text), None
+            ):
+                sealed_records.add(r)
+
+    if sealed_blocks:
+        rec_pool = set(candidate_records) | {r for b in sealed_blocks for r in sources(b)}
+        for r in rec_pool:
+            owners = [
+                b for b in blocks_of(r) if (st := step(b)) is not None and st.text
+            ] or [b for b in sealed_blocks if r in sources(b)]
+            if (
+                owners
+                and not (set(owners) & forget_set)
+                and all(b in sealed_blocks for b in owners)
+            ):
+                sealed_records.add(r)
+    return sealed_blocks, sealed_records
 
 
 def compose(
@@ -656,8 +1081,13 @@ def compose(
     hit_chars: dict[str, list | None] | None = None,
     pasted: Callable[[str], Sequence] = lambda record: (),
     extra_skeleton: Sequence[str] = (),
+    promoted_raw_sbs: Sequence[str] = (),
     tree_of: Callable[[str], int | None] | None = None,
     single_item: bool = False,
+    similarity: Callable[[str, str], float] | None = None,
+    all_blocks: Sequence[str] = (),
+    diversified: bool = False,
+    sealed: tuple[set[str] | frozenset[str], set[str] | frozenset[str]] | None = None,
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -673,6 +1103,51 @@ def compose(
 
     def at_m(m: RawMessage) -> str:  # where and when a message sits
         return _when(m.time, policy.tz_minutes, m.place, m.session, lang)
+
+    known_threads: dict[str, dict] | None = None
+
+    def _threads_cached() -> dict[str, dict]:
+        nonlocal known_threads
+        if known_threads is None:
+            known_threads = threads()
+        return known_threads
+
+    if not diversified and policy.anchors == "ranked" and 0.0 < policy.mmr_lambda < 1.0:
+        t_map = _threads_cached() if policy.by_stretch else {}
+        b_to_t = {b: t for t, x in t_map.items() for b in x.get("members", ())}
+        ranked = select_diverse_anchors(
+            ranked,
+            policy.sbs,
+            part_of=lambda b: b_to_t.get(b, ""),
+            step_text=lambda b: st.text if (st := step(b)) is not None else "",
+            similarity=similarity,
+            settled_with=successors,
+            mmr_lambda=policy.mmr_lambda,
+            dup_sim=policy.mmr_dup_sim,
+            rrf_k=policy.rrf_k,
+        )
+
+    sealed_blocks: set[str] = set()
+    sealed_records: set[str] = set()
+    if sealed is not None:
+        sealed_blocks, sealed_records = set(sealed[0]), set(sealed[1])
+    elif policy.forget_scope and standing:
+        sealed_blocks, sealed_records = forgotten_targets(
+            standing,
+            [*all_blocks, *ranked, *hit_blocks],
+            [*raw_records, *uncompiled_records, *(fill_records or ())],
+            step=step,
+            sources=sources,
+            pointers=pointers,
+            message=message,
+            blocks_of=blocks_of,
+            similarity=similarity,
+        )
+    if sealed_records:
+        raw_records = [r for r in raw_records if r not in sealed_records]
+        uncompiled_records = [r for r in uncompiled_records if r not in sealed_records]
+        if fill_records is not None:
+            fill_records = [r for r in fill_records if r not in sealed_records]
 
     top = list(ranked[: policy.sbs]) if policy.anchors == "ranked" or not hit_blocks else []
     # ``hit_blocks``: the SB of each raw hit, in raw-search order
@@ -751,7 +1226,7 @@ def compose(
         forget = [
             b for b in chain if policy.forget_scope and FORGOT.search(step(b).text.split("\n")[0])
         ]
-        all_rest = [b for b in chain if b not in forget]
+        all_rest = [b for b in chain if b not in forget and b not in sealed_blocks]
         if policy.standing_mode == "relevant":
             rest = [
                 b for b in all_rest if _st_has_overlap(b) or float(relevance(b) or 0.0) >= 0.38
@@ -770,12 +1245,15 @@ def compose(
                     ptr = pointers(b)
                     if ptr is None:
                         for r in sources(b):
-                            st_spans[r] = None
-                            st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
-                            st_owners.setdefault(r, set()).add(b)
+                            if r not in sealed_records:
+                                st_spans[r] = None
+                                st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
+                                st_owners.setdefault(r, set()).add(b)
                         continue
                     for d in [ptr["own"], *ptr["parts"]]:
                         for r, p in d.items():
+                            if r in sealed_records:
+                                continue
                             st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
                             st_owners.setdefault(r, set()).add(b)
                             if p is None or st_spans.get(r, []) is None or not ptr.get("chars"):
@@ -788,11 +1266,7 @@ def compose(
                         for r in st_spans
                         if (m := message(r)) is not None and is_human(m)
                     ),
-                    key=lambda x: (
-                        x[1].place is None,
-                        x[1].place or (0, 0),
-                        x[1].time or datetime.min,
-                    ),
+                    key=lambda x: _msg_order(x[1]),
                 )
                 for r, m in st_msgs:
                     p_sp = pasted(r) if m.role == "user" else ()
@@ -963,7 +1437,7 @@ def compose(
     if (
         policy.thread_k and not policy.by_stretch
     ):  # the stretches the anchors are in: each with its steps nearest the question
-        known = threads()
+        known = _threads_cached()
         of_block = {b: t for t, x in known.items() for b in x["members"]}
         thread_hits = list(dict.fromkeys(of_block[b] for b in top if b in found and b in of_block))
         thread_hits = thread_hits[: policy.thread_k]
@@ -1026,12 +1500,18 @@ def compose(
                 merge(record, hit_keep(record))
 
         for block in top:
+            if block in sealed_blocks:
+                continue
             if policy.assistant == "told" and not said(
                 block
             ):  # what the person was told: by its index only
                 # where pieces are indexed, the paragraphs of it the question hit are given too
                 for record in sources(block) if hit_chars else ():
-                    if record in hit_chars and record in set(raw_records):
+                    if (
+                        record not in sealed_records
+                        and record in hit_chars
+                        and record in set(raw_records)
+                    ):
                         take_hit(record)
                 continue
             # a message the raw search hit is given whole: the search matched the message, not the
@@ -1039,6 +1519,8 @@ def compose(
             # only the part of the SB chosen for it
             if (ptr := pointers(block)) is None:
                 for record in sources(block):
+                    if record in sealed_records:
+                        continue
                     if hit is None:
                         merge(record, span(block, record))
                     elif record in hit:
@@ -1050,7 +1532,7 @@ def compose(
             pasted_map = ptr.get("pasted") or {}
             for d in [own, pasted_map, *ptr["parts"]]:
                 for record, p in d.items():
-                    if hit is not None and record not in hit:
+                    if record in sealed_records or (hit is not None and record not in hit):
                         continue
                     if hit is not None:
                         take_hit(record)
@@ -1071,10 +1553,11 @@ def compose(
             top_set = set(top)
             for record in raw_records:
                 if (
-                    record in hit_chars
+                    record not in sealed_records
+                    and record in hit_chars
                     and record not in chars
                     and record not in keep
-                    and any(b in top_set for b in blocks_of(record))
+                    and any(b in top_set and b not in sealed_blocks for b in blocks_of(record))
                 ):
                     take_hit(record)
         # by the structure (fuse_near) under "told": an SB brings the person's words it points
@@ -1096,14 +1579,7 @@ def compose(
                 if not is_human(m):
                     chars.pop(r, None)
                     keep[r] = hit_keep(r)
-        records_found.sort(
-            key=lambda x: (
-                x[1].place is None,
-                x[1].place or (0, 0),
-                x[1].time is None,
-                x[1].time or datetime.min,
-            )
-        )
+        records_found.sort(key=lambda x: _msg_order(x[1]))
         earlier: list[tuple[str, list[str]]] = []  # code already given: (where, its lines)
 
         def changes(text: str, where: str) -> str:  # code seen before: only its changed lines
@@ -1197,8 +1673,11 @@ def compose(
     under_sb: set[str] = set(standing_raw_records)
     carried_budget = [policy.sb_raw_chars]
     carried_tokens = [policy.sb_raw_tokens]
+    promoted_budget = [max(0, policy.pathb_raw_chars)]
     reserve_chars = min(800, policy.sb_raw_chars // 3)
     reserve_tokens = policy.sb_raw_tokens // 3
+    anchor_reserve_chars = min(2400, policy.sb_raw_chars // 2)
+    anchor_reserve_tokens = policy.sb_raw_tokens // 2
     hanging: dict[str, list[tuple[RawMessage, str]]] = {}
 
     def hang(blocks: Sequence[str], m: RawMessage, text: str) -> bool:
@@ -1225,10 +1704,7 @@ def compose(
         return b0 + " " + b1
 
     def hung_under(b: str) -> list[str]:  # what hangs under a step, in message order
-        ordered = sorted(
-            hanging.get(b, ()),
-            key=lambda x: (x[0].place is None, x[0].place or (0, 0), x[0].time or datetime.min),
-        )
+        ordered = sorted(hanging.get(b, ()), key=lambda x: _msg_order(x[0]))
         if len(ordered) <= 1:
             return [text for _, text in ordered]
         pasted_tag = PASTED_HEAD[lang] + "\n"
@@ -1373,17 +1849,21 @@ def compose(
         want: dict[str, list] = {}
         pointed: dict[str, list[str]] = {}
         for block in chain:
+            if block in sealed_blocks:
+                continue
+            is_prom_only_block = block in promoted_set and block not in found
             if (ptr := pointers(block)) is None:
                 for record in sources(block):
-                    want.setdefault(record, []).append(("keep", span(block, record)))
-                    pointed.setdefault(record, []).append(block)
+                    if record not in sealed_records:
+                        want.setdefault(record, []).append(("keep", span(block, record)))
+                        pointed.setdefault(record, []).append(block)
                 continue
-            maps = [ptr["own"], *ptr["parts"]]
-            if ptr.get("pasted") and _pasted_sb_relevant(block):
+            maps = [ptr["own"]] if is_prom_only_block else [ptr["own"], *ptr["parts"]]
+            if not is_prom_only_block and ptr.get("pasted") and _pasted_sb_relevant(block):
                 maps.append(ptr["pasted"])
             for d in maps:
                 for record, p in d.items():
-                    if p == []:
+                    if p == [] or record in sealed_records:
                         continue
                     want.setdefault(record, []).append(("chars" if ptr.get("chars") else "keep", p))
                     pointed.setdefault(record, []).append(block)
@@ -1394,22 +1874,30 @@ def compose(
                 if r not in carried
                 and (m := message(r)) is not None
                 and (
-                    policy.sb_raw_assistant
-                    or policy.assistant != "told"
-                    or is_human(m)
-                    or (
-                        policy.adopted_ai_max_chars > 0
-                        and any(_is_adopted_anchor(b) for b in pointed.get(r, ()))
+                    is_human(m)
+                    if not found.intersection(pointed[r])
+                    else (
+                        policy.sb_raw_assistant
+                        or policy.assistant != "told"
+                        or is_human(m)
+                        or (
+                            policy.adopted_ai_max_chars > 0
+                            and any(_is_adopted_anchor(b) for b in pointed.get(r, ()))
+                        )
                     )
                 )
             ),
-            key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min),
+            key=lambda x: _msg_order(x[1]),
         )
         raw_hit_set = set(raw_records)
         out = []
         for record, m in got:
+            is_prom_rec = not bool(found.intersection(pointed[record]))
             is_adopted_ai = (
-                policy.assistant == "told" and not policy.sb_raw_assistant and not is_human(m)
+                not is_prom_rec
+                and policy.assistant == "told"
+                and not policy.sb_raw_assistant
+                and not is_human(m)
             )
             adopter: str | None = None
             is_tail = bool(settled_tails.intersection(pointed[record]))
@@ -1480,26 +1968,37 @@ def compose(
                 if m.role == "user" and record in tail_spans:
                     ps = [("chars", tail_spans[record])]
                 full_user = (
-                    m.role == "user"
+                    not is_prom_rec
+                    and m.role == "user"
                     and record not in tail_spans
                     and policy.user_full_under > 0
                     and len(m.text) <= policy.user_full_under
                 )
                 p_spans = pasted(record) if m.role == "user" else ()
-                sb_pasted_ok = bool(p_spans) and any(
-                    _pasted_sb_relevant(b)
-                    and (has_emb or any(r in raw_hit_set for r in sources(b)))
-                    for b in pointed.get(record, ())
+                sb_pasted_ok = (
+                    not is_prom_rec
+                    and bool(p_spans)
+                    and any(
+                        _pasted_sb_relevant(b)
+                        and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                        for b in pointed.get(record, ())
+                    )
                 )
-                doc_pasted_ok = bool(p_spans) and any(
-                    _pasted_sb_relevant(b)
-                    and len((pointers(b) or {}).get("pasted") or {}) >= 2
-                    and (has_emb or any(r in raw_hit_set for r in sources(b)))
-                    for b in pointed.get(record, ())
+                doc_pasted_ok = (
+                    not is_prom_rec
+                    and bool(p_spans)
+                    and any(
+                        _pasted_sb_relevant(b)
+                        and len((pointers(b) or {}).get("pasted") or {}) >= 2
+                        and (has_emb or any(r in raw_hit_set for r in sources(b)))
+                        for b in pointed.get(record, ())
+                    )
                 )
                 if any(p is None for _, p in ps):
                     if m.role == "user" and p_spans:
                         left_sp, _, _ = _split_own_and_pasted(m.text, None, p_spans)
+                        if is_prom_rec and not left_sp:
+                            continue
                         given = own_words(
                             m.text,
                             None,
@@ -1521,6 +2020,8 @@ def compose(
                 elif all(kind == "chars" for kind, _ in ps):
                     use_spans = [tuple(x) for _, p in ps for x in p]
                     left_sp, _, _ = _split_own_and_pasted(m.text, use_spans, p_spans)
+                    if is_prom_rec and p_spans and not left_sp:
+                        continue
                     given = own_words(
                         m.text,
                         use_spans,
@@ -1538,15 +2039,37 @@ def compose(
                             for x in p
                         },
                     )
+                if is_prom_rec:
+                    if not given.strip():
+                        continue
+                    if len(given) > 650:
+                        cut_pos = given.rfind(" ", 420, 650)
+                        head_txt = given[:cut_pos] if cut_pos > 0 else given[:650]
+                        given = head_txt.rstrip() + "…"
             line = f"[{at_m(m)} {who_of(m)}] {given}".replace("[ ", "[", 1)
             cost = estimate_tokens(line)
             protect = bool(tails_left) and not is_tail
-            chars_left = carried_budget[0] - (reserve_chars if protect else 0)
-            tokens_left = carried_tokens[0] - (reserve_tokens if protect else 0)
-            if len(line) > chars_left or (policy.sb_raw_tokens and cost > tokens_left):
-                if tails_left:
+            protect_anc = is_prom_rec and bool(found_left - set(chain))
+            chars_left = (
+                carried_budget[0]
+                - (reserve_chars if protect else 0)
+                - (anchor_reserve_chars if protect_anc else 0)
+            )
+            tokens_left = (
+                carried_tokens[0]
+                - (reserve_tokens if protect else 0)
+                - (anchor_reserve_tokens if protect_anc else 0)
+            )
+            if (
+                (is_prom_rec and len(line) > promoted_budget[0])
+                or len(line) > chars_left
+                or (policy.sb_raw_tokens and cost > tokens_left)
+            ):
+                if tails_left or is_prom_rec:
                     continue
                 break
+            if is_prom_rec:
+                promoted_budget[0] -= len(line)
             carried_budget[0] -= len(line)
             carried_tokens[0] -= cost
             if is_tail:
@@ -1565,6 +2088,7 @@ def compose(
                 if single_item and is_tail:
                     under_sb.add(record)
         tails_left.difference_update(chain)
+        found_left.difference_update(chain)
         return ("\n" + CARRIED[lang] + "\n" + "\n".join(out)) if out else ""
 
     def part_summary(t: str) -> str:  # where the part sits, and what happened in it
@@ -1578,7 +2102,22 @@ def compose(
 
     hits = [b for b in top if b not in seen]
     rank = {b: n for n, b in enumerate(hits)}
-    extra = [b for b in extra_skeleton if b not in seen and b not in found and step(b).text]
+    promoted_set = {
+        b
+        for b in promoted_raw_sbs
+        if b not in seen
+        and b not in found
+        and b not in sealed_blocks
+        and step(b).text
+        and said(b)
+        and step(b).stance not in ("hypothetical",)
+        and not FORGOT.search(step(b).text.split("\n")[0])
+    }
+    extra = [
+        b
+        for b in dict.fromkeys([*extra_skeleton, *promoted_raw_sbs])
+        if b not in seen and b not in found and step(b).text
+    ]
     extra_set = set(extra)
     pathb_raw_budget = [
         policy.pathb_skeleton_chars // 2
@@ -1592,17 +2131,20 @@ def compose(
             return ""
         out_lines: list[str] = []
         for b in extra_chain:
+            if b in sealed_blocks or b in promoted_set:
+                continue
             if pathb_raw_budget[0] <= 0:
                 break
             ptr = pointers(b)
             rec_entries: list[tuple[str, str, object]] = []
             if ptr is None:
                 for r in sources(b):
-                    rec_entries.append((r, "keep", span(b, r)))
+                    if r not in sealed_records:
+                        rec_entries.append((r, "keep", span(b, r)))
             else:
                 for d in [ptr["own"], *ptr["parts"]]:
                     for r, p in d.items():
-                        if p == []:
+                        if p == [] or r in sealed_records:
                             continue
                         rec_entries.append((r, "chars" if ptr.get("chars") else "keep", p))
             picked: list[tuple[str, RawMessage, str]] = []
@@ -1638,9 +2180,7 @@ def compose(
                     picked.append((r, m, txt))
             if not picked:
                 continue
-            picked.sort(
-                key=lambda x: (x[1].place is None, x[1].place or (0, 0), x[1].time or datetime.min)
-            )
+            picked.sort(key=lambda x: _msg_order(x[1]))
             sb_left = policy.pathb_raw_max_chars
             for r, m, txt in picked:
                 if sb_left <= 0 or pathb_raw_budget[0] <= 0:
@@ -1665,12 +2205,28 @@ def compose(
                 else:
                     out_lines.append(line_txt)
         return "\n".join(out_lines)
-    shown = (
-        set(hits)
-        | set(extra)
-        | (set() if policy.by_stretch else between(set(hits), parents, policy.gap))
-    ) - seen
+
+    bridge_1gap = (
+        {
+            b
+            for b in between(set(hits), parents, 1)
+            if b not in seen
+            and b not in sealed_blocks
+            and step(b).text
+            and not FORGOT.search(step(b).text.split("\n")[0])
+            and (
+                b in settled_tails
+                or any(b in settlements.get(h, ()) for h in hits)
+                or not has_emb
+                or _rel(b) >= 0.65 * max_found_rel
+            )
+        }
+        if policy.by_stretch
+        else between(set(hits), parents, policy.gap)
+    )
+    shown = (set(hits) | set(extra) | bridge_1gap) - seen
     tails_left = shown & settled_tails
+    found_left = shown & found
     if policy.raw_under_sb:
         given = downward()
         for record, m, text in given:
@@ -1682,61 +2238,177 @@ def compose(
     part_of: dict[str, str] = {}
     known_parts: dict[str, dict] = {}
     if policy.by_stretch:  # the SBs found, by the part of the line they are in
-        known_parts = threads()
+        known_parts = _threads_cached()
         part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in shown}
         groups = [{b for b in shown if part_of.get(b) == t} for t in set(part_of.values())]
         groups += [{b} for b in shown if b not in part_of]
     else:
         groups = pieces(shown, parents)
-    if tree_of is not None:
-        tree_rank: dict[int, int] = {}
-        for g in groups:
-            g_rank = min(rank.get(b, len(hits)) for b in g)
-            for b in g:
-                if (tid := tree_of(b)) is not None:
-                    tree_rank[tid] = min(tree_rank.get(tid, len(hits)), g_rank)
-
-        def group_order(g: set[str]) -> tuple:
-            tids = sorted({tid for b in g if (tid := tree_of(b)) is not None})
-            best_t = min(tids, key=lambda t: (tree_rank.get(t, len(hits)), t)) if tids else None
-            g_rank = min(rank.get(b, len(hits)) for b in g)
-            first_ord = min(_order(step(b)) for b in g)
-            return (
-                tree_rank.get(best_t, g_rank) if best_t is not None else g_rank,
-                best_t if best_t is not None else -1,
-                first_ord,
-                g_rank,
-            )
-
-        ordered_groups = sorted(groups, key=group_order)
-    else:
+    has_tree_edges = tree_of is not None and bool(extra)
+    if single_item or len(groups) <= 1:
         ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
+    elif policy.chronology == "rank":
+        if has_tree_edges:
+            tree_rank: dict[int, int] = {}
+            for g in groups:
+                g_rank = min(rank.get(b, len(hits)) for b in g)
+                for b in g:
+                    if (tid := tree_of(b)) is not None:
+                        tree_rank[tid] = min(tree_rank.get(tid, len(hits)), g_rank)
+
+            def group_order(g: set[str]) -> tuple:
+                tids = sorted({tid for b in g if (tid := tree_of(b)) is not None})
+                best_t = min(tids, key=lambda t: (tree_rank.get(t, len(hits)), t)) if tids else None
+                g_rank = min(rank.get(b, len(hits)) for b in g)
+                first_ord = min(_order(step(b)) for b in g)
+                return (
+                    tree_rank.get(best_t, g_rank) if best_t is not None else g_rank,
+                    best_t if best_t is not None else -1,
+                    first_ord,
+                    g_rank,
+                )
+
+            ordered_groups = sorted(groups, key=group_order)
+        else:
+            ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
+    else:
+        def _g_rank(g: set[str]) -> int:
+            return min(rank.get(b, len(hits)) for b in g)
+
+        def _g_chrono(g: set[str]) -> tuple:
+            return min((_order(step(b)), b) for b in g)
+
+        use_global = policy.chronology == "global" or (
+            policy.chronology == "auto" and is_chronological_query(question)
+        )
+        if use_global:
+            core_groups = [
+                g
+                for g in groups
+                if _g_rank(g) < policy.sbs
+                or bool(g & settled_tails)
+                or not has_emb
+                or max((_rel(b) for b in g), default=0.0) >= 0.55 * max_found_rel
+            ]
+            if len(core_groups) <= 1:
+                core_groups = [g for g in groups if _g_rank(g) < max(policy.sbs, 6)]
+            core_ids = {id(g) for g in core_groups}
+            tail_groups = [g for g in groups if id(g) not in core_ids]
+            ordered_groups = [
+                *sorted(core_groups, key=lambda g: (_g_chrono(g), _g_rank(g))),
+                *sorted(tail_groups, key=lambda g: (_g_rank(g), _g_chrono(g))),
+            ]
+        else:
+            # Scoped chronological ordering: explicitly linked causal chains (settled_by, after,
+            # stretch origin, and explicit non-empty forest tree ids when provided) order
+            # chronologically inside their component while independent stretches stay in relevance
+            # rank order (avoiding the global-sort distractor trap).
+            g_of_b = {b: idx for idx, g in enumerate(groups) for b in g}
+            tid_to_g: dict[str, int] = {}
+            for idx, g in enumerate(groups):
+                for b in g:
+                    if b in part_of:
+                        tid_to_g[part_of[b]] = idx
+                        break
+            uf = list(range(len(groups)))
+
+            def _find(x: int) -> int:
+                while uf[x] != x:
+                    uf[x] = uf[uf[x]]
+                    x = uf[x]
+                return x
+
+            def _union(a: int, b: int) -> None:
+                ra, rb = _find(a), _find(b)
+                if ra != rb:
+                    uf[rb] = ra
+
+            tree_first_g: dict[int, int] = {}
+            for idx, g in enumerate(groups):
+                for b in g:
+                    if has_tree_edges and (ftid := tree_of(b)) is not None:
+                        if ftid in tree_first_g:
+                            _union(idx, tree_first_g[ftid])
+                        else:
+                            tree_first_g[ftid] = idx
+                    linked_bs = [
+                        *settlements.get(b, ()),
+                        *successors(b),
+                        *parents(b),
+                        *children(b),
+                    ]
+                    for p in parents(b):
+                        linked_bs.extend(parents(p))
+                    for lb in linked_bs:
+                        if lb in g_of_b:
+                            _union(idx, g_of_b[lb])
+                    if b in part_of and known_parts:
+                        cur = part_of[b]
+                        seen_t = {cur}
+                        for _ in range(4):
+                            orig = (known_parts.get(cur) or {}).get("origin") or {}
+                            nxt = orig.get("thread") if isinstance(orig, dict) else None
+                            if not nxt or nxt in seen_t:
+                                break
+                            seen_t.add(nxt)
+                            if nxt in tid_to_g:
+                                _union(idx, tid_to_g[nxt])
+                            cur = nxt
+            comps: dict[int, list[int]] = {}
+            for idx in range(len(groups)):
+                comps.setdefault(_find(idx), []).append(idx)
+            for comp in comps.values():
+                comp.sort(key=lambda i: (_g_chrono(groups[i]), _g_rank(groups[i])))
+            sorted_comps = sorted(
+                comps.values(),
+                key=lambda comp: (
+                    min(_g_rank(groups[i]) for i in comp),
+                    _g_chrono(groups[comp[0]]),
+                ),
+            )
+            ordered_groups = [groups[i] for comp in sorted_comps for i in comp]
     # At top_k=1 attach the first group's explicit updates to the same result, even
     # for two standalone SBs. Leave unrelated members of later stretches in place.
     inline: set[str] = set()
     if single_item and policy.by_stretch and ordered_groups:
         first = ordered_groups[0]
         inline = {s for b in first & anchors for s in settlements[b] if s in shown} - first
+    score_top = max(len(top), len(ordered_groups))
+    for i_prev in items:
+        if i_prev["id"] == "standing":
+            i_prev["score"] = float(score_top + 1)
+        elif str(i_prev["id"]).startswith("thread:"):
+            i_prev["score"] = float(score_top) + (i_prev["score"] - float(len(top)))
+    prepared: list[tuple[int, set[str], list[str], int, str]] = []
     for idx, group in enumerate(ordered_groups):
-        group = group - inline
-        if not group:
+        g_clean = group - inline
+        if not g_clean:
             continue
-        chain = sorted(group, key=lambda b: (*_order(step(b)), b))
-        best = min(rank.get(b, len(hits)) for b in group)
-        head = (
-            hits[best] if best < len(hits) else chain[0]
-        )  # only steps between hits given elsewhere
-        # only the SBs the search found carry their words; the steps the Line adds around them give
-        # their own line (11-08: 50-70 SBs a question carried all their words, 80% of the readout)
-        listed = words([b for b in chain if b in found]) if policy.sb_raw else ""
-        if policy.sb_raw and policy.pathb_raw_max_chars > 0 and pathb_raw_budget[0] > 0:
-            extra_listed = pathb_words([b for b in chain if b in extra_set and said(b)])
-            if extra_listed:
-                listed = (
-                    f"{listed}\n{extra_listed}"
-                    if listed
-                    else f"\n{CARRIED[lang]}\n{extra_listed}"
-                )
+        chain = sorted(g_clean, key=lambda b: (*_order(step(b)), b))
+        best = min(rank.get(b, len(hits)) for b in g_clean)
+        head = hits[best] if best < len(hits) else chain[0]
+        prepared.append((idx, g_clean, chain, best, head))
+    # Relevance-first words() budget allocation: allocate carried raw budget in rank priority
+    # order before chronological emission so earlier steps never starve rank-#0 hits.
+    listed_by_idx: dict[int, str] = {}
+    if policy.sb_raw:
+        for idx, _g_clean, chain, _best, _head in sorted(prepared, key=lambda p: (p[3], p[0])):
+            listed_piece = words([b for b in chain if b in found or b in promoted_set])
+            if policy.pathb_raw_max_chars > 0 and pathb_raw_budget[0] > 0:
+                extra_listed = pathb_words([b for b in chain if b in extra_set and said(b)])
+                if extra_listed:
+                    listed_piece = (
+                        f"{listed_piece}\n{extra_listed}"
+                        if listed_piece
+                        else f"\n{CARRIED[lang]}\n{extra_listed}"
+                    )
+            listed_by_idx[idx] = listed_piece
+    inline_words = ""
+    if inline and policy.sb_raw:
+        updates = sorted(inline, key=lambda b: (*_order(step(b)), b))
+        inline_words = words(updates)
+    for idx, g_clean, chain, best, head in prepared:
+        listed = listed_by_idx.get(idx, "")
         # a stretch with no summary yet reads as a plain line, not an empty part header
         pid = part_of.get(chain[0])
         has_part_sum = bool(pid and (known_parts[pid].get("summary") or "").strip())
@@ -1752,14 +2424,15 @@ def compose(
                 + "\n"
                 + show(chain, lambda b: b in rank, hung_under)
                 + listed,
-                "score": float(len(top) - best),
+                "score": float(score_top - idx),
                 "occurred_at": step(head).time,
+                "_evict_rank": best,
+                "_protect": bool(best == 0 or (g_clean & settled_tails)),
             }
         )
         if idx == 0 and inline:
             updates = sorted(inline, key=lambda b: (*_order(step(b)), b))
-            update_words = words(updates) if policy.sb_raw else ""
-            items[-1]["content"] += "\n" + show(updates, hung=hung_under) + update_words
+            items[-1]["content"] += "\n" + show(updates, hung=hung_under) + inline_words
     if given is None:
         given = downward()
     rest = [g for g in given if g[0] not in under_sb]
@@ -1810,6 +2483,25 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
     """compose; with ``readout_tokens``, the readout without the carried words is measured first,
     and they get what it leaves."""
     policy = kw.pop("policy")
+    if kw.get("sealed") is None and policy.forget_scope and kw.get("standing"):
+        kw = {
+            **kw,
+            "sealed": forgotten_targets(
+                kw["standing"],
+                [*kw.get("all_blocks", ()), *ranked, *kw.get("hit_blocks", ())],
+                [
+                    *raw_records,
+                    *kw.get("uncompiled_records", ()),
+                    *(kw.get("fill_records") or ()),
+                ],
+                step=kw["step"],
+                sources=kw["sources"],
+                pointers=kw.get("pointers", lambda _: None),
+                message=kw.get("message", lambda _: None),
+                blocks_of=kw.get("blocks_of", lambda _: ()),
+                similarity=kw.get("similarity"),
+            ),
+        }
     if not (policy.readout_tokens and policy.sb_raw):
         return compose(question, ranked, raw_records, policy=policy, **kw)
     rest = compose(question, ranked, raw_records, policy=replace(policy, sb_raw=False), **kw)
