@@ -100,8 +100,6 @@ STEP1 = {
         "让它继续」。\n"
         "  - happened：说的时候这件事是否已经发生。人的决定、纠正、反馈本身是已发生（true）；"
         "人提出的以后要做的计划是 false。\n"
-        '  - stance：核心立场方向，填 "claim"（决定／采纳／认可）、"critique"（纠正／否定／质疑）、'
-        '"plan"（后续计划／指令）、"question"（提问）或 "fact"（情况确认）。\n'
         "  - matter：剥去「人／Agent」转述外壳的纯净具体事理命题"
         "（一句话写出哪个模块或问题＋定下的具体做法或结论）。\n"
         "  - logic：可选，无则填 null。仅当这一点体现了可跨项目复用的架构权衡、排障方法论、"
@@ -121,7 +119,7 @@ STEP1 = {
         "逐字引用属于该事项的起止文字。\n"
         "用中文写。只输出紧凑 JSON，字符串里不要用英文双引号（引用用「」）：\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
-        '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
+        '":"...","happened":true,"matter":"...","logic":null}}]}}\n'
         "\n"
         "STEPS（更早的步骤）：\n{steps}\n\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
@@ -165,7 +163,6 @@ STEP1 = {
         "  - happened: whether it had already happened when said. The person's decision, corre"
         "ction or feedback itself has (true); a plan the person sets for later has not (false)"
         ".\n"
-        "  - stance: \"claim\", \"critique\", \"plan\", \"question\", or \"fact\".\n"
         "  - matter: de-wrapped concrete semantic proposition stripping 'the person / the agent' "
         "wrappers, stating the specific component/problem and settled action/conclusion in one "
         "sentence.\n"
@@ -191,7 +188,7 @@ STEP1 = {
         "quote the exact start and end of each move's own passage in from and to.\n"
         "Write in English. Return only compact JSON, no double quotes inside strings:\n"
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
-        '":"...","happened":true,"stance":"claim","matter":"...","logic":null}}]}}\n'
+        '":"...","happened":true,"matter":"...","logic":null}}]}}\n'
         "\n"
         "STEPS (earlier steps):\n{steps}\n\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
@@ -204,11 +201,36 @@ STEP1 = {
 
 WHO = {"zh": {"user": "人", "assistant": "Agent"}, "en": {"user": "Person", "assistant": "Agent"}}
 SETTLEMENT_RULE = {
-    "zh": '仅当本人原话明确报告同一事项已完成、取消或改期，填 settles，如 ["N1"]。'
-          '只引用标记为进行中的 N 或本次输出前面尚未发生的 b。问句、猜测、助手汇报均省略。',
-    "en": 'Set settles (e.g. ["N1"]) only when the person explicitly reports completion, '
-          'cancellation or rescheduling of that same matter. Target an in-progress N or an '
-          'earlier pending b in this output. Omit for questions, speculation and agent reports.',
+    "zh": (
+        '仅当本人原话明确报告同一事项已完成、取消或改期，填 settles，如 ["N1"]。'
+        '只引用标记为进行中的 N 或本次输出前面尚未发生的 b。问句、猜测、助手汇报均省略。\n'
+        '可选关系数组（仅限本人原话陈述，问句、假设、玩笑及纯助手消息一律省略）：\n'
+        '- updates（如 ["N2"]）：单向合理状态演进——本人陈述表明某一可变状态、居住地、配置、'
+        '习惯或偏好随时间发生了真实变化'
+        '（如「之前没做过→现在做过了」「以前用 A→现在换成了 B」），引用更早的 N 或前序 b；\n'
+        '- contradicts（如 ["N2"]）：不可逆历史事实矛盾——本人陈述与 STEPS 中更早的本人确认事实'
+        '在不可逆既有经历或同一历史锚点上直接互斥'
+        '（如「之前明确说跑过马拉松→现在说从没跑过马拉松」；'
+        '绝不用于正常状态演进或改主意），引用更早的 N 或前序 b；\n'
+        '- forgets（如 ["N1"]）：本人明确要求忘掉或撤回某历史事项时，引用该历史 N 或前序 b。'
+    ),
+    "en": (
+        'Set settles (e.g. ["N1"]) only when the person explicitly reports completion, '
+        'cancellation or rescheduling of that same matter. Target an in-progress N or an '
+        'earlier pending b in this output. Omit for questions, speculation and agent reports.\n'
+        'Optional relation arrays (person\'s own statement only; omit for questions, '
+        'hypotheticals, jokes and assistant messages):\n'
+        '- updates (e.g. ["N2"]): monotonic state evolution over time — mutable state, '
+        'residence, setup, habit or preference changed (e.g. "had not done X -> now did X", '
+        '"used A -> switched to B"), targeting an earlier N or b;\n'
+        '- contradicts (e.g. ["N2"]): irreversible historical fact contradiction — directly '
+        'mutually exclusive with an earlier confirmed fact of the person on an irreversible past '
+        'experience or the same historical anchor (e.g. "ran a marathon in 2021 -> never ran a '
+        'marathon"; never use for normal state evolution or changing plans), targeting an earlier '
+        'N or b;\n'
+        '- forgets (e.g. ["N1"]): when the person explicitly asks to forget or retract an earlier '
+        'matter, targeting that earlier N or b.'
+    ),
 }
 SESSION = {"zh": "会话", "en": "session "}
 
@@ -411,10 +433,78 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequenc
 HOLD_KINDS = ("self", "peer", "other", "assistant")
 STANCE_KINDS = ("fact", "claim", "critique", "plan", "question", "affect", "hypothetical")
 _EMPTY_LOGIC = {"", "null", "none", "nil", "-", "n/a", "无", "暂无"}
+_REF_FIELDS = ("after", "settles", "updates", "contradicts", "forgets")
+_NON_ASSERTIVE_Q_RE = re.compile(
+    r"\b(?:asks|asked|asking|wonders|wondering|inquires|inquired|queries)\b"
+    r"|询问|提问|追问|打听|问(?:起|及|到|了|是否|有没有|怎么|为什么|能不能)",
+    re.I,
+)
+_ASSERTIVE_OVERRIDE_RE = re.compile(
+    r"\b(?:decided|decides|completed|finished|done|canceled|cancelled|rescheduled|postponed"
+    r"|switched|changed|moved|now\s+uses?|forget|forgets|retract|retracted|never\s+(?:ran|been|did))\b"
+    r"|决定|完成|做完|取消|改期|延到|推迟|改为|换成|搬到|搬去|现在用|已经|跑完|忘掉|忘记|撤回|从没|从未",
+    re.I,
+)
+_HYPOTHETICAL_RE = re.compile(
+    r"\b(?:hypothetical|hypothetically|joking|jokes|joked|sarcastic|sarcasm"
+    r"|suppose|supposing|pretend|what\s+if)\b"
+    r"|假设|假如|倘若|如果说|调侃|开玩笑|反讽|戏称|打个比方",
+    re.I,
+)
+_POLITE_FORGET_RE = re.compile(
+    r"\b(?:can|could|would|please)\b.*\b(?:forget|erase|delete|remove|retract)\b"
+    r"|\b(?:forget|erase|delete|retract)\b"
+    r"|(?:请|麻烦|能不能|可不可以|帮我).*(?:忘掉|忘记|删掉|删除|撤回)|(?:忘掉|忘记|撤回)",
+    re.I,
+)
 
 
 def allows_settlement(holder: str, stance: str) -> bool:
     return holder in ("", "self") and stance in ("", "fact", "claim", "plan", "critique")
+
+
+def _allows_relation_mutation(
+    raw_holder: str,
+    raw_stance: str,
+    sb_text: str,
+    user_texts: Sequence[str] = (),
+    *,
+    allow_polite_forget: bool = False,
+) -> bool:
+    """Gate compiles emitting `settles`/`updates`/`contradicts`/`forgets`:
+    - When explicit holder/stance are provided (legacy fixtures), enforce `allows_settlement`.
+    - When stance is omitted (new prompt), block pure unresolved questions and hypotheticals/jokes
+      via lightweight surface predicate checks."""
+    if not allows_settlement(raw_holder, raw_stance):
+        return False
+    if raw_stance:
+        return True
+    person_clause = sb_text.split("; the assistant")[0].split("，助手")[0].strip()
+    if _HYPOTHETICAL_RE.search(person_clause):
+        return False
+    cleaned_user = [u.strip() for u in user_texts if u and u.strip()]
+    if cleaned_user and all(_HYPOTHETICAL_RE.search(u) for u in cleaned_user):
+        return False
+    is_polite_forget = allow_polite_forget and (
+        bool(_POLITE_FORGET_RE.search(person_clause))
+        or any(_POLITE_FORGET_RE.search(u) for u in cleaned_user)
+    )
+    if _NON_ASSERTIVE_Q_RE.search(person_clause) and not _ASSERTIVE_OVERRIDE_RE.search(
+        person_clause
+    ):
+        if not is_polite_forget:
+            return False
+    if person_clause.endswith(("?", "？")) and not _ASSERTIVE_OVERRIDE_RE.search(person_clause):
+        if not is_polite_forget:
+            return False
+    if (
+        cleaned_user
+        and all(u.endswith(("?", "？")) for u in cleaned_user)
+        and not _ASSERTIVE_OVERRIDE_RE.search(person_clause)
+    ):
+        if not is_polite_forget:
+            return False
+    return True
 
 
 def _clean_optional_field(val: object) -> str:
@@ -456,23 +546,28 @@ def parse_step1(
         raw_holder = str(m.get("holder") or "").strip().lower()
         raw_stance = str(m.get("stance") or "").strip().lower()
         stance = raw_stance if raw_stance in STANCE_KINDS else ""
-        holder = (
-            raw_holder
-            if raw_holder in HOLD_KINDS
-            else ("self" if (matter or logic or stance) else "")
+        holder = raw_holder if raw_holder in HOLD_KINDS else "self"
+        move_txt = str(m["move"]).strip()
+        u_raw = [texts[i]] if texts and 0 <= i < len(texts) else ()
+        can_mut = _allows_relation_mutation(raw_holder, raw_stance, move_txt, u_raw)
+        can_fgt = _allows_relation_mutation(
+            raw_holder, raw_stance, move_txt, u_raw, allow_polite_forget=True
         )
         out.append(
             {
                 "sources": sorted(about | {i}),
                 "situation": str(m.get("situation", "")).strip(),
-                "move": str(m["move"]).strip(),
+                "move": move_txt,
                 "happened": m.get("happened") is not False,
                 "matter": matter,
                 "logic": logic,
                 "holder": holder,
                 "stance": stance,
                 "after": m.get("after"),
-                "settles": m.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
+                "settles": m.get("settles") if can_mut else (),
+                "updates": m.get("updates") if can_mut else (),
+                "contradicts": m.get("contradicts") if can_mut else (),
+                "forgets": m.get("forgets") if can_fgt else (),
             }
         )
         if texts and (m.get("from") or m.get("to")):
@@ -615,15 +710,7 @@ STEP1_TOPIC = {
         "编号只能用 STEPS 里的 N 编号，"
         "或本次 JSON 里排在它前面的 SB 的序号（第一个是 b1）；没有可接的就不写 after。\n"
         "{settlement_rule}\n"
-        "10. 向量定位与认识论字段（让每个 SB 在高维空间站准位置）：\n"
-        '  - holder：核心意思的持有者，填 "self"（记录本人「人」自己的经历、主张、决定、'
-        '情绪或提问）、"peer"（具名聊天对象的主张或经历）、'
-        '"other"（转述第三方的说法，如同事、朋友、新闻报道、网帖作者）'
-        '或 "assistant"（AI 助手的汇报或说明）。\n'
-        '  - stance：核心语气与立场方向，填 "fact"（客观事实／经历陈述）、'
-        '"claim"（肯定判断／决定／认可）、"critique"（质疑／反驳／否定／拒绝）、'
-        '"plan"（计划／意图／请求）、"question"（未决提问）、'
-        '"affect"（情绪与态度反应）或 "hypothetical"（假设／玩笑／反讽）。\n'
+        "10. 向量定位字段（让每个 SB 在高维空间站准位置）：\n"
         "  - matter（必填字符串）：剥去「人说／人认为／某某回应／助手给出」等对话转述外壳、"
         "不带状态标记的纯净具体事理命题（一句话写出具体是什么事＋核心判断或结果，保留具体对象锚点，"
         "如「看车后绕开车商直接联系车主被朋友指责不守规矩，对朋友偏信车商说法感到不满」"
@@ -674,15 +761,15 @@ STEP1_TOPIC = {
         '[{{"turns":"M1-M3","text":"人质疑看车收费与车商垄断车源信息双向收费，但表示愿为实际服务付费，'
         '小林回应看法。","matter":"反对看车收费及二手车商垄断信息双向收费，认可为实际履约服务付费",'
         '"logic":"反对凭借信息渠道垄断进行无实质增值的双向抽成，认可按真实履约价值付费",'
-        '"holder":"self","stance":"critique","when":"before","status":"confirmed",'
+        '"when":"before","status":"confirmed",'
         '"standing":false,"after":["N2"]}},\n'
         ' {{"turns":"M7,M8.1-M8.4","from":"报表先不改","to":"下周再看",'
         '"text":"人决定报表先不改、下周再看，助手确认。","matter":"决定暂缓修改报表至下周",'
-        '"logic":null,"holder":"self","stance":"plan","when":"before",'
+        '"logic":null,"when":"before",'
         '"status":"confirmed","standing":false,"break":true}},\n'
         ' {{"turns":"M9-M10","text":"人回到数据库索引进度询问，助手汇报已建好。",'
-        '"matter":"询问数据库索引进度并获知已建好","logic":null,"holder":"self",'
-        '"stance":"fact","when":"before","status":"confirmed","standing":false,'
+        '"matter":"询问数据库索引进度并获知已建好","logic":null,'
+        '"when":"before","status":"confirmed","standing":false,'
         '"after":["b1"]}}]\n'
         "（没有 after 的不写 after；没有底层机制的 logic 填 null 或省略；"
         '不是自然断点的不写 break；人的消息里有贴进来的文字时加上 "pasted":"M3.2-M3.4"。）\n'
@@ -808,12 +895,7 @@ STEP1_TOPIC = {
         "Use only the N ids in STEPS, or the number of an SB earlier in this "
         "JSON (the first is b1); nothing to build on: no after.\n"
         "{settlement_rule}\n"
-        "10. Vector positioning and epistemic fields:\n"
-        "  - holder: who holds the core claim/experience: \"self\" (the primary person), \"peer\" "
-        "(a named human interlocutor), \"other\" (reported third party such as parents, friends, "
-        "guards, authors), or \"assistant\" (AI assistant report).\n"
-        '  - stance: "fact", "claim", "critique", "plan", "question", '
-        '"affect", or "hypothetical".\n'
+        "10. Vector positioning fields:\n"
         "  - matter (required string): de-wrapped concrete semantic proposition stripping dialogue "
         "wrappers like 'The person says / the assistant gives' and status tags, stating the "
         "specific matter and core claim/outcome cleanly.\n"
@@ -872,15 +954,15 @@ STEP1_TOPIC = {
         'charging while willing to pay for actual service",'
         '"logic":"Rejects two-sided rent extraction based solely on information-channel monopoly '
         'without value-add, while willing to pay for genuine execution service",'
-        '"holder":"self","stance":"critique","when":"before","status":"confirmed",'
+        '"when":"before","status":"confirmed",'
         '"standing":false,"after":["N2"]}},\n'
         ' {{"turns":"M7,M8.1-M8.4","from":"Leave the report","to":"until next week",'
         '"text":"The person decides to defer the report until next week, the assistant confirms.",'
-        '"matter":"Defers modifying the report until next week","logic":null,"holder":"self",'
-        '"stance":"plan","when":"before","status":"confirmed","standing":false,"break":true}},\n'
+        '"matter":"Defers modifying the report until next week","logic":null,'
+        '"when":"before","status":"confirmed","standing":false,"break":true}},\n'
         ' {{"turns":"M9-M10","text":"The person returns to ask about database index progress, '
         'the assistant gives completion status.","matter":"Checks database index progress and '
-        'confirms it is built","logic":null,"holder":"self","stance":"fact","when":"before",'
+        'confirms it is built","logic":null,"when":"before",'
         '"status":"confirmed","standing":false,"after":["b1"]}}]\n'
         "(Omit after when none; set logic to null or omit when purely concrete; omit break when "
         'false; an SB whose message holds pasted text adds "pasted":"M3.2-M3.4".)\n'
@@ -928,7 +1010,8 @@ def compiled_before(sbs: list[dict], done: int) -> list[dict]:
                     for ref in b.get(field, [])
                     if ref[0] == "N" or id(sbs[int(ref[1:]) - 1]) in index
                 ]
-                for field in ("after", "settles")
+                for field in _REF_FIELDS
+                if field in b
             },
         }
         for b in keep
@@ -1152,7 +1235,7 @@ def _order_step_refs(out, kept, n_steps, invalid):
     index = {id(sb): i for i, sb in enumerate(out)}
     for at, sb in kept.items():
         own = index[id(sb)]
-        for field in ("after", "settles"):
+        for field in _REF_FIELDS:
             refs = []
             for ref in parse_after(sb.get(field), n_steps, at + 1, invalid):
                 if ref.startswith("b"):
@@ -1283,6 +1366,195 @@ def _guard_sources(sbs: list[dict], roles: list[str], trimmed: list[dict] | None
         })
 
 
+def _derive_holder(
+    sorted_sources: list[int],
+    roles: list[str],
+    speakers: list[str],
+    mine: dict[int, object],
+    pasted: dict[int, object],
+    texts: list[str] | None,
+) -> str:
+    """Deterministically derive holder from physical roles/speakers when omitted by the model."""
+    user_srcs = [i for i in sorted_sources if roles[i] == "user"]
+    if user_srcs:
+        has_own_user = False
+        for i in user_srcs:
+            if i not in pasted:
+                has_own_user = True
+                break
+            p_sp = pasted[i]
+            m_sp = mine.get(i)
+            if texts and 0 <= i < len(texts):
+                own_sp = [[0, len(texts[i])]] if m_sp is None else m_sp
+                if own_sp and _without(own_sp, p_sp, texts[i]):
+                    has_own_user = True
+                    break
+            elif p_sp is not None and m_sp != p_sp:
+                has_own_user = True
+                break
+        if has_own_user:
+            return "self"
+    if any(is_human_peer(roles[i], speakers[i]) for i in sorted_sources):
+        return "peer"
+    if all(roles[i] == "assistant" and not speakers[i] for i in sorted_sources):
+        return "assistant"
+    if user_srcs:
+        return "other"
+    return ""
+
+
+def _split_situation_stamp(situation: str) -> tuple[str, str]:
+    m = re.match(r"^(.*?)(\s+\[(?:confirmed|likely|negated|unknown)(?:; [^\]]*)?\])$", situation)
+    if m:
+        return m.group(1).strip(), m.group(2)
+    return situation.strip(), ""
+
+
+def _join_clauses(left: str, right: str) -> str:
+    l_clean = left.strip().rstrip("。；;.")
+    r_clean = right.strip()
+    if not l_clean:
+        return r_clean
+    if not r_clean or r_clean.rstrip("。；;.") in l_clean:
+        return left.strip()
+    sep = "；" if _CJK.search(l_clean + r_clean) else "; "
+    return f"{l_clean}{sep}{r_clean}"
+
+
+def _merge_pointer_map(dst: dict, src: dict, *, is_chars: bool) -> dict:
+    merged = dict(dst)
+    for k, sp in src.items():
+        if k not in merged:
+            merged[k] = sp
+        elif merged[k] is None or sp is None:
+            merged[k] = None
+        elif is_chars:
+            raw_iv = [list(x) for x in merged[k]] + [list(x) for x in sp]
+            raw_iv.sort()
+            out_iv: list[list[int]] = []
+            for a, b_ in raw_iv:
+                if out_iv and a <= out_iv[-1][1]:
+                    out_iv[-1][1] = max(out_iv[-1][1], b_)
+                else:
+                    out_iv.append([a, b_])
+            merged[k] = out_iv
+        else:
+            seen_items = list(merged[k])
+            for x in sp:
+                if x not in seen_items:
+                    seen_items.append(x)
+            merged[k] = sorted(seen_items, key=span_key)
+    return merged
+
+
+def _cohabit_merge(
+    out: list[dict],
+    analysis_same: Sequence[tuple[int, int]],
+    *,
+    sessions: Sequence[str] | None = None,
+) -> None:
+    """Deterministically merge adjacent split SBs that ANALYSIS already marked as `same`/`同`
+    (BoundaryPolicy.COHABIT in Python, 0 extra LLM calls), remapping all `b<idx>` refs."""
+    if not analysis_same or len(out) < 2:
+        return
+    pairs = list(analysis_same)
+    changed = True
+    while changed and len(out) >= 2:
+        changed = False
+        for anchor_i, follow_i in pairs:
+            idx_a = next((i for i, b in enumerate(out) if anchor_i in b["sources"]), None)
+            idx_f = next((i for i, b in enumerate(out) if follow_i in b["sources"]), None)
+            if idx_a is None or idx_f is None or idx_f != idx_a + 1:
+                continue
+            left, right = out[idx_a], out[idx_f]
+            if left.get("break") or right.get("break"):
+                continue
+            if left.get("standing") or right.get("standing"):
+                continue
+            if (
+                left.get("contradicts")
+                or right.get("contradicts")
+                or left.get("forgets")
+                or right.get("forgets")
+            ):
+                continue
+            if sessions is not None:
+                sess_set = {
+                    sessions[i]
+                    for i in (*left["sources"], *right["sources"])
+                    if 0 <= i < len(sessions)
+                }
+                if len(sess_set) > 1:
+                    continue
+            # Merge right into left
+            left["sources"] = sorted(set(left["sources"]) | set(right["sources"]))
+            merged_spans = dict(left.get("spans") or {})
+            for k, sp in (right.get("spans") or {}).items():
+                if k in merged_spans:
+                    merged_spans[k] = sorted(set(merged_spans[k]) | set(sp), key=span_key)
+                else:
+                    merged_spans[k] = list(sp)
+            left["spans"] = merged_spans
+            l_ptr = left["pointers"]
+            r_ptr = right["pointers"]
+            is_chars = bool(l_ptr.get("chars") or r_ptr.get("chars"))
+            l_ptr["own"] = _merge_pointer_map(l_ptr["own"], r_ptr["own"], is_chars=is_chars)
+            l_ptr["parts"] = [*(l_ptr.get("parts") or []), *(r_ptr.get("parts") or [])]
+            if l_ptr.get("pasted") or r_ptr.get("pasted"):
+                l_ptr["pasted"] = _merge_pointer_map(
+                    l_ptr.get("pasted") or {}, r_ptr.get("pasted") or {}, is_chars=is_chars
+                )
+            if is_chars:
+                l_ptr["chars"] = True
+                l_ptr["missed"] = int(bool(l_ptr.get("missed") or r_ptr.get("missed")))
+            l_txt, l_stamp = _split_situation_stamp(left["situation"])
+            r_txt, r_stamp = _split_situation_stamp(right["situation"])
+            joined_txt = _join_clauses(l_txt, r_txt)
+            left["situation"] = f"{joined_txt}{r_stamp or l_stamp}"
+            if left.get("matter") or right.get("matter"):
+                left["matter"] = _join_clauses(left.get("matter") or "", right.get("matter") or "")
+            if not left.get("logic") and right.get("logic"):
+                left["logic"] = right["logic"]
+            left["happened"] = bool(left.get("happened", True) and right.get("happened", True))
+            if left.get("holder") != "self" and right.get("holder") == "self":
+                left["holder"] = "self"
+            elif not left.get("holder") and right.get("holder"):
+                left["holder"] = right["holder"]
+            if not left.get("stance") and right.get("stance"):
+                left["stance"] = right["stance"]
+            for field in ("after", "settles", "updates"):
+                combined = list(left.get(field) or [])
+                for ref in right.get(field) or []:
+                    if ref not in combined:
+                        combined.append(ref)
+                left[field] = combined
+
+            old_len = len(out)
+            del out[idx_f]
+            old_to_new = {
+                k: (k if k < idx_f else (idx_a if k == idx_f else k - 1))
+                for k in range(old_len)
+            }
+            for new_idx, sb in enumerate(out):
+                if sb.get("under") is not None:
+                    u_new = old_to_new.get(sb["under"])
+                    sb["under"] = None if u_new is None or u_new == new_idx else u_new
+                for field in _REF_FIELDS:
+                    remapped: list[str] = []
+                    for ref in sb.get(field) or []:
+                        if ref.startswith("b") and ref[1:].isdecimal():
+                            old_j = int(ref[1:]) - 1
+                            new_j = old_to_new.get(old_j)
+                            if new_j is None or new_j >= new_idx:
+                                continue
+                            ref = f"b{new_j + 1}"
+                        if ref not in remapped:
+                            remapped.append(ref)
+                    sb[field] = remapped
+            changed = True
+            break
+
+
 def parse_step1_chat(
     data: object,
     roles: list[str],
@@ -1295,6 +1567,8 @@ def parse_step1_chat(
     *,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
+    analysis_same: Sequence[tuple[int, int]] | None = None,
+    sessions: Sequence[str] | None = None,
 ) -> list[dict]:
     """SBs of the chat step 1 (STEP1_CHAT) as parse_step1_slim4 gives them, nested ones (next)
     unfolded: "situation" is the text and its [status; when]; "under" the SB of this window it
@@ -1366,9 +1640,23 @@ def parse_step1_chat(
         matter = _clean_optional_field(b.get("matter"))
         logic = _clean_optional_field(b.get("logic"))
         raw_holder = str(b.get("holder") or "").strip().lower()
-        holder = raw_holder if raw_holder in HOLD_KINDS else ""
+        holder = (
+            raw_holder
+            if raw_holder in HOLD_KINDS
+            else _derive_holder(sorted_sources, roles, spks, mine, pasted, texts)
+        )
         raw_stance = str(b.get("stance") or "").strip().lower()
         stance = raw_stance if raw_stance in STANCE_KINDS else ""
+        u_raw_texts = (
+            [texts[i] for i in sorted_sources if roles[i] == "user" and 0 <= i < len(texts)]
+            if texts
+            else ()
+        )
+        eff_holder = raw_holder or holder
+        can_mut = _allows_relation_mutation(eff_holder, raw_stance, text, u_raw_texts)
+        can_fgt = _allows_relation_mutation(
+            eff_holder, raw_stance, text, u_raw_texts, allow_polite_forget=True
+        )
         out.append(
             {
                 "sources": sorted_sources,
@@ -1390,7 +1678,10 @@ def parse_step1_chat(
                 "break": is_brk,
                 "unresolved": None,
                 "after": b.get("after"),  # raw refs; checked once the order is settled
-                "settles": b.get("settles") if allows_settlement(raw_holder, raw_stance) else (),
+                "settles": b.get("settles") if can_mut else (),
+                "updates": b.get("updates") if can_mut else (),
+                "contradicts": b.get("contradicts") if can_mut else (),
+                "forgets": b.get("forgets") if can_fgt else (),
             }
         )
         kept[at] = out[-1]
@@ -1416,11 +1707,50 @@ def parse_step1_chat(
         _own_code(out, roles, texts)
         _cut_clean(out, texts, roles)
     for sb in out:
-        if sb["settles"] and not any(
+        has_human_own = any(
             roles[i] == "user" and spans != [] for i, spans in sb["pointers"]["own"].items()
-        ):
-            sb["settles"] = []
+        )
+        if not has_human_own:
+            for field in ("settles", "updates", "contradicts", "forgets"):
+                if sb.get(field):
+                    sb[field] = []
+    if analysis_same:
+        _cohabit_merge(out, analysis_same, sessions=sessions)
     return out
+
+
+def extract_step1_chat(
+    raw_answer: str,
+    roles: list[str],
+    paras: list[int] | None = None,
+    texts: list[str] | None = None,
+    n_steps: int = 0,
+    invalid: list | None = None,
+    trimmed: list[dict] | None = None,
+    *,
+    speakers: Sequence[str] | None = None,
+    interleaved: bool = False,
+    sessions: Sequence[str] | None = None,
+) -> list[dict]:
+    """Parse raw Step 1 chat output (ANALYSIS + JSON + optional STOP), applying deterministic
+    ANALYSIS breakpoint propagation and COHABIT same-matter merging."""
+    data = extract_after_json(raw_answer.split("STOP:")[0])
+    analysis_breaks = extract_analysis_break_ms(raw_answer)
+    analysis_same = extract_analysis_same_merges(raw_answer, interleaved=interleaved)
+    return parse_step1_chat(
+        data,
+        roles,
+        paras,
+        texts,
+        n_steps=n_steps,
+        invalid=invalid,
+        analysis_breaks=analysis_breaks,
+        trimmed=trimmed,
+        speakers=speakers,
+        interleaved=interleaved,
+        analysis_same=analysis_same,
+        sessions=sessions,
+    )
 
 
 def _cut_clean(sbs: list[dict], texts: list[str], roles: list[str] | None = None) -> None:
@@ -1564,6 +1894,7 @@ def check_step1_chat(
     analysis_same: Sequence[tuple[int, int]] | None = None,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
+    auto_cohabit: bool = False,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1575,7 +1906,15 @@ def check_step1_chat(
         return
     trimmed: list[dict] = []
     sbs = parse_step1_chat(
-        data, roles, paras, texts, trimmed=trimmed, speakers=speakers, interleaved=interleaved
+        data,
+        roles,
+        paras,
+        texts,
+        trimmed=trimmed,
+        speakers=speakers,
+        interleaved=interleaved,
+        analysis_same=analysis_same if auto_cohabit else None,
+        sessions=sessions,
     )
     if trimmed:
         touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
@@ -1623,7 +1962,7 @@ def check_step1_chat(
         if missing:
             names = ", ".join(f"M{i + 1}" for i in sorted(missing))
             raise ValueError(f"Corrected SBs still lack source spans for {names}")
-    if analysis_same:
+    if analysis_same and not auto_cohabit:
         limit = done if done is not None else len(roles)
         by_msg: dict[int, set[int]] = {}
         for idx, sb in enumerate(sbs):

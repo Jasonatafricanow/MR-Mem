@@ -124,6 +124,9 @@ class TenseStore:
             CREATE TABLE IF NOT EXISTS settled (
                 memory_id TEXT NOT NULL, settled_at TEXT NOT NULL, by_memory_id TEXT NOT NULL,
                 PRIMARY KEY (memory_id, settled_at, by_memory_id));
+            CREATE TABLE IF NOT EXISTS forgotten (
+                memory_id TEXT NOT NULL, forgotten_at TEXT NOT NULL, by_memory_id TEXT NOT NULL,
+                PRIMARY KEY (memory_id, forgotten_at, by_memory_id));
             """
         )
         self.conn.commit()
@@ -149,6 +152,44 @@ class TenseStore:
             self.conn.execute(
                 "INSERT OR IGNORE INTO settled VALUES (?, ?, ?)", (memory_id, at.isoformat(), by)
             )
+
+    def forget(self, memory_id: str, *, at: datetime, by: str) -> None:
+        """Persist an explicit forget edge (memory_id forgotten at `at` by `by`)."""
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM forgotten WHERE memory_id = ? AND by_memory_id = ? "
+                "AND forgotten_at <> ?",
+                (memory_id, by, at.isoformat()),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO forgotten VALUES (?, ?, ?)",
+                (memory_id, at.isoformat(), by),
+            )
+
+    def unforget(self, memory_id: str) -> None:
+        """Remove active forget edge(s) when a later human statement explicitly reaffirms it."""
+        with self.conn:
+            self.conn.execute("DELETE FROM forgotten WHERE memory_id = ?", (memory_id,))
+
+    def forgotten_edges(self) -> list[tuple[str, str, str]]:
+        """Return (memory_id, forgotten_at_iso, by_memory_id) tuples in chronological order."""
+        return [
+            (r[0], r[1], r[2])
+            for r in self.conn.execute(
+                "SELECT memory_id, forgotten_at, by_memory_id FROM forgotten "
+                "ORDER BY forgotten_at, memory_id, by_memory_id"
+            )
+        ]
+
+    def forgotten_ids(self) -> set[str]:
+        return {
+            r[0] for r in self.conn.execute("SELECT DISTINCT memory_id FROM forgotten")
+        }
+
+    def forgetter_ids(self) -> set[str]:
+        return {
+            r[0] for r in self.conn.execute("SELECT DISTINCT by_memory_id FROM forgotten")
+        }
 
     def side(
         self, memory_id: str, now: datetime, content: str, tz: timedelta = timedelta(0)
