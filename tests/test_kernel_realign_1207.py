@@ -264,6 +264,12 @@ def test_elastic_long_10_step_evolution_chain_delivers_15k_chars_untruncated() -
         pointers=ptrs.get,
         lang="en",
         policy=policy,
+        threads=lambda: {
+            "t_mig": {
+                "members": [f"b{i}" for i in range(1, 11)],
+                "summary": "Ten-phase database migration.",
+            }
+        },
         hit_blocks=["b1"],
         blocks_of=lambda r: [r.replace("r", "b")],
         relevance=lambda b: 0.95 if b == "b1" else 0.30,
@@ -1630,3 +1636,287 @@ def test_anaphoric_archived_forget_wakes_scoped_tombstone_via_target_mid() -> No
     txt_nf = "\n".join(i["content"] for i in items_nf)
     assert lr.FORGET["en"] not in txt_nf
     assert "Rust web services" in txt_nf
+
+
+def test_elastic_closure_empty_and_partial_threads_gate_after_edges() -> None:
+    """Fix 1: empty, single-sided partial, and both-unmapped non-empty thread maps MUST treat
+    unmapped SBs as isolated units and gate `after` edges by `0.55 * max_admitted_rel`, while
+    keeping semantic `successors` and `conflicts` unconditional."""
+    t0 = datetime(2026, 5, 5, 9, 0, tzinfo=UTC)
+    steps = {
+        "low_parent": lr.Step("Unrelated early session note", t0, True, (1, 1)),
+        "child_a": lr.Step("Core target database migration", t0 + timedelta(days=1), True, (2, 1)),
+        "high_child": lr.Step(
+            "Related migration schema check", t0 + timedelta(days=2), True, (3, 1)
+        ),
+        "succ_far": lr.Step("Migration settled cleanly", t0 + timedelta(days=3), True, (4, 1)),
+        "conf_far": lr.Step("Conflicting rollback claim", t0 + timedelta(days=4), True, (5, 1)),
+        "unrelated_sb": lr.Step(
+            "Totally separate thread note", t0 + timedelta(days=5), True, (6, 1)
+        ),
+    }
+    parents_map = {"child_a": ["low_parent"], "high_child": ["child_a"]}
+    children_map = {"low_parent": ["child_a"], "child_a": ["high_child"]}
+    rel_map = {
+        "child_a": 0.90,
+        "low_parent": 0.15,  # strictly below 0.55 * 0.90 = 0.495
+        "high_child": 0.60,  # >= 0.55 * 0.90 = 0.495
+        "succ_far": 0.10,  # unconditional semantic edge
+        "conf_far": 0.10,  # unconditional semantic edge
+    }
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    thread_cases = [
+        None,
+        lambda: {},
+        lambda: {"st_main": {"members": ["child_a"]}},
+        lambda: {"st_other": {"members": ["unrelated_sb"]}},
+    ]
+    for threads_arg in thread_cases:
+        admitted, closure = lr.select_elastic_anchors(
+            "What is the status of the database migration?",
+            ["child_a", "low_parent"],
+            [],
+            policy=policy,
+            step=steps.__getitem__,
+            sources=lambda _: [],
+            parents=lambda b: parents_map.get(b, []),
+            children=lambda b: children_map.get(b, []),
+            successors=lambda b: ["succ_far"] if b == "child_a" else [],
+            conflicts=lambda b: ["conf_far"] if b == "child_a" else [],
+            relevance=lambda b: rel_map.get(b, 0.0),
+            threads=threads_arg,
+        )
+        assert "low_parent" not in admitted
+        assert "low_parent" not in closure
+        assert {"child_a", "high_child", "succ_far", "conf_far"} <= set(closure)
+
+
+def test_conflict_three_node_chain_annotates_exact_edges_without_raw_duplication() -> None:
+    """Fix 2: 3-node non-clique conflict chain (A <-> B <-> C, no A <-> C edge) uses a
+    non-overstating CONFLICT header, keeps each raw utterance exactly once, and annotates each
+    step line with its exact contradicting peer(s), while 2-node pairs incur zero extra bloat."""
+    t1 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 6, 2, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 6, 3, 9, 0, tzinfo=UTC)
+    steps_map = {
+        "bA": lr.Step("The person runs PostgreSQL 16 in production", t1, True, (1, 1)),
+        "bB": lr.Step("The person claims they never used any SQL database", t2, True, (2, 1)),
+        "bC": lr.Step("The person enabled pgvector on PostgreSQL 16", t3, True, (3, 1)),
+    }
+    raw_a = "Our production cluster runs PostgreSQL 16."
+    raw_b = "I have never used any SQL database in my life."
+    raw_c = "We enabled pgvector on PostgreSQL 16 yesterday."
+    msgs = {
+        "rA": lr.RawMessage(raw_a, "user", t1, (1, 1)),
+        "rB": lr.RawMessage(raw_b, "user", t2, (2, 1)),
+        "rC": lr.RawMessage(raw_c, "user", t3, (3, 1)),
+    }
+    srcs = {"bA": ("rA",), "bB": ("rB",), "bC": ("rC",)}
+    ptrs = {k: {"own": {v[0]: None}, "parts": []} for k, v in srcs.items()}
+    chain_conflicts = {"bA": ("bB",), "bB": ("bA", "bC"), "bC": ("bB",)}
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+
+    for lang in ("en", "zh"):
+        items = lr.compose(
+            "What SQL database does the person use?",
+            ["bA", "bB", "bC"],
+            ["rA", "rB", "rC"],
+            step=steps_map.__getitem__,
+            sources=srcs.__getitem__,
+            parents=lambda _: (),
+            children=lambda _: (),
+            conflicts=lambda b: chain_conflicts.get(b, ()),
+            message=msgs.get,
+            pointers=ptrs.get,
+            blocks_of=lambda r: [k for k, v in srcs.items() if r in v],
+            lang=lang,
+            policy=policy,
+        )
+        c_items = [it for it in items if it["content"].startswith(lr.CONFLICT[lang])]
+        assert len(c_items) == 1
+        c_body = c_items[0]["content"]
+        header_line = c_body.splitlines()[0]
+        assert "each other" not in header_line
+        assert "both stand" not in header_line
+        assert "彼此冲突" not in header_line
+        # All 3 raw utterances appear exactly once (bB neither starved nor duplicated)
+        assert c_body.count(raw_a) == 1
+        assert c_body.count(raw_b) == 1
+        assert c_body.count(raw_c) == 1
+
+        step_lines = c_body.splitlines()
+        line_a = next(ln for ln in step_lines if "runs PostgreSQL 16 in production" in ln)
+        line_b = next(ln for ln in step_lines if "never used any SQL database" in ln)
+        line_c = next(ln for ln in step_lines if "enabled pgvector on PostgreSQL 16" in ln)
+        marker = lr.CONFLICT_WITH[lang].split("{}")[0]
+        assert marker in line_a and "S2 #1" in line_a and "S3 #1" not in line_a
+        assert marker in line_c and "S2 #1" in line_c and "S1 #1" not in line_c
+        assert marker in line_b and "S1 #1" in line_b and "S3 #1" in line_b
+
+    # 2-node regular conflict pair must NOT carry redundant CONFLICT_WITH annotation
+    pair_conflicts = {"bA": ("bB",), "bB": ("bA",)}
+    items_pair = lr.compose(
+        "What SQL database does the person use?",
+        ["bA", "bB"],
+        ["rA", "rB"],
+        step=steps_map.__getitem__,
+        sources=srcs.__getitem__,
+        parents=lambda _: (),
+        children=lambda _: (),
+        conflicts=lambda b: pair_conflicts.get(b, ()),
+        message=msgs.get,
+        pointers=ptrs.get,
+        blocks_of=lambda r: [k for k, v in srcs.items() if r in v],
+        lang="en",
+        policy=policy,
+    )
+    pair_body = next(
+        it["content"] for it in items_pair if it["content"].startswith(lr.CONFLICT["en"])
+    )
+    assert lr.CONFLICT_WITH["en"].split("{}")[0] not in pair_body
+
+
+def test_forget_near_semantic_sibling_and_shared_generic_token_not_false_sealed() -> None:
+    """Fix 3: Tier 2 runs before Tier 1/3 for explicit-object forgets; near-semantic sibling
+    (cos=0.45) sharing a generic word ('music') or differing in year/number (2022 vs 2024 at
+    cos=0.62) MUST NOT be false-sealed."""
+    t1 = datetime(2026, 7, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 7, 2, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 7, 3, 9, 0, tzinfo=UTC)
+
+    steps = {
+        "b_jazz": lr.Step(
+            "The person has a long-term preference for classic jazz music",
+            t1,
+            True,
+            (1, 1),
+            (),
+            "s1",
+        ),
+        "b_sax": lr.Step(
+            "The person enrolled in Tuesday saxophone music lessons",
+            t2,
+            True,
+            (2, 1),
+            (),
+            "s2",
+        ),
+        "b_forget": lr.Step(
+            "The person asked the assistant to forget their saxophone music lessons",
+            t3,
+            True,
+            (3, 1),
+            (),
+            "s3",
+        ),
+    }
+    msgs = {
+        "r_jazz": lr.RawMessage(
+            "I have a long-term preference for classic jazz music.", "user", t1, (1, 1), "s1"
+        ),
+        "r_sax": lr.RawMessage(
+            "I enrolled in Tuesday saxophone music lessons.", "user", t2, (2, 1), "s2"
+        ),
+        "r_forget": lr.RawMessage(
+            "Please forget my saxophone music lessons.", "user", t3, (3, 1), "s3"
+        ),
+    }
+    src_map = {"b_jazz": ["r_jazz"], "b_sax": ["r_sax"], "b_forget": ["r_forget"]}
+    blk_map = {"r_jazz": ["b_jazz"], "r_sax": ["b_sax"], "r_forget": ["b_forget"]}
+
+    # Unit vectors giving exact cos(forget, sax) = 0.92 and cos(forget, jazz) = 0.45
+    def _embed_music(text: str) -> tuple[float, ...]:
+        low = text.lower()
+        if "jazz" in low:
+            return (0.45, (1.0 - 0.45**2) ** 0.5)
+        if "tuesday" in low or "enrolled" in low:
+            return (0.92, -((1.0 - 0.92**2) ** 0.5))
+        return (1.0, 0.0)
+
+    # Scenario A: true target b_sax exists -> seal ONLY b_sax + directive raw, b_jazz survives
+    sealed_a_sbs, sealed_a_recs = lr.forgotten_targets(
+        ["b_forget"],
+        ["b_jazz", "b_sax", "b_forget"],
+        ["r_jazz", "r_sax", "r_forget"],
+        step=steps.__getitem__,
+        sources=src_map.__getitem__,
+        message=msgs.get,
+        blocks_of=blk_map.__getitem__,
+        hard_isolation=True,
+        all_records=["r_jazz", "r_sax", "r_forget"],
+        parents=lambda b: ["b_jazz"] if b == "b_forget" else [],
+        threads=lambda: {"st_music": {"members": ["b_jazz", "b_forget"]}},
+        embed_text=_embed_music,
+    )
+    assert sealed_a_sbs == {"b_sax"}
+    assert "b_jazz" not in sealed_a_sbs
+    assert "r_jazz" not in sealed_a_recs
+    assert {"r_sax", "r_forget"} <= sealed_a_recs
+
+    # Scenario B: b_sax absent; b_jazz is both parent and same-stretch predecessor with cos=0.45
+    # and shared generic word 'music' -> Tier 1 & Tier 3 MUST NOT false-seal b_jazz
+    sealed_b_sbs, sealed_b_recs = lr.forgotten_targets(
+        ["b_forget"],
+        ["b_jazz", "b_forget"],
+        ["r_jazz", "r_forget"],
+        step=steps.__getitem__,
+        sources=src_map.__getitem__,
+        message=msgs.get,
+        blocks_of=blk_map.__getitem__,
+        hard_isolation=True,
+        all_records=["r_jazz", "r_forget"],
+        parents=lambda b: ["b_jazz"] if b == "b_forget" else [],
+        threads=lambda: {"st_music": {"members": ["b_jazz", "b_forget"]}},
+        embed_text=_embed_music,
+    )
+    assert sealed_b_sbs == set()
+    assert "r_jazz" not in sealed_b_recs
+    assert "r_forget" in sealed_b_recs
+
+    # Scenario C: numeric conflict hard guard (2022 vs 2024 even at high cosine 0.62)
+    steps_num = {
+        "b_2022": lr.Step(
+            "The person completed a 2022 Munich internship", t1, True, (1, 1), (), "s1"
+        ),
+        "b_forget_2024": lr.Step(
+            "The person asked the assistant to forget their 2024 Munich internship",
+            t2,
+            True,
+            (2, 1),
+            (),
+            "s2",
+        ),
+    }
+    msgs_num = {
+        "r_2022": lr.RawMessage(
+            "I completed my 2022 Munich internship at a robotics lab.", "user", t1, (1, 1), "s1"
+        ),
+        "r_forget_2024": lr.RawMessage(
+            "Please forget my 2024 Munich internship.", "user", t2, (2, 1), "s2"
+        ),
+    }
+    src_num = {"b_2022": ["r_2022"], "b_forget_2024": ["r_forget_2024"]}
+    blk_num = {"r_2022": ["b_2022"], "r_forget_2024": ["b_forget_2024"]}
+
+    def _embed_num(text: str) -> tuple[float, ...]:
+        if "2022" in text:
+            return (0.62, (1.0 - 0.62**2) ** 0.5)
+        return (1.0, 0.0)
+
+    sealed_c_sbs, sealed_c_recs = lr.forgotten_targets(
+        ["b_forget_2024"],
+        ["b_2022", "b_forget_2024"],
+        ["r_2022", "r_forget_2024"],
+        step=steps_num.__getitem__,
+        sources=src_num.__getitem__,
+        message=msgs_num.get,
+        blocks_of=blk_num.__getitem__,
+        hard_isolation=True,
+        all_records=["r_2022", "r_forget_2024"],
+        parents=lambda b: ["b_2022"] if b == "b_forget_2024" else [],
+        threads=lambda: {"st_intern": {"members": ["b_2022", "b_forget_2024"]}},
+        embed_text=_embed_num,
+    )
+    assert sealed_c_sbs == set()
+    assert "r_2022" not in sealed_c_recs
+    assert "r_forget_2024" in sealed_c_recs
