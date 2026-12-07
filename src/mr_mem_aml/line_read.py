@@ -1246,19 +1246,26 @@ def select_elastic_anchors(
     has_emb = max_admitted_rel > 0.0 or any(v > 0.0 for v in rel_cache.values())
     top_rrf = float(rrf_scores.get(admitted[0], 0.0)) if rrf_scores else 0.0
 
+    sb_to_part: dict[str, str] = {}
+    if threads is not None:
+        for tid, info in (threads() or {}).items():
+            for mb in info.get("members") or ():
+                sb_to_part[mb] = tid
+
+    def _same_stretch(a: str, b: str) -> bool:
+        pa = sb_to_part.get(a)
+        return bool(pa and pa == sb_to_part.get(b))
+
     def _edge_connected(b: str) -> bool:
-        b_adj = set(parents(b)) | set(children(b)) | set(successors(b)) | set(conflicts(b))
-        if b_adj & admitted_set:
+        # Only admit unconditional semantic kernel edges (`updates`/`settles`, `contradicts`)
+        # into `admitted` (`"both"`-mode BFS seeds). Leave `after` (`parents`/`children`) edges
+        # strictly to the directional closure below so a low-relevance parent in `pool_raw` can
+        # never become a `"both"`-mode hub that backflows into unrelated sibling branches or
+        # cross-Stretch chains.
+        b_strong = set(successors(b)) | set(conflicts(b))
+        if b_strong & admitted_set:
             return True
-        for a in admitted_set:
-            if (
-                b in parents(a)
-                or b in children(a)
-                or b in successors(a)
-                or b in conflicts(a)
-            ):
-                return True
-        return False
+        return any(b in successors(a) or b in conflicts(a) for a in admitted_set)
 
     eff_rel_ratio = (
         min(policy.elastic_rel_ratio, 0.55)
@@ -1293,16 +1300,6 @@ def select_elastic_anchors(
     #   within the same Stretch traverse freely along the unidirectional chain, while cross-Stretch
     #   hops require relevance >= 0.55 * max_admitted_rel (or direct 1-hop from admitted when no
     #   embedding model is configured) to prevent multi-session hairball explosions.
-    sb_to_part: dict[str, str] = {}
-    if threads is not None:
-        for tid, info in (threads() or {}).items():
-            for mb in info.get("members") or ():
-                sb_to_part[mb] = tid
-
-    def _same_stretch(a: str, b: str) -> bool:
-        pa = sb_to_part.get(a)
-        return bool(pa and pa == sb_to_part.get(b))
-
     def _rel_of(b: str) -> float:
         if b not in rel_cache:
             rel_cache[b] = float(relevance(b) or 0.0)

@@ -1361,6 +1361,28 @@ def test_elastic_closure_blocks_sibling_backflow_and_gates_cross_stretch_after()
     assert "sib_b" not in closure
     assert "cross_low" not in closure
 
+    # Widened entry pool guard (`cond_c`): even when `cross_low` appears in `ranked`
+    # (`pool_raw`) alongside `root`, its low-relevance cross-stretch `after` edge must NOT
+    # admit it via `cond_c`, whereas `succ_far`/`conf_far` remain unconditional.
+    admitted_wide, closure_wide = lr.select_elastic_anchors(
+        "What happened to Branch A database migration?",
+        ["child_a", "root", "cross_low", "succ_far", "conf_far"],
+        [],
+        policy=policy,
+        step=steps.__getitem__,
+        sources=lambda _: [],
+        parents=lambda b: parents.get(b, []),
+        children=lambda b: children.get(b, []),
+        successors=lambda b: ["succ_far"] if b == "child_a" else [],
+        conflicts=lambda b: ["conf_far"] if b == "child_a" else [],
+        relevance=lambda b: rel_map.get(b, 0.0),
+        threads=lambda: threads_map,
+    )
+    assert "cross_low" not in admitted_wide and "cross_low" not in closure_wide
+    assert "sib_b" not in closure_wide
+    assert "root" not in admitted_wide and "root" in closure_wide
+    assert {"child_a", "succ_far", "conf_far"} <= set(admitted_wide)
+
 
 def test_non_standing_forget_directive_seals_parent_and_same_stretch_target_and_echo() -> None:
     """Fuse 2: non-standing compiled FORGOT directive seals its causal parent or same-stretch
