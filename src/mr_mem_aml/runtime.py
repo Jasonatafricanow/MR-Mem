@@ -3792,8 +3792,13 @@ class MemoryRuntime:
         ai_per_sb: dict[str, int] = {}
         orphan_ai_host: dict[str, tuple[str, ...]] = {}
         mixed_units: list = []
+        pre_seal_raw_rank: dict[str, int] = {}
+        pre_seal_sb_rank: dict[str, int] = {}
         if policy.told_finds:
-            for unit, _ in self.raw.search(user_id, text, min(policy.raw_k, 100)):
+            raw_told = self.raw.search(user_id, text, min(policy.raw_k, 100))
+            for idx_u, (unit, _) in enumerate(raw_told):
+                if unit.record_id not in pre_seal_raw_rank:
+                    pre_seal_raw_rank[unit.record_id] = idx_u
                 _record_unit(unit)
         else:
             def _is_finder_unit(unit) -> bool:
@@ -3826,6 +3831,8 @@ class MemoryRuntime:
             }
             mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
             for m_idx, (unit, _) in enumerate(mixed_units):
+                if unit.record_id not in pre_seal_raw_rank:
+                    pre_seal_raw_rank[unit.record_id] = m_idx
                 r = unit.record_id
                 if r in sealed_records:
                     continue
@@ -3937,17 +3944,17 @@ class MemoryRuntime:
             return m is not None and m.lifecycle is MemoryLifecycle.ACTIVE
 
         sb_search = None if self.index is None else self.index.retrieval()
-        sb_hits = (
+        raw_sb_cands = (
             []
             if sb_search is None
-            else [
-                c.memory_id
-                for c in sb_search.search(
-                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
-                )
-                if _is_active_sb(c.memory_id)
-            ]
+            else sb_search.search(
+                MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
+            )
         )
+        for s_idx, c in enumerate(raw_sb_cands):
+            if c.memory_id not in pre_seal_sb_rank:
+                pre_seal_sb_rank[c.memory_id] = s_idx
+        sb_hits = [c.memory_id for c in raw_sb_cands if _is_active_sb(c.memory_id)]
         logic_hits = (
             [
                 c.memory_id
@@ -4270,6 +4277,8 @@ class MemoryRuntime:
             "fns": fns,
             "policy": policy,
             "is_ai_rec": _is_ai_rec,
+            "sealed": (sealed_blocks, sealed_records),
+            "pre_seal_hits": (pre_seal_raw_rank, pre_seal_sb_rank),
         }
 
     def _select_pathb(
@@ -4516,6 +4525,7 @@ class MemoryRuntime:
             rrf_scores=sel.get("rrf_scores"),
             priority_anchors=sel.get("priority_anchors", ()),
             elastic_applied=bool(sel.get("elastic_applied", False)),
+            pre_seal_hits=sel.get("pre_seal_hits"),
             **{
                 **fns,
                 "blocks_of": lambda r: orphan_ai_host[r]
