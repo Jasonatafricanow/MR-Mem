@@ -85,7 +85,7 @@
 | `thread_span` | 开 | 开 | 段摘要带上首尾位置和消息时间。事件顺序 53.9/53.9 → 63.3/71.7（10-31） | 很小 |
 | `forget_scope` | 开 | 开 | 人要求遗忘的内容单独列出，并注明每条只管它点名的那件事；12-06 起叠加首行主体子句 + 向量确认（`sim >= 0.76`/`0.85`）的只读遗忘密封（物理库不删，后有重申自动解封，PM2 `0` 误封） | 很小 |
 | `standing_max_chars` | 1200（代码默认 1800，0 不限） | 开（1200） | `id="standing"` 常驻长期指令块的字符上限；超出时优先保留遗忘声明与查询相关/较新的 SB 主干，预算富余时再附带原话，防止常驻块占满读出体积 | 降低每题固定开销 |
-| `standing_mode` | `all`（代码默认 `all`） | 评测用 `all`；窄窗口 Agent 可按需设 `relevant` | `all` 全量置顶长期指令；`relevant` 仅保留与当前问句有词面重合或向量相似度 `>= 0.38` 的长期指令（遗忘声明常驻），无命中时不占 `top_k` 槽位；`off` 关闭。`POST /search` 还支持单次请求覆盖 `"profile": "compact" \| "aml"`（在运行时 `config.line_read` 基础上叠加该预设字段，保留 `logic_k` / `tz_minutes` 等非预设配置）、`"include_standing": bool`（设为 `false` 等价于当次 `standing_mode="off"`，被隐藏的偏好仍可被正文检索正常召回）与 `"max_tokens"` / `"readout_tokens": int`（优先级最高，`readout_tokens=0` 表示不限） | 无 |
+| `standing_mode` | `all`（代码默认 `all`） | 评测用 `all`；窄窗口 Agent 可按需设 `relevant` | `all` 全量置顶长期指令；`relevant` 仅保留与当前问句有词面重合或向量相似度 `>= 0.38` 的长期指令（遗忘声明常驻），无命中时不占 `top_k` 槽位；`off` 关闭。`POST /search` 还支持单次请求覆盖 `"profile": "compact" \| "aml" \| "elastic"`（在运行时 `config.line_read` 基础上叠加该预设字段，保留 `logic_k` / `tz_minutes` 等非预设配置；其中 `"elastic"` 启用有向无倒灌 `after` 闭包、`0.72 / 0.55` 相关性断崖、`cond_c` 强边门控、按需单条 `FORGET` 墓碑及独立 `CONFLICT` 对账容器，122 题全集 `63.02`，见 [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md)）、`"include_standing": bool`（设为 `false` 等价于当次 `standing_mode="off"`，被隐藏的偏好仍可被正文检索正常召回）与 `"max_tokens"` / `"readout_tokens": int`（优先级最高，`readout_tokens=0` 表示不限） | 无 |
 | `code_diff` | 开 | 开 | 前面出现过的代码只给改动的行（像 git diff） | 省篇幅；没单独测过分数 |
 | `sb_raw` | 开（11-07 起默认开） | 开 | 检索找到的 SB（锚点）带上它投影的原话；沿 Line 补进来的前后步骤只给 SB 那一行（11-08 起：原先读出里 50–70 个 SB 都带全部原话，占 80%；改后 BEAM 读出 10.5 万 → 6.7 万字，需要的信息基本没丢，待办 5.31）。BEAM 100K 留出集：标准证据以原话出现在读出里的比例 51.8% → 89.4%（P1 前 100 条为 79.4%）。答题：只挂人的话第一次测 BEAM +3.8，11-05 同批复测没有重现，在噪声内（待办 5.1） | 每题约 3.1 万 / 1.8 万 token（BEAM / PM2；P1 为 5.6 万 / 2.3 万） |
 | `sb_raw_assistant` | 关 | 关 | 挂上助手的长回答会让读出翻倍，证据被淹：40 题小样本 BEAM 68/67 → 58/53；也违反 `assistant: told` | 翻倍 |
@@ -116,6 +116,8 @@
 | `carry` = `threads` | 只在已删除的 `steps` 第二层上测过（10-30：62.9 对 53.5，20 题），在现在的段层上没有重测 |
 
 还留着、可以再议的：`assistant` 的另外两个取值 `step` / `told_raw`（10-30：47.8 低于 `told`），`raw_of_sb` = `all`，`marks` = `true`（冻结 §4.1 规定不给答题模型看），`rrf_k`（没调过）。
+
+12-07 实测证伪未采用的读出尝试（详见 [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md)）：① 扩宽入口池 `K=30/36`（`Arm 10 = 59.79`，`+60%` 体积膨胀稀释信噪比）；② 读出侧按跳数截断同段 `after` 链（`Arm 11 = 61.03`，击穿 `knowledge_update` 满分）；③ 常规事实/偏好问答开启 `V_logic`（`B3` 漏检项命中 `0/25`）。
 
 ## 6. 决策旁路 `decision`
 
