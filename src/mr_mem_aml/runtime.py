@@ -3667,7 +3667,7 @@ class MemoryRuntime:
 
         fns = self._read_fns(scope, user_id, text)
         if (policy.forget_scope or policy.hard_forget_isolation) and (
-            fns["standing"] or fns["explicit_forgotten"]
+            fns["standing"] or fns["explicit_forgotten"] or fns["all_blocks"]
         ):
             forget_store = self.__dict__.setdefault("_forget_gen_cache", {})
             f_key = (
@@ -3694,6 +3694,8 @@ class MemoryRuntime:
                     embed_text=fns["embed_text"],
                     matter_text=fns["matter_text"],
                     all_records=list(meta),
+                    parents=fns["parents"],
+                    threads=fns["threads"],
                 )
                 for old_k in [k for k in forget_store if k[0] == user_id]:
                     forget_store.pop(old_k, None)
@@ -4140,6 +4142,7 @@ class MemoryRuntime:
                 rrf_scores=rrf_scores,
                 priority_anchors=ai_priority_joint[:1],
                 sealed_blocks=sealed_blocks,
+                threads=fns["threads"],
             )
             closure = [b for b in closure if _is_active_sb(b)]
             closure_set = set(closure)

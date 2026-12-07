@@ -88,6 +88,30 @@ FORGET = {
 FORGOT = re.compile(
     r"\bforget\b|\bforgotten\b|忘掉|忘记|忘了", re.I
 )  # an SB written as a request to forget
+FORGOT_DIRECTIVE_SB_RE = re.compile(
+    r"(?:"
+    r"(?:ask(?:ed|s|ing)?|request(?:ed|s|ing)?|instruct(?:ed|s|ing)?|tell(?:s|ing)?|told"
+    r"|want(?:ed|s)?|prefer(?:s|red)?|direct(?:ed|s)?)"
+    r"[^.\n;]{0,60}\b(?:forget|disregard|ignore|erase|delete|remove|drop"
+    r"|not\s+(?:remember|retain|store|use|mention|bring\s+up)|stop\s+remembering)\b"
+    r"|(?:要求|让|请|嘱咐|告知)[^。\n；]{0,25}"
+    r"(?:忘掉|忘记|忘了|删除|忽略|不要记住|别记住|别再提)"
+    r")",
+    re.I,
+)
+_FORGET_SHELL_RE = re.compile(
+    r"\b(?:please\s+|kindly\s+)?"
+    r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?"
+    r"|i(?:'d|\s+would|\s+want)?\s+(?:like\s+)?(?:you\s+)?to\s+)?"
+    r"(?:forget|erase|delete|remove|drop|disregard|ignore|stop\s+remembering"
+    r"|don'?t\s+(?:remember|bring\s+up|mention)|do\s+not\s+(?:remember|bring\s+up|mention))"
+    r"(?:\s+(?:about|that|my|the|any|all|everything|anything"
+    r"|what\s+i\s+(?:said|told\s+you|mentioned)"
+    r"|i\s+(?:said|mentioned|told\s+you)|we\s+(?:talked|discussed)\s+about))*\b"
+    r"|(?:请|帮我|麻烦)?(?:忘掉|忘记|忘了|删除|忽略|不要记住|别记住|别再提)"
+    r"(?:关于|我之前说的|刚才说的|我的)?",
+    re.I,
+)
 CHANGES = {"zh": "相对 {} 的改动（- 删去，+ 新增）", "en": "changes from {} (- removed, + added)"}
 STAMP = re.compile(
     r"\[(confirmed|likely|negated|unknown|tentative|unconfirmed)(?:; [^\]]*)?\]\s*$"
@@ -1035,13 +1059,30 @@ _FORGET_PREFIX_ZH_RE = re.compile(
 )
 
 
+def _is_forget_directive_sb(sb_text: str, *, is_standing: bool) -> bool:
+    """True when an SB expresses a user directive to forget/erase/ignore something (avoiding
+    ordinary statements like 'I forgot my keys')."""
+    if not sb_text:
+        return False
+    first = STAMP.sub("", sb_text.split("\n")[0])
+    if is_standing and FORGOT.search(first):
+        return True
+    return bool(FORGOT_DIRECTIVE_SB_RE.search(first))
+
+
 def _strip_forget_prefix(text: str) -> str:
-    """Strip leading English/Chinese imperative forget prefixes to isolate the target phrase."""
-    cleaned = text.strip()
+    """Strip leading English/Chinese imperative forget prefixes and shells to isolate target."""
+    if not text:
+        return ""
+    sents = re.split(r"(?<=[.!?。！？\n])\s+", text.strip())
+    f_sents = [s for s in sents if FORGOT.search(s) or FORGOT_DIRECTIVE_SB_RE.search(s)]
+    cleaned = (" ".join(f_sents) if f_sents else text).strip()
     for _ in range(3):
         prev = cleaned
         cleaned = _FORGET_PREFIX_EN_RE.sub("", cleaned).strip(" \t\r\n.,;:!?\"'“”‘’。，；：！？")
         cleaned = _FORGET_PREFIX_ZH_RE.sub("", cleaned).strip(" \t\r\n.,;:!?\"'“”‘’。，；：！？")
+        cleaned = _FORGET_SHELL_RE.sub(" ", cleaned).strip(" \t\r\n.,;:!?\"'“”‘’。，；：！？")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if cleaned == prev:
             break
     return cleaned
@@ -1094,6 +1135,7 @@ def select_elastic_anchors(
     rrf_scores: dict[str, float] | None = None,
     priority_anchors: Sequence[str] = (),
     sealed_blocks: set[str] | frozenset[str] = frozenset(),
+    threads: Callable[[], dict[str, dict]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Unbounded structural elastic anchor selection:
     1) Unconditionally admit rank-1 anchor (`ranked[0]`) and rank-1 `priority_anchors`.
@@ -1217,17 +1259,64 @@ def select_elastic_anchors(
             if rel_cache[b] > max_admitted_rel:
                 max_admitted_rel = rel_cache[b]
 
-    # Full unbounded explicit graph closure around admitted anchors
+    # Explicit graph closure around admitted anchors:
+    # - `successors` (updates/settles) & `conflicts` (contradicts): 100% unconditional full closure.
+    # - `parents` / `children` (`after` edges): directional (no parent->sibling-child backflow);
+    #   within the same Stretch traverse freely along the unidirectional chain, while cross-Stretch
+    #   hops require relevance >= 0.55 * max_admitted_rel (or direct 1-hop from admitted when no
+    #   embedding model is configured) to prevent multi-session hairball explosions.
+    sb_to_part: dict[str, str] = {}
+    if threads is not None:
+        for tid, info in (threads() or {}).items():
+            for mb in info.get("members") or ():
+                sb_to_part[mb] = tid
+
+    def _same_stretch(a: str, b: str) -> bool:
+        pa = sb_to_part.get(a)
+        return bool(pa and pa == sb_to_part.get(b))
+
+    def _rel_of(b: str) -> float:
+        if b not in rel_cache:
+            rel_cache[b] = float(relevance(b) or 0.0)
+        return rel_cache[b]
+
+    def _can_follow_after(cur: str, nxt: str) -> bool:
+        if not sb_to_part or _same_stretch(cur, nxt):
+            return True
+        if has_emb and max_admitted_rel > 0.0:
+            return _rel_of(nxt) >= 0.55 * max_admitted_rel
+        return cur in admitted_set
+
     closure = list(admitted)
     closure_set = set(admitted)
-    queue: deque[str] = deque(admitted)
+    visited_modes: dict[str, set[str]] = {a: {"both"} for a in admitted}
+    queue: deque[tuple[str, str]] = deque((a, "both") for a in admitted)
+
+    def _enqueue(nxt: str, mode: str) -> None:
+        if not _ok(nxt):
+            return
+        if nxt not in closure_set:
+            closure_set.add(nxt)
+            closure.append(nxt)
+        modes = visited_modes.setdefault(nxt, set())
+        if mode not in modes:
+            modes.add(mode)
+            queue.append((nxt, mode))
+
     while queue:
-        cur = queue.popleft()
-        for nxt in (*parents(cur), *children(cur), *successors(cur), *conflicts(cur)):
-            if nxt not in closure_set and _ok(nxt):
-                closure_set.add(nxt)
-                closure.append(nxt)
-                queue.append(nxt)
+        cur, mode = queue.popleft()
+        # 1) Unconditional full closure over settlements/updates and conflicts
+        for nxt in (*successors(cur), *conflicts(cur)):
+            _enqueue(nxt, "rel")
+        # 2) Directional after-edges (never climb parent then descend into sibling child)
+        if mode in ("both", "rel", "up"):
+            for nxt in parents(cur):
+                if _can_follow_after(cur, nxt):
+                    _enqueue(nxt, "up")
+        if mode in ("both", "rel", "down"):
+            for nxt in children(cur):
+                if _can_follow_after(cur, nxt):
+                    _enqueue(nxt, "down")
     return admitted, closure
 
 
@@ -1247,18 +1336,30 @@ def forgotten_targets(
     embed_text: Callable[[str], Sequence[float]] | None = None,
     matter_text: Callable[[str], str] | None = None,
     all_records: Sequence[str] = (),
+    parents: Callable[[str], Sequence[str]] = lambda _: (),
+    threads: Callable[[], dict[str, dict]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Identify earlier SBs and records whose raw words are sealed by an un-reaffirmed forget
-    directive (explicit `forgets` / ARCHIVED lifecycle or legacy `FORGOT` SB).
+    directive (explicit `forgets` / ARCHIVED lifecycle or compiled/standing `FORGOT` SB).
     When ``hard_isolation`` is True, also seal FORGOT directive SBs and their source/ack records
     for zero pink-elephant readout. Physical stores remain untouched."""
     from mr_mem_aml.source_store import named_speaker
 
-    forget_sbs = [
+    standing_set = set(standing)
+    all_blocks = [
         b
-        for b in standing
-        if (st := step(b)) is not None and st.text and FORGOT.search(st.text.split("\n")[0])
+        for b in dict.fromkeys([*standing, *candidate_blocks])
+        if (st := step(b)) is not None and st.text
     ]
+    forget_sbs = sorted(
+        [
+            b
+            for b in all_blocks
+            if (st := step(b)) is not None
+            and _is_forget_directive_sb(st.text, is_standing=(b in standing_set))
+        ],
+        key=lambda b: (*_order(step(b)), b),
+    )
     explicit_pairs = [
         (t, by) for t, by in explicit_forgotten if t
     ]
@@ -1363,13 +1464,18 @@ def forgotten_targets(
         st = step(b)
         return STAMP.sub("", st.text.split("\n")[0]).strip() if st and st.text else ""
 
-    all_blocks = [
-        b
-        for b in dict.fromkeys([*standing, *candidate_blocks])
-        if (st := step(b)) is not None and st.text
-    ]
     sealed_blocks: set[str] = {t for t, _ in explicit_pairs}
     sealed_records: set[str] = set()
+    stretch_members_by_sb: dict[str, list[str]] = {}
+    if threads is not None:
+        for _tid, info in (threads() or {}).items():
+            mems = [
+                b for b in (info.get("members") or ()) if (st := step(b)) is not None and st.text
+            ]
+            if len(mems) >= 2:
+                ordered = sorted(mems, key=lambda b: (*_order(step(b)), b))
+                for b in ordered:
+                    stretch_members_by_sb[b] = ordered
 
     def _is_long_proper(t: str) -> bool:
         return (len(t) >= 4) or (len(t) >= 2 and any(ord(c) > 127 for c in t))
@@ -1420,6 +1526,36 @@ def forgotten_targets(
                 return len(shared) >= 1 and sim >= 0.82
         return False
 
+    def _is_reaffirmed(
+        f_step: Step,
+        f_sb: str,
+        obj_phrase: str,
+        obj_toks: set[str],
+        line_toks: set[str],
+        target_b: str | None = None,
+    ) -> bool:
+        union_toks = obj_toks | line_toks
+        for b in all_blocks:
+            if b in forget_set or b == target_b:
+                continue
+            bs = step(b)
+            if bs is None or _is_forget_directive_sb(bs.text, is_standing=(b in standing_set)):
+                continue
+            if bs.holder in ("assistant", "other") or bs.stance in ("hypothetical", "question"):
+                continue
+            if not _chrono_strictly_before(f_step, bs):
+                continue
+            ctoks = _cand_tokens(b)
+            if _matches_toks(obj_toks, ctoks, b) or _matches_toks(line_toks, ctoks, b):
+                return True
+            if embed_text is not None and obj_phrase:
+                cos_v = _cos_text(obj_phrase, _cand_matter(b))
+                if (cos_v >= 0.72 and bool(union_toks & ctoks)) or cos_v >= 0.82:
+                    return True
+            if target_b is not None and similarity is not None and similarity(b, target_b) >= 0.86:
+                return True
+        return False
+
     for f_sb in forget_sbs:
         f_step = step(f_sb)
         if f_step is None:
@@ -1428,46 +1564,81 @@ def forgotten_targets(
         obj_toks = _subst_tokens(obj_phrase) if obj_phrase else set()
         line_toks = _line_tokens(f_sb)
         union_toks = obj_toks | line_toks
-        if len(union_toks) < 2 and not any(_is_long_proper(t) for t in union_toks):
+        has_usable_toks = len(union_toks) >= 2 or any(_is_long_proper(t) for t in union_toks)
+
+        if has_usable_toks and _is_reaffirmed(f_step, f_sb, obj_phrase, obj_toks, line_toks):
             continue
 
-        # Re-affirmation guard: a later human non-forget SB on the same matter un-seals it
-        reaffirmed = False
-        for b in all_blocks:
-            if b in forget_set:
-                continue
-            bs = step(b)
-            if bs is None or FORGOT.search(bs.text.split("\n")[0]):
-                continue
-            if bs.holder in ("assistant", "other") or bs.stance in ("hypothetical", "question"):
-                continue
-            if _chrono_strictly_before(f_step, bs) and _matches(
-                obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b
-            ):
-                reaffirmed = True
-                break
-        if reaffirmed:
-            continue
+        matched_for_f: set[str] = set()
 
-        for b in all_blocks:
-            if b in forget_set:
+        # Tier 1: Explicit compiled causal parent edge (f_sb --after--> retracted SB)
+        for p in parents(f_sb):
+            if p == f_sb or p in forget_set:
                 continue
-            bs = step(b)
-            if bs is not None and _chrono_strictly_before(bs, f_step):
-                if _matches(obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b):
-                    sealed_blocks.add(b)
-
-        for r in candidate_records:
-            if blocks_of(r):
+            ps = step(p)
+            if ps is None or not ps.text:
                 continue
-            m = message(r)
-            if m is None:
-                continue
-            m_step = Step(m.text, m.time, True, m.place, (), m.session)
-            if _chrono_strictly_before(m_step, f_step) and _matches(
-                obj_phrase, obj_toks, line_toks, f_sb, _subst_tokens(m.text), None
+            if _chrono_strictly_before(ps, f_step) and not _is_reaffirmed(
+                f_step,
+                f_sb,
+                obj_phrase if has_usable_toks else "",
+                obj_toks if has_usable_toks else set(),
+                line_toks if has_usable_toks else set(),
+                p,
             ):
-                sealed_records.add(r)
+                matched_for_f.add(p)
+
+        # Tier 2: Unwrapped target-object lexical + dense alignment across earlier SBs
+        if has_usable_toks:
+            for b in all_blocks:
+                if b in forget_set or b in matched_for_f:
+                    continue
+                bs = step(b)
+                if bs is not None and _chrono_strictly_before(bs, f_step):
+                    if _matches(obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b):
+                        matched_for_f.add(b)
+
+        # Tier 3: Same-stretch immediate predecessor fallback (when compiler placed f_sb right
+        # after the retracted turn in the same stretch without an explicit parent edge)
+        if not matched_for_f and f_sb in stretch_members_by_sb:
+            ordered = stretch_members_by_sb[f_sb]
+            try:
+                f_idx = ordered.index(f_sb)
+            except ValueError:
+                f_idx = -1
+            if f_idx > 0:
+                prev_b = ordered[f_idx - 1]
+                prev_s = step(prev_b)
+                if (
+                    prev_b not in forget_set
+                    and prev_s is not None
+                    and prev_s.text
+                    and _chrono_strictly_before(prev_s, f_step)
+                    and not _is_reaffirmed(
+                        f_step,
+                        f_sb,
+                        obj_phrase if has_usable_toks else "",
+                        obj_toks if has_usable_toks else set(),
+                        line_toks if has_usable_toks else set(),
+                        prev_b,
+                    )
+                ):
+                    matched_for_f.add(prev_b)
+
+        sealed_blocks.update(matched_for_f)
+
+        if has_usable_toks:
+            for r in candidate_records:
+                if blocks_of(r):
+                    continue
+                m = message(r)
+                if m is None:
+                    continue
+                m_step = Step(m.text, m.time, True, m.place, (), m.session)
+                if _chrono_strictly_before(m_step, f_step) and _matches(
+                    obj_phrase, obj_toks, line_toks, f_sb, _subst_tokens(m.text), None
+                ):
+                    sealed_records.add(r)
 
     if hard_isolation:
         sealed_blocks.update(forget_set)
@@ -1632,7 +1803,7 @@ def compose(
     if sealed is not None:
         sealed_blocks, sealed_records = set(sealed[0]), set(sealed[1])
     elif (policy.forget_scope or policy.hard_forget_isolation) and (
-        standing or explicit_forgotten
+        standing or explicit_forgotten or all_blocks or ranked or hit_blocks
     ):
         sealed_blocks, sealed_records = forgotten_targets(
             standing,
@@ -1649,6 +1820,8 @@ def compose(
             embed_text=embed_text,
             matter_text=matter_text,
             all_records=all_records,
+            parents=parents,
+            threads=threads,
         )
     if sealed_records:
         raw_records = [r for r in raw_records if r not in sealed_records]
@@ -1677,6 +1850,7 @@ def compose(
                 rrf_scores=rrf_scores,
                 priority_anchors=priority_anchors,
                 sealed_blocks=sealed_blocks,
+                threads=threads,
             )
     else:
         top = list(ranked[: policy.sbs]) if policy.anchors == "ranked" or not hit_blocks else []
@@ -3122,7 +3296,13 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
     if (
         kw.get("sealed") is None
         and (policy.forget_scope or policy.hard_forget_isolation)
-        and (kw.get("standing") or kw.get("explicit_forgotten"))
+        and (
+            kw.get("standing")
+            or kw.get("explicit_forgotten")
+            or kw.get("all_blocks")
+            or ranked
+            or kw.get("hit_blocks")
+        )
     ):
         kw = {
             **kw,
@@ -3145,6 +3325,8 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
                 embed_text=kw.get("embed_text"),
                 matter_text=kw.get("matter_text"),
                 all_records=kw.get("all_records", ()),
+                parents=kw.get("parents", lambda _: ()),
+                threads=kw.get("threads"),
             ),
         }
     if not (policy.readout_tokens and policy.sb_raw):

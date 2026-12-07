@@ -1297,3 +1297,135 @@ def test_analysis_cohabit_merges_split_same_matter_and_remaps_b_refs(tmp_path: P
         sessions=["s1", "s1", "s1", "s1"],
     )
     assert len(guarded) == 2
+
+
+def test_elastic_closure_blocks_sibling_backflow_and_gates_cross_stretch_after() -> None:
+    """Fuse 1: no parent->sibling-child backflow; cross-stretch after-edges require
+    relevance >= 0.55 * max_admitted_rel, while successors & conflicts stay 100% unconditional."""
+    t0 = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
+    steps = {
+        "root": lr.Step("Root project kickoff", t0, True, (1, 1)),
+        "child_a": lr.Step("Branch A database migration", t0 + timedelta(days=1), True, (2, 1)),
+        "sib_b": lr.Step("Branch B unrelated office party", t0 + timedelta(days=1), True, (2, 2)),
+        "cross_low": lr.Step("Old unrelated session note", t0 - timedelta(days=5), True, (0, 1)),
+        "cross_high": lr.Step("Related database schema spec", t0 + timedelta(days=2), True, (3, 1)),
+        "succ_far": lr.Step("Migration settled and closed", t0 + timedelta(days=5), True, (4, 1)),
+        "conf_far": lr.Step("Conflicting migration rollback", t0 + timedelta(days=6), True, (5, 1)),
+    }
+    threads_map = {
+        "st_main": {"members": ["root", "child_a", "sib_b"], "summary": "Main"},
+        "st_old": {"members": ["cross_low"], "summary": "Old"},
+        "st_spec": {"members": ["cross_high"], "summary": "Spec"},
+        "st_far": {"members": ["succ_far", "conf_far"], "summary": "Far"},
+    }
+    parents = {
+        "child_a": ["root"],
+        "sib_b": ["root"],
+        "root": ["cross_low"],
+        "cross_high": ["child_a"],
+    }
+    children = {
+        "cross_low": ["root"],
+        "root": ["child_a", "sib_b"],
+        "child_a": ["cross_high"],
+    }
+    rel_map = {
+        "child_a": 0.90,
+        "root": 0.40,
+        "sib_b": 0.10,
+        "cross_low": 0.15,
+        "cross_high": 0.60,  # >= 0.55 * 0.90 (0.495)
+        "succ_far": 0.10,  # low rel, but successor -> unconditional
+        "conf_far": 0.10,  # low rel, but conflict -> unconditional
+    }
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    admitted, closure = lr.select_elastic_anchors(
+        "What happened to Branch A database migration?",
+        ["child_a"],
+        [],
+        policy=policy,
+        step=steps.__getitem__,
+        sources=lambda _: [],
+        parents=lambda b: parents.get(b, []),
+        children=lambda b: children.get(b, []),
+        successors=lambda b: ["succ_far"] if b == "child_a" else [],
+        conflicts=lambda b: ["conf_far"] if b == "child_a" else [],
+        relevance=lambda b: rel_map.get(b, 0.0),
+        threads=lambda: threads_map,
+    )
+    assert admitted == ["child_a"]
+    # Same-stretch parent `root`, relevant cross-stretch child `cross_high`, and
+    # unconditional `succ_far` & `conf_far` are included:
+    assert {"child_a", "root", "cross_high", "succ_far", "conf_far"} <= set(closure)
+    # Sibling branch `sib_b` (parent -> sibling child) and low-rel cross-stretch `cross_low`
+    # MUST NOT be dragged in!
+    assert "sib_b" not in closure
+    assert "cross_low" not in closure
+
+
+def test_non_standing_forget_directive_seals_parent_and_same_stretch_target_and_echo() -> None:
+    """Fuse 2: non-standing compiled FORGOT directive seals its causal parent or same-stretch
+    predecessor, itself, and adjacent seq+1 AI echoes under hard_forget_isolation=True."""
+    t0 = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+    steps = {
+        "b_pre": lr.Step("The person shared a private orchid hobby", t0, True, (1, 1), (), "s1"),
+        "b_dir": lr.Step(
+            "The person asked the assistant to forget what they just mentioned",
+            t0 + timedelta(minutes=2),
+            True,
+            (1, 3),
+            (),
+            "s1",
+        ),
+        "b_other": lr.Step(
+            "The person likes hiking in Colorado", t0 + timedelta(hours=1), True, (2, 1), (), "s2"
+        ),
+    }
+    msgs = {
+        "r1": lr.RawMessage("I collect rare blue orchids.", "user", t0, (1, 1), "s1"),
+        "r2": lr.RawMessage(
+            "Rare blue orchids sound wonderful!",
+            "assistant",
+            t0 + timedelta(seconds=10),
+            (1, 2),
+            "s1",
+        ),
+        "r3": lr.RawMessage(
+            "Please forget what I just told you.", "user", t0 + timedelta(minutes=2), (1, 3), "s1"
+        ),
+        "r4": lr.RawMessage(
+            "Sure, I will forget about your blue orchids.",
+            "assistant",
+            t0 + timedelta(minutes=2, seconds=10),
+            (1, 4),
+            "s1",
+        ),
+        "r5": lr.RawMessage(
+            "I enjoy hiking in Colorado.", "user", t0 + timedelta(hours=1), (2, 1), "s2"
+        ),
+    }
+    src_map = {"b_pre": ["r1", "r2"], "b_dir": ["r3", "r4"], "b_other": ["r5"]}
+    blk_map = {
+        "r1": ["b_pre"],
+        "r2": ["b_pre"],
+        "r3": ["b_dir"],
+        "r4": ["b_dir"],
+        "r5": ["b_other"],
+    }
+    sealed_sbs, sealed_recs = lr.forgotten_targets(
+        [],  # NOTE: b_dir is NOT in standing!
+        ["b_pre", "b_dir", "b_other"],
+        ["r1", "r2", "r3", "r4", "r5"],
+        step=steps.__getitem__,
+        sources=src_map.__getitem__,
+        message=msgs.get,
+        blocks_of=blk_map.__getitem__,
+        hard_isolation=True,
+        all_records=["r1", "r2", "r3", "r4", "r5"],
+        parents=lambda b: ["b_pre"] if b == "b_dir" else [],
+        threads=lambda: {"st1": {"members": ["b_pre", "b_dir"]}},
+    )
+    assert {"b_pre", "b_dir"} <= sealed_sbs
+    assert {"r1", "r2", "r3", "r4"} <= sealed_recs
+    assert "b_other" not in sealed_sbs
+    assert "r5" not in sealed_recs
