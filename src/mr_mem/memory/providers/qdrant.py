@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+from collections.abc import Collection
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -414,6 +415,33 @@ class QdrantIndex:
             if offset is None:
                 break
         return out
+
+    def delete_memories(self, scope: Any, memory_ids: Collection[str]) -> int:
+        """Physically delete points for ``memory_ids`` from ``memory`` and ``memory_logic``."""
+        del scope
+        ids = [mid for mid in dict.fromkeys(memory_ids) if isinstance(mid, str) and mid.strip()]
+        if not ids:
+            return 0
+        point_ids = [self.point_id(mid) for mid in ids]
+        logic_point_ids = [self.logic_point_id(mid) for mid in ids]
+        if self._client.collection_exists(self.collection):
+            self._client.delete(
+                self.collection,
+                points_selector=self._models.PointIdsList(points=point_ids),
+                wait=True,
+            )
+        if self._client.collection_exists(self.logic_collection):
+            self._client.delete(
+                self.logic_collection,
+                points_selector=self._models.PointIdsList(points=logic_point_ids),
+                wait=True,
+            )
+        for mid in ids:
+            self._pending_logic.pop(mid, None)
+        with self._rows_lock:
+            self._rows = None
+            self._logic_rows = None
+        return len(ids)
 
     def close(self) -> None:
         self._client.close()

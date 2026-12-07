@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -717,6 +718,200 @@ class MemoryRuntime:
             self.index.close()
         self.source.close()
         self.core.close()
+
+    def purge(
+        self,
+        user_id: str,
+        *,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+    ) -> dict:
+        """Six-layer physical cascade purge with Support-Delta for multi-source SBs."""
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+            raise InvalidRequest("session_id must be a nonempty string when provided")
+        if record_ids is not None:
+            if not isinstance(record_ids, list) or any(
+                not isinstance(r, str) or not r.strip() for r in record_ids
+            ):
+                raise InvalidRequest("record_ids must be a list of nonempty strings when provided")
+
+        whole_user = session_id is None and not record_ids
+        scope = user_scope(user_id)
+        target_records = self.source.select_records_for_purge(
+            user_id, session_id=session_id, record_ids=record_ids
+        )
+
+        # Support-Delta: classify scope memories into dead vs trimmed vs untouched.
+        all_scope_mems = [m for m in self.core.canonical.load_all() if m.scope == scope]
+        dead_memory_ids: set[str] = set()
+        trimmed_updates: list[tuple[object, set[str]]] = []
+
+        def _prune_pointer_dict(ptr: dict, gone: set[str]) -> dict:
+            out = dict(ptr)
+            for key in ("own", "pasted"):
+                val = out.get(key)
+                if isinstance(val, dict):
+                    out[key] = {r: v for r, v in val.items() if r not in gone}
+            parts = out.get("parts")
+            if isinstance(parts, list):
+                new_parts = []
+                for part in parts:
+                    if isinstance(part, dict):
+                        pruned = {r: v for r, v in part.items() if r not in gone}
+                        if pruned:
+                            new_parts.append(pruned)
+                    else:
+                        new_parts.append(part)
+                out["parts"] = new_parts
+            return out
+
+        for mem in all_scope_mems:
+            if whole_user:
+                dead_memory_ids.add(mem.memory_id)
+                continue
+            refs = mem.provenance.source_refs
+            if not refs:
+                continue
+            hit_refs = [r for r in refs if r.record_id in target_records]
+            if not hit_refs:
+                continue
+            remaining_refs = tuple(r for r in refs if r.record_id not in target_records)
+            if not remaining_refs:
+                dead_memory_ids.add(mem.memory_id)
+                continue
+            new_attrs: list[tuple[str, str]] = []
+            for k, v in mem.attributes:
+                if k == "pointers":
+                    try:
+                        pruned_ptr = _prune_pointer_dict(json.loads(v), target_records)
+                        v = json.dumps(pruned_ptr, ensure_ascii=False, sort_keys=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif k == "spans":
+                    try:
+                        pruned_sp = {
+                            r: p for r, p in json.loads(v).items() if r not in target_records
+                        }
+                        v = json.dumps(pruned_sp, ensure_ascii=False, sort_keys=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                new_attrs.append((k, v))
+            trimmed_mem = replace(
+                mem,
+                provenance=replace(mem.provenance, source_refs=remaining_refs),
+                attributes=tuple(new_attrs),
+            )
+            removed_source_keys = {r.source_key for r in hit_refs}
+            trimmed_updates.append((trimmed_mem, removed_source_keys))
+
+        # Layer 2 (LCE tree): compute deleted nodes before updating product threads.
+        dead_node_ids: set[str] = set()
+        if whole_user:
+            tree = self._trees.pop(user_id, None)
+            if tree is not None:
+                tree.close()
+            from mr_mem.lce.path_a import scope_root as lce_scope_root
+
+            sroot = lce_scope_root(Path(self.config.data_dir) / "lce_tree", scope)
+            if sroot.exists():
+                shutil.rmtree(sroot, ignore_errors=True)
+        elif dead_memory_ids or target_records:
+            from mr_mem.lce.path_a import scope_root as lce_scope_root
+
+            sroot = lce_scope_root(Path(self.config.data_dir) / "lce_tree", scope)
+            if user_id in self._trees or sroot.exists():
+                tree = self.tree_for(scope)
+                dead_node_ids, _ = tree.purge_memories(
+                    dead_memory_ids, record_ids=target_records
+                )
+
+        # Layer 1 (memory.sqlite): products first (separate sqlite conn), then canonical.
+        if dead_memory_ids or dead_node_ids:
+            self.core.products.purge_memories(
+                scope, dead_memory_ids, dead_node_ids=dead_node_ids
+            )
+        if dead_memory_ids or trimmed_updates or whole_user:
+            self.core.canonical.purge_memories(
+                scope,
+                dead_memory_ids,
+                trimmed_memories=trimmed_updates,
+                whole_user=whole_user,
+            )
+
+        # Layer 3 (aml_source.sqlite): erase messages, empty requests, overlapping windows,
+        # dead thread memberships, and checkpoint WAL with TRUNCATE.
+        if target_records or dead_memory_ids or whole_user:
+            self.source.purge(
+                user_id,
+                record_ids=target_records,
+                dead_memory_ids=dead_memory_ids,
+                whole_user=whole_user,
+            )
+
+        # Layer 4 (QdrantIndex): physically delete dead points from memory & memory_logic.
+        if self.index is not None and dead_memory_ids:
+            self.index.delete_memories(scope, dead_memory_ids)
+
+        # Layer 5 (in-memory state & retrieval caches):
+        if self.raw is not None and target_records:
+            self.raw.remove_records(target_records)
+        for rec in target_records:
+            self._blocks_by_record.pop(rec, None)
+            self._whole_owners.pop(rec, None)
+            self._pieced.discard(rec)
+        if dead_memory_ids:
+            for rec in list(self._blocks_by_record):
+                kept = [m for m in self._blocks_by_record[rec] if m not in dead_memory_ids]
+                if kept:
+                    self._blocks_by_record[rec] = kept
+                else:
+                    del self._blocks_by_record[rec]
+            for rec in list(self._whole_owners):
+                kept_t = tuple(m for m in self._whole_owners[rec] if m not in dead_memory_ids)
+                if kept_t:
+                    self._whole_owners[rec] = kept_t
+                else:
+                    del self._whole_owners[rec]
+            for mid in dead_memory_ids:
+                self._pointers.pop(mid, None)
+                self._spans.pop(mid, None)
+                self._keys_cache.pop(mid, None)
+                self._fork_cache.pop(mid, None)
+                self._at_cache.pop(mid, None)
+            if scope in self._standing:
+                kept_s = [m for m in self._standing[scope] if m not in dead_memory_ids]
+                if kept_s:
+                    self._standing[scope] = kept_s
+                else:
+                    del self._standing[scope]
+        for trimmed_mem, _ in trimmed_updates:
+            mid = trimmed_mem.memory_id
+            if mid in self._pointers:
+                self._pointers[mid] = _prune_pointer_dict(self._pointers[mid], target_records)
+            if mid in self._spans:
+                self._spans[mid] = {
+                    r: p for r, p in self._spans[mid].items() if r not in target_records
+                }
+            self._keys_cache.pop(mid, None)
+            self._fork_cache.pop(mid, None)
+            self._at_cache.pop(mid, None)
+        if whole_user:
+            self._standing.pop(scope, None)
+            self._language.pop(user_id, None)
+            self._capped.discard(user_id)
+        self._bm25 = None
+        self._pathb_cache.clear()
+        self._bump_generation(user_id)
+
+        return {
+            "status": "ok",
+            "user_id": user_id,
+            "purged_records": len(target_records),
+            "purged_memories": len(dead_memory_ids),
+            "trimmed_memories": len(trimmed_updates),
+        }
 
     # -- composition ----------------------------------------------------
 

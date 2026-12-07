@@ -12,6 +12,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -871,6 +872,139 @@ class AmlSourceStore:
             known = bool(row and row[0])
             self._time_given[record_id] = known
         return known
+
+    def select_records_for_purge(
+        self,
+        user_id: str,
+        *,
+        session_id: str | None = None,
+        record_ids: Collection[str] | None = None,
+    ) -> set[str]:
+        """Return matching record_ids strictly owned by ``user_id``."""
+        with self._lock:
+            if session_id is None and not record_ids:
+                rows = self._conn.execute(
+                    "SELECT record_id FROM messages WHERE user_id=?",
+                    (user_id,),
+                ).fetchall()
+                return {str(r[0]) for r in rows}
+            if record_ids:
+                ids = list(dict.fromkeys(record_ids))
+                out: set[str] = set()
+                for i in range(0, len(ids), 400):
+                    chunk = ids[i : i + 400]
+                    placeholders = ",".join("?" * len(chunk))
+                    if session_id is not None:
+                        rows = self._conn.execute(
+                            "SELECT record_id FROM messages WHERE user_id=? AND session_id=? "
+                            f"AND record_id IN ({placeholders})",
+                            [user_id, session_id, *chunk],
+                        ).fetchall()
+                    else:
+                        rows = self._conn.execute(
+                            "SELECT record_id FROM messages WHERE user_id=? "
+                            f"AND record_id IN ({placeholders})",
+                            [user_id, *chunk],
+                        ).fetchall()
+                    out.update(str(r[0]) for r in rows)
+                return out
+            rows = self._conn.execute(
+                "SELECT record_id FROM messages WHERE user_id=? AND session_id=?",
+                (user_id, session_id),
+            ).fetchall()
+            return {str(r[0]) for r in rows}
+
+    def purge(
+        self,
+        user_id: str,
+        *,
+        record_ids: Collection[str],
+        dead_memory_ids: Collection[str],
+        whole_user: bool = False,
+    ) -> int:
+        """Physically erase messages, empty requests, overlapping windows, and dead threads."""
+        recs = list(dict.fromkeys(record_ids))
+        dead_mems = list(dict.fromkeys(dead_memory_ids))
+        with self._lock:
+            deleted_seqs: list[int] = []
+            affected_requests: set[str] = set()
+            for i in range(0, len(recs), 400):
+                chunk = recs[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                for seq, req_id in self._conn.execute(
+                    "SELECT seq, request_id FROM messages WHERE user_id=? "
+                    f"AND record_id IN ({placeholders})",
+                    [user_id, *chunk],
+                ).fetchall():
+                    deleted_seqs.append(int(seq))
+                    affected_requests.add(str(req_id))
+            with self._conn:
+                for i in range(0, len(recs), 400):
+                    chunk = recs[i : i + 400]
+                    placeholders = ",".join("?" * len(chunk))
+                    self._conn.execute(
+                        f"DELETE FROM messages WHERE user_id=? AND record_id IN ({placeholders})",
+                        [user_id, *chunk],
+                    )
+                if whole_user:
+                    self._conn.execute("DELETE FROM messages WHERE user_id=?", (user_id,))
+                    self._conn.execute("DELETE FROM requests WHERE user_id=?", (user_id,))
+                    self._conn.execute("DELETE FROM windows WHERE user_id=?", (user_id,))
+                    self._conn.execute("DELETE FROM thread_members WHERE user_id=?", (user_id,))
+                    self._conn.execute("DELETE FROM threads WHERE user_id=?", (user_id,))
+                    self._conn.execute("DELETE FROM thread_origins WHERE user_id=?", (user_id,))
+                    self._conn.execute(
+                        "DELETE FROM lineage_questions WHERE user_id=?", (user_id,)
+                    )
+                else:
+                    if affected_requests:
+                        req_list = list(affected_requests)
+                        for i in range(0, len(req_list), 400):
+                            chunk = req_list[i : i + 400]
+                            placeholders = ",".join("?" * len(chunk))
+                            self._conn.execute(
+                                "DELETE FROM requests WHERE user_id=? "
+                                f"AND request_id IN ({placeholders}) "
+                                "AND NOT EXISTS (SELECT 1 FROM messages m "
+                                "WHERE m.request_id = requests.request_id)",
+                                [user_id, *chunk],
+                            )
+                    for seq in deleted_seqs:
+                        self._conn.execute(
+                            "DELETE FROM windows WHERE user_id=? "
+                            "AND first_seq<=? AND last_seq>=?",
+                            (user_id, seq, seq),
+                        )
+                    for i in range(0, len(dead_mems), 400):
+                        chunk = dead_mems[i : i + 400]
+                        placeholders = ",".join("?" * len(chunk))
+                        self._conn.execute(
+                            "DELETE FROM thread_members WHERE user_id=? "
+                            f"AND memory_id IN ({placeholders})",
+                            [user_id, *chunk],
+                        )
+                    self._conn.execute(
+                        "DELETE FROM threads WHERE user_id=? AND thread_id NOT IN "
+                        "(SELECT DISTINCT thread_id FROM thread_members WHERE user_id=?)",
+                        (user_id, user_id),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM thread_origins WHERE user_id=? AND thread_id NOT IN "
+                        "(SELECT DISTINCT thread_id FROM thread_members WHERE user_id=?)",
+                        (user_id, user_id),
+                    )
+                    for i in range(0, len(dead_mems), 400):
+                        chunk = dead_mems[i : i + 400]
+                        placeholders = ",".join("?" * len(chunk))
+                        self._conn.execute(
+                            "DELETE FROM thread_origins WHERE user_id=? "
+                            f"AND from_memory IN ({placeholders})",
+                            [user_id, *chunk],
+                        )
+            for rid in recs:
+                self._time_given.pop(rid, None)
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return len(deleted_seqs)
 
     def render(self, ref: SourceRef) -> str | None:
         message = self.message_for(ref)

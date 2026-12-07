@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -282,10 +282,17 @@ class CanonicalMemoryStore:
         *,
         at: datetime | None = None,
     ) -> None:
-        if at is not None:
-            # First recorded transition wins; it is the moment the change became known.
+        if lifecycle is MemoryLifecycle.ACTIVE:
             self._conn.execute(
-                "INSERT OR IGNORE INTO lifecycle_transitions VALUES (?,?,?)",
+                "DELETE FROM lifecycle_transitions WHERE memory_id=?",
+                (memory.memory_id,),
+            )
+        elif (
+            lifecycle in (MemoryLifecycle.ARCHIVED, MemoryLifecycle.INVALIDATED)
+            and at is not None
+        ):
+            self._conn.execute(
+                "INSERT OR REPLACE INTO lifecycle_transitions VALUES (?,?,?)",
                 (memory.memory_id, lifecycle.value, at.isoformat()),
             )
         self._conn.execute(
@@ -479,6 +486,101 @@ class CanonicalMemoryStore:
             "UPDATE semantic_compilations SET status='complete' WHERE source_key=?",
             (source_key,),
         )
+
+    def purge_memories(
+        self,
+        scope: Scope,
+        dead_memory_ids: Collection[str],
+        *,
+        trimmed_memories: Collection[tuple[CommittedMemory, set[str]]] = (),
+        whole_user: bool = False,
+    ) -> int:
+        """Physically delete dead memories and trim multi-source SBs in FK-safe order."""
+        dead = list(dict.fromkeys(dead_memory_ids))
+        scope_key = scope_json(scope)
+        scope_dict = asdict(scope)
+        with self._transaction():
+            for mem, removed_source_keys in trimmed_memories:
+                if removed_source_keys:
+                    keys = list(removed_source_keys)
+                    for i in range(0, len(keys), 400):
+                        chunk = keys[i : i + 400]
+                        placeholders = ",".join("?" * len(chunk))
+                        self._conn.execute(
+                            "DELETE FROM semantic_sources WHERE scope=? AND memory_id=? "
+                            f"AND source_key IN ({placeholders})",
+                            [scope_key, mem.memory_id, *chunk],
+                        )
+                self._conn.execute(
+                    "UPDATE canonical_memory SET payload=? WHERE memory_id=?",
+                    (_encode(mem), mem.memory_id),
+                )
+            for i in range(0, len(dead), 400):
+                chunk = dead[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                self._conn.execute(
+                    f"DELETE FROM semantic_sources WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM projection_intents WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM semantic_block_metadata WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM semantic_relations WHERE from_memory_id IN ({placeholders}) "
+                    f"OR to_memory_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                )
+                self._conn.execute(
+                    f"DELETE FROM lifecycle_transitions WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+                self._conn.execute(
+                    f"DELETE FROM canonical_memory WHERE memory_id IN ({placeholders})",
+                    chunk,
+                )
+            if whole_user:
+                job_keys: set[str] = set()
+                for sk, accepted_raw in self._conn.execute(
+                    "SELECT source_key, accepted FROM semantic_compilations"
+                ).fetchall():
+                    try:
+                        acc = json.loads(accepted_raw)
+                        if (acc.get("binding") or {}).get("scope") == scope_dict:
+                            job_keys.add(str(sk))
+                    except Exception:  # noqa: BLE001
+                        continue
+                for sk, cand_raw in self._conn.execute(
+                    "SELECT source_key, candidates FROM admission_jobs"
+                ).fetchall():
+                    if str(sk) in job_keys:
+                        continue
+                    if cand_raw:
+                        try:
+                            cands = [_decode(p) for p in json.loads(cand_raw)]
+                            if cands and all(m.scope == scope for m in cands):
+                                job_keys.add(str(sk))
+                        except Exception:  # noqa: BLE001
+                            continue
+                if job_keys:
+                    keys = list(job_keys)
+                    for i in range(0, len(keys), 400):
+                        chunk = keys[i : i + 400]
+                        placeholders = ",".join("?" * len(chunk))
+                        self._conn.execute(
+                            "DELETE FROM semantic_compilations "
+                            f"WHERE source_key IN ({placeholders})",
+                            chunk,
+                        )
+                        self._conn.execute(
+                            f"DELETE FROM admission_jobs WHERE source_key IN ({placeholders})",
+                            chunk,
+                        )
+        return len(dead)
 
     def projection_queue(self) -> "ProjectionQueue":
         """A capability exposing only canonical reads and derived projection writes."""

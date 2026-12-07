@@ -31,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -271,6 +271,32 @@ class TenseStore:
             )
         )
 
+    def purge_memories(self, memory_ids: Collection[str]) -> int:
+        """Physically delete tense rows referencing ``memory_ids``."""
+        dead = list(dict.fromkeys(memory_ids))
+        if not dead:
+            return 0
+        removed = 0
+        with self.conn:
+            for i in range(0, len(dead), 400):
+                chunk = dead[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                removed += self.conn.execute(
+                    f"DELETE FROM said WHERE memory_id IN ({placeholders})",
+                    chunk,
+                ).rowcount
+                removed += self.conn.execute(
+                    f"DELETE FROM settled WHERE memory_id IN ({placeholders}) "
+                    f"OR by_memory_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                ).rowcount
+                removed += self.conn.execute(
+                    f"DELETE FROM forgotten WHERE memory_id IN ({placeholders}) "
+                    f"OR by_memory_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                ).rowcount
+        return removed
+
     def confirmed(self, memory_id: str, now: datetime) -> bool | None:
         """Said as happened, or settled by a later Block by ``now``. Unlike ``side``, a stated time
         that has passed does not count: time passing is no evidence that it happened (design 1.3).
@@ -325,6 +351,20 @@ class PathATree:
         self.lines.close()
         self.tense.close()
         self.rejections.close()
+
+    def purge_memories(
+        self,
+        memory_ids: Collection[str],
+        *,
+        record_ids: Collection[str] = (),
+    ) -> tuple[set[str], set[str]]:
+        """Physically purge ``memory_ids`` from tense, lines, and rejections stores."""
+        self.tense.purge_memories(memory_ids)
+        deleted_nodes, deleted_lines = self.lines.purge_memories(memory_ids)
+        self.rejections.purge_memories(
+            memory_ids, region_ids=deleted_lines, record_ids=record_ids
+        )
+        return deleted_nodes, deleted_lines
 
     # -- reads -------------------------------------------------------------
 

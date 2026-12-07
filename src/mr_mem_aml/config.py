@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mr_mem.integrations.path_a_read import ReadPolicy
+
+
+def tenant_data_dir(root: Path | str, user_id: str) -> Path:
+    """Deterministic, traversal-safe per-user data directory under ``root / 'tenants'``."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("user_id must be a nonempty string")
+    cleaned = "".join(
+        ch for ch in user_id if ch.isascii() and (ch.isalnum() or ch in ("_", "-"))
+    )[:24]
+    slug = cleaned or "u"
+    digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
+    tenants_root = Path(root) / "tenants"
+    target = tenants_root / f"{slug}_{digest}"
+    if target.resolve().parent != tenants_root.resolve():
+        raise ValueError("invalid tenant path")
+    return target
 
 
 @dataclass(frozen=True)
@@ -32,6 +49,7 @@ class RuntimeConfig:
     admin_token_env: str | None = None
     scoped_tokens_env: str | None = None
     privacy: dict[str, Any] | None = None
+    tenant_isolation: str = "shared"  # shared | per_user
     compile_concurrency: int = 4  # parallel model calls across different user_ids
     # Search reads on top of raw-message retrieval (the P1 baseline protocol,
     # raw_arm.py); off = the older Block-retrieval base list.
@@ -133,6 +151,8 @@ class RuntimeConfig:
             raise ValueError("compile_window max_messages must be an integer >= 1")
         if self.search_mode not in ("path_a", "baseline"):
             raise ValueError("search_mode must be 'path_a' or 'baseline'")
+        if self.tenant_isolation not in ("shared", "per_user"):
+            raise ValueError("tenant_isolation must be 'shared' or 'per_user'")
         if self.hyde not in ("off", "fallback", "augmented"):
             raise ValueError("hyde must be off, fallback or augmented")
         if self.compiler.get("type") not in ("command", "openai"):
