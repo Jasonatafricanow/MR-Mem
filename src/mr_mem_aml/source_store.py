@@ -18,6 +18,7 @@ from pathlib import Path
 
 from mr_mem.contracts import Scope, ScopeDomain
 from mr_mem.memory.source import SourceRef
+from mr_mem_aml.redaction import sanitize_log_text
 
 NAMESPACE = "aml"
 # a message no journaled window's [first_seq, last_seq] holds (alias m for messages)
@@ -123,6 +124,7 @@ class AmlSourceStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(
             """
@@ -295,9 +297,10 @@ class AmlSourceStore:
             )
 
     def set_error(self, request_id: str, error: str) -> None:
+        safe = sanitize_log_text(error, limit=2000)
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE requests SET error=? WHERE request_id=?", (error[:2000], request_id)
+                "UPDATE requests SET error=? WHERE request_id=?", (safe, request_id)
             )
 
     def put_window(
@@ -422,7 +425,9 @@ class AmlSourceStore:
             if row is None:
                 return
             compiled = json.loads(row[0])
-            compiled["deferred_reason"] = compiled.get("deferred_reason") or reason[:300]
+            compiled["deferred_reason"] = compiled.get("deferred_reason") or sanitize_log_text(
+                reason, limit=300
+            )
             self._conn.execute(
                 "UPDATE windows SET compiled=?, status='deferred' WHERE window_id=?",
                 (json.dumps(compiled, ensure_ascii=False, sort_keys=True), window_id),

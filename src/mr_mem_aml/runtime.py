@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -53,6 +54,7 @@ from mr_mem_aml.compiler import (
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.moves import allows_settlement, is_noise
 from mr_mem_aml.raw_arm import lexical_tokens
+from mr_mem_aml.redaction import sanitize_log_text, scrub_ingest_text
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
 
 log = logging.getLogger("mr_mem_aml")
@@ -135,7 +137,18 @@ class _SystemClock:
         return datetime.now(UTC)
 
 
-def build_backend(spec: dict):
+def _privacy_flags(privacy: dict | None) -> tuple[str, bool, bool, bool]:
+    if not privacy:
+        return ("off", False, False, False)
+    return (
+        str(privacy.get("ingest_mode", "off")),
+        bool(privacy.get("reject_on_secret", False)),
+        bool(privacy.get("cloud_redact_credentials", True)),
+        bool(privacy.get("cloud_redact_pii", False)),
+    )
+
+
+def build_backend(spec: dict, *, privacy: dict | None = None):
     if spec["type"] == "command":
         return CommandBackend(
             spec["argv"],
@@ -143,6 +156,7 @@ def build_backend(spec: dict):
             stream_json=spec.get("stream_json", False),
             env=spec.get("env"),
         )
+    _, _, cloud_creds, cloud_pii = _privacy_flags(privacy)
     return OpenAICompatibleBackend(
         base_url=spec["base_url"],
         model=spec["model"],
@@ -153,10 +167,13 @@ def build_backend(spec: dict):
         temperature=spec.get("temperature", 0),
         headers=spec.get("headers"),
         extra_body=spec.get("extra_body"),
+        trust_zone=spec.get("trust_zone"),
+        redact_credentials=cloud_creds,
+        redact_pii=cloud_pii,
     )
 
 
-def build_embedding(spec: dict | None):
+def build_embedding(spec: dict | None, *, privacy: dict | None = None):
     """``null`` (BM25 only), ``fastembed`` (local ONNX, e.g. BAAI/bge-small-en-v1.5),
     ``openai`` (any OpenAI-compatible /embeddings: OpenAI, SiliconFlow bge, TEI,
     Ollama, vLLM, ...), or ``gemini``."""
@@ -168,6 +185,7 @@ def build_embedding(spec: dict | None):
         open_fastembed,
     )
 
+    _, _, cloud_creds, cloud_pii = _privacy_flags(privacy)
     kind = spec["type"]
     if kind == "fastembed":
         return open_fastembed(
@@ -180,6 +198,9 @@ def build_embedding(spec: dict | None):
             model=spec["model"],
             dimension=spec["dimension"],
             api_key_env=spec.get("api_key_env", "GEMINI_API_KEY"),
+            trust_zone=spec.get("trust_zone"),
+            redact_credentials=cloud_creds,
+            redact_pii=cloud_pii,
         )
     if kind == "openai":
         return OpenAICompatibleEmbedding(
@@ -192,6 +213,9 @@ def build_embedding(spec: dict | None):
             cache_path=spec.get("cache_path"),
             batch=spec.get("batch", 10),
             workers=spec.get("workers", 4),
+            trust_zone=spec.get("trust_zone"),
+            redact_credentials=cloud_creds,
+            redact_pii=cloud_pii,
         )
     if kind == "ark":
         from mr_mem_aml.embedding import ArkEmbedding
@@ -202,6 +226,9 @@ def build_embedding(spec: dict | None):
             cache_path=spec["cache_path"],
             base_url=spec.get("base_url"),
             requests_per_second=spec.get("requests_per_second", 4.0),
+            trust_zone=spec.get("trust_zone"),
+            redact_credentials=cloud_creds,
+            redact_pii=cloud_pii,
         )
     raise ValueError("embedding.type must be fastembed, openai, gemini or ark")
 
@@ -217,7 +244,7 @@ def _text_content(content: object) -> str:
     raise InvalidRequest("message content must be a string or a list of parts")
 
 
-def validate_add(payload: object) -> dict:
+def validate_add(payload: object, *, privacy: dict | None = None) -> dict:
     if not isinstance(payload, dict):
         raise InvalidRequest("JSON object required")
     for name in ("request_id", "user_id", "session_id"):
@@ -226,11 +253,17 @@ def validate_add(payload: object) -> dict:
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         raise InvalidRequest("messages must be a nonempty list")
+    ingest_mode, reject_on_secret, _, _ = _privacy_flags(privacy)
     clean = []
     for message in messages:
         if not isinstance(message, dict) or not isinstance(message.get("role"), str):
             raise InvalidRequest("each message needs a role")
-        item = {"role": message["role"], "content": _text_content(message.get("content"))}
+        text = _text_content(message.get("content"))
+        if ingest_mode != "off" or reject_on_secret:
+            text = scrub_ingest_text(
+                text, mode=ingest_mode, reject_on_secret=reject_on_secret
+            )
+        item = {"role": message["role"], "content": text}
         if message.get("timestamp") is not None:
             if isinstance(message["timestamp"], bool) or not isinstance(
                 message["timestamp"], (int, float)
@@ -270,11 +303,18 @@ class MemoryRuntime:
     def __init__(self, config: RuntimeConfig, *, compiler: SemanticCompiler | None = None):
         self.config = config
         data = Path(config.data_dir)
+        existed = data.exists()
         data.mkdir(parents=True, exist_ok=True)
+        if not existed and os.name != "nt":
+            os.chmod(data, 0o700)
         self.canonical_path = data / "memory.sqlite"
         self.core = MemoryCore(self.canonical_path)
         self.source = AmlSourceStore(data / "aml_source.sqlite")
-        self.backend = None if compiler is not None else build_backend(config.compiler)
+        self.backend = (
+            None
+            if compiler is not None
+            else build_backend(config.compiler, privacy=config.privacy)
+        )
         self.compiler = compiler or SemanticCompiler(
             self.backend,
             scene=config.scene,
@@ -287,7 +327,7 @@ class MemoryRuntime:
         )
         self._trees: dict[str, object] = {}
         self.tree_failures: list[str] = []
-        self.embedding = build_embedding(config.embedding)
+        self.embedding = build_embedding(config.embedding, privacy=config.privacy)
         self.index = None
         if self.embedding is not None:
             from mr_mem.memory.providers.qdrant import open_qdrant_index
@@ -314,7 +354,9 @@ class MemoryRuntime:
         from mr_mem_aml.decision import DecisionBypass
 
         # the readout-time bypass (decision.py): RuntimeHost.search calls it off the owner thread
-        self.decision = DecisionBypass(config.decision) if config.decision else None
+        self.decision = (
+            DecisionBypass(config.decision, privacy=config.privacy) if config.decision else None
+        )
         self.compile_failed_kept_raw = (
             0  # compiles that failed after retries; their raw stays searchable
         )
@@ -654,7 +696,7 @@ class MemoryRuntime:
             )
         if self.config.hyde != "off":
             backend = (
-                build_backend(self.config.hyde_backend)
+                build_backend(self.config.hyde_backend, privacy=self.config.privacy)
                 if self.config.hyde_backend
                 else self.backend
             )
@@ -689,7 +731,11 @@ class MemoryRuntime:
                 raise  # 503: the client retries; never a 200 over a half-compiled window
             except CompileFailed as exc:
                 self.window_failures += 1
-                log.warning("window %s not compiled yet: %s", job.window[0], str(exc)[:300])
+                log.warning(
+                    "window %s not compiled yet: %s",
+                    job.window[0],
+                    sanitize_log_text(exc, limit=300),
+                )
                 break
             job = self._window_job(request["user_id"], final=False, request=request)
         return {**_echo(request), "blocks": blocks}
@@ -899,8 +945,13 @@ class MemoryRuntime:
 
     def prepare_add(self, payload: object) -> AddJob | dict:
         """Owner thread: persist raw text once; return a response or a compile job."""
-        request = validate_add(payload)
-        raw_msgs = payload.get("messages") if isinstance(payload, dict) else None
+        request = validate_add(payload, privacy=self.config.privacy)
+        ingest_mode, _, _, _ = _privacy_flags(self.config.privacy)
+        raw_msgs = (
+            None
+            if ingest_mode != "off"
+            else (payload.get("messages") if isinstance(payload, dict) else None)
+        )
         rid = request["request_id"]
         try:
             status = self.source.put_request(
@@ -934,7 +985,7 @@ class MemoryRuntime:
             try:
                 known_lines.update(self._link_steps(known_lines.pop("link_pool")))
             except Exception as exc:  # noqa: BLE001 - no candidates: step 1 links within the window
-                log.warning("link candidates not built: %s", str(exc)[:200])
+                log.warning("link candidates not built: %s", sanitize_log_text(exc, limit=200))
         trace: dict = {}  # step 1's output and audit, kept in the journal
         try:
             started = time.monotonic()
@@ -967,15 +1018,16 @@ class MemoryRuntime:
             if self.config.defer_failed_windows and _deferrable(exc) and job.window is not None:
                 # never left at the head of the queue: the window is journaled as deferred,
                 # the cursor moves on, and `backfill` retries it later (raw stays searchable)
-                log.warning("window deferred: %s: %s", job.window[0], str(exc)[:300])
+                safe_err = sanitize_log_text(exc, limit=300)
+                log.warning("window deferred: %s: %s", job.window[0], safe_err)
                 data = self._journal(job, (), len(job.messages), raw_only=True)
-                data["deferred_reason"] = str(exc)[:300]
+                data["deferred_reason"] = safe_err
                 return data
             if self.config.keep_raw_on_compile_failure:
                 log.warning(
                     "compile failed, kept raw only: %s: %s",
                     job.request["request_id"] or (job.window or ("",))[0],
-                    str(exc)[:300],
+                    sanitize_log_text(exc, limit=300),
                 )
                 self.compile_failed_kept_raw += 1
                 return self._journal(job, (), len(job.messages), raw_only=True)
@@ -986,7 +1038,7 @@ class MemoryRuntime:
                 log.warning(
                     "compile rejected, kept raw only: %s: %s",
                     job.request["request_id"] or job.window[0],
-                    str(exc)[:300],
+                    sanitize_log_text(exc, limit=300),
                 )
                 self.compile_rejected += 1
                 return self._journal(job, (), len(job.messages), raw_only=True)
@@ -1083,12 +1135,20 @@ class MemoryRuntime:
             try:
                 yield (self._embed_texts, list(dict.fromkeys(matter_prefetch)))
             except Exception as exc:  # noqa: BLE001 - the projection embeds them itself, slower
-                log.warning("SB matter vectors for %s not prefetched: %s", wid, str(exc)[:200])
+                log.warning(
+                    "SB matter vectors for %s not prefetched: %s",
+                    wid,
+                    sanitize_log_text(exc, limit=200),
+                )
             if logic_prefetch:
                 try:
                     yield (self._embed_texts, list(dict.fromkeys(logic_prefetch)))
                 except Exception as exc:  # noqa: BLE001 - optional subspace never blocks commit
-                    log.warning("SB logic vectors for %s not prefetched: %s", wid, str(exc)[:200])
+                    log.warning(
+                        "SB logic vectors for %s not prefetched: %s",
+                        wid,
+                        sanitize_log_text(exc, limit=200),
+                    )
         self._project([m.memory_id for m in committed], scope=scope)
         self._bump_generation(user_id)
         at = max(m.occurred_at for m in job.messages[:kept])
@@ -1123,7 +1183,9 @@ class MemoryRuntime:
                 if not (defer or self.config.keep_raw_on_compile_failure):
                     raise
                 log.warning(
-                    "placement failed, SBs kept without stretches: %s: %s", wid, str(exc)[:300]
+                    "placement failed, SBs kept without stretches: %s: %s",
+                    wid,
+                    sanitize_log_text(exc, limit=300),
                 )
                 if not defer:
                     self.compile_failed_kept_raw += 1
@@ -1141,7 +1203,7 @@ class MemoryRuntime:
                     ),
                 }
                 if defer:
-                    placement["deferred_reason"] = str(exc)[:300]
+                    placement["deferred_reason"] = sanitize_log_text(exc, limit=300)
             self.source.add_to_window(wid, "placement", placement)
         self._grow_moves(
             scope,
@@ -1183,7 +1245,11 @@ class MemoryRuntime:
                     got = yield (self._embed_texts, missing)
                     self._vectors.update(zip(missing, got, strict=True))
                 except Exception as exc:  # noqa: BLE001 - a Search embeds them itself, slower
-                    log.warning("vectors for %s not prefetched: %s", wid, str(exc)[:200])
+                    log.warning(
+                        "vectors for %s not prefetched: %s",
+                        wid,
+                        sanitize_log_text(exc, limit=200),
+                    )
         reason = compiled.get("deferred_reason") or placement.get("deferred_reason")
         if reason:
             self.source.set_window_deferred(wid, reason)
@@ -2639,7 +2705,9 @@ class MemoryRuntime:
                             self._vectors.update(zip(missing, got, strict=True))
                         except Exception as exc:  # noqa: BLE001 - a Search embeds it itself, slower
                             log.warning(
-                                "stretch vector for %s not prefetched: %s", thread, str(exc)[:200]
+                                "stretch vector for %s not prefetched: %s",
+                                thread,
+                                sanitize_log_text(exc, limit=200),
                             )
             self._bump_generation(user_id)
 
@@ -2673,7 +2741,9 @@ class MemoryRuntime:
                 try:
                     ok = self._backfill_window(wid, user, first, last, compiled)
                 except CompileFailed as exc:
-                    log.warning("backfill of %s failed: %s", wid, str(exc)[:300])
+                    log.warning(
+                        "backfill of %s failed: %s", wid, sanitize_log_text(exc, limit=300)
+                    )
                     ok = False
                 (done if ok else still).append(wid)
         finally:
@@ -3126,7 +3196,7 @@ class MemoryRuntime:
 
         if self._hyde is None:
             backend = (
-                build_backend(self.config.hyde_backend)
+                build_backend(self.config.hyde_backend, privacy=self.config.privacy)
                 if self.config.hyde_backend
                 else self.backend
             )
@@ -3136,7 +3206,10 @@ class MemoryRuntime:
         try:
             return self._hyde.expand(text)
         except Exception as exc:  # noqa: BLE001 - HyDE is optional: the question alone still searches
-            log.warning("HyDE failed, searching with the question alone: %s", str(exc)[:200])
+            log.warning(
+                "HyDE failed, searching with the question alone: %s",
+                sanitize_log_text(exc, limit=200),
+            )
             return ""
 
     def _fuse(self, user_id: str, text: str, share: float):

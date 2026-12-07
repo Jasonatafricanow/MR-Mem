@@ -24,6 +24,7 @@ from typing import Protocol
 from mr_mem_aml import moves as move_mode
 from mr_mem_aml._http import _ssl_context as _ssl_context
 from mr_mem_aml._http import _urlopen
+from mr_mem_aml.redaction import infer_trust_zone, sanitize_log_text, scrub_egress_text
 from mr_mem_aml.source_store import RawMessage
 
 PROMPT_VERSION = "mr-mem-aml-block-compiler-v3"
@@ -237,8 +238,10 @@ class CommandBackend:
             time.sleep(min(2**attempt, 30))
         if timed_out:
             # a loaded machine or a busy endpoint: retried later (503), never deferred
-            raise CompileTransportError(f"compiler command failed: {last}")
-        raise CompileError(f"compiler command failed: {last}")
+            raise CompileTransportError(
+                f"compiler command failed: {sanitize_log_text(last, limit=500)}"
+            )
+        raise CompileError(f"compiler command failed: {sanitize_log_text(last, limit=500)}")
 
 
 class OpenAICompatibleBackend:
@@ -264,8 +267,14 @@ class OpenAICompatibleBackend:
         temperature: float = 0,
         headers: dict[str, str] | None = None,
         extra_body: dict | None = None,
+        trust_zone: str | None = None,
+        redact_credentials: bool = False,
+        redact_pii: bool = False,
     ) -> None:
         self.url = base_url.rstrip("/") + "/chat/completions"
+        self.trust_zone = infer_trust_zone(base_url, trust_zone)
+        self.redact_credentials = bool(redact_credentials)
+        self.redact_pii = bool(redact_pii)
         self.model, self.api_key_env = model, api_key_env
         self.timeout, self.attempts = timeout, attempts
         self.json_mode, self.max_tokens, self.temperature = json_mode, max_tokens, temperature
@@ -301,6 +310,12 @@ class OpenAICompatibleBackend:
         return headers
 
     def complete(self, prompt: str) -> str:
+        prompt = scrub_egress_text(
+            prompt,
+            trust_zone=self.trust_zone,
+            redact_credentials=self.redact_credentials,
+            redact_pii=self.redact_pii,
+        )
         payload: dict = {
             "model": self.model,
             "temperature": self.temperature,
@@ -343,7 +358,9 @@ class OpenAICompatibleBackend:
                 last = "empty completion"
                 transport = False
             except urllib.error.HTTPError as exc:
-                detail = exc.read()[:500].decode("utf-8", "replace")
+                detail = sanitize_log_text(
+                    exc.read()[:500].decode("utf-8", "replace"), limit=500
+                )
                 last = f"HTTP {exc.code}: {detail}"
                 if exc.code in (400, 422):
                     raise CompileRejectedError(
@@ -363,7 +380,7 @@ class OpenAICompatibleBackend:
                 if retry_after and retry_after.strip().isdigit():
                     wait = min(int(retry_after), 120)
             except Exception as exc:  # noqa: BLE001 - transport retry boundary
-                last = f"{type(exc).__name__}: {exc}"
+                last = f"{type(exc).__name__}: {sanitize_log_text(exc, limit=500)}"
                 transport = True
             if attempt < self.attempts:
                 time.sleep(wait)

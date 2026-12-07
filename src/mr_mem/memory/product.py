@@ -217,6 +217,7 @@ class MemoryProductStore:
             self._conn.execute("PRAGMA query_only=ON")
         else:
             self._conn = sqlite3.connect(path)
+            self._conn.execute("PRAGMA secure_delete=ON")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS memory_attention (
