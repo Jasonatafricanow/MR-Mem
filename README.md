@@ -4,6 +4,9 @@
 
 [![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
 [![privacy](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
+![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 
 **A memory system that keeps what was said as the authority and what it understood as a
 traceable projection.** MR-Mem stores every message as raw evidence, compiles conversations
@@ -27,6 +30,20 @@ raw messages (human / named peers / down-weighted AI) ──BM25 + vectors (RRF)
 SB: minimal complete unit ◀──two-way index (own / pasted / standing)──▶ exact raw spans
    ├─▶ V_matter (propositional) ──▶ stretches (cause→who→when→what→outcome) ──▶ Line / Tree (Path B)
    └─▶ V_logic (sparse relational) ──▶ cross-domain structural discovery (/discover, logic_k)
+```
+
+**One example, end to end** (message text made up; field names and the note text are the real ones from [`compiler.py`](src/mr_mem_aml/compiler.py), [`line_read.py`](src/mr_mem_aml/line_read.py) and [`decision.py`](src/mr_mem_aml/decision.py)):
+
+```text
+raw      r12 [2026-03-02 10:05 Person] Test coverage is at 65% now.
+         r87 [2026-03-20 16:40 Person] Up to 78% after the refactor.
+compile  SB = CompiledBlock(content="Person tracks the project's test coverage",
+                            source_record_ids=("r12", "r87"))    # numbers stay in the raw text
+ask      "What is my test coverage now?" → raw hits r12, r87 → their SB → both lines, with times
+D1       answer "78%": the newer statement wins; r12 is still stored, nothing was overwritten
+ask      "Have I ever set up CI?" → r40 "I set up CI last week" · r95 "I've never set up CI"
+D2       readout opens with "[Note from the memory search: … the person's own messages disagree]"
+         + both quotes; memory shows the conflict and does not pick a winner
 ```
 
 | | |
@@ -121,6 +138,15 @@ increasing compile cost:
      dropped **72%**, and E2E score reached **53.45** overall / **60.00** on clean items (vs
      P1 36.21 / 42.00).
 
+**Known limits.** 59.78 is the platform's re-score of the submitted run; the post-competition
+changes above were made after the run and are not in that number, so their effect on the
+answer score waits for the next AML round. The weakest areas in the preliminary sub-scores (the leaderboard does not
+publish all of them) are personalization and care (E, 47.21: preference following 48.42,
+background and health 46.28) and deletion and forgetting (D3, 20.00): explicit standing instructions are pinned,
+but health context and implicit preferences stay in ordinary gist-only SBs (without attached
+source text in the submitted run), and forget requests are only split out by keyword rather
+than filtered out of retrieval. Details in [technical report §4.1 and §6.4](docs/TECHNICAL_REPORT.md).
+
 **Reading the result.** 59.78 on AML Full is 2.5 points from the top five, and both governance
 sub-scores are among the leaders; the spend is a public, reproducible number (¥135 for the
 Full track, code and configuration on
@@ -182,8 +208,16 @@ how sources are admitted, how Thread and LCE consume the same semantic substrate
 [docs/PATH_A.md](docs/PATH_A.md), the AML adapter in [docs/AML.md](docs/AML.md), server
 deployment in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+## WorkBench multi-agent integration (draft)
+
+- [设计推导与整体框架：为什么 Sidecar 不拥有任务或 Agent Run](docs/WORKBENCH_DESIGN_RATIONALE.md)
+- [Host 用户与 SourceRef 接入契约](docs/WORKBENCH_HOST_CONTRACT.md)
+- [WorkBench 总体业务蓝图](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/PROJECT_BLUEPRINT.md)
+
+上述文件是集成设计草案，尚未接通生产 Host；对 Agent 只有 `write`/`search` 两个工具；MemoryCore 的冻结架构未更改。
+
 ## Status
 
 Research code by one author, developed in the open. `main` holds the measured version;
 `dev` carries work in progress behind switches that default off. What was tried, kept and
-dropped is in the [research log](docs/DEVLOG.md). No license has been chosen yet.
+dropped is in the [research log](docs/DEVLOG.md). Released under the [MIT License](LICENSE).
