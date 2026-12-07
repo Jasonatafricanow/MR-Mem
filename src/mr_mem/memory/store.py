@@ -69,6 +69,7 @@ class CanonicalMemoryStore:
             return
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path)
+        self._conn.execute("PRAGMA secure_delete=ON")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.executescript("""

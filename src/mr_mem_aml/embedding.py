@@ -22,6 +22,7 @@ from pathlib import Path
 from mr_mem.memory.embedding import EmbeddingIdentity
 from mr_mem_aml._http import _ssl_context as _ssl_context
 from mr_mem_aml._http import _urlopen
+from mr_mem_aml.redaction import infer_trust_zone, sanitize_log_text, scrub_egress_text
 
 
 def _post(url: str, body: dict, headers: dict[str, str], timeout: float, attempts: int) -> dict:
@@ -35,13 +36,14 @@ def _post(url: str, body: dict, headers: dict[str, str], timeout: float, attempt
             with _urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            last = f"HTTP {exc.code}: {exc.read()[:300].decode('utf-8', 'replace')}"
+            detail = sanitize_log_text(exc.read()[:300].decode("utf-8", "replace"), limit=300)
+            last = f"HTTP {exc.code}: {detail}"
             if exc.code in (401, 403) and "Authorization" not in headers:
                 last += ' (configure "api_key_env", e.g. "EMBEDDING_API_KEY")'
             if exc.code in (400, 401, 403, 404, 422):
                 break
         except Exception as exc:  # noqa: BLE001 - transport retry boundary
-            last = f"{type(exc).__name__}: {exc}"
+            last = f"{type(exc).__name__}: {sanitize_log_text(exc, limit=300)}"
         if attempt < attempts:
             time.sleep(min(2**attempt, 30))
     raise RuntimeError(f"embedding endpoint failed: {last}")
@@ -63,16 +65,28 @@ class GeminiEmbedding:
         api_key_env: str = "GEMINI_API_KEY",
         timeout: float = 60,
         attempts: int = 4,
+        trust_zone: str | None = None,
+        redact_credentials: bool = False,
+        redact_pii: bool = False,
     ) -> None:
         self._identity = EmbeddingIdentity("gemini-http", model, dimension, "api")
         self.model, self.api_key_env = model, api_key_env
         self.timeout, self.attempts = timeout, attempts
+        self.trust_zone = infer_trust_zone("https://generativelanguage.googleapis.com", trust_zone)
+        self._redact_credentials = bool(redact_credentials)
+        self._redact_pii = bool(redact_pii)
 
     @property
     def identity(self) -> EmbeddingIdentity:
         return self._identity
 
     def embed(self, text: str) -> tuple[float, ...]:
+        text = scrub_egress_text(
+            text,
+            trust_zone=self.trust_zone,
+            redact_credentials=self._redact_credentials,
+            redact_pii=self._redact_pii,
+        )
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:embedContent"
         data = _post(
             url,
@@ -99,6 +113,7 @@ class _VectorCache:
 
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.execute("PRAGMA secure_delete=ON")
         self._db.execute("CREATE TABLE IF NOT EXISTS vec (k TEXT PRIMARY KEY, v BLOB)")
         self._lock = threading.Lock()
         self._prefix = f"{model}|{dimension}|"
@@ -141,9 +156,15 @@ class OpenAICompatibleEmbedding:
         cache_path: str | Path | None = None,
         batch: int = 10,
         workers: int = 4,
+        trust_zone: str | None = None,
+        redact_credentials: bool = False,
+        redact_pii: bool = False,
     ) -> None:
         self._identity = EmbeddingIdentity("openai-compatible-http", model, dimension, "api")
         self.url = base_url.rstrip("/") + "/embeddings"
+        self.trust_zone = infer_trust_zone(base_url, trust_zone)
+        self._redact_credentials = bool(redact_credentials)
+        self._redact_pii = bool(redact_pii)
         self.send_dimensions, self.headers = send_dimensions, dict(headers or {})
         has_auth = any(k.lower() == "authorization" for k in self.headers)
         if api_key_env is None and not has_auth:
@@ -163,12 +184,21 @@ class OpenAICompatibleEmbedding:
         # few dozen messages take 10+ seconds (2026-10-31, behind a 20-second gateway)
         self.batch, self.workers = max(1, int(batch)), max(1, int(workers))
 
+    def _scrub(self, text: str) -> str:
+        return scrub_egress_text(
+            text,
+            trust_zone=self.trust_zone,
+            redact_credentials=self._redact_credentials,
+            redact_pii=self._redact_pii,
+        )
+
     def embed_many(self, texts: list[str]) -> list[tuple[float, ...]]:
         """Vectors of ``texts`` in input order: cached ones from the cache, the rest in batches
         of ``batch`` texts, ``workers`` requests at a time."""
+        scrubbed = [self._scrub(t) for t in texts]
         out: dict[str, tuple[float, ...]] = {}
         missing = []
-        for text in dict.fromkeys(texts):
+        for text in dict.fromkeys(scrubbed):
             known = self._cache.get(text) if self._cache is not None else None
             if known is not None:
                 out[text] = known
@@ -186,7 +216,7 @@ class OpenAICompatibleEmbedding:
                         out[text] = vector
                         if self._cache is not None:
                             self._cache.put(text, vector)
-        return [out[t] for t in texts]
+        return [out[t] for t in scrubbed]
 
     def _auth_headers(self) -> dict[str, str]:
         headers = dict(self.headers)
@@ -215,6 +245,7 @@ class OpenAICompatibleEmbedding:
         return self._identity
 
     def embed(self, text: str) -> tuple[float, ...]:
+        text = self._scrub(text)
         if self._cache is not None and (known := self._cache.get(text)) is not None:
             return known
         vector = self._request(text)
@@ -291,6 +322,9 @@ class ArkEmbedding:
         base_url: str | None = None,
         requests_per_second: float = 4.0,
         concurrency: int = 16,
+        trust_zone: str | None = None,
+        redact_credentials: bool = False,
+        redact_pii: bool = False,
     ) -> None:
         from mr_mem_aml.ark_embed import ArkEmbedder
 
@@ -301,6 +335,9 @@ class ArkEmbedding:
             cache_path=Path(cache_path),
             base_url=base_url,
             requests_per_second=requests_per_second,
+            trust_zone=trust_zone,
+            redact_credentials=redact_credentials,
+            redact_pii=redact_pii,
         )
         self._identity = EmbeddingIdentity("ark", model, dimension, "v1")
 

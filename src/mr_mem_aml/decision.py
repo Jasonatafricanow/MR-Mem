@@ -30,6 +30,7 @@ from dataclasses import dataclass
 
 from mr_mem_aml._http import _ssl_context as _ssl_context
 from mr_mem_aml._http import _urlopen
+from mr_mem_aml.redaction import infer_trust_zone, scrub_egress_text
 
 log = logging.getLogger(__name__)
 
@@ -112,11 +113,18 @@ class DecisionBypass:
     (the Token Plan base, or a Bailian workspace's; not the public dashscope base), "api_key_env",
     "model", "timeout", "workers", "hits"}; the endpoint is that base + "/systemone"."""
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, *, privacy: dict | None = None) -> None:
         base = config.get("base_url") or os.environ.get(config.get("base_url_env", ""), "")
         if not base:
             raise ValueError("decision: no base_url (or its base_url_env is unset)")
         self.url = base.rstrip("/") + "/systemone"
+        self.trust_zone = infer_trust_zone(base, config.get("trust_zone"))
+        self._redact_credentials = (
+            bool(privacy.get("cloud_redact_credentials", True)) if privacy is not None else False
+        )
+        self._redact_pii = (
+            bool(privacy.get("cloud_redact_pii", False)) if privacy is not None else False
+        )
         self.key_env = config.get("api_key_env", "DASHSCOPE_API_KEY")
         self.model = config.get("model", "decision-model-preview")
         self.timeout = float(config.get("timeout", 30))
@@ -141,7 +149,23 @@ class DecisionBypass:
         # the note in front of the readout (``note``); off when the model only judges the hits
         self.notes = bool(config.get("note", True))
 
+    def _scrub_state(self, obj):
+        if isinstance(obj, str):
+            return scrub_egress_text(
+                obj,
+                trust_zone=self.trust_zone,
+                redact_credentials=self._redact_credentials,
+                redact_pii=self._redact_pii,
+            )
+        if isinstance(obj, dict):
+            return {k: self._scrub_state(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._scrub_state(v) for v in obj]
+        return obj
+
     def _ask(self, state: dict, questions: dict) -> dict:
+        if self.trust_zone == "cloud" and (self._redact_credentials or self._redact_pii):
+            state = self._scrub_state(state)
         body = json.dumps({"model": self.model, "state": state, "questions": questions}).encode()
         key = os.environ.get(self.key_env, "")
         for attempt in range(5):

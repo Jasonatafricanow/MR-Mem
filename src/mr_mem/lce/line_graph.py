@@ -168,6 +168,7 @@ class LineGraphStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(_SCHEMA)
         if "kind" not in {row[1] for row in self.conn.execute("PRAGMA table_info(line_edges)")}:

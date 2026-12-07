@@ -29,6 +29,9 @@ class RuntimeConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     auth_token_env: str | None = None
+    admin_token_env: str | None = None
+    scoped_tokens_env: str | None = None
+    privacy: dict[str, Any] | None = None
     compile_concurrency: int = 4  # parallel model calls across different user_ids
     # Search reads on top of raw-message retrieval (the P1 baseline protocol,
     # raw_arm.py); off = the older Block-retrieval base list.
@@ -145,6 +148,40 @@ class RuntimeConfig:
             raise ValueError("embedding.type must be fastembed, openai, gemini or ark")
         if type(self.context_messages) is not int or not 0 <= self.context_messages <= 200:
             raise ValueError("context_messages must be an integer in [0, 200]")
+        if self.admin_token_env is not None and (
+            not isinstance(self.admin_token_env, str) or not self.admin_token_env.strip()
+        ):
+            raise ValueError("admin_token_env must be a nonempty string")
+        if self.scoped_tokens_env is not None and (
+            not isinstance(self.scoped_tokens_env, str) or not self.scoped_tokens_env.strip()
+        ):
+            raise ValueError("scoped_tokens_env must be a nonempty string")
+        if self.privacy is not None:
+            if not isinstance(self.privacy, dict):
+                raise ValueError("privacy must be a JSON object")
+            allowed_privacy = {
+                "ingest_mode",
+                "reject_on_secret",
+                "cloud_redact_credentials",
+                "cloud_redact_pii",
+            }
+            unknown = set(self.privacy) - allowed_privacy
+            if unknown:
+                raise ValueError(f"unknown privacy config keys: {sorted(unknown)}")
+            ingest_mode = self.privacy.get("ingest_mode", "off")
+            if ingest_mode not in ("off", "credentials", "strict_pii"):
+                raise ValueError("privacy.ingest_mode must be 'off', 'credentials' or 'strict_pii'")
+            for bk in ("reject_on_secret", "cloud_redact_credentials", "cloud_redact_pii"):
+                if bk in self.privacy and not isinstance(self.privacy[bk], bool):
+                    raise ValueError(f"privacy.{bk} must be a boolean")
+        for spec_name, spec in (
+            ("compiler", self.compiler),
+            ("embedding", self.embedding),
+            ("decision", self.decision),
+        ):
+            if isinstance(spec, dict) and "trust_zone" in spec:
+                if spec["trust_zone"] not in ("local", "cloud"):
+                    raise ValueError(f"{spec_name}.trust_zone must be 'local' or 'cloud'")
 
     @classmethod
     def load(cls, path: Path | str) -> RuntimeConfig:

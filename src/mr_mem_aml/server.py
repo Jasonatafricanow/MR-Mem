@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.redaction import sanitize_log_text
 from mr_mem_aml.runtime import (
     CompileFailed,
     CompileTransient,
@@ -118,7 +119,11 @@ class RuntimeHost:
                     raise  # 503 with Retry-After; never 200 over a window left half done
                 except CompileFailed as exc:
                     runtime.window_failures += 1
-                    log.warning("window %s not compiled yet: %s", job.window[0], str(exc)[:300])
+                    log.warning(
+                        "window %s not compiled yet: %s",
+                        job.window[0],
+                        sanitize_log_text(exc, limit=300),
+                    )
                     break
                 job = self.call(
                     runtime._window_job, request["user_id"], final=False, request=request
@@ -176,7 +181,9 @@ class RuntimeHost:
                 raise exc
         for exc in failures:  # raw stays searchable; the episode's rest goes to the next pass
             runtime.window_failures += 1
-            log.warning("episode of %s not compiled yet: %s", user, str(exc)[:300])
+            log.warning(
+                "episode of %s not compiled yet: %s", user, sanitize_log_text(exc, limit=300)
+            )
         return windows
 
     def _drive_steps(self, steps):
@@ -241,7 +248,9 @@ class RuntimeHost:
         from mr_mem_aml.runtime import validate_add
 
         try:
-            texts = unit_texts(validate_add(payload)["messages"])
+            texts = unit_texts(
+                validate_add(payload, privacy=self.runtime.config.privacy)["messages"]
+            )
         except InvalidRequest:
             return  # the store answers it
         try:
@@ -325,7 +334,9 @@ class RuntimeHost:
                         self._finish(job, compiled)
             except Exception as exc:  # noqa: BLE001 - raw stays searchable; the next kick retries
                 runtime.window_failures += 1
-                log.warning("background compile of %s stopped: %s", user, str(exc)[:300])
+                log.warning(
+                    "background compile of %s stopped: %s", user, sanitize_log_text(exc, limit=300)
+                )
             with self._guard:
                 if state["again"] or state["final"]:
                     continue
@@ -483,7 +494,59 @@ class RuntimeHost:
             self._owner.shutdown(wait=True)
 
 
-def make_handler(host: RuntimeHost, token: str | None):
+VALID_CAPABILITIES = frozenset({"memory.read", "memory.write", "admin"})
+
+
+def _parse_scoped_tokens(raw: str) -> dict[str, dict]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("scoped_tokens_env must contain valid JSON") from exc
+    if not isinstance(data, dict) or not data:
+        raise ValueError("scoped_tokens_env must be a nonempty JSON object")
+    parsed: dict[str, dict] = {}
+    for tok_key, meta in data.items():
+        if not isinstance(tok_key, str) or not tok_key.strip():
+            raise ValueError("scoped token keys must be nonempty strings")
+        if not isinstance(meta, dict):
+            raise ValueError("scoped token entry must be an object")
+        principal_id = meta.get("principal_id")
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise ValueError("scoped token entry requires nonempty string principal_id")
+        user_ids = meta.get("user_ids")
+        if (
+            not isinstance(user_ids, list)
+            or not user_ids
+            or not all(isinstance(u, str) and u.strip() for u in user_ids)
+        ):
+            raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
+        caps = meta.get("capabilities")
+        if (
+            not isinstance(caps, list)
+            or not caps
+            or not all(isinstance(c, str) and c in VALID_CAPABILITIES for c in caps)
+        ):
+            raise ValueError(
+                f"scoped token entry requires nonempty capabilities subset of "
+                f"{sorted(VALID_CAPABILITIES)}"
+            )
+        parsed[tok_key.strip()] = {
+            "principal_id": principal_id.strip(),
+            "user_ids": [u.strip() for u in user_ids],
+            "capabilities": frozenset(caps),
+        }
+    return parsed
+
+
+def make_handler(
+    host: RuntimeHost,
+    token: str | None,
+    *,
+    admin_token: str | None = None,
+    scoped_tokens: dict[str, dict] | None = None,
+):
+    auth_enabled = token is not None or admin_token is not None or bool(scoped_tokens)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -500,15 +563,61 @@ def make_handler(host: RuntimeHost, token: str | None):
             self.end_headers()
             self.wfile.write(data)
 
-        def _authorized(self) -> bool:
-            if token is None:
-                return True
+        def _presented_token(self) -> str | None:
             # AML auth schemes: "Bearer <t>", "Token <t>", or "X-Api-Key: <t>".
             header = self.headers.get("Authorization", "")
             scheme, _, value = header.partition(" ")
-            if scheme.lower() in ("bearer", "token") and hmac.compare_digest(value.strip(), token):
-                return True
-            return hmac.compare_digest(self.headers.get("X-Api-Key", ""), token)
+            if scheme.lower() in ("bearer", "token") and value.strip():
+                return value.strip()
+            api_key = self.headers.get("X-Api-Key", "")
+            return api_key if api_key else None
+
+        def _authenticate(self) -> dict | None:
+            if not auth_enabled:
+                return {
+                    "principal_id": "anonymous",
+                    "kind": "none",
+                    "user_ids": ["*"],
+                    "capabilities": VALID_CAPABILITIES,
+                }
+            presented = self._presented_token()
+            if not presented:
+                return None
+            if admin_token is not None and hmac.compare_digest(presented, admin_token):
+                return {
+                    "principal_id": "admin",
+                    "kind": "admin",
+                    "user_ids": ["*"],
+                    "capabilities": VALID_CAPABILITIES,
+                }
+            if token is not None and hmac.compare_digest(presented, token):
+                caps = (
+                    frozenset({"memory.read", "memory.write"})
+                    if admin_token is not None
+                    else VALID_CAPABILITIES
+                )
+                return {
+                    "principal_id": "global",
+                    "kind": "global",
+                    "user_ids": ["*"],
+                    "capabilities": caps,
+                }
+            if scoped_tokens:
+                matched = None
+                for tok_key, entry in scoped_tokens.items():
+                    if hmac.compare_digest(presented, tok_key):
+                        matched = entry
+                if matched is not None:
+                    return {
+                        "principal_id": matched["principal_id"],
+                        "kind": "scoped",
+                        "user_ids": matched["user_ids"],
+                        "capabilities": matched["capabilities"],
+                    }
+            return None
+
+        def _authorized(self) -> bool:
+            return self._authenticate() is not None
 
         def do_GET(self):  # noqa: N802
             if self.path.rstrip("/") != "/health":
@@ -516,18 +625,57 @@ def make_handler(host: RuntimeHost, token: str | None):
             self._send(200, host.health())
 
         def do_POST(self):  # noqa: N802
-            if not self._authorized():
+            route = self.path.rstrip("/")
+            principal = self._authenticate()
+            if principal is None:
+                log.warning(
+                    "auth_denied route=%s principal=%s target_user=%s status=%d",
+                    route,
+                    "anonymous",
+                    "",
+                    401,
+                )
                 return self._send(401, {"error": "unauthorized"})
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
+            if length == 0 and route == "/admin/flush":
+                payload = {}
+            elif length <= 0 or length > MAX_BODY:
                 return self._send(400, {"error": "missing or oversized body"})
-            try:
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return self._send(400, {"error": "invalid JSON"})
-            route = self.path.rstrip("/")
+            else:
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return self._send(400, {"error": "invalid JSON"})
             started = time.monotonic()
             user = payload.get("user_id") if isinstance(payload, dict) else None
+
+            if route == "/admin/flush":
+                if "admin" not in principal["capabilities"]:
+                    log.warning(
+                        "auth_denied route=%s principal=%s target_user=%s status=%d",
+                        route,
+                        principal["principal_id"],
+                        sanitize_log_text(user if user is not None else "", limit=64),
+                        403,
+                    )
+                    return self._send(403, {"error": "forbidden: admin capability required"})
+            elif route in ("/add", "/search", "/discover") and principal["kind"] == "scoped":
+                req_cap = "memory.write" if route == "/add" else "memory.read"
+                allowed_users = principal["user_ids"]
+                user_ok = (
+                    isinstance(user, str)
+                    and bool(user.strip())
+                    and ("*" in allowed_users or user in allowed_users)
+                )
+                if req_cap not in principal["capabilities"] or not user_ok:
+                    log.warning(
+                        "auth_denied route=%s principal=%s target_user=%s status=%d",
+                        route,
+                        principal["principal_id"],
+                        sanitize_log_text(user if user is not None else "", limit=64),
+                        403,
+                    )
+                    return self._send(403, {"error": "forbidden: scope or capability denied"})
 
             def done(body: dict) -> None:  # one line per request: who, how long, what came back
                 kinds = ""
@@ -567,21 +715,27 @@ def make_handler(host: RuntimeHost, token: str | None):
                 return self._send(404, {"error": "not found"})
             except ConflictingReplay as exc:
                 # 409 is retried by AML; a payload conflict is permanent.
-                return self._send(422, {"error": str(exc)})
+                return self._send(422, {"error": sanitize_log_text(exc, limit=300)})
             except InvalidRequest as exc:
-                return self._send(400, {"error": str(exc)})
+                return self._send(400, {"error": sanitize_log_text(exc, limit=300)})
             except RetryableError as exc:
+                safe = sanitize_log_text(exc, limit=300)
                 log.warning(
                     "%s user=%s status=503 ms=%d: %s",
                     route,
                     user,
                     (time.monotonic() - started) * 1000,
-                    exc,
+                    safe,
                 )
-                return self._send(503, {"error": str(exc)}, {"Retry-After": "10"})
+                return self._send(503, {"error": safe}, {"Retry-After": "10"})
             except Exception as exc:  # noqa: BLE001 - HTTP boundary
-                log.exception("unhandled failure on %s", route)
-                return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
+                log.error(
+                    "unhandled failure on %s: %s: %s",
+                    route,
+                    type(exc).__name__,
+                    sanitize_log_text(exc, limit=500),
+                )
+                return self._send(500, {"error": f"{type(exc).__name__}: internal server error"})
 
     return Handler
 
@@ -595,15 +749,35 @@ def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
     token = os.environ.get(config.auth_token_env) if config.auth_token_env else None
     if config.auth_token_env and not (token and token.strip()):
         raise ValueError("configured authentication environment variable is missing or empty")
+    token = token.strip() if token else None
+
+    admin_token = os.environ.get(config.admin_token_env) if config.admin_token_env else None
+    if config.admin_token_env and not (admin_token and admin_token.strip()):
+        raise ValueError("configured admin_token_env environment variable is missing or empty")
+    admin_token = admin_token.strip() if admin_token else None
+
+    scoped_tokens: dict[str, dict] | None = None
+    if config.scoped_tokens_env:
+        raw_scoped = os.environ.get(config.scoped_tokens_env)
+        if not (raw_scoped and raw_scoped.strip()):
+            raise ValueError(
+                "configured scoped_tokens_env environment variable is missing or empty"
+            )
+        scoped_tokens = _parse_scoped_tokens(raw_scoped)
+
     # No-auth mode is a local development contract, never a public listener.
     import ipaddress
+
     try:
         loopback = ipaddress.ip_address(config.host).is_loopback
     except ValueError:
         loopback = config.host.lower() == "localhost"
-    if not token and not loopback:
-        raise ValueError("non-loopback listeners require auth_token_env authentication")
-    return _Server((config.host, config.port), make_handler(host, token))
+    if not (token or scoped_tokens) and not loopback:
+        raise ValueError("non-loopback listeners require authentication")
+    return _Server(
+        (config.host, config.port),
+        make_handler(host, token, admin_token=admin_token, scoped_tokens=scoped_tokens),
+    )
 
 
 def serve(config: RuntimeConfig) -> None:

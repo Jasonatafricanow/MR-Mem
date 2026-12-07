@@ -116,6 +116,7 @@ class TenseStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        self.conn.execute("PRAGMA secure_delete=ON")
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS said (
