@@ -694,7 +694,6 @@ class SemanticCompiler:
                     analysis_same=same_pairs,
                     speakers=used_speakers,
                     interleaved=interleaved,
-                    auto_cohabit=True,
                 )
 
             def extract(raw: str):
@@ -704,9 +703,6 @@ class SemanticCompiler:
             data = self._ask_json(prompt, check, extract)
             raw_ans = answer[0] if answer else ""
             analysis_breaks = move_mode.extract_analysis_break_ms(raw_ans)
-            analysis_same = move_mode.extract_analysis_same_merges(
-                raw_ans, interleaved=interleaved
-            )
             sbs = move_mode.parse_step1_chat(
                 data,
                 used_roles,
@@ -718,8 +714,6 @@ class SemanticCompiler:
                 trimmed=trimmed_sources,
                 speakers=used_speakers,
                 interleaved=interleaved,
-                analysis_same=analysis_same,
-                sessions=sessions,
             )
             # the compiler stops where its SBs close (design 4.7); what it left opens the next
             # window

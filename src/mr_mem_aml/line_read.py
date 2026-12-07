@@ -85,6 +85,13 @@ FORGET = {
         " names; everything else the person has said still holds]"
     ),
 }
+CONFLICT = {
+    "zh": "【人在不同时间给出的互斥陈述：以下记录彼此冲突且均未撤回，列出各自时间与原话供核对】",
+    "en": (
+        "[Conflicting statements by the person at different times: these records directly"
+        " contradict each other and both stand — review both timestamps and exact words]"
+    ),
+}
 FORGOT = re.compile(
     r"\bforget\b|\bforgotten\b|忘掉|忘记|忘了", re.I
 )  # an SB written as a request to forget
@@ -3249,47 +3256,44 @@ def compose(
                 carried.add(record)
     part_of: dict[str, str] = {}
     known_parts: dict[str, dict] = {}
+    active_conflict_adj: dict[str, set[str]] = {}
+    if conflict_tails or any(conflicts(b) for b in shown):
+        for b in shown:
+            for c in (*conflict_pairs.get(b, ()), *conflicts(b)):
+                if c != b and c in shown:
+                    active_conflict_adj.setdefault(b, set()).add(c)
+                    active_conflict_adj.setdefault(c, set()).add(b)
+    conflict_members: set[str] = set(active_conflict_adj)
+    conflict_groups: list[set[str]] = []
+    if conflict_members:
+        seen_c: set[str] = set()
+        for b in sorted(
+            conflict_members, key=lambda x: (rank.get(x, len(hits)), *_order(step(x)), x)
+        ):
+            if b in seen_c:
+                continue
+            comp: set[str] = set()
+            stack = [b]
+            while stack:
+                cur = stack.pop()
+                if cur in seen_c:
+                    continue
+                seen_c.add(cur)
+                comp.add(cur)
+                stack.extend(active_conflict_adj[cur] - seen_c)
+            conflict_groups.append(comp)
+    non_conflict = shown - conflict_members if conflict_members else shown
     if policy.by_stretch:  # the SBs found, by the part of the line they are in
         known_parts = _threads_cached()
-        part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in shown}
-        groups = [{b for b in shown if part_of.get(b) == t} for t in set(part_of.values())]
-        groups += [{b} for b in shown if b not in part_of]
-        # Co-locate singleton/standalone contradicting pairs in the same group so both
-        # timestamped statements sit side-by-side chronologically.
-        if conflict_tails or any(conflicts(b) for b in shown):
-            g_map = {b: idx for idx, g in enumerate(groups) for b in g}
-            g_uf = list(range(len(groups)))
-
-            def _gfind(x: int) -> int:
-                while g_uf[x] != x:
-                    g_uf[x] = g_uf[g_uf[x]]
-                    x = g_uf[x]
-                return x
-
-            for b in shown:
-                for c in (*conflict_pairs.get(b, ()), *conflicts(b)):
-                    if c in g_map and b in g_map:
-                        ra, rb = _gfind(g_map[b]), _gfind(g_map[c])
-                        if ra != rb:
-                            ga_sz = sum(
-                                len(groups[k]) for k in range(len(groups)) if _gfind(k) == ra
-                            )
-                            gb_sz = sum(
-                                len(groups[k]) for k in range(len(groups)) if _gfind(k) == rb
-                            )
-                            if (
-                                (ga_sz == 1 or part_of.get(b) is None)
-                                and (gb_sz == 1 or part_of.get(c) is None)
-                            ) or (
-                                len(groups[g_map[b]]) == 1 and len(groups[g_map[c]]) == 1
-                            ):
-                                g_uf[rb] = ra
-            merged_groups: dict[int, set[str]] = {}
-            for idx, g in enumerate(groups):
-                merged_groups.setdefault(_gfind(idx), set()).update(g)
-            groups = list(merged_groups.values())
+        part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in non_conflict}
+        groups = [{b for b in non_conflict if part_of.get(b) == t} for t in set(part_of.values())]
+        groups += [{b} for b in non_conflict if b not in part_of]
+        if conflict_groups:
+            groups.extend(conflict_groups)
     else:
-        groups = pieces(shown, lambda b: [*parents(b), *conflicts(b)])
+        groups = pieces(non_conflict, lambda b: [*parents(b), *conflicts(b)])
+        if conflict_groups:
+            groups.extend(conflict_groups)
     has_tree_edges = tree_of is not None and bool(extra)
     if single_item or len(groups) <= 1:
         ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
@@ -3370,7 +3374,14 @@ def compose(
                     uf[rb] = ra
 
             tree_first_g: dict[int, int] = {}
+            conflict_g_idxs = (
+                {i for i, g in enumerate(groups) if g <= conflict_members}
+                if conflict_members
+                else set()
+            )
             for idx, g in enumerate(groups):
+                if idx in conflict_g_idxs:
+                    continue
                 for b in g:
                     if has_tree_edges and (ftid := tree_of(b)) is not None:
                         if ftid in tree_first_g:
@@ -3388,7 +3399,7 @@ def compose(
                     for p in parents(b):
                         linked_bs.extend(parents(p))
                     for lb in linked_bs:
-                        if lb in g_of_b:
+                        if lb in g_of_b and g_of_b[lb] not in conflict_g_idxs:
                             _union(idx, g_of_b[lb])
                     if b in part_of and known_parts:
                         cur = part_of[b]
@@ -3445,8 +3456,11 @@ def compose(
     # order before chronological emission so earlier steps never starve rank-#0 hits.
     listed_by_idx: dict[int, str] = {}
     if policy.sb_raw:
-        for idx, _g_clean, chain, _best, _head in sorted(prepared, key=lambda p: (p[3], p[0])):
-            listed_piece = words([b for b in chain if b in found or b in promoted_set])
+        for idx, g_clean, chain, _best, _head in sorted(prepared, key=lambda p: (p[3], p[0])):
+            is_conflict_grp = bool(conflict_members and g_clean <= conflict_members)
+            listed_piece = words(
+                [b for b in chain if b in found or b in promoted_set or is_conflict_grp]
+            )
             if policy.pathb_raw_max_chars > 0 and pathb_raw_budget[0] > 0:
                 extra_listed = pathb_words([b for b in chain if b in extra_set and said(b)])
                 if extra_listed:
@@ -3462,29 +3476,37 @@ def compose(
         inline_words = words(updates)
     for idx, g_clean, chain, best, head in prepared:
         listed = listed_by_idx.get(idx, "")
-        # a stretch with no summary yet reads as a plain line, not an empty part header
-        pid = part_of.get(chain[0])
-        same_part = bool(pid and all(part_of.get(x) == pid for x in chain))
-        has_part_sum = bool(same_part and (known_parts[pid].get("summary") or "").strip())
-        if policy.omit_singleton_stretch_summary and len(chain) == 1 and not (idx == 0 and inline):
-            has_part_sum = False
+        is_conflict_grp = bool(conflict_members and g_clean <= conflict_members)
+        if is_conflict_grp:
+            hdr = CONFLICT[lang]
+        else:
+            # a stretch with no summary yet reads as a plain line, not an empty part header
+            pid = part_of.get(chain[0])
+            same_part = bool(pid and all(part_of.get(x) == pid for x in chain))
+            has_part_sum = bool(same_part and (known_parts[pid].get("summary") or "").strip())
+            if (
+                policy.omit_singleton_stretch_summary
+                and len(chain) == 1
+                and not (idx == 0 and inline)
+            ):
+                has_part_sum = False
+            hdr = PART[lang] + "\n" + part_summary(pid) if has_part_sum else line_head
         items.append(
             {
                 "id": f"line:{head}",
                 "kind": "line",
-                "content": (
-                    PART[lang] + "\n" + part_summary(pid)
-                    if has_part_sum
-                    else line_head
-                )
+                "content": hdr
                 + "\n"
-                + show(chain, lambda b: b in rank, hung_under)
+                + show(chain, lambda b, _ic=is_conflict_grp: b in rank or _ic, hung_under)
                 + listed,
                 "score": float(score_top - idx),
                 "occurred_at": step(head).time,
                 "_evict_rank": best,
                 "_protect": bool(
-                    best == 0 or (g_clean & settled_tails) or (g_clean & conflict_tails)
+                    is_conflict_grp
+                    or best == 0
+                    or (g_clean & settled_tails)
+                    or (g_clean & conflict_tails)
                 ),
             }
         )
