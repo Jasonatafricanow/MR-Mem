@@ -14,6 +14,7 @@
 | [LCE_HANDOFF_1201.md](LCE_HANDOFF_1201.md) | 12-01 阶段交接笔记：Line 形态、Tree 空间收拢与双向索引现状盘点 | 记录（12-01） |
 | [FIELD_POSTMORTEM_1206.md](FIELD_POSTMORTEM_1206.md) | 12-06 外部真实语料烟测复盘：否掉三版扩架构方案，回到源码修补分词、锚点排队与常驻块三个小卡口 | 记录（12-06） |
 | [SELECTIVE_READOUT_AND_FOREST_1206.md](SELECTIVE_READOUT_AND_FOREST_1206.md) | 12-06 跨会话结算验收、真 `V_matter` 重编、1,464 次端到端对照、14 变体消融与视界门控证据森林合流报告 | 记录（12-06） |
+| [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md) | 12-07 内核原语对齐、15 臂配对与五桶失分账本、读出侧倒 U 型极值定界及转向 P1-H 校准与编译期双破壁路线图 | 记录（12-07） |
 | [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | AML 2026 第二轮技术报告：系统结构、开发测量、正式评测和复盘 | 记录（10-31 – 11-02） |
 
 ## 结构与边界
