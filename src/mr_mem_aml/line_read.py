@@ -86,11 +86,18 @@ FORGET = {
     ),
 }
 CONFLICT = {
-    "zh": "【人在不同时间给出的互斥陈述：以下记录彼此冲突且均未撤回，列出各自时间与原话供核对】",
-    "en": (
-        "[Conflicting statements by the person at different times: these records directly"
-        " contradict each other and both stand — review both timestamps and exact words]"
+    "zh": (
+        "【人在不同时间给出的冲突陈述：以下记录间存在显式矛盾关系且均未撤回，"
+        "列出各自时间与原话供核对】"
     ),
+    "en": (
+        "[Conflicting statements by the person at different times: explicit unresolved"
+        " contradiction links exist among the records below — review timestamps and exact words]"
+    ),
+}
+CONFLICT_WITH = {
+    "zh": "（与 {} 显式冲突）",
+    "en": "(explicitly contradicts {})",
 }
 FORGOT = re.compile(
     r"\bforget\b|\bforgotten\b|忘掉|忘记|忘了", re.I
@@ -1306,7 +1313,7 @@ def select_elastic_anchors(
         return rel_cache[b]
 
     def _can_follow_after(cur: str, nxt: str) -> bool:
-        if not sb_to_part or _same_stretch(cur, nxt):
+        if _same_stretch(cur, nxt):
             return True
         if has_emb and max_admitted_rel > 0.0:
             return _rel_of(nxt) >= 0.55 * max_admitted_rel
@@ -1523,6 +1530,10 @@ def forgotten_targets(
             return single in cand_toks
         return cand_b is not None and bool(target_toks & _line_tokens(cand_b))
 
+    def _num_conflict(o_toks: set[str], l_toks: set[str], ctoks: set[str]) -> bool:
+        o_nums = {t for t in (o_toks | l_toks) if any(ch.isdigit() for ch in t)}
+        return bool(o_nums and not (o_nums <= ctoks))
+
     def _matches(
         obj_phrase: str,
         obj_toks: set[str],
@@ -1531,6 +1542,8 @@ def forgotten_targets(
         cand_toks: set[str],
         cand_b: str | None = None,
     ) -> bool:
+        if _num_conflict(obj_toks, line_toks, cand_toks):
+            return False
         if _matches_toks(obj_toks, cand_toks, cand_b) or _matches_toks(
             line_toks, cand_toks, cand_b
         ):
@@ -1586,19 +1599,23 @@ def forgotten_targets(
         *,
         f_sb_id: str,
         usable: bool,
-        u_toks: set[str],
+        o_toks: set[str],
+        l_toks: set[str],
         o_phrase: str,
     ) -> bool:
-        """Guard Tier 1 / Tier 3 structural fallbacks against sealing a completely orthogonal
+        """Guard Tier 1 / Tier 3 structural fallbacks against sealing a near-semantic sibling or
         unrelated preference when the forget directive explicitly names an object."""
         if not usable:
             return True
-        if u_toks & _cand_tokens(cand_b):
+        ctoks = _cand_tokens(cand_b)
+        if _num_conflict(o_toks, l_toks, ctoks):
+            return False
+        if _matches_toks(o_toks, ctoks, cand_b) or _matches_toks(l_toks, ctoks, cand_b):
             return True
         if embed_text is not None and o_phrase:
-            if _cos_text(o_phrase, _cand_matter(cand_b)) >= 0.16:
+            if _cos_text(o_phrase, _cand_matter(cand_b)) >= 0.54:
                 return True
-        if similarity is not None and similarity(cand_b, f_sb_id) >= 0.16:
+        if similarity is not None and similarity(cand_b, f_sb_id) >= 0.58:
             return True
         return False
 
@@ -1617,30 +1634,9 @@ def forgotten_targets(
 
         matched_for_f: set[str] = set()
 
-        # Tier 1: Explicit compiled causal parent edge (f_sb --after--> retracted SB)
-        for p in parents(f_sb):
-            if p == f_sb or p in forget_set:
-                continue
-            ps = step(p)
-            if ps is None or not ps.text:
-                continue
-            if (
-                _chrono_strictly_before(ps, f_step)
-                and _tier_sem_ok(
-                    p, f_sb_id=f_sb, usable=has_usable_toks, u_toks=union_toks, o_phrase=obj_phrase
-                )
-                and not _is_reaffirmed(
-                    f_step,
-                    f_sb,
-                    obj_phrase if has_usable_toks else "",
-                    obj_toks if has_usable_toks else set(),
-                    line_toks if has_usable_toks else set(),
-                    p,
-                )
-            ):
-                matched_for_f.add(p)
-
-        # Tier 2: Unwrapped target-object lexical + dense alignment across earlier SBs
+        # Tier 2 first when the directive explicitly names an object: unwrapped target-object
+        # lexical + dense alignment across earlier SBs, preventing Tier 1 parent collateral seal
+        # when the true target exists elsewhere in history.
         if has_usable_toks:
             for b in all_blocks:
                 if b in forget_set or b in matched_for_f:
@@ -1649,6 +1645,36 @@ def forgotten_targets(
                 if bs is not None and _chrono_strictly_before(bs, f_step):
                     if _matches(obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b):
                         matched_for_f.add(b)
+
+        # Tier 1: Explicit compiled causal parent edge (f_sb --after--> retracted SB),
+        # only when Tier 2 found no target or the directive is purely anaphoric.
+        if not matched_for_f:
+            for p in parents(f_sb):
+                if p == f_sb or p in forget_set:
+                    continue
+                ps = step(p)
+                if ps is None or not ps.text:
+                    continue
+                if (
+                    _chrono_strictly_before(ps, f_step)
+                    and _tier_sem_ok(
+                        p,
+                        f_sb_id=f_sb,
+                        usable=has_usable_toks,
+                        o_toks=obj_toks,
+                        l_toks=line_toks,
+                        o_phrase=obj_phrase,
+                    )
+                    and not _is_reaffirmed(
+                        f_step,
+                        f_sb,
+                        obj_phrase if has_usable_toks else "",
+                        obj_toks if has_usable_toks else set(),
+                        line_toks if has_usable_toks else set(),
+                        p,
+                    )
+                ):
+                    matched_for_f.add(p)
 
         # Tier 3: Same-stretch immediate predecessor fallback (when compiler placed f_sb right
         # after the retracted turn in the same stretch without an explicit parent edge)
@@ -1670,7 +1696,8 @@ def forgotten_targets(
                         prev_b,
                         f_sb_id=f_sb,
                         usable=has_usable_toks,
-                        u_toks=union_toks,
+                        o_toks=obj_toks,
+                        l_toks=line_toks,
                         o_phrase=obj_phrase,
                     )
                     and not _is_reaffirmed(
@@ -2390,12 +2417,17 @@ def compose(
         chain: list[str],
         whole: Callable[[str], bool] = lambda b: True,
         hung: Callable[[str], Sequence[str]] = lambda b: (),
+        notes: dict[str, str] | None = None,
     ) -> str:
         """The steps in order; with "told", each SB of the assistant by its first line under the
         person's step it answers (the nearest step of the person above it here), or where it is.
         ``hung``: the raw hits given right under their step."""
         if policy.assistant == "step":
-            return "\n".join(x for b in chain for x in (line(b, whole(b)), *hung(b)))
+            return "\n".join(
+                x
+                for b in chain
+                for x in (line(b, whole(b)) + (notes.get(b, "") if notes else ""), *hung(b))
+            )
         here, under = set(chain), {}
         for b in chain:
             if said(b):
@@ -2415,7 +2447,7 @@ def compose(
         for b in chain:
             if said(b):
                 out += [
-                    line(b, whole(b)),
+                    line(b, whole(b)) + (notes.get(b, "") if notes else ""),
                     *hung(b),
                     *(x for a in under.get(b, ()) for x in (told(a, "  - "), *hung(a))),
                 ]
@@ -3474,8 +3506,22 @@ def compose(
     for idx, g_clean, chain, best, head in prepared:
         listed = listed_by_idx.get(idx, "")
         is_conflict_grp = bool(conflict_members and g_clean <= conflict_members)
+        conflict_notes: dict[str, str] | None = None
         if is_conflict_grp:
             hdr = CONFLICT[lang]
+            if len(g_clean) >= 3 and any(
+                len(active_conflict_adj.get(cb, set()) & g_clean) < len(g_clean) - 1
+                for cb in g_clean
+            ):
+                conflict_notes = {}
+                for cb in chain:
+                    peers = sorted(
+                        active_conflict_adj.get(cb, set()) & g_clean,
+                        key=lambda pb: (*_order(step(pb)), pb),
+                    )
+                    if peers:
+                        tags = ", ".join(f"[{t}]" if (t := at_b(pb)) else pb for pb in peers)
+                        conflict_notes[cb] = f" {CONFLICT_WITH[lang].format(tags)}"
         else:
             # a stretch with no summary yet reads as a plain line, not an empty part header
             pid = part_of.get(chain[0])
@@ -3494,7 +3540,12 @@ def compose(
                 "kind": "line",
                 "content": hdr
                 + "\n"
-                + show(chain, lambda b, _ic=is_conflict_grp: b in rank or _ic, hung_under)
+                + show(
+                    chain,
+                    lambda b, _ic=is_conflict_grp: b in rank or _ic,
+                    hung_under,
+                    conflict_notes,
+                )
                 + listed,
                 "score": float(score_top - idx),
                 "occurred_at": step(head).time,
