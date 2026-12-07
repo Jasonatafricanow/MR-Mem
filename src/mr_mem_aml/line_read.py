@@ -844,6 +844,16 @@ _CHRONO_QUERY_RE = re.compile(
     r"|按时间顺序|时间先后顺序|先后顺序|发生顺序|按先后排列|时间线顺序",
     re.I,
 )
+_TEMPORAL_SPAN_QUERY_RE = re.compile(
+    r"\b(?:how\s+(?:long|many\s+(?:days?|weeks?|months?|years?|hours?|minutes?|times?))"
+    r"|(?:days?|weeks?|months?|years?|hours?)\s+(?:between|apart|after|before|later|earlier)"
+    r"|before\s+or\s+after|earlier\s+or\s+later"
+    r"|which\s+(?:came|happened|occurred)\s+(?:first|earlier|later|before|after)"
+    r"|between\s+.{1,60}\s+and\s+|elapsed|duration|time\s+(?:span|gap|passed|between)"
+    r"|when\s+did|what\s+date|how\s+much\s+time|timeline|order\s+in\s+which)\b"
+    r"|(?:多久|几天|几周|几个月|几年|间隔|相隔|先后|哪件事先|什么时候|哪一天|日期)",
+    re.I,
+)
 _ASKS_ASSISTANT_RE = re.compile(
     r"\b(?:assistant|chatbot|ai)\s+(?:recommend|suggest|explain|advise|propose|mention|list"
     r"|provide|tell|told|gave|give|show|wrote|write|said|say)"
@@ -912,6 +922,12 @@ def question_stem(question: str) -> str:
 def is_chronological_query(question: str) -> bool:
     """True only when the question stem explicitly asks for chronological/event ordering."""
     return bool(_CHRONO_QUERY_RE.search(question_stem(question)))
+
+
+def _is_temporal_or_order_query(question: str) -> bool:
+    """True for chronological ordering or temporal-span / comparison queries."""
+    stem = question_stem(question)
+    return bool(_CHRONO_QUERY_RE.search(stem) or _TEMPORAL_SPAN_QUERY_RE.search(stem))
 
 
 def query_asks_assistant(question: str) -> bool:
@@ -1237,11 +1253,16 @@ def select_elastic_anchors(
                 return True
         return False
 
+    eff_rel_ratio = (
+        min(policy.elastic_rel_ratio, 0.55)
+        if _is_temporal_or_order_query(question)
+        else policy.elastic_rel_ratio
+    )
     for b in pool_raw:
         if b in admitted_set:
             continue
         cond_a = (
-            (rel_cache[b] >= policy.elastic_rel_ratio * max_admitted_rel)
+            (rel_cache[b] >= eff_rel_ratio * max_admitted_rel)
             if has_emb and max_admitted_rel > 0.0
             else (
                 bool(rrf_scores)
@@ -1556,6 +1577,27 @@ def forgotten_targets(
                 return True
         return False
 
+    def _tier_sem_ok(
+        cand_b: str,
+        *,
+        f_sb_id: str,
+        usable: bool,
+        u_toks: set[str],
+        o_phrase: str,
+    ) -> bool:
+        """Guard Tier 1 / Tier 3 structural fallbacks against sealing a completely orthogonal
+        unrelated preference when the forget directive explicitly names an object."""
+        if not usable:
+            return True
+        if u_toks & _cand_tokens(cand_b):
+            return True
+        if embed_text is not None and o_phrase:
+            if _cos_text(o_phrase, _cand_matter(cand_b)) >= 0.16:
+                return True
+        if similarity is not None and similarity(cand_b, f_sb_id) >= 0.16:
+            return True
+        return False
+
     for f_sb in forget_sbs:
         f_step = step(f_sb)
         if f_step is None:
@@ -1578,13 +1620,19 @@ def forgotten_targets(
             ps = step(p)
             if ps is None or not ps.text:
                 continue
-            if _chrono_strictly_before(ps, f_step) and not _is_reaffirmed(
-                f_step,
-                f_sb,
-                obj_phrase if has_usable_toks else "",
-                obj_toks if has_usable_toks else set(),
-                line_toks if has_usable_toks else set(),
-                p,
+            if (
+                _chrono_strictly_before(ps, f_step)
+                and _tier_sem_ok(
+                    p, f_sb_id=f_sb, usable=has_usable_toks, u_toks=union_toks, o_phrase=obj_phrase
+                )
+                and not _is_reaffirmed(
+                    f_step,
+                    f_sb,
+                    obj_phrase if has_usable_toks else "",
+                    obj_toks if has_usable_toks else set(),
+                    line_toks if has_usable_toks else set(),
+                    p,
+                )
             ):
                 matched_for_f.add(p)
 
@@ -1614,6 +1662,13 @@ def forgotten_targets(
                     and prev_s is not None
                     and prev_s.text
                     and _chrono_strictly_before(prev_s, f_step)
+                    and _tier_sem_ok(
+                        prev_b,
+                        f_sb_id=f_sb,
+                        usable=has_usable_toks,
+                        u_toks=union_toks,
+                        o_phrase=obj_phrase,
+                    )
                     and not _is_reaffirmed(
                         f_step,
                         f_sb,
@@ -1640,28 +1695,31 @@ def forgotten_targets(
                 ):
                     sealed_records.add(r)
 
-    if hard_isolation:
-        sealed_blocks.update(forget_set)
-
+    # Fact-hard-seal + scoped-tombstone:
+    # Keep `sealed_blocks` strictly for forgotten target facts (never blind-sealing the
+    # forget directive SB itself, so a concise third-person FORGET tombstone stays available).
+    # Under `hard_isolation`, also seal raw human & AI records owned by forget directives
+    # (and their adjacent seq+1 AI acks) so directive raw text never leaks or pollutes readout.
+    rec_seal_blocks = (sealed_blocks | forget_set) if hard_isolation else sealed_blocks
     rec_pool = (
         set(candidate_records)
         | set(all_records)
-        | {r for b in sealed_blocks for r in sources(b)}
+        | {r for b in rec_seal_blocks for r in sources(b)}
     )
-    if sealed_blocks:
+    if rec_seal_blocks:
         for r in rec_pool:
             owners = [
                 b for b in blocks_of(r) if (st := step(b)) is not None and st.text
-            ] or [b for b in sealed_blocks if r in sources(b)]
+            ] or [b for b in rec_seal_blocks if r in sources(b)]
             if (
                 owners
                 and (hard_isolation or not (set(owners) & forget_set))
-                and all(b in sealed_blocks for b in owners)
+                and all(b in rec_seal_blocks for b in owners)
             ):
                 sealed_records.add(r)
         # Collateral sealing 1: AI records co-occurring inside any sealed SB (unless owned by an
         # unsealed independent SB).
-        for b in sealed_blocks:
+        for b in rec_seal_blocks:
             for r in sources(b):
                 if r in sealed_records:
                     continue
@@ -1671,7 +1729,7 @@ def forgotten_targets(
                 ai_owners = [
                     ob for ob in blocks_of(r) if (st := step(ob)) is not None and st.text
                 ]
-                if not ai_owners or all(ob in sealed_blocks for ob in ai_owners):
+                if not ai_owners or all(ob in rec_seal_blocks for ob in ai_owners):
                     sealed_records.add(r)
     # Collateral sealing 2: adjacent same-session seq+1 assistant echo right after a sealed human
     # message (closes u_hit=0 / a_hit=1 leakage without touching unrelated human topics).
@@ -1829,9 +1887,47 @@ def compose(
         if fill_records is not None:
             fill_records = [r for r in fill_records if r not in sealed_records]
 
+    standing_set = set(standing)
+    all_forget_pool: list[str] = []
+    if policy.hard_forget_isolation:
+        cand_f = list(
+            dict.fromkeys(
+                [
+                    *standing,
+                    *all_blocks,
+                    *ranked,
+                    *hit_blocks,
+                    *(by for _, by in explicit_forgotten if by),
+                ]
+            )
+        )
+        explicit_bys = {by for _, by in explicit_forgotten if by}
+        all_forget_pool = sorted(
+            [
+                b
+                for b in cand_f
+                if b not in sealed_blocks
+                and (st := step(b)) is not None
+                and st.text
+                and (
+                    b in explicit_bys
+                    or _is_forget_directive_sb(st.text, is_standing=(b in standing_set))
+                )
+            ],
+            key=lambda b: (*_order(step(b)), b),
+        )
+    all_forget_set = set(all_forget_pool)
+    active_cands_for_forget = (
+        set(ranked[: max(policy.sbs, 16)]) | set(hit_blocks)
+    )
+
     if policy.elastic_anchors:
         if elastic_applied:
-            top = [b for b in dict.fromkeys([*ranked, *hit_blocks]) if b not in sealed_blocks]
+            top = [
+                b
+                for b in dict.fromkeys([*ranked, *hit_blocks])
+                if b not in sealed_blocks and b not in all_forget_set
+            ]
         else:
             _, top = select_elastic_anchors(
                 question,
@@ -1849,7 +1945,7 @@ def compose(
                 relevance=relevance,
                 rrf_scores=rrf_scores,
                 priority_anchors=priority_anchors,
-                sealed_blocks=sealed_blocks,
+                sealed_blocks=sealed_blocks | all_forget_set,
                 threads=threads,
             )
     else:
@@ -1862,8 +1958,8 @@ def compose(
                 else hit_blocks
             )
             top = list(dict.fromkeys([*top, *hb]))
-        if sealed_blocks:
-            top = [b for b in top if b not in sealed_blocks]
+        if sealed_blocks or all_forget_set:
+            top = [b for b in top if b not in sealed_blocks and b not in all_forget_set]
     # an earlier version stays findable but is not to be applied (user 11-10): a step later
     # settled (done, called off, replaced by a new arrangement) brings the step that settled it,
     # as one the search found, so the two are read together in the order they were said
@@ -1919,7 +2015,7 @@ def compose(
         )
 
     standing_raw_records: set[str] = set()
-    if standing and policy.standing_mode != "off":
+    if (standing or all_forget_pool) and policy.standing_mode != "off":
         chain = sorted(standing, key=lambda b: (*_order(step(b)), b))
         q_st_terms = {
             t for t in lexical_tokens(question) if len(t) > 1 and t not in _QUERY_STOPWORDS
@@ -1942,17 +2038,69 @@ def compose(
                 "[] ", "", 1
             )
 
+        def said_as_first(b: str) -> str:
+            first = unmarked(step(b).text).split("\n")[0].strip()
+            return f"[{at_b(b)}] {first}".replace("[ ", "[", 1).replace("[] ", "", 1)
+
         # a request to forget is scoped to the one thing it names: given apart and said so, as
         # listed among the standing instructions it read as "keep away from all of this"
         # (PersonaMem: related preferences never asked to be forgotten were avoided too).
-        # Under hard_forget_isolation, FORGOT directives are physically sealed and never rendered
-        # (zero pink-elephant leakage).
+        # Under hard_forget_isolation (fact-hard-seal + scoped-tombstone): forgotten facts and
+        # echoes are physically sealed (`u_hit=0, a_hit=0`), while concise third-person FORGET
+        # tombstone lines stay available on-demand (never expanding raw directive/ack text).
         if policy.hard_forget_isolation:
-            forget = []
+            q_stem_terms = substantive_query_tokens(question, stem_only=True)
+            explicit_by_to_targets: dict[str, list[str]] = {}
+            for t_mid, by_mid in explicit_forgotten:
+                if by_mid:
+                    explicit_by_to_targets.setdefault(by_mid, []).append(t_mid)
+
+            def _forget_obj_terms(fb: str) -> set[str]:
+                first = STAMP.sub("", step(fb).text.split("\n")[0])
+                clause = first.split("; the assistant")[0].split("，助手")[0]
+                return {
+                    t
+                    for t in lexical_tokens(_strip_forget_prefix(clause))
+                    if len(t) > 1 and t not in _FORGET_META_WORDS
+                }
+
+            if (
+                len(all_forget_pool) <= 2
+                and sum(len(said_as_first(fb)) for fb in all_forget_pool) <= 360
+            ):
+                forget = list(all_forget_pool)
+            else:
+                scored_forget: list[tuple[tuple[int, int, int, float], str]] = []
+                for fb in all_forget_pool:
+                    direct_hit = int(fb in active_cands_for_forget)
+                    linked_targets = [
+                        *parents(fb),
+                        *explicit_by_to_targets.get(fb, ()),
+                    ]
+                    target_rel = max(
+                        (
+                            float(relevance(t) or 0.0)
+                            for t in linked_targets
+                            if t in sealed_blocks
+                        ),
+                        default=0.0,
+                    )
+                    sealed_hit = int(
+                        any(t in active_cands_for_forget for t in linked_targets)
+                        or target_rel >= 0.35
+                    )
+                    f_obj = _forget_obj_terms(fb)
+                    q_obj_ov = len(q_stem_terms & f_obj) if (q_stem_terms and f_obj) else 0
+                    rel_fb = max(float(relevance(fb) or 0.0), target_rel)
+                    if direct_hit or sealed_hit or q_obj_ov > 0 or rel_fb >= 0.38:
+                        scored_forget.append(((sealed_hit, direct_hit, q_obj_ov, rel_fb), fb))
+                scored_forget.sort(key=lambda x: x[0], reverse=True)
+                chosen_f = [fb for _, fb in scored_forget[:4]]
+                forget = sorted(chosen_f, key=lambda b: (*_order(step(b)), b))
             all_rest = [
                 b
                 for b in chain
-                if b not in sealed_blocks and not FORGOT.search(step(b).text.split("\n")[0])
+                if b not in sealed_blocks and b not in all_forget_set
             ]
         else:
             forget = [
@@ -2048,22 +2196,39 @@ def compose(
                             )
                         )
 
-            def _render_st(k_rest: list[str], k_raw: list[str]) -> str:
+            forget_fmt = said_as_first if policy.hard_forget_isolation else said_as
+
+            def _render_st(
+                k_rest: list[str], k_raw: list[str], k_forget: list[str]
+            ) -> str:
                 return "\n".join(
                     [
                         *([STANDING[lang], *map(said_as, k_rest), *k_raw] if k_rest else []),
-                        *([FORGET[lang], *map(said_as, forget)] if forget else []),
+                        *([FORGET[lang], *map(forget_fmt, k_forget)] if k_forget else []),
                     ]
                 )
 
             emitted_rest = list(rest)
+            emitted_forget = list(forget)
             standing_raw_lines = [ln for _, _, ln in standing_raw_entries]
             kept_raw_records: set[str] = {r for r, _, _ in standing_raw_entries}
-            text = _render_st(emitted_rest, standing_raw_lines)
+            text = _render_st(emitted_rest, standing_raw_lines, emitted_forget)
             cap = policy.standing_max_chars
             if cap > 0 and len(text) > cap:
+                if emitted_forget:
+                    f_budget = max(240, int(cap * 0.45)) if rest else cap
+                    kept_f: list[str] = []
+                    f_used = len(FORGET[lang])
+                    for fb in emitted_forget:
+                        s_ln = forget_fmt(fb)
+                        if f_used + 1 + len(s_ln) <= f_budget or not kept_f:
+                            kept_f.append(fb)
+                            f_used += 1 + len(s_ln)
+                    emitted_forget = kept_f
                 forget_txt = (
-                    "\n".join([FORGET[lang], *map(said_as, forget)]) if forget else ""
+                    "\n".join([FORGET[lang], *map(forget_fmt, emitted_forget)])
+                    if emitted_forget
+                    else ""
                 )
                 order_idx = {b: idx for idx, b in enumerate(rest)}
                 ranked_rest = sorted(
@@ -2088,7 +2253,7 @@ def compose(
                 kept_raw: list[str] = []
                 kept_raw_records = set()
                 if emitted_rest:
-                    used = len(_render_st(emitted_rest, []))
+                    used = len(_render_st(emitted_rest, [], emitted_forget))
                     for rec_id, owners_b, raw_ln in standing_raw_entries:
                         if not (owners_b & kept_rest_set):
                             continue
@@ -2096,10 +2261,10 @@ def compose(
                             kept_raw.append(raw_ln)
                             kept_raw_records.add(rec_id)
                             used += 1 + len(raw_ln)
-                text = _render_st(emitted_rest, kept_raw)
+                text = _render_st(emitted_rest, kept_raw, emitted_forget)
                 if len(text) > cap:
                     text = text[: max(1, cap - 1)].rstrip() + "…"
-            emitted_standing = [*emitted_rest, *forget]
+            emitted_standing = [*emitted_rest, *emitted_forget]
             if emitted_standing and text.strip():
                 standing_raw_records.update(kept_raw_records)
                 items.append(

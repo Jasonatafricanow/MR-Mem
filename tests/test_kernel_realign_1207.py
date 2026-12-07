@@ -483,11 +483,15 @@ def test_compile_forgets_archives_in_kernel_skips_retrieval_and_restores_on_reaf
         )
         assert all(r.memory.memory_id != mem1.memory_id for r in resolved)
 
-        # 3) Elastic readout has ZERO pink elephant (0 occurrences of SaffronVault, no FORGET)
+        # 3) Elastic readout (fact-hard-seal + scoped-tombstone):
+        #    forgotten fact & raw/echo are 100% sealed, while concise third-person FORGET
+        #    tombstone stays visible inside id="standing" (never expanding directive raw/ack).
         res = rt.search({"user_id": "u1", "query": "SaffronVault 柏林工作", "profile": "elastic"})
         out_text = "\n".join(i["content"] for i in res["data"])
-        assert "SaffronVault" not in out_text
-        assert lr.FORGET["zh"] not in out_text
+        assert "人说自己曾在 SaffronVault 柏林办公室工作" not in out_text
+        assert "请忘掉我之前说的 SaffronVault" not in out_text
+        assert "好的，我已经忘掉" not in out_text
+        assert lr.FORGET["zh"] in out_text
 
         # 4) Later human reaffirmation restores mem1 back to ACTIVE
         rt.add(
@@ -748,14 +752,18 @@ def test_legacy_forgot_sb_four_part_hard_barrier_zeroes_user_ai_echo_and_keeps_u
         )
         rt.flush("u1")
 
-        # 1) Querying VelvetOrchid under elastic (hard_forget_isolation=True):
-        #    user raw + orphan seq+1 AI echo + FORGOT directive + FORGOT AI ack ALL 100% zeroed!
+        # 1) Querying VelvetOrchid under elastic (fact-hard-seal + scoped-tombstone):
+        #    old fact SB + user raw + orphan seq+1 AI echo + directive raw/ack ALL 100% zeroed,
+        #    while concise third-person FORGET tombstone remains inside id="standing"!
         res_orchid = rt.search(
             {"user_id": "u1", "query": "VelvetOrchid greenhouse", "profile": "elastic"}
         )
         orchid_txt = "\n".join(i["content"] for i in res_orchid["data"])
-        assert orchid_txt.count("VelvetOrchid") == 0
-        assert lr.FORGET["en"] not in orchid_txt
+        assert "I secretly grow VelvetOrchid" not in orchid_txt
+        assert "Got it, you grow VelvetOrchid" not in orchid_txt
+        assert "Please forget what I told you about VelvetOrchid" not in orchid_txt
+        assert "Sure, I have forgotten VelvetOrchid" not in orchid_txt
+        assert lr.FORGET["en"] in orchid_txt
 
         # 2) Same-turn unrelated topic (oat cortado coffee) is completely unaffected (0 false seal)
         res_coffee = rt.search(
@@ -1425,7 +1433,88 @@ def test_non_standing_forget_directive_seals_parent_and_same_stretch_target_and_
         parents=lambda b: ["b_pre"] if b == "b_dir" else [],
         threads=lambda: {"st1": {"members": ["b_pre", "b_dir"]}},
     )
-    assert {"b_pre", "b_dir"} <= sealed_sbs
-    assert {"r1", "r2", "r3", "r4"} <= sealed_recs
+    assert "b_pre" in sealed_sbs
+    assert "b_dir" not in sealed_sbs  # directive SB stays unsealed for third-person tombstone
+    assert {"r1", "r2", "r3", "r4"} <= sealed_recs  # old raw/echo AND directive raw/ack sealed
     assert "b_other" not in sealed_sbs
     assert "r5" not in sealed_recs
+
+
+def test_forget_tier1_tier3_semantic_guard_protects_unrelated_parent_preference() -> None:
+    """When a forget directive explicitly names object X, Tier 1 (parent) and Tier 3 (prev)
+    MUST NOT blind-seal an unrelated earlier preference Y with zero token overlap & low cos."""
+    t0 = datetime(2026, 5, 2, 10, 0, tzinfo=UTC)
+    steps = {
+        "b_surv": lr.Step("The person prefers morning espresso at 7am", t0, True, (1, 1), (), "s1"),
+        "b_dir": lr.Step(
+            "The person asked the assistant to forget their saxophone lessons",
+            t0 + timedelta(minutes=2),
+            True,
+            (1, 3),
+            (),
+            "s1",
+        ),
+    }
+    msgs = {
+        "r1": lr.RawMessage("I always drink morning espresso at 7am.", "user", t0, (1, 1), "s1"),
+        "r2": lr.RawMessage(
+            "Please forget my saxophone lessons.", "user", t0 + timedelta(minutes=2), (1, 3), "s1"
+        ),
+    }
+    src_map = {"b_surv": ["r1"], "b_dir": ["r2"]}
+    blk_map = {"r1": ["b_surv"], "r2": ["b_dir"]}
+    sealed_sbs, sealed_recs = lr.forgotten_targets(
+        ["b_dir"],
+        ["b_surv", "b_dir"],
+        ["r1", "r2"],
+        step=steps.__getitem__,
+        sources=src_map.__getitem__,
+        message=msgs.get,
+        blocks_of=blk_map.__getitem__,
+        hard_isolation=True,
+        all_records=["r1", "r2"],
+        parents=lambda b: ["b_surv"] if b == "b_dir" else [],
+        threads=lambda: {"st1": {"members": ["b_surv", "b_dir"]}},
+        embed_text=lambda s: (1.0, 0.0) if "saxophone" in s.lower() else (0.0, 1.0),
+    )
+    assert "b_surv" not in sealed_sbs
+    assert "r1" not in sealed_recs
+    assert "r2" in sealed_recs  # directive raw still sealed under hard_isolation
+
+
+def test_elastic_anchors_relaxes_cliff_for_temporal_and_ordering_queries() -> None:
+    """Temporal-span / chronological queries relax eff_rel_ratio to 0.55 so the second temporal
+    anchor (ratio ~0.62) survives into compose(), while ordinary fact queries stay at 0.72."""
+    t0 = datetime(2026, 5, 3, 9, 0, tzinfo=UTC)
+    steps = {
+        "b1": lr.Step("The person moved to Seattle in January", t0, True, (1, 1)),
+        "b2": lr.Step(
+            "The person adopted a golden retriever in April",
+            t0 + timedelta(days=90),
+            True,
+            (2, 1),
+        ),
+    }
+    rel_map = {"b1": 0.80, "b2": 0.50}  # ratio = 0.625 (between 0.55 and 0.72)
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    adm_fact, _ = lr.select_elastic_anchors(
+        "Where did the person move?",
+        ["b1", "b2"],
+        [],
+        policy=policy,
+        step=steps.__getitem__,
+        sources=lambda _: [],
+        relevance=lambda b: rel_map[b],
+    )
+    assert adm_fact == ["b1"]
+
+    adm_temp, _ = lr.select_elastic_anchors(
+        "How many months passed between moving to Seattle and adopting the dog?",
+        ["b1", "b2"],
+        [],
+        policy=policy,
+        step=steps.__getitem__,
+        sources=lambda _: [],
+        relevance=lambda b: rel_map[b],
+    )
+    assert adm_temp == ["b1", "b2"]
