@@ -1,0 +1,1299 @@
+"""Regression & acceptance tests for MR-Mem kernel primitive realignment and unbounded elastic
+readout (exp/kernel-realign-1207).
+
+Covers:
+1. Unbounded structural elastic readout (`profile="elastic"`):
+   - Single-fact cliff cutoff (1 anchor out of 9, hundreds of chars, no singleton stretch repeat).
+   - 10-step `after`/`updates` evolution chain (>15,000 chars total raw) delivered 100% intact.
+   - Multi-entity query coverage (uncovered entity/numeric token rescues second anchor).
+   - Standing instruction short-raw fix, selective imperative expansion, and non-blocking dedup.
+2. Hard physical forget isolation (`hard_forget_isolation=True` + kernel `MemoryLifecycle`):
+   - Compile-time `forgets: ["N1"]` -> `MemoryLifecycle.ARCHIVED` + `TenseStore.forgotten`,
+     skipped by `MemoryRetrievalService` and readout, zero pink-elephant, restorable on
+     later human reaffirmation.
+   - Legacy zero-recompile `FORGOT` SB (`ptr["own"]` object-phrase extraction + cosine >= 0.58):
+     user raw + co-block/adjacent `seq+1` AI echo + `FORGOT` directive 100% zeroed out, while
+     same-turn unrelated topic and later reaffirmed matter survive untouched.
+3. Kernel `contradicts_memory_ids` vs monotonic `updates` duality + `_link_steps` closed-fact
+   lexical floor:
+   - Monotonic state evolution (`updates: ["N1"]`) chains latest state via `TenseStore.settle`.
+   - Irreversible historical contradiction (`contradicts: ["N1"]`) writes kernel
+     `CommittedMemory.contradicts_memory_ids` with both memories `ACTIVE`; searching either side
+     places both timestamped utterances together in one group with zero forbidden internal tags.
+   - `_link_steps` reserves >= 4 rare-entity lexical slots for non-open historical facts.
+4. Prompt subtraction of `holder`/`stance` + deterministic `ANALYSIS` `COHABIT` merging:
+   - `step1_prompt_topic` and `step1_prompt` (zh/en) no longer ask for `holder` or `stance`.
+   - Deterministic `holder` derivation and non-assertive question/hypothetical guard when omitted.
+   - `ANALYSIS` `M3: same M1` / `M3：同 M1` split across `M1-M2` and `M3-M4` merges cleanly
+     in Python with 0 retries and exact `b<idx>` reference remapping.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mr_mem.memory.contracts import MemoryLifecycle
+from mr_mem.memory.embedding import EmbeddingIdentity
+from mr_mem.memory.retrieval import MemoryRetrievalQuery
+from mr_mem_aml import line_read as lr
+from mr_mem_aml import moves as mv
+from mr_mem_aml.compiler import SemanticCompiler
+from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.runtime import MemoryRuntime
+from mr_mem_aml.source_store import user_scope
+from tests.test_nb_compiler import FakeBackend
+
+
+def _ts(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+class _Step1WithAutoStretchBackend:
+    """Feeds scripted Step 1 outputs while auto-closing any stretch summary call."""
+
+    def __init__(self, step1_outputs: list[str]) -> None:
+        self._step1 = list(step1_outputs)
+        self.calls: list[str] = []
+
+    def complete(self, prompt: str) -> str:
+        self.calls.append(prompt)
+        if "\nSBS：\n" in prompt or "\nSBS:\n" in prompt:
+            marker = "\nSBS：\n" if "\nSBS：\n" in prompt else "\nSBS:\n"
+            tail = prompt.split(marker, 1)[1]
+            labels = [
+                m.group(1)
+                for ln in tail.splitlines()
+                if (m := re.match(r"^([os]\d+)\b", ln.strip()))
+            ]
+            sbs_spec = ",".join(labels) if labels else "s1"
+            return json.dumps(
+                {
+                    "stretches": [
+                        {
+                            "sbs": sbs_spec,
+                            "from": None,
+                            "closed": True,
+                            "summary": "Auto closed stretch summary.",
+                        }
+                    ],
+                    "settles": {},
+                }
+            )
+        assert self._step1, "unexpected extra step1 backend call"
+        return self._step1.pop(0)
+
+
+def _runtime(
+    tmp_path: Path,
+    backend,
+    *,
+    line_read: dict | None = None,
+    size: int = 2,
+):
+    cfg = RuntimeConfig(
+        data_dir=tmp_path / "rt",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": size, "hard": size, "measure": "messages"},
+        scene="chat",
+        raw_base=True,
+        raw_pieces=True,
+        line_read=line_read if line_read is not None else {"profile": "elastic"},
+    )
+    compiler = SemanticCompiler(backend, attempts=1, scene="chat", blocks=True)
+    return MemoryRuntime(cfg, compiler=compiler)
+
+
+# ---------------------------------------------------------------------------
+# 1. Elastic unbounded readout (`profile="elastic"`) & standing fixes
+# ---------------------------------------------------------------------------
+
+
+def test_elastic_profile_defaults_and_symmetric_profile_layering(tmp_path: Path) -> None:
+    el = lr.LineReadPolicy.of({"profile": "elastic"})
+    assert el.elastic_anchors is True
+    assert el.elastic_rel_ratio == pytest.approx(0.72)
+    assert el.elastic_rrf_ratio == pytest.approx(0.55)
+    assert el.omit_singleton_stretch_summary is True
+    assert el.hard_forget_isolation is True
+    assert el.by_stretch is True
+    assert el.raw_k == 12 and el.sb_k == 12 and el.sbs == 12
+    assert el.thread_locate == 10 and el.thread_k == 0
+    assert el.readout_tokens == 0
+    assert el.pathb_skeleton_chars == 0
+    assert el.standing_max_chars == 1200
+
+    # Symmetric keys prevent config thread_locate=10 from leaking into aml/compact overrides
+    assert lr.PROFILES["aml"]["thread_locate"] == 0
+    assert lr.PROFILES["compact"]["thread_locate"] == 0
+    rt = _runtime(tmp_path, FakeBackend([]), line_read={"profile": "elastic", "logic_k": 3})
+    try:
+        aml_pol = rt._read_policy(profile="aml")
+        assert aml_pol.thread_locate == 0
+        assert aml_pol.elastic_anchors is False
+        assert aml_pol.hard_forget_isolation is False
+        assert aml_pol.logic_k == 3
+
+        compact_pol = rt._read_policy(profile="compact")
+        assert compact_pol.thread_locate == 0
+        assert compact_pol.elastic_anchors is False
+        assert compact_pol.logic_k == 3
+    finally:
+        rt.close()
+
+
+def test_elastic_point_query_cliff_single_anchor_and_no_singleton_part_summary() -> None:
+    t0 = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+    steps: dict[str, lr.Step] = {
+        "b_hit": lr.Step("人在京都古董店买了一把紫砂壶", t0, True, (1, 1)),
+    }
+    msgs: dict[str, lr.RawMessage] = {
+        "r_hit": lr.RawMessage(
+            "在京都锦市场旁那家古董店买了把紫砂壶，花了1800元。", "user", t0, (1, 1)
+        ),
+    }
+    threads: dict[str, dict] = {
+        "t_hit": {
+            "summary": "前因无，人讲述在京都古董店买紫砂壶的经过与价格，后果已买下。",
+            "members": ["b_hit"],
+        }
+    }
+    rels = {"b_hit": 0.94}
+    ranked = ["b_hit"]
+    raw_records = ["r_hit"]
+    for i in range(1, 9):
+        bid = f"b_d{i}"
+        rid = f"r_d{i}"
+        ti = t0 + timedelta(days=i)
+        steps[bid] = lr.Step(f"人聊到第{i}次周末逛街买日用品", ti, True, (i + 1, 1))
+        msgs[rid] = lr.RawMessage(
+            f"第{i}次逛街陪跑长段废话：" + ("顺便看看别的店铺和日常用品清单。" * 15),
+            "user",
+            ti,
+            (i + 1, 1),
+        )
+        threads[f"t_d{i}"] = {"summary": f"周末逛街第{i}段摘要", "members": [bid]}
+        rels[bid] = 0.48 - i * 0.02  # strictly below 0.72 * 0.94 = 0.6768
+        ranked.append(bid)
+        raw_records.append(rid)
+
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    items = lr.compose(
+        "我在京都买的那把紫砂壶多少钱？",
+        ranked,
+        raw_records,
+        step=steps.__getitem__,
+        sources=lambda b: [b.replace("b_", "r_")],
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="zh",
+        policy=policy,
+        threads=lambda: threads,
+        hit_blocks=ranked,
+        blocks_of=lambda r: [r.replace("r_", "b_")],
+        relevance=lambda b: rels.get(b, 0.0),
+    )
+    line_items = [i for i in items if i["id"].startswith("line:")]
+    assert len(line_items) == 1
+    assert line_items[0]["id"] == "line:b_hit"
+    full_text = "\n".join(i["content"] for i in items)
+    assert "1800元" in full_text
+    assert len(full_text) < 500
+    # Zero low-relevance distractor raw words
+    assert "陪跑长段废话" not in full_text
+    # Singleton stretch must not repeat PART header or part_summary
+    assert lr.PART["zh"] not in full_text
+    assert "前因无，人讲述在京都古董店买紫砂壶的经过与价格" not in full_text
+
+
+def test_elastic_long_10_step_evolution_chain_delivers_15k_chars_untruncated() -> None:
+    t0 = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    steps: dict[str, lr.Step] = {}
+    msgs: dict[str, lr.RawMessage] = {}
+    parents_map: dict[str, list[str]] = {}
+    children_map: dict[str, list[str]] = {}
+    succ_map: dict[str, list[str]] = {}
+    ptrs: dict[str, dict] = {}
+
+    total_raw_chars = 0
+    for idx in range(1, 11):
+        bid = f"b{idx}"
+        rid = f"r{idx}"
+        ti = t0 + timedelta(days=idx)
+        body = (
+            f"STAGE_{idx:02d}_START: "
+            + (f"Migration step {idx} verified shard-{idx:02d} latency and checksums. " * 30)
+            + f"STAGE_{idx:02d}_END_MARKER."
+        )
+        assert len(body) > 1600
+        total_raw_chars += len(body)
+        steps[bid] = lr.Step(f"The person completes migration phase {idx}", ti, True, (idx, 1))
+        msgs[rid] = lr.RawMessage(body, "user", ti, (idx, 1))
+        ptrs[bid] = {"own": {rid: [[0, len(body)]]}, "parts": [], "chars": True}
+        if idx > 1:
+            prev = f"b{idx - 1}"
+            if idx % 2 == 0:
+                parents_map[bid] = [prev]
+                children_map.setdefault(prev, []).append(bid)
+            else:
+                succ_map.setdefault(prev, []).append(bid)
+                parents_map[bid] = [prev]
+                children_map.setdefault(prev, []).append(bid)
+
+    assert total_raw_chars > 15_000
+
+    # Only b1 is ranked at the top; b2..b10 are NOT even in ranked,
+    # proving unbounded explicit graph closure expansion pulls all 10 steps intact.
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    items = lr.compose_within(
+        "Show the full migration history from phase 1",
+        ["b1"],
+        ["r1"],
+        step=steps.__getitem__,
+        sources=lambda b: [b.replace("b", "r")],
+        parents=lambda b: parents_map.get(b, []),
+        children=lambda b: children_map.get(b, []),
+        successors=lambda b: succ_map.get(b, []),
+        message=msgs.get,
+        pointers=ptrs.get,
+        lang="en",
+        policy=policy,
+        hit_blocks=["b1"],
+        blocks_of=lambda r: [r.replace("r", "b")],
+        relevance=lambda b: 0.95 if b == "b1" else 0.30,
+    )
+    full_text = "\n".join(i["content"] for i in items)
+    assert len(full_text) > 15_000
+    for idx in range(1, 11):
+        assert f"STAGE_{idx:02d}_START:" in full_text
+        assert f"STAGE_{idx:02d}_END_MARKER." in full_text
+
+
+def test_elastic_multi_entity_query_admits_uncovered_entity_anchor() -> None:
+    t0 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    steps = {
+        "b_alpha": lr.Step("The person picks PostgreSQL for AlphaCore", t0, True, (1, 1)),
+        "b_beta": lr.Step("The person picks DuckDB for BetaMesh", t0, True, (2, 1)),
+        "b_noise": lr.Step("The person discusses lunch options", t0, True, (3, 1)),
+    }
+    msgs = {
+        "r_alpha": lr.RawMessage("For AlphaCore we chose PostgreSQL 16.", "user", t0, (1, 1)),
+        "r_beta": lr.RawMessage("For BetaMesh we chose DuckDB 1.1.", "user", t0, (2, 1)),
+        "r_noise": lr.RawMessage("Let's grab sandwiches for lunch.", "user", t0, (3, 1)),
+    }
+    rels = {"b_alpha": 0.92, "b_beta": 0.55, "b_noise": 0.30}
+    items = lr.compose(
+        "Compare the database choices for AlphaCore and BetaMesh",
+        ["b_alpha", "b_beta", "b_noise"],
+        ["r_alpha", "r_beta", "r_noise"],
+        step=steps.__getitem__,
+        sources=lambda b: [b.replace("b_", "r_")],
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy.of({"profile": "elastic"}),
+        hit_blocks=["b_alpha", "b_beta", "b_noise"],
+        blocks_of=lambda r: [r.replace("r_", "b_")],
+        relevance=lambda b: rels[b],
+    )
+    full_text = "\n".join(i["content"] for i in items)
+    assert "PostgreSQL 16" in full_text
+    assert "DuckDB 1.1" in full_text
+    assert "sandwiches" not in full_text
+
+
+def test_standing_short_raw_selective_expansion_and_no_false_dedup_masking() -> None:
+    t0 = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    # Short standing directive (raw only 15 chars longer than SB -> previously dropped by +60!)
+    steps = {
+        "st_code": lr.Step("The person sets Python docstring rules", t0, True, (1, 1)),
+        "st_cook": lr.Step("The person sets spicy food preferences", t0, True, (1, 2)),
+        "b_main": lr.Step("The person asks about spicy chili oil recipe", t0, True, (2, 1)),
+    }
+    msgs = {
+        "r_code": lr.RawMessage(
+            "Always write NumPy-style docstrings with **Args**.", "user", t0, (1, 1)
+        ),
+        "r_cook": lr.RawMessage("Never add peanuts; use Sichuan chili oil.", "user", t0, (1, 2)),
+        "r_main": lr.RawMessage("Let's review my Python docstring setup.", "user", t0, (2, 1)),
+    }
+    src_map = {
+        "st_code": ["r_code"],
+        "st_cook": ["r_cook"],
+        "b_main": ["r_main", "r_cook"],
+    }
+    blk_map = {
+        "r_code": ["st_code"],
+        "r_cook": ["st_cook", "b_main"],
+        "r_main": ["b_main"],
+    }
+    items = lr.compose(
+        "How should I write Python docstrings?",
+        ["b_main"],
+        ["r_main", "r_cook"],
+        step=steps.__getitem__,
+        sources=src_map.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=lr.LineReadPolicy.of({"profile": "elastic"}),
+        standing=["st_code", "st_cook"],
+        blocks_of=blk_map.__getitem__,
+        relevance=lambda b: {"st_code": 0.85, "st_cook": 0.12, "b_main": 0.90}[b],
+    )
+    standing_item = next(i for i in items if i["id"] == "standing")
+    # Both third-person SB stems are listed in standing
+    assert "The person sets Python docstring rules" in standing_item["content"]
+    assert "The person sets spicy food preferences" in standing_item["content"]
+    # Short raw of query-matching st_code IS expanded (no +60 black hole!)
+    assert "NumPy-style docstrings with **Args**" in standing_item["content"]
+    # Unrelated st_cook's first-person imperative raw is NOT expanded inside id="standing"
+    assert "Never add peanuts" not in standing_item["content"]
+    # And because r_cook was NOT emitted in standing, r_cook is NOT masked out of b_main below!
+    body_item = next(i for i in items if i["id"] == "line:b_main")
+    assert "Never add peanuts; use Sichuan chili oil." in body_item["content"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Hard physical forget isolation (kernel MemoryLifecycle + legacy FORGOT)
+# ---------------------------------------------------------------------------
+
+
+def test_compile_forgets_archives_in_kernel_skips_retrieval_and_restores_on_reaffirm(
+    tmp_path: Path,
+) -> None:
+    t1 = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 3, 5, 10, 0, tzinfo=UTC)
+    t3 = datetime(2026, 3, 10, 10, 0, tzinfo=UTC)
+
+    step1_w1 = (
+        "ANALYSIS\n人与助手对话。\nM1：新：记录在柏林工作\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人说自己曾在 SaffronVault 柏林办公室工作，助手确认。",
+                    "matter": "曾在 SaffronVault 柏林办公室工作",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    step1_w2 = (
+        "ANALYSIS\n人与助手对话。\nM1：新：要求忘掉在柏林工作\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人要求忘掉之前说的在 SaffronVault 柏林办公室工作，助手确认。",
+                    "matter": "要求忘掉在 SaffronVault 柏林办公室工作",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": True,
+                    "forgets": ["N1"],
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    step1_w3 = (
+        "ANALYSIS\n人与助手对话。\nM1：新：重新确认曾在柏林工作\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人重新确认自己确实在 SaffronVault 柏林办公室工作过，助手收到。",
+                    "matter": "重新确认曾在 SaffronVault 柏林办公室工作",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    rt = _runtime(tmp_path, FakeBackend([step1_w1, step1_w2, step1_w3]))
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "我之前在 SaffronVault 柏林办公室工作过。",
+                        "timestamp": _ts(t1),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "好的，记下了你在 SaffronVault 柏林办公室工作过。",
+                        "timestamp": _ts(t1 + timedelta(seconds=10)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        mem1 = rt.core.canonical.load_all()[0]
+        assert mem1.lifecycle is MemoryLifecycle.ACTIVE
+
+        rt.add(
+            {
+                "request_id": "r2",
+                "user_id": "u1",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "请忘掉我之前说的 SaffronVault 柏林办公室工作。",
+                        "timestamp": _ts(t2),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "好的，我已经忘掉你在 SaffronVault 柏林办公室的事。",
+                        "timestamp": _ts(t2 + timedelta(seconds=10)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+
+        # 1) Kernel lifecycle transitioned to ARCHIVED + TenseStore.forgotten persisted
+        reloaded = rt.core.canonical.get(mem1.memory_id)
+        assert reloaded is not None and reloaded.lifecycle is MemoryLifecycle.ARCHIVED
+        tree = rt.tree_for(user_scope("u1"))
+        assert mem1.memory_id in tree.tense.forgotten_ids()
+
+        # 2) Kernel MemoryRetrievalService hard-skips ARCHIVED memory
+        resolved = rt._retrieval().search(
+            MemoryRetrievalQuery(scope=user_scope("u1"), text="SaffronVault 柏林", limit=10)
+        )
+        assert all(r.memory.memory_id != mem1.memory_id for r in resolved)
+
+        # 3) Elastic readout has ZERO pink elephant (0 occurrences of SaffronVault, no FORGET)
+        res = rt.search({"user_id": "u1", "query": "SaffronVault 柏林工作", "profile": "elastic"})
+        out_text = "\n".join(i["content"] for i in res["data"])
+        assert "SaffronVault" not in out_text
+        assert lr.FORGET["zh"] not in out_text
+
+        # 4) Later human reaffirmation restores mem1 back to ACTIVE
+        rt.add(
+            {
+                "request_id": "r3",
+                "user_id": "u1",
+                "session_id": "s3",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "还是记下来吧，我确实在 SaffronVault 柏林办公室工作过。",
+                        "timestamp": _ts(t3),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "收到，重新记录。",
+                        "timestamp": _ts(t3 + timedelta(seconds=10)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        restored = rt.core.canonical.get(mem1.memory_id)
+        assert restored is not None and restored.lifecycle is MemoryLifecycle.ACTIVE
+        assert mem1.memory_id not in tree.tense.forgotten_ids()
+    finally:
+        rt.close()
+
+
+def test_assistant_only_cannot_trigger_forgets() -> None:
+    [sb] = mv.parse_step1_chat(
+        [
+            {
+                "turns": "M1",
+                "text": "The assistant forgets the earlier note",
+                "when": "before",
+                "status": "confirmed",
+                "forgets": ["N1"],
+            }
+        ],
+        ["assistant"],
+        n_steps=1,
+        texts=["I will forget that note."],
+    )
+    assert sb["holder"] == "assistant"
+    assert sb["forgets"] == []
+
+
+class _ForgetCosineEmbedding:
+    """Deterministic embedding where the stripped object phrase aligns >= 0.58 with the old
+    matter, while unrelated topics stay orthogonal."""
+
+    identity = EmbeddingIdentity("test", "forget-cos-4d", 4, "r1")
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        t = text.lower()
+        if "velvet" in t or "orchid" in t or "purple" in t:
+            return (0.95, 0.30, 0.0, 0.0)
+        if "espresso" in t or "cortado" in t or "coffee" in t:
+            return (0.0, 0.0, 1.0, 0.0)
+        if "kayak" in t or "paddle" in t or "dawnlake" in t:
+            return (0.0, 0.0, 0.0, 1.0)
+        return (0.1, 0.1, 0.1, 0.1)
+
+
+def test_legacy_forgot_sb_four_part_hard_barrier_zeroes_user_ai_echo_and_keeps_unrelated(
+    tmp_path: Path,
+) -> None:
+    """Zero-recompile legacy DB mode: NO explicit `forgets` edge; sealing relies strictly on
+    `FORGOT` SB's `ptr['own']` object phrase + cosine/lexical matching, sealing:
+    1) old target SB
+    2) old human raw span
+    3) co-block AND adjacent seq+1 AI echo repeating the forgotten entity
+    4) the FORGOT directive SB and its own source/ack records (under hard_forget_isolation=True)
+    while leaving same-turn unrelated topic and later reaffirmed matter 100% untouched."""
+    t1 = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 4, 2, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 4, 3, 9, 0, tzinfo=UTC)
+    t4 = datetime(2026, 4, 4, 9, 0, tzinfo=UTC)
+
+    w1 = (
+        "ANALYSIS\nPerson and assistant.\nM1: new: VelvetOrchid hobby\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1",
+                    "text": "The person shares their secret botanical collection",
+                    "matter": "Secret purple VelvetOrchid botanical collection",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ]
+        )
+        + "\nSTOP: M2"
+    )
+    w2 = (
+        "ANALYSIS\nPerson and assistant.\n"
+        "M1: split: kayak - new: kayaking; coffee - new: coffee\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1.1",
+                    "text": "The person goes kayaking at DawnLake",
+                    "matter": "Kayaking hobby at DawnLake",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+                {
+                    "turns": "M1.2",
+                    "text": "The person drinks oat cortado coffee",
+                    "matter": "Morning oat cortado coffee habit",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+            ]
+        )
+        + "\nSTOP: M2"
+    )
+    w3 = (
+        "ANALYSIS\nPerson and assistant.\nM1: new: forget orchid\nM3: new: forget kayak\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1",
+                    "text": "The person asks to forget that earlier item",
+                    "matter": "Forget earlier item",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": True,
+                },
+                {
+                    "turns": "M3",
+                    "text": "The person asks to forget kayaking at DawnLake",
+                    "matter": "Forget kayaking at DawnLake",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": True,
+                },
+            ]
+        )
+        + "\nSTOP: M4"
+    )
+    w4 = (
+        "ANALYSIS\nPerson and assistant.\nM1: new: reaffirm kayaking\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "The person says they love kayaking at DawnLake again",
+                    "matter": "Resumed kayaking at DawnLake",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ]
+        )
+        + "\nSTOP: M2"
+    )
+
+    rt = _runtime(tmp_path, _Step1WithAutoStretchBackend([w1, w2, w3, w4]), size=4)
+    rt.embedding = _ForgetCosineEmbedding()
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "I secretly grow VelvetOrchid in my greenhouse.",
+                        "timestamp": _ts(t1),
+                    },
+                    # Adjacent seq+1 orphan AI echo (NOT included in M1 SB sources!)
+                    {
+                        "role": "assistant",
+                        "content": "Got it, you grow VelvetOrchid in your greenhouse!",
+                        "timestamp": _ts(t1 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        rt.add(
+            {
+                "request_id": "r2",
+                "user_id": "u1",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "I love kayaking at DawnLake every Sunday.\n\n"
+                            "Every morning I brew an oat cortado coffee with Ethiopian beans."
+                        ),
+                        "timestamp": _ts(t2),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Sounds great!",
+                        "timestamp": _ts(t2 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        rt.add(
+            {
+                "request_id": "r3",
+                "user_id": "u1",
+                "session_id": "s3",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Please forget what I told you about VelvetOrchid.",
+                        "timestamp": _ts(t3),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Sure, I have forgotten VelvetOrchid.",
+                        "timestamp": _ts(t3 + timedelta(seconds=5)),
+                    },
+                    {
+                        "role": "user",
+                        "content": "Please forget that I go kayaking at DawnLake.",
+                        "timestamp": _ts(t3 + timedelta(seconds=20)),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Okay, forgotten kayaking at DawnLake.",
+                        "timestamp": _ts(t3 + timedelta(seconds=25)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        rt.add(
+            {
+                "request_id": "r4",
+                "user_id": "u1",
+                "session_id": "s4",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Actually I am back to kayaking at DawnLake every weekend!",
+                        "timestamp": _ts(t4),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Awesome, noted!",
+                        "timestamp": _ts(t4 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+
+        # 1) Querying VelvetOrchid under elastic (hard_forget_isolation=True):
+        #    user raw + orphan seq+1 AI echo + FORGOT directive + FORGOT AI ack ALL 100% zeroed!
+        res_orchid = rt.search(
+            {"user_id": "u1", "query": "VelvetOrchid greenhouse", "profile": "elastic"}
+        )
+        orchid_txt = "\n".join(i["content"] for i in res_orchid["data"])
+        assert orchid_txt.count("VelvetOrchid") == 0
+        assert lr.FORGET["en"] not in orchid_txt
+
+        # 2) Same-turn unrelated topic (oat cortado coffee) is completely unaffected (0 false seal)
+        res_coffee = rt.search(
+            {"user_id": "u1", "query": "oat cortado coffee", "profile": "elastic"}
+        )
+        coffee_txt = "\n".join(i["content"] for i in res_coffee["data"])
+        assert "oat cortado coffee" in coffee_txt
+
+        # 3) Later reaffirmed matter (kayaking at DawnLake) survives completely unaffected
+        res_kayak = rt.search(
+            {"user_id": "u1", "query": "kayaking DawnLake", "profile": "elastic"}
+        )
+        kayak_txt = "\n".join(i["content"] for i in res_kayak["data"])
+        assert "DawnLake" in kayak_txt
+    finally:
+        rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Kernel `contradicts_memory_ids` vs `updates` duality & `_link_steps` floor
+# ---------------------------------------------------------------------------
+
+
+def test_updates_monotonic_evolution_vs_contradicts_kernel_bidirectional_binding(
+    tmp_path: Path,
+) -> None:
+    t1 = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 2, 10, 9, 0, tzinfo=UTC)
+    t3 = datetime(2026, 3, 10, 9, 0, tzinfo=UTC)
+    t4 = datetime(2026, 4, 10, 9, 0, tzinfo=UTC)
+
+    w_upd_1 = (
+        "ANALYSIS\n人与助手。\nM1：新：没跑过马拉松\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人表示之前从没跑过任何长跑马拉松赛事。",
+                    "matter": "之前从没跑过长跑马拉松赛事",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    w_upd_2 = (
+        "ANALYSIS\n人与助手。\nM1：新：完成半马\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人报告刚跑完了人生第一个半程马拉松。",
+                    "matter": "完成了人生第一个半程马拉松",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                    "updates": ["N1"],
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+
+    w_con_1 = (
+        "ANALYSIS\n人与助手。\nM1：新：2021年跑过全马\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人讲述自己在2021年完成过柏林全程马拉松。",
+                    "matter": "2021年完成过柏林全程马拉松",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    w_con_2 = (
+        "ANALYSIS\n人与助手。\nM1：新：声称这辈子从未跑过马拉松\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人声称自己这辈子从未跑过任何全程马拉松。",
+                    "matter": "声称这辈子从未跑过全程马拉松",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                    "contradicts": ["N1"],
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+
+    # Sub-test A: updates
+    rt_upd = _runtime(tmp_path / "upd", FakeBackend([w_upd_1, w_upd_2]))
+    try:
+        rt_upd.add(
+            {
+                "request_id": "u1",
+                "user_id": "ua",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "我以前从来没跑过长跑马拉松赛事。",
+                        "timestamp": _ts(t1),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "可以慢慢练起来。",
+                        "timestamp": _ts(t1 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt_upd.flush("ua")
+        old_mem = rt_upd.core.canonical.load_all()[0]
+
+        rt_upd.add(
+            {
+                "request_id": "u2",
+                "user_id": "ua",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "今天终于跑完了人生第一个半程马拉松，配速很稳！",
+                        "timestamp": _ts(t2),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "恭喜完赛！",
+                        "timestamp": _ts(t2 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt_upd.flush("ua")
+        all_upd = rt_upd.core.canonical.load_all()
+        new_mem = next(m for m in all_upd if m.memory_id != old_mem.memory_id)
+        assert old_mem.lifecycle is MemoryLifecycle.ACTIVE
+        assert new_mem.lifecycle is MemoryLifecycle.ACTIVE
+        assert new_mem.contradicts_memory_ids == ()
+        tree_u = rt_upd.tree_for(user_scope("ua"))
+        assert new_mem.memory_id in tree_u.tense.settled_by(old_mem.memory_id, t4)
+
+        res_u = rt_upd.search(
+            {"user_id": "ua", "query": "以前从来没跑过长跑马拉松", "profile": "elastic"}
+        )
+        txt_u = "\n".join(i["content"] for i in res_u["data"])
+        assert "人生第一个半程马拉松" in txt_u
+    finally:
+        rt_upd.close()
+
+    # Sub-test B: contradicts_memory_ids
+    rt_con = _runtime(tmp_path / "con", FakeBackend([w_con_1, w_con_2]))
+    try:
+        rt_con.add(
+            {
+                "request_id": "c1",
+                "user_id": "ub",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "我2021年秋天跑过一次柏林全程马拉松，成绩3小时42分。",
+                        "timestamp": _ts(t3),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "很厉害的成绩！",
+                        "timestamp": _ts(t3 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt_con.flush("ub")
+        fact_old = rt_con.core.canonical.load_all()[0]
+
+        rt_con.add(
+            {
+                "request_id": "c2",
+                "user_id": "ub",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "我这辈子压根从来没有跑过任何全程马拉松，太伤膝盖了。",
+                        "timestamp": _ts(t4),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "明白你的顾虑。",
+                        "timestamp": _ts(t4 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt_con.flush("ub")
+        all_con = rt_con.core.canonical.load_all()
+        fact_new = next(m for m in all_con if m.memory_id != fact_old.memory_id)
+
+        # Kernel CommittedMemory.contradicts_memory_ids persisted & both memories remain ACTIVE
+        assert fact_old.lifecycle is MemoryLifecycle.ACTIVE
+        assert fact_new.lifecycle is MemoryLifecycle.ACTIVE
+        assert fact_old.memory_id in fact_new.contradicts_memory_ids
+
+        # Searching EITHER end brings both timestamped human utterances into the SAME group,
+        # in chronological order, with ZERO forbidden internal tags ([confirmed; before] etc.)
+        for q in ("2021年秋天 柏林全程马拉松 3小时42分", "这辈子压根从来没有跑过 伤膝盖"):
+            res = rt_con.search({"user_id": "ub", "query": q, "profile": "elastic"})
+            line_items = [i for i in res["data"] if i["id"].startswith("line:")]
+            assert len(line_items) == 1
+            body = line_items[0]["content"]
+            assert "2026-03-10" in body and "3小时42分" in body
+            assert "2026-04-10" in body and "太伤膝盖了" in body
+            assert body.index("3小时42分") < body.index("太伤膝盖了")
+            assert not re.search(r"\[(confirmed|likely|negated|unknown)(?:; [^\]]*)?\]", body)
+            assert "later settled" not in body and "后来有了结果" not in body
+    finally:
+        rt_con.close()
+
+
+def test_link_steps_guarantees_four_lexical_slots_for_non_open_historical_facts(
+    tmp_path: Path,
+) -> None:
+    rt = _runtime(tmp_path, FakeBackend([]))
+    try:
+        base_dt = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+        pool: dict[str, dict] = {}
+        for i in range(20):
+            mid = f"open_{i}"
+            pool[mid] = {
+                "id": mid,
+                "node": f"n_{mid}",
+                "text": f"The person plans task AlphaShared {i}",
+                "matter": f"Plan task AlphaShared {i}",
+                "at": base_dt + timedelta(hours=i),
+                "timed": True,
+                "keys": frozenset({("user", "", f"open {i}", None)}),
+                "session": "s_old_open",
+                "mine": False,
+                "open": True,
+            }
+        rare_entities = ["ZirconValve", "KestrelPump", "ObsidianRelay", "QuartzSwitch"]
+        for i, ent in enumerate(rare_entities):
+            mid = f"closed_{i}"
+            pool[mid] = {
+                "id": mid,
+                "node": f"n_{mid}",
+                "text": f"The person installed {ent} in 2021",
+                "matter": f"Installed {ent} in 2021",
+                "at": base_dt - timedelta(days=365 - i),
+                "timed": True,
+                "keys": frozenset({("user", "", f"closed {ent}", None)}),
+                "session": f"s_hist_{i}",
+                "mine": False,
+                "open": False,
+            }
+        res = rt._link_steps(
+            {
+                "pool": pool,
+                "sessions": {"s_now"},
+                "queries": [
+                    "Check AlphaShared status along with ZirconValve, KestrelPump, "
+                    "ObsidianRelay, and QuartzSwitch."
+                ],
+                "tz": 0,
+                "lang": "en",
+            }
+        )
+        woken_nodes = set(res["known"].values())
+        for i in range(4):
+            assert f"n_closed_{i}" in woken_nodes
+    finally:
+        rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Prompt subtraction (`holder`/`stance`) + deterministic `COHABIT` merging
+# ---------------------------------------------------------------------------
+
+
+def test_step1_prompts_omit_holder_and_stance_and_pipeline_runs_without_them(
+    tmp_path: Path,
+) -> None:
+    sample_new = [{"role": "user", "text": "We moved to PostgreSQL."}]
+    for lang in ("zh", "en"):
+        p_topic = mv.step1_prompt_topic(lang, sample_new, [])
+        p_work = mv.step1_prompt(lang, sample_new, [])
+        for prompt in (p_topic, p_work):
+            assert '"holder"' not in prompt
+            assert '"stance"' not in prompt
+            assert "- holder" not in prompt
+            assert "- stance" not in prompt
+    # Keep standing example for backwards compatibility with test_aml_moves.py:273
+    assert '"standing":false' in mv.step1_prompt_topic("en", sample_new, [])
+
+    # Deterministic holder derivation & non-assertive question guard when holder/stance omitted
+    parsed = mv.parse_step1_chat(
+        [
+            {
+                "turns": "M1",
+                "text": "人决定采用 PostgreSQL",
+                "when": "before",
+                "status": "confirmed",
+                "updates": ["N1"],
+            },
+            {
+                "turns": "M2",
+                "text": "助手说明了安装步骤",
+                "when": "before",
+                "status": "confirmed",
+                "updates": ["N1"],
+            },
+            {
+                "turns": "M3",
+                "text": "小林建议做性能压测",
+                "when": "before",
+                "status": "confirmed",
+                "updates": ["N1"],
+            },
+            {
+                "turns": "M4",
+                "text": "人询问数据库迁移完了吗？",
+                "when": "before",
+                "status": "confirmed",
+                "settles": ["N1"],
+                "updates": ["N1"],
+                "contradicts": ["N1"],
+            },
+        ],
+        ["user", "assistant", "assistant", "user"],
+        texts=["决定改用 PostgreSQL。", "安装步骤如下。", "我建议压测。", "迁移完了吗？"],
+        n_steps=1,
+        speakers=["", "", "小林", ""],
+        interleaved=True,
+    )
+    assert parsed[0]["holder"] == "self" and parsed[0]["updates"] == ["N1"]
+    assert parsed[1]["holder"] == "assistant" and parsed[1]["updates"] == []
+    assert parsed[2]["holder"] == "peer" and parsed[2]["updates"] == []
+    assert parsed[3]["holder"] == "self"
+    assert parsed[3]["settles"] == []
+    assert parsed[3]["updates"] == []
+    assert parsed[3]["contradicts"] == []
+
+    # End-to-end compile -> commit -> readout with zero holder/stance in model JSON
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    ans = (
+        "ANALYSIS\n人与助手。\nM1：新：选定 PostgreSQL\nJSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人决定把生产数据库切换到 PostgreSQL，助手确认。",
+                    "matter": "生产数据库切换到 PostgreSQL",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        + "\nSTOP: M2"
+    )
+    rt = _runtime(tmp_path, FakeBackend([ans]))
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "生产数据库正式切换到 PostgreSQL 16。",
+                        "timestamp": _ts(t0),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "明白。",
+                        "timestamp": _ts(t0 + timedelta(seconds=5)),
+                    },
+                ],
+            }
+        )
+        rt.flush("u1")
+        mems = rt.core.canonical.load_all()
+        assert len(mems) == 1
+        assert dict(mems[0].attributes).get("holder") == "self"
+        res = rt.search({"user_id": "u1", "query": "PostgreSQL 16", "profile": "elastic"})
+        assert "PostgreSQL 16" in "\n".join(i["content"] for i in res["data"])
+    finally:
+        rt.close()
+
+
+def test_analysis_cohabit_merges_split_same_matter_and_remaps_b_refs(tmp_path: Path) -> None:
+    raw_en = (
+        "ANALYSIS:\n"
+        "Person and assistant discuss database and cache.\n"
+        "M1: new: choose PostgreSQL\n"
+        "M3: same M1\n"
+        "M5: new: add Redis cache\n"
+        "M7: new: tune connection pool\n"
+        "JSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "The person decides to use PostgreSQL",
+                    "matter": "Decides to use PostgreSQL",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+                {
+                    "turns": "M3-M4",
+                    "text": "The person adds a GIN index on PostgreSQL",
+                    "matter": "Adds a GIN index on PostgreSQL",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                    "after": ["b1"],
+                },
+                {
+                    "turns": "M5-M6",
+                    "text": "The person plans Redis cache beside PostgreSQL",
+                    "matter": "Plans Redis cache",
+                    "when": "after",
+                    "status": "likely",
+                    "standing": False,
+                    "after": ["b2"],
+                },
+                {
+                    "turns": "M7-M8",
+                    "text": "The person tunes pool size for Redis and PostgreSQL",
+                    "matter": "Tunes pool size",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                    "after": ["b2", "b3"],
+                    "settles": ["b3"],
+                },
+            ]
+        )
+        + "\nSTOP: M8"
+    )
+    roles = ["user", "assistant"] * 4
+    texts = [
+        "Let's use PostgreSQL.",
+        "Sure.",
+        "Also add a GIN index.",
+        "Will do.",
+        "Let's add Redis cache next week.",
+        "Noted.",
+        "Actually Redis cache is done; set pool size to 32.",
+        "Configured.",
+    ]
+    sbs = mv.extract_step1_chat(raw_en, roles, [1] * 8, texts, sessions=["s1"] * 8)
+    # M1-M2 and M3-M4 deterministically merged into 1 SB; total 3 SBs instead of 4
+    assert len(sbs) == 3
+    assert sbs[0]["sources"] == [0, 1, 2, 3]
+    assert "PostgreSQL" in sbs[0]["situation"] and "GIN index" in sbs[0]["situation"]
+    assert "PostgreSQL" in sbs[0]["matter"] and "GIN index" in sbs[0]["matter"]
+    # Self-link b1 dropped on merged block; subsequent b2 -> b1, b3 -> b2 cleanly!
+    assert sbs[0]["after"] == []
+    assert sbs[1]["after"] == ["b1"]
+    assert sbs[2]["after"] == ["b1", "b2"]
+    assert sbs[2]["settles"] == ["b2"]
+
+    # End-to-end via SemanticCompiler: 0 extra Step 1 retry calls!
+    backend = _Step1WithAutoStretchBackend([raw_en])
+    rt = _runtime(tmp_path, backend, size=8)
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
+    try:
+        rt.add(
+            {
+                "request_id": "r1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": r,
+                        "content": txt,
+                        "timestamp": _ts(t0 + timedelta(seconds=i * 10)),
+                    }
+                    for i, (r, txt) in enumerate(zip(roles, texts, strict=True))
+                ],
+            }
+        )
+        rt.flush("u1")
+        assert rt.compiler.backend_calls()["step1"] == 1
+        assert len(rt.core.canonical.load_all()) == 3
+    finally:
+        rt.close()
+
+    # Safety guards: do NOT merge when standing=True (or break=True / contradicts / forgets)
+    raw_guarded = (
+        "ANALYSIS:\n"
+        "人与助手。\n"
+        "M1：新：主题一\n"
+        "M3：同 M1\n"
+        "JSON:\n"
+        + json.dumps(
+            [
+                {
+                    "turns": "M1-M2",
+                    "text": "人提出长期偏好",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": True,
+                },
+                {
+                    "turns": "M3-M4",
+                    "text": "人补充细节",
+                    "when": "before",
+                    "status": "confirmed",
+                    "standing": False,
+                },
+            ],
+            ensure_ascii=False,
+        )
+    )
+    guarded = mv.extract_step1_chat(
+        raw_guarded,
+        ["user", "assistant", "user", "assistant"],
+        [1, 1, 1, 1],
+        ["偏好A", "好", "补充B", "好"],
+        sessions=["s1", "s1", "s1", "s1"],
+    )
+    assert len(guarded) == 2

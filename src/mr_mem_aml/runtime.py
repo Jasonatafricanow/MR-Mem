@@ -579,7 +579,12 @@ class MemoryRuntime:
         blocks = unit.blocks if unit.unit_id.startswith("piece:") else self._whole_owners.get(
             unit.record_id, ()
         )
-        return [b for b in blocks if self.core.canonical.get(b) is not None]
+        return [
+            b
+            for b in blocks
+            if (m := self.core.canonical.get(b)) is not None
+            and m.lifecycle is MemoryLifecycle.ACTIVE
+        ]
 
     def _pasted(self, record: str) -> list:
         """Where the pasted text sits in a message, as its SBs' compile said."""
@@ -1057,7 +1062,11 @@ class MemoryRuntime:
             return {"window": wid, "messages": kept, "blocks": 0, "replayed": True}
         scope = user_scope(user_id)
         blocks = blocks_from_json(compiled)
-        committed = self._admit(scope, wid, blocks)
+        self._pending_known_nodes = (compiled.get("assembly") or {}).get("known")
+        try:
+            committed = self._admit(scope, wid, blocks)
+        finally:
+            self._pending_known_nodes = None
         if self.embedding is not None and committed:
             # the SB index embeds each SB's matter (or content fallback) plus optional logic:
             # fetched here in batches off the owner thread into the embedding cache, keeping
@@ -1230,10 +1239,20 @@ class MemoryRuntime:
             self.source.seqs_of(r.record_id for r in memory.provenance.source_refs) or [0]
         )
 
-    def _admit(self, scope, rid, blocks) -> list:
+    def _admit(
+        self,
+        scope,
+        rid,
+        blocks,
+        *,
+        known_nodes: dict[str, str] | None = None,
+    ) -> list:
+        if known_nodes is None:
+            known_nodes = getattr(self, "_pending_known_nodes", None)
         admission = self.core.semantic_admission(
             sources=self.source, clock=_SystemClock(), origin_runtime_id=ORIGIN
         )
+        tree = self.tree_for(scope) if any(b.contradicts for b in blocks) else None
         committed = []
         for index, block in enumerate(blocks):
             refs = []
@@ -1243,6 +1262,60 @@ class MemoryRuntime:
                     raise RetryableError(f"raw record vanished: {record_id}")
                 refs.append(message.ref)
             refs.sort(key=lambda ref: (ref.occurred_at, ref.record_id))
+            contradicts_ids: list[str] = []
+            if block.contradicts and allows_settlement(block.holder, block.stance):
+                own_map = None
+                if block.pointers:
+                    try:
+                        own_map = (json.loads(block.pointers) or {}).get("own")
+                    except (ValueError, TypeError):
+                        own_map = None
+                has_human_own = any(
+                    (own_map is None or (r.record_id in own_map and own_map[r.record_id] != []))
+                    and (m := self.source.message_by_record(r.record_id)) is not None
+                    and m.role == "user"
+                    for r in refs
+                )
+                if has_human_own:
+                    blk_times = [
+                        r.occurred_at for r in refs if self.source.time_given(r.record_id)
+                    ]
+                    blk_ev = max(blk_times) if blk_times else None
+                    blk_seqs = self.source.seqs_of(r.record_id for r in refs)
+                    for ref_key in block.contradicts:
+                        target_mem = None
+                        if (
+                            ref_key.startswith("b")
+                            and ref_key[1:].isdecimal()
+                            and 0 < int(ref_key[1:]) <= index
+                        ):
+                            target_mem = committed[int(ref_key[1:]) - 1]
+                        elif known_nodes and ref_key in known_nodes and tree is not None:
+                            try:
+                                node_blk = tree.lines.get_node(known_nodes[ref_key]).block_id
+                            except KeyError:
+                                node_blk = None
+                            if node_blk:
+                                target_mem = self.core.canonical.get(node_blk)
+                        if (
+                            target_mem is None
+                            or target_mem.scope != scope
+                            or target_mem.memory_id in contradicts_ids
+                        ):
+                            continue
+                        if blk_ev is not None and self._timed(target_mem):
+                            t_at = self._said_source_time(target_mem)
+                            if t_at is not None and blk_ev < t_at:
+                                continue
+                        elif blk_seqs:
+                            t_seqs = self.source.seqs_of(
+                                r.record_id for r in target_mem.provenance.source_refs
+                            )
+                            if t_seqs and min(blk_seqs) < min(t_seqs):
+                                continue
+                        contradicts_ids.append(target_mem.memory_id)
+                        if len(contradicts_ids) >= 64:
+                            break
             committed.append(
                 admission.admit(
                     SemanticMemoryCandidate(
@@ -1262,6 +1335,7 @@ class MemoryRuntime:
                         + ((("logic", block.logic),) if block.logic else ())
                         + ((("holder", block.holder),) if block.holder else ())
                         + ((("stance", block.stance),) if block.stance else ()),
+                        contradicts_memory_ids=tuple(contradicts_ids),
                     )
                 )
             )
@@ -1446,7 +1520,11 @@ class MemoryRuntime:
         held = self.source.session_keys(user_id, sessions, start)
         pool: dict[str, dict] = {}
         for memory in self.core.canonical.load_all():
-            if memory.scope != scope or memory.memory_id not in node_of:
+            if (
+                memory.scope != scope
+                or memory.lifecycle is not MemoryLifecycle.ACTIVE
+                or memory.memory_id not in node_of
+            ):
                 continue
             at = self._said_at(memory)
             # only what was said before this window's end: by time when both sides have one,
@@ -1574,6 +1652,7 @@ class MemoryRuntime:
                 )
 
             older_open = day[:-6]
+            older_closed = [e for e in older if not e["open"]]
             for entry in near(older_open)[:4]:  # in-progress intentions woken (design 4.6)
                 take(entry)
             if older_open:
@@ -1589,6 +1668,24 @@ class MemoryRuntime:
                 if len(chosen) >= MAX_CANDIDATES - 4:
                     break
                 take(entry)
+            # Reserve at least 4 rare-entity lexical slots exclusively for non-open historical
+            # completed facts across all sessions (no day window), preventing older_open from
+            # crowding out cross-session historical facts.
+            rem_closed = [e for e in older_closed if e["id"] not in chosen]
+            if rem_closed and len(chosen) < MAX_CANDIDATES:
+                by_closed = {e["id"]: e for e in rem_closed}
+                closed_added = 0
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_closed),
+                    {eid: lex_text(e) for eid, e in by_closed.items()},
+                ):
+                    if len(chosen) >= MAX_CANDIDATES or closed_added >= 4:
+                        break
+                    before_n = len(chosen)
+                    take(by_closed[eid])
+                    if len(chosen) > before_n:
+                        closed_added += 1
             rem_older = [e for e in older if e["id"] not in chosen]
             if rem_older and len(chosen) < MAX_CANDIDATES:
                 by_id = {e["id"]: e for e in rem_older}
@@ -1602,6 +1699,7 @@ class MemoryRuntime:
                     take(by_id[eid])
         elif queries and older:
             older_open = [e for e in day[:-6] if e["id"] not in chosen]
+            older_closed = [e for e in older if not e["open"]]
             if older_open:
                 by_open = {e["id"]: e for e in older_open}
                 for eid in _rank_entity_lexical(
@@ -1610,14 +1708,32 @@ class MemoryRuntime:
                     {eid: lex_text(e) for eid, e in by_open.items()},
                 )[:4]:
                     take(by_open[eid])
+            rem_closed = [e for e in older_closed if e["id"] not in chosen]
+            closed_added = 0
+            if rem_closed:
+                by_closed = {e["id"]: e for e in rem_closed}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_closed),
+                    {eid: lex_text(e) for eid, e in by_closed.items()},
+                )[:12]:
+                    if len(chosen) >= MAX_CANDIDATES:
+                        break
+                    before_n = len(chosen)
+                    take(by_closed[eid])
+                    if len(chosen) > before_n:
+                        closed_added += 1
             rem_older = [e for e in older if e["id"] not in chosen]
-            by_id = {e["id"]: e for e in rem_older}
-            for eid in _rank_entity_lexical(
-                queries,
-                list(by_id),
-                {eid: lex_text(e) for eid, e in by_id.items()},
-            )[:12]:
-                take(by_id[eid])
+            if rem_older and closed_added < 12:
+                by_id = {e["id"]: e for e in rem_older}
+                for eid in _rank_entity_lexical(
+                    queries,
+                    list(by_id),
+                    {eid: lex_text(e) for eid, e in by_id.items()},
+                )[: max(0, 12 - closed_added)]:
+                    if len(chosen) >= MAX_CANDIDATES:
+                        break
+                    take(by_id[eid])
         steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
         tz = timedelta(minutes=info["tz"])
         lang = info["lang"]
@@ -2212,6 +2328,11 @@ class MemoryRuntime:
                     )
                     if pending:
                         targets.add(prior.memory_id)
+            for r in block.updates:
+                if r.startswith("b") and r[1:].isdecimal() and 0 < int(r[1:]) <= i:
+                    targets.add(committed[int(r[1:]) - 1].memory_id)
+                elif (prior := known_steps.get(r)) is not None:
+                    targets.add(prior.memory_id)
             if targets:
                 updates[memory.memory_id] = targets
             lines.append(
@@ -2233,6 +2354,144 @@ class MemoryRuntime:
             setter = self.core.canonical.get(by_id)
             if setter is not None and setter.scope == scope:
                 self._settle_updates(tree, setter, targets, fallback_at=at)
+        self._apply_forgets_and_reaffirmations(
+            tree, scope, blocks, committed, known_steps, fallback_at=at
+        )
+
+    def _has_human_own_source(self, memory) -> bool:
+        own = (self._pointers.get(memory.memory_id) or {}).get("own")
+        return any(
+            (own is None or (r.record_id in own and own[r.record_id] != []))
+            and (m := self.source.message_by_record(r.record_id)) is not None
+            and m.role == "user"
+            for r in memory.provenance.source_refs
+        )
+
+    def _apply_forgets_and_reaffirmations(
+        self, tree, scope, blocks, committed, known_steps: dict, *, fallback_at: datetime
+    ) -> None:
+        """Apply explicit `forgets` via canonical ARCHIVED lifecycle + TenseStore.forgotten,
+        and restore ARCHIVED forgotten memories if a later human non-forget statement reaffirms."""
+        from mr_mem_aml import line_read
+
+        lifecycle_changed: list[str] = []
+        for i, (block, memory) in enumerate(zip(blocks, committed, strict=True)):
+            if not block.forgets:
+                continue
+            attrs = dict(memory.attributes)
+            if not allows_settlement(attrs.get("holder", ""), attrs.get("stance", "")):
+                continue
+            if not self._has_human_own_source(memory):
+                continue
+            forget_at = (
+                self._evidence_time(memory)
+                or max(
+                    (r.occurred_at for r in memory.provenance.source_refs),
+                    default=fallback_at,
+                )
+            )
+            if forget_at.tzinfo is None:
+                forget_at = forget_at.replace(tzinfo=UTC)
+            for ref in block.forgets:
+                target_mem = None
+                if ref.startswith("b") and ref[1:].isdecimal() and 0 < int(ref[1:]) <= i:
+                    target_mem = committed[int(ref[1:]) - 1]
+                elif (prior := known_steps.get(ref)) is not None:
+                    target_mem = prior
+                if (
+                    target_mem is None
+                    or target_mem.scope != scope
+                    or target_mem.memory_id == memory.memory_id
+                ):
+                    continue
+                if not self._can_settle(memory, target_mem):
+                    self.tree_failures.append(
+                        f"{memory.memory_id}: refused backdated forget {target_mem.memory_id}"
+                    )
+                    continue
+                fresh = self.core.canonical.get(target_mem.memory_id)
+                if fresh is not None and fresh.lifecycle is not MemoryLifecycle.ARCHIVED:
+                    with self.core.canonical._transaction():
+                        self.core.canonical._set_lifecycle(
+                            fresh, MemoryLifecycle.ARCHIVED, at=forget_at
+                        )
+                    lifecycle_changed.append(fresh.memory_id)
+                tree.tense.forget(target_mem.memory_id, at=forget_at, by=memory.memory_id)
+
+        # Reaffirmation restore: a later non-forget human SB referencing or clearly reaffirming a
+        # forgotten memory restores it to ACTIVE.
+        edges = tree.tense.forgotten_edges()
+        if edges:
+            def _subst(txt: str) -> set[str]:
+                return {
+                    t
+                    for t in lexical_tokens(txt)
+                    if len(t) > 1 and t not in line_read._FORGET_META_WORDS
+                }
+
+            for block, memory in zip(blocks, committed, strict=True):
+                if block.forgets:
+                    continue
+                first_line = memory.content.split("\n")[0]
+                if line_read.FORGOT.search(first_line):
+                    continue
+                attrs = dict(memory.attributes)
+                if not allows_settlement(attrs.get("holder", ""), attrs.get("stance", "")):
+                    continue
+                if not self._has_human_own_source(memory):
+                    continue
+                mem_toks = _subst(self._wake_lex_text(memory))
+                for sr in memory.provenance.source_refs:
+                    m_raw = self.source.message_by_record(sr.record_id)
+                    if m_raw is not None and m_raw.role == "user":
+                        mem_toks |= _subst(m_raw.content)
+                reaffirm_at = (
+                    self._evidence_time(memory)
+                    or max(
+                        (r.occurred_at for r in memory.provenance.source_refs),
+                        default=fallback_at,
+                    )
+                )
+                if reaffirm_at.tzinfo is None:
+                    reaffirm_at = reaffirm_at.replace(tzinfo=UTC)
+                for f_mid, f_at_iso, by_mid in list(edges):
+                    if f_mid == memory.memory_id or by_mid == memory.memory_id:
+                        continue
+                    f_mem = self.core.canonical.get(f_mid)
+                    if f_mem is None or f_mem.scope != scope:
+                        continue
+                    by_mem = self.core.canonical.get(by_mid) if by_mid else None
+                    if by_mem is not None and not self._said_after(memory, by_mem):
+                        continue
+                    try:
+                        f_dt = datetime.fromisoformat(f_at_iso)
+                        if f_dt.tzinfo is None:
+                            f_dt = f_dt.replace(tzinfo=UTC)
+                        if reaffirm_at <= f_dt and by_mem is None:
+                            continue
+                    except ValueError:
+                        pass
+                    f_toks = _subst(self._wake_lex_text(f_mem))
+                    shared = f_toks & mem_toks
+                    is_match = False
+                    if len(f_toks) >= 2:
+                        is_match = len(shared) >= 2 and (len(shared) / len(f_toks)) >= 0.55
+                    elif len(f_toks) == 1:
+                        single = next(iter(f_toks))
+                        is_long_cjk = len(single) >= 2 and any(ord(c) > 127 for c in single)
+                        is_match = (len(single) >= 4 or is_long_cjk) and single in mem_toks
+                    if is_match:
+                        if f_mem.lifecycle is not MemoryLifecycle.ACTIVE:
+                            with self.core.canonical._transaction():
+                                self.core.canonical._set_lifecycle(
+                                    f_mem, MemoryLifecycle.ACTIVE, at=reaffirm_at
+                                )
+                            lifecycle_changed.append(f_mid)
+                        tree.tense.unforget(f_mid)
+        if lifecycle_changed:
+            self._bump_generation(scope.user_id)
+            if self.index is not None:
+                self._project(lifecycle_changed, scope=scope)
 
     def _settle_updates(self, tree, setter, targets, *, fallback_at=None):
         attrs = dict(setter.attributes)
@@ -2429,7 +2688,11 @@ class MemoryRuntime:
             return False
         placement = compiled.get("placement") or {}
         if placement.get("degraded_stretch"):  # step 1 stands: only step 2 again
-            committed = self._admit(scope, wid, blocks_from_json(compiled))
+            self._pending_known_nodes = (compiled.get("assembly") or {}).get("known")
+            try:
+                committed = self._admit(scope, wid, blocks_from_json(compiled))
+            finally:
+                self._pending_known_nodes = None
             at = max(m.occurred_at for m in messages)
             sealed = [s for s in placement.get("sealed") or () if s.get("kind") == "summary"]
             new = self._drive_steps(
@@ -2510,8 +2773,8 @@ class MemoryRuntime:
         if type(top_k) is not int or not 1 <= top_k <= 100:
             raise InvalidRequest("top_k must be an integer in [1, 100]")
         profile = payload.get("profile")
-        if profile is not None and profile not in ("compact", "aml"):
-            raise InvalidRequest("profile must be 'compact' or 'aml'")
+        if profile is not None and profile not in ("compact", "aml", "elastic"):
+            raise InvalidRequest("profile must be 'compact', 'aml' or 'elastic'")
         max_tokens = payload.get("max_tokens")
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
             raise InvalidRequest("max_tokens must be a positive integer")
@@ -2839,7 +3102,7 @@ class MemoryRuntime:
         base_cfg = dict(self.config.line_read or {})
         if profile is not None:
             if profile not in PROFILES:
-                raise ValueError("line_read profile must be 'aml' or 'compact'")
+                raise ValueError("line_read profile must be 'aml', 'compact' or 'elastic'")
             base_cfg.pop("profile", None)
             return LineReadPolicy.of(
                 {"tz_minutes": self.config.tz_minutes, **base_cfg, **PROFILES[profile]}
@@ -3179,6 +3442,56 @@ class MemoryRuntime:
         all_blocks = list(
             dict.fromkeys(b for r in places for b in self._blocks_by_record.get(r, ()))
         )
+        # Bidirectional conflict map over ACTIVE memories in this scope (contradicts_memory_ids)
+        # and explicit archived/forgotten pairs (from TenseStore.forgotten & ARCHIVED lifecycle).
+        conflict_store = self.__dict__.setdefault("_conflict_gen_cache", {})
+        cached_cg = conflict_store.get(gen_key)
+        if cached_cg is None:
+            for old_k in [k for k in conflict_store if k[0] == user_id]:
+                conflict_store.pop(old_k, None)
+            if len(conflict_store) >= 64:
+                conflict_store.pop(next(iter(conflict_store)), None)
+            cmap: dict[str, list[str]] = {}
+            archived_ids: list[str] = []
+            for m in self.core.canonical.load_all():
+                if m.scope != scope:
+                    continue
+                if m.lifecycle is MemoryLifecycle.ARCHIVED:
+                    archived_ids.append(m.memory_id)
+                    continue
+                if m.lifecycle is not MemoryLifecycle.ACTIVE:
+                    continue
+                for cid in m.contradicts_memory_ids:
+                    if cid == m.memory_id:
+                        continue
+                    cm = _get_mem(cid)
+                    if (
+                        cm is not None
+                        and cm.scope == scope
+                        and cm.lifecycle is MemoryLifecycle.ACTIVE
+                    ):
+                        lst_a = cmap.setdefault(m.memory_id, [])
+                        if cid not in lst_a:
+                            lst_a.append(cid)
+                        lst_b = cmap.setdefault(cid, [])
+                        if m.memory_id not in lst_b:
+                            lst_b.append(m.memory_id)
+            tense_pairs = [(f_mid, by_mid) for f_mid, _, by_mid in tree.tense.forgotten_edges()]
+            tense_targets = {f_mid for f_mid, _ in tense_pairs}
+            for aid in archived_ids:
+                if aid not in tense_targets:
+                    tense_pairs.append((aid, ""))
+            cached_cg = (cmap, tuple(tense_pairs))
+            conflict_store[gen_key] = cached_cg
+        conflict_map, explicit_forgotten = cached_cg
+
+        def conflicts(block: str) -> list[str]:
+            return list(conflict_map.get(block, ()))
+
+        def matter_text(block: str) -> str:
+            m = _get_mem(block)
+            return "" if m is None else self._matter_text(m)
+
         return {
             "step": step, "sources": sources, "parents": parents, "children": children,
             "message": message, "standing": standing, "relevance": relevance,
@@ -3187,9 +3500,14 @@ class MemoryRuntime:
             "threads": lambda: self.source.threads(user_id),
             "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
             "successors": successors,
+            "conflicts": conflicts,
             "pasted": self._pasted,
             "similarity": similarity,
             "all_blocks": all_blocks,
+            "explicit_forgotten": explicit_forgotten,
+            "matter_text": matter_text,
+            "embed_text": self._embed_cached if self.embedding is not None else None,
+            "all_records": list(places),
         }
 
     def _select_piece_hits(self, scope, user_id: str, text: str, policy) -> dict:
@@ -3239,7 +3557,11 @@ class MemoryRuntime:
                     if uid.startswith("piece:")
                     else self._whole_owners.get(unit.record_id, ())
                 )
-                got = tuple(b for b in blocks if _get_mem(b) is not None)
+                got = tuple(
+                    b
+                    for b in blocks
+                    if (m := _get_mem(b)) is not None and m.lifecycle is MemoryLifecycle.ACTIVE
+                )
                 owners_map[uid] = got
             return got
 
@@ -3344,9 +3666,17 @@ class MemoryRuntime:
             return 0 < hu_chars_cache[b] <= 4000
 
         fns = self._read_fns(scope, user_id, text)
-        if policy.forget_scope and fns["standing"]:
+        if (policy.forget_scope or policy.hard_forget_isolation) and (
+            fns["standing"] or fns["explicit_forgotten"]
+        ):
             forget_store = self.__dict__.setdefault("_forget_gen_cache", {})
-            f_key = (user_id, user_gen, len(meta), bool(self.embedding is not None))
+            f_key = (
+                user_id,
+                user_gen,
+                len(meta),
+                bool(self.embedding is not None),
+                bool(policy.hard_forget_isolation),
+            )
             cached_seal = forget_store.get(f_key)
             if cached_seal is None:
                 sb_s, rec_s = line_read.forgotten_targets(
@@ -3359,6 +3689,11 @@ class MemoryRuntime:
                     message=fns["message"],
                     blocks_of=fns["blocks_of"],
                     similarity=fns["similarity"] if self.embedding is not None else None,
+                    explicit_forgotten=fns["explicit_forgotten"],
+                    hard_isolation=policy.hard_forget_isolation,
+                    embed_text=fns["embed_text"],
+                    matter_text=fns["matter_text"],
+                    all_records=list(meta),
                 )
                 for old_k in [k for k in forget_store if k[0] == user_id]:
                     forget_store.pop(old_k, None)
@@ -3593,6 +3928,12 @@ class MemoryRuntime:
                         rare_owners[r] = list(
                             dict.fromkeys([*rare_owners.get(r, []), *elig_rare])
                         )
+        def _is_active_sb(mid: str) -> bool:
+            if mid in sealed_blocks:
+                return False
+            m = _get_mem(mid)
+            return m is not None and m.lifecycle is MemoryLifecycle.ACTIVE
+
         sb_search = None if self.index is None else self.index.retrieval()
         sb_hits = (
             []
@@ -3602,6 +3943,7 @@ class MemoryRuntime:
                 for c in sb_search.search(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
                 )
+                if _is_active_sb(c.memory_id)
             ]
         )
         logic_hits = (
@@ -3610,7 +3952,7 @@ class MemoryRuntime:
                 for c in self.index.search_logic(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
                 )
-                if (c.score or 0.0) >= policy.logic_min_sim
+                if (c.score or 0.0) >= policy.logic_min_sim and _is_active_sb(c.memory_id)
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
@@ -3653,36 +3995,33 @@ class MemoryRuntime:
                 for t in best[: policy.thread_locate]
             ]
         ai_prio_set = set(ai_priority_records)
-        ranked = [
-            b
-            for b in line_read.rank_blocks(
-                records
-                if policy.told_finds
-                else list(dict.fromkeys([*ai_priority_records, *ai_rare_records, *finders])),
-                lambda r: rare_owners[r]
-                if r in rare_owners
-                else (
-                    [
-                        b
-                        for b in owners.get(r, ())
-                        if _is_human_sb(b) and _sb_allows_ai_raw(b) and _tight_can_self_anchor(b)
-                    ]
-                    if r in ai_prio_set
-                    else owners.get(r, ())
-                ),
-                sb_hits,
-                policy.rrf_k,
-                stretch_hits=stretch_hits,
-                logic_hits=logic_hits,
-                assistant_records=()
-                if policy.told_finds
-                else [r for r in ai_finders if r not in ai_prio_set and r not in rare_owners],
-                assistant_blocks=lambda r: [
-                    b for b in owners.get(r, ()) if _is_human_sb(b) and _tight_can_self_anchor(b)
-                ],
-            )
-            if _get_mem(b) is not None
-        ]
+        raw_ranked, rrf_scores = line_read.rank_blocks_scored(
+            records
+            if policy.told_finds
+            else list(dict.fromkeys([*ai_priority_records, *ai_rare_records, *finders])),
+            lambda r: rare_owners[r]
+            if r in rare_owners
+            else (
+                [
+                    b
+                    for b in owners.get(r, ())
+                    if _is_human_sb(b) and _sb_allows_ai_raw(b) and _tight_can_self_anchor(b)
+                ]
+                if r in ai_prio_set
+                else owners.get(r, ())
+            ),
+            sb_hits,
+            policy.rrf_k,
+            stretch_hits=stretch_hits,
+            logic_hits=logic_hits,
+            assistant_records=()
+            if policy.told_finds
+            else [r for r in ai_finders if r not in ai_prio_set and r not in rare_owners],
+            assistant_blocks=lambda r: [
+                b for b in owners.get(r, ()) if _is_human_sb(b) and _tight_can_self_anchor(b)
+            ],
+        )
+        ranked = [b for b in raw_ranked if _is_active_sb(b)]
         # Preserve pure pre-MMR RRF ranking for Evidence Forest seeding
         rrf_ranked = list(ranked)
         base_sbs = policy.sbs
@@ -3710,13 +4049,14 @@ class MemoryRuntime:
                 for b in dict.fromkeys(
                     m for t in located for m in (parts[t]["members"] if t in parts else [t])
                 )
-                if _get_mem(b) is not None
+                if _is_active_sb(b)
             ]
             rrf_ranked = list(ranked)
             policy = replace(policy, sbs=max(1, len(ranked)))
             base_sbs = policy.sbs
         elif (
-            policy.by_stretch
+            not policy.elastic_anchors
+            and policy.by_stretch
             and policy.anchors == "ranked"
             and 0.0 < policy.mmr_lambda < 1.0
             and len(rrf_ranked) > policy.sbs
@@ -3778,26 +4118,60 @@ class MemoryRuntime:
             if policy.hit_anchors
             else []
         )
+        hit_blocks = [b for b in hit_blocks if _is_active_sb(b)]
         if policy.hit_anchor_k > 0 and policy.anchors != "hits":
             hit_blocks = hit_blocks[: policy.hit_anchor_k]
-        direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
-        found = set(direct_found)
-        if policy.by_stretch:  # the SBs found are counted once: the first ``sbs`` of the ranking
-            if not policy.converge and best:
-                m0 = [
-                    b
-                    for b in known_closed[best[0]]["members"]
-                    if _get_mem(b) is not None
-                ]
-                in_m0 = len(found & set(m0))
-                if (2 <= len(m0) <= 4 and in_m0 >= 2) or (
-                    len(m0) > 4 and in_m0 * 4 >= len(m0) * 3
-                ):
-                    for b in m0:
-                        if b not in found:
-                            found.add(b)
-                            hit_blocks.append(b)
-        found.update(s for b in direct_found for s in fns["successors"](b))
+        elastic_applied = False
+        if policy.elastic_anchors:
+            _, closure = line_read.select_elastic_anchors(
+                text,
+                ranked,
+                hit_blocks,
+                policy=policy,
+                step=fns["step"],
+                sources=fns["sources"],
+                pointers=fns["pointers"],
+                message=fns["message"],
+                parents=fns["parents"],
+                children=fns["children"],
+                successors=fns["successors"],
+                conflicts=fns["conflicts"],
+                relevance=fns["relevance"],
+                rrf_scores=rrf_scores,
+                priority_anchors=ai_priority_joint[:1],
+                sealed_blocks=sealed_blocks,
+            )
+            closure = [b for b in closure if _is_active_sb(b)]
+            closure_set = set(closure)
+            ranked = closure
+            hit_blocks = [b for b in hit_blocks if b in closure_set]
+            direct_found = set(closure)
+            found = set(closure)
+            elastic_applied = True
+        else:
+            direct_found = set(ranked[: policy.sbs]) | set(hit_blocks)
+            found = set(direct_found)
+            if policy.by_stretch:  # the SBs found are counted once: top ``sbs`` of the ranking
+                if not policy.converge and best:
+                    m0 = [
+                        b
+                        for b in known_closed[best[0]]["members"]
+                        if _is_active_sb(b)
+                    ]
+                    in_m0 = len(found & set(m0))
+                    if (2 <= len(m0) <= 4 and in_m0 >= 2) or (
+                        len(m0) > 4 and in_m0 * 4 >= len(m0) * 3
+                    ):
+                        for b in m0:
+                            if b not in found:
+                                found.add(b)
+                                hit_blocks.append(b)
+            found.update(
+                s for b in direct_found for s in fns["successors"](b) if _is_active_sb(s)
+            )
+            found.update(
+                c for b in direct_found for c in fns["conflicts"](b) if _is_active_sb(c)
+            )
         if not policy.told_finds and found:
             ai_ok_direct = {b for b in found if b not in sealed_blocks and _sb_allows_ai_raw(b)}
             if ai_ok_direct:
@@ -3880,6 +4254,9 @@ class MemoryRuntime:
         return {
             "ranked": ranked,
             "rrf_ranked": rrf_ranked,
+            "rrf_scores": rrf_scores,
+            "priority_anchors": ai_priority_joint[:1],
+            "elastic_applied": elastic_applied,
             "base_sbs": base_sbs,
             "given": given,
             "chars": chars,
@@ -4133,6 +4510,9 @@ class MemoryRuntime:
             promoted_raw_sbs=promoted_raw_sbs,
             tree_of=tree_of,
             single_item=single_item,
+            rrf_scores=sel.get("rrf_scores"),
+            priority_anchors=sel.get("priority_anchors", ()),
+            elastic_applied=bool(sel.get("elastic_applied", False)),
             **{
                 **fns,
                 "blocks_of": lambda r: orphan_ai_host[r]
@@ -4224,6 +4604,10 @@ class MemoryRuntime:
                 records = sorted(score, key=lambda r: -score[r])[: policy.raw_k]
                 if sb_search is not None:
                     sb_search = HyDEAugmentedProvider(sb_search, _FixedExpander(hypo))
+        def _is_active_legacy(mid: str) -> bool:
+            m = self.core.canonical.get(mid)
+            return m is not None and m.lifecycle is MemoryLifecycle.ACTIVE
+
         sb_hits = (
             []
             if sb_search is None
@@ -4232,6 +4616,7 @@ class MemoryRuntime:
                 for c in sb_search.search(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
                 )
+                if _is_active_legacy(c.memory_id)
             ]
         )
         logic_hits = (
@@ -4240,7 +4625,7 @@ class MemoryRuntime:
                 for c in self.index.search_logic(
                     MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
                 )
-                if (c.score or 0.0) >= policy.logic_min_sim
+                if (c.score or 0.0) >= policy.logic_min_sim and _is_active_legacy(c.memory_id)
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
@@ -4248,29 +4633,26 @@ class MemoryRuntime:
         fns = self._read_fns(scope, user_id, text)
         relevance = fns["relevance"]
 
-        ranked = [
-            b
-            for b in line_read.rank_blocks(
-                records,
-                lambda r: self._blocks_by_record.get(r, ()),
-                sb_hits,
-                policy.rrf_k,
-                closest=lambda blocks: max(blocks, key=relevance),
-                logic_hits=logic_hits,
-            )
-            if self.core.canonical.get(b) is not None
-        ]
+        raw_ranked, rrf_scores = line_read.rank_blocks_scored(
+            records,
+            lambda r: [b for b in self._blocks_by_record.get(r, ()) if _is_active_legacy(b)],
+            sb_hits,
+            policy.rrf_k,
+            closest=lambda blocks: max(blocks, key=relevance),
+            logic_hits=logic_hits,
+        )
+        ranked = [b for b in raw_ranked if _is_active_legacy(b)]
         if fused_blocks is not None:  # the fused SBs are the anchors, best first
             policy = replace(policy, anchors="hits")
         hit_blocks = (
-            fused_blocks
+            [b for b in fused_blocks if _is_active_legacy(b)]
             if fused_blocks is not None
             else [
                 max(blocks, key=relevance)
                 for r in (records if policy.hit_anchors else ())
                 if (
                     blocks := [
-                        b for b in self._blocks_by_record.get(r, ()) if self.core.canonical.get(b)
+                        b for b in self._blocks_by_record.get(r, ()) if _is_active_legacy(b)
                     ]
                 )
             ]
@@ -4292,6 +4674,7 @@ class MemoryRuntime:
             policy=policy,
             hit_blocks=hit_blocks,
             single_item=single_item,
+            rrf_scores=rrf_scores,
             **fns,
         )
 

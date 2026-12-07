@@ -106,6 +106,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "extend": 32,
         "assistant": "told",
         "raw_fill": 0,
+        "thread_locate": 0,
         "thread_k": 60,
         "thread_sbs": 0,
         "marks": False,
@@ -116,6 +117,11 @@ PROFILES: dict[str, dict[str, object]] = {
         "ai_rare_finds": False,
         "thread_span": True,
         "forget_scope": True,
+        "elastic_anchors": False,
+        "elastic_rel_ratio": 0.72,
+        "elastic_rrf_ratio": 0.55,
+        "omit_singleton_stretch_summary": False,
+        "hard_forget_isolation": False,
         "chronology": "auto",
         "mmr_lambda": 0.72,
         "tight_question_ai": True,
@@ -141,6 +147,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "reach": 3,
         "extend": 16,
         "raw_fill": 0,
+        "thread_locate": 0,
         "thread_k": 0,
         "thread_sbs": 0,
         "hit_anchors": True,
@@ -154,6 +161,11 @@ PROFILES: dict[str, dict[str, object]] = {
         "raw_under_sb": True,
         "thread_span": True,
         "forget_scope": True,
+        "elastic_anchors": False,
+        "elastic_rel_ratio": 0.72,
+        "elastic_rrf_ratio": 0.55,
+        "omit_singleton_stretch_summary": False,
+        "hard_forget_isolation": False,
         "chronology": "auto",
         "mmr_lambda": 0.72,
         "tight_question_ai": True,
@@ -169,6 +181,49 @@ PROFILES: dict[str, dict[str, object]] = {
         "pathb_max_promoted": 0,
         "pathb_raw_max_chars": 240,
         "readout_tokens": 1800,
+    },
+    "elastic": {
+        "by_stretch": True,
+        "raw_k": 12,
+        "sb_k": 12,
+        "sbs": 12,
+        "reach": 3,
+        "extend": 32,
+        "raw_fill": 0,
+        "thread_locate": 10,
+        "thread_k": 0,
+        "thread_sbs": 0,
+        "hit_anchors": True,
+        "hit_anchor_k": 0,
+        "assistant": "told",
+        "told_finds": False,
+        "ai_rare_finds": False,
+        "marks": False,
+        "raw_of_sb": "hits",
+        "sb_raw": True,
+        "raw_under_sb": True,
+        "thread_span": True,
+        "forget_scope": True,
+        "elastic_anchors": True,
+        "elastic_rel_ratio": 0.72,
+        "elastic_rrf_ratio": 0.55,
+        "omit_singleton_stretch_summary": True,
+        "hard_forget_isolation": True,
+        "chronology": "auto",
+        "mmr_lambda": 0.72,
+        "tight_question_ai": True,
+        "standing_mode": "all",
+        "standing_max_chars": 1200,
+        "code_diff": True,
+        "adopted_ai_max_chars": 360,
+        "pathb_skeleton_chars": 0,
+        "pathb_mode": "forest",
+        "pathb_min_history_chars": 200_000,
+        "pathb_cross_share": 0.60,
+        "pathb_raw_chars": 0,
+        "pathb_max_promoted": 0,
+        "pathb_raw_max_chars": 0,
+        "readout_tokens": 0,
     },
 }
 
@@ -336,6 +391,18 @@ class LineReadPolicy:
     # fact/claim/critique SB (holder in ("self", "peer")) to carry at most one adopted assistant
     # excerpt up to this many characters (0 disables).
     adopted_ai_max_chars: int = 360
+    # Unbounded structural elastic readout: admit only anchors above the relevance/RRF cliff,
+    # covering uncovered query entities, or connected via explicit graph edges, then expand their
+    # full explicit closure with no per-record or total-token truncation.
+    elastic_anchors: bool = False
+    elastic_rel_ratio: float = 0.72
+    elastic_rrf_ratio: float = 0.55
+    # When True and a by_stretch group in `shown` holds only 1 SB, omit the repeated PART header
+    # and part_summary(pid) and emit the SB and its raw words directly.
+    omit_singleton_stretch_summary: bool = False
+    # Hard forget isolation: physically seal FORGOT directive SBs and their source records too,
+    # omitting FORGET[lang] from id="standing" (zero pink-elephant leakage).
+    hard_forget_isolation: bool = False
 
     @classmethod
     def of(cls, value: dict | None) -> LineReadPolicy:
@@ -343,11 +410,15 @@ class LineReadPolicy:
         profile = raw.pop("profile", None)
         if profile is not None:
             if profile not in PROFILES:
-                raise ValueError("line_read profile must be 'aml' or 'compact'")
+                raise ValueError("line_read profile must be 'aml', 'compact' or 'elastic'")
             raw = {**PROFILES[profile], **raw}
         policy = cls(**raw)
         if min(policy.raw_k, policy.sb_k, policy.sbs) < 1:
             raise ValueError("line_read needs positive raw_k, sb_k, sbs")
+        if not (0.0 < policy.elastic_rel_ratio <= 1.0 and 0.0 < policy.elastic_rrf_ratio <= 1.0):
+            raise ValueError(
+                "line_read elastic_rel_ratio and elastic_rrf_ratio must be in (0, 1]"
+            )
         if policy.logic_k < 0 or not 0.0 <= policy.logic_min_sim < 1.0:
             raise ValueError("line_read needs logic_k >= 0 and logic_min_sim in [0, 1)")
         if policy.adopted_ai_max_chars < 0:
@@ -401,7 +472,7 @@ class RawMessage:
     speaker: str = ""
 
 
-def rank_blocks(
+def rank_blocks_scored(
     raw_records: Sequence[str],
     blocks_for_record: Callable[[str], Sequence[str]],
     sb_hits: Sequence[str],
@@ -413,8 +484,8 @@ def rank_blocks(
     assistant_records: Sequence[str] = (),
     assistant_weight: float = 0.35,
     assistant_blocks: Callable[[str], Sequence[str]] | None = None,
-) -> list[str]:
-    """SB ids by reciprocal rank over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
+) -> tuple[list[str], dict[str, float]]:
+    """SB ids and RRF scores over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
     route 3 (stretch summaries with intra-stretch step-down), and optional route 4 (V_logic)."""
     score: dict[str, float] = {}
     for rank, record in enumerate(raw_records, 1):
@@ -452,7 +523,37 @@ def rank_blocks(
             )
         )
     }
-    return sorted(score, key=lambda b: (-score[b], first[b]))
+    return sorted(score, key=lambda b: (-score[b], first[b])), score
+
+
+def rank_blocks(
+    raw_records: Sequence[str],
+    blocks_for_record: Callable[[str], Sequence[str]],
+    sb_hits: Sequence[str],
+    rrf_k: int = 60,
+    closest: Callable[[Sequence[str]], str] | None = None,
+    stretch_hits: Sequence[Sequence[str]] = (),
+    logic_hits: Sequence[str] = (),
+    stretch_step: int = 4,
+    assistant_records: Sequence[str] = (),
+    assistant_weight: float = 0.35,
+    assistant_blocks: Callable[[str], Sequence[str]] | None = None,
+) -> list[str]:
+    """SB ids by reciprocal rank over route 1 (raw hit -> its SBs), route 2 (SB V_matter search),
+    route 3 (stretch summaries with intra-stretch step-down), and optional route 4 (V_logic)."""
+    return rank_blocks_scored(
+        raw_records,
+        blocks_for_record,
+        sb_hits,
+        rrf_k=rrf_k,
+        closest=closest,
+        stretch_hits=stretch_hits,
+        logic_hits=logic_hits,
+        stretch_step=stretch_step,
+        assistant_records=assistant_records,
+        assistant_weight=assistant_weight,
+        assistant_blocks=assistant_blocks,
+    )[0]
 
 
 def converging_parts(
@@ -893,6 +994,243 @@ def select_diverse_anchors(
     return [*selected, *(c for _, c in remaining), *rest_tail]
 
 
+_STANDING_FORMAT_SYM_RE = re.compile(
+    r"[`*_#|>{}\[\]•→✓✗✅❌]|^\s*[-*]\s",
+    re.M,
+)
+_ELASTIC_GENERIC_WORDS = frozenset(
+    {
+        "name", "named", "called", "price", "cost", "much", "many", "date", "time", "day",
+        "month", "year", "status", "result", "reason", "detail", "details", "info",
+        "information", "list", "compare", "comparison", "both", "all", "current", "currently",
+        "latest", "recent", "first", "last", "final", "history", "step", "steps", "event",
+        "events", "plan", "plans", "preference", "preferences", "rule", "rules", "change",
+        "changed", "update", "updated", "difference", "between", "about", "regarding",
+        "多少", "几个", "哪里", "哪儿", "何时", "哪天", "什么时候", "什么", "怎么", "如何",
+        "是否", "有没有", "名字", "名称", "叫什么", "价格", "多少钱", "费用", "时间", "日期",
+        "结果", "原因", "情况", "问题", "内容", "信息", "细节", "过程", "经过", "清单",
+        "列表", "全部", "所有", "比较", "对比", "总结", "列举", "请问", "一下", "目前",
+        "现在", "最新", "最初", "最后", "最终", "之前", "以前", "后来", "变化", "进展",
+        "状态", "安排", "计划", "偏好", "习惯", "规则", "决定", "区别", "分别",
+    }
+)
+_FORGET_PREFIX_EN_RE = re.compile(
+    r"^(?:(?:please|kindly|hey|hi|ok(?:ay)?|also|and)\s+)*"
+    r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+    r"(?:i(?:'d|\s+would)?\s+(?:like|want)\s+you\s+to\s+)?"
+    r"(?:the\s+person\s+(?:asks|requests|tells)\s+(?:the\s+assistant\s+)?to\s+)?"
+    r"(?:(?:please\s+)?(?:do\s+not|don'?t|never|stop)\s+(?:remember(?:ing)?|keep(?:ing)?|mention(?:ing)?|bring(?:ing)?\s+up)\s+"
+    r"|(?:please\s+)?(?:forget|erase|delete|remove|drop|disregard|ignore)\s+)"
+    r"(?:everything\s+)?(?:about\s+|regarding\s+|concerning\s+)?"
+    r"(?:what\s+i\s+(?:said|told\s+you|mentioned|shared|noted)\s+(?:earlier\s+|before\s+|previously\s+)?"
+    r"(?:about\s+|regarding\s+)?|the\s+fact\s+that\s+|that\s+|my\s+(?:earlier|previous|prior|old)\s+|their\s+(?:earlier|previous|prior|old)\s+)?",
+    re.I,
+)
+_FORGET_PREFIX_ZH_RE = re.compile(
+    r"^(?:(?:请|麻烦|帮我|还有|另外|顺便|人(?:要求|请求|让)(?:助手)?)\s*)*"
+    r"(?:(?:能不能|可不可以|可以)?(?:帮我)?)?"
+    r"(?:忘掉|忘记|忘了|抹掉|删掉|删除|忽略|不要再记(?:住|得)?|别再记(?:住|得)?|不再记(?:住|得)?|不要记(?:住|得)?)"
+    r"(?:掉)?(?:我(?:之前|以前|先前|刚才|上次)?(?:说的|提过的|提到的|告诉你的|讲的)?|关于|有关|之前(?:说的|提到的)?|以前(?:说的|提到的)?)?",
+    re.I,
+)
+
+
+def _strip_forget_prefix(text: str) -> str:
+    """Strip leading English/Chinese imperative forget prefixes to isolate the target phrase."""
+    cleaned = text.strip()
+    for _ in range(3):
+        prev = cleaned
+        cleaned = _FORGET_PREFIX_EN_RE.sub("", cleaned).strip(" \t\r\n.,;:!?\"'“”‘’。，；：！？")
+        cleaned = _FORGET_PREFIX_ZH_RE.sub("", cleaned).strip(" \t\r\n.,;:!?\"'“”‘’。，；：！？")
+        if cleaned == prev:
+            break
+    return cleaned
+
+
+def _extract_proper_or_numeric_tokens(text: str) -> set[str]:
+    """Extract numeric tokens, quoted identifiers, acronyms, and non-initial capitalized words."""
+    out: set[str] = set()
+    for m in re.finditer(r"\d+(?:[.,:/-]\d+)*[%‰℃°]?", text):
+        for tok in lexical_tokens(m.group(0)):
+            if tok:
+                out.add(tok)
+    for m in re.finditer(r"[「『\"'“‘`]\s*([^「『\"'”’`]{1,32}?)\s*[」』\"'”’`]", text):
+        for tok in lexical_tokens(m.group(1)):
+            if len(tok) > 1 and tok not in _QUERY_STOPWORDS:
+                out.add(tok)
+    for m in re.finditer(
+        r"(?<![A-Za-z0-9_])[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+(?![A-Za-z0-9_])", text
+    ):
+        for tok in lexical_tokens(m.group(0)):
+            if len(tok) > 1 and tok not in _QUERY_STOPWORDS:
+                out.add(tok)
+    # Capitalized proper nouns / acronyms (skip index-0 word unless all-caps acronym or CamelCase)
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9]*)\b", text):
+        w = m.group(1)
+        is_start = m.start() == 0 or text[: m.start()].rstrip().endswith((".", "!", "?", "\n"))
+        is_acronym_or_camel = (len(w) >= 2 and w.isupper()) or any(c.isupper() for c in w[1:])
+        if (not is_start or is_acronym_or_camel) and len(w) >= 2:
+            low = w.casefold()
+            if low not in _QUERY_STOPWORDS and low not in _QUESTION_FILLER_WORDS:
+                out.add(low)
+    return out
+
+
+def select_elastic_anchors(
+    question: str,
+    ranked: Sequence[str],
+    hit_blocks: Sequence[str],
+    *,
+    policy: LineReadPolicy,
+    step: Callable[[str], Step],
+    sources: Callable[[str], Sequence[str]],
+    pointers: Callable[[str], dict | None] = lambda _: None,
+    message: Callable[[str], RawMessage | None] = lambda _: None,
+    parents: Callable[[str], Sequence[str]] = lambda _: (),
+    children: Callable[[str], Sequence[str]] = lambda _: (),
+    successors: Callable[[str], Sequence[str]] = lambda _: (),
+    conflicts: Callable[[str], Sequence[str]] = lambda _: (),
+    relevance: Callable[[str], float] = lambda _: 0.0,
+    rrf_scores: dict[str, float] | None = None,
+    priority_anchors: Sequence[str] = (),
+    sealed_blocks: set[str] | frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str]]:
+    """Unbounded structural elastic anchor selection:
+    1) Unconditionally admit rank-1 anchor (`ranked[0]`) and rank-1 `priority_anchors`.
+    2) Admit subsequent candidates only if above the relevance/RRF cliff, covering an uncovered
+       specific entity/numeric query token, or explicitly linked via parents/children/successors/
+       conflicts to an already-admitted anchor.
+    3) Expand the full unbounded explicit graph closure (parents, children, successors, conflicts)
+       around `admitted` (excluding `sealed_blocks`)."""
+    from collections import deque
+
+    from mr_mem_aml.source_store import named_speaker
+
+    def _is_human_msg(m: RawMessage) -> bool:
+        return m.role == "user" or bool(named_speaker(m.speaker)) or m.role not in (
+            "assistant",
+            "system",
+        )
+
+    def _ok(b: str) -> bool:
+        return b not in sealed_blocks and bool(step(b).text)
+
+    pool_raw = [
+        b
+        for b in dict.fromkeys([*ranked[: policy.sbs], *hit_blocks])
+        if _ok(b)
+    ]
+    if not pool_raw:
+        return [], []
+
+    admitted: list[str] = []
+    admitted_set: set[str] = set()
+    first_ranked = next((b for b in ranked if _ok(b)), None)
+    if first_ranked is not None:
+        admitted.append(first_ranked)
+        admitted_set.add(first_ranked)
+    else:
+        admitted.append(pool_raw[0])
+        admitted_set.add(pool_raw[0])
+    for pa in priority_anchors:
+        if _ok(pa) and pa not in admitted_set:
+            admitted.append(pa)
+            admitted_set.add(pa)
+
+    def _block_tokens(b: str) -> set[str]:
+        toks = set(lexical_tokens(STAMP.sub("", step(b).text.split("\n")[0])))
+        ptr = pointers(b)
+        if ptr and ptr.get("chars") and isinstance(ptr.get("own"), dict):
+            for r, sp in ptr["own"].items():
+                if sp == []:
+                    continue
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    toks.update(lexical_tokens(cut_chars(m.text, sp)))
+        else:
+            for r in sources(b):
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    toks.update(lexical_tokens(m.text))
+        return toks
+
+    cand_toks: dict[str, set[str]] = {
+        b: _block_tokens(b) for b in dict.fromkeys([*admitted, *pool_raw])
+    }
+    stem = question_stem(question)
+    q_subst = substantive_query_tokens(question, stem_only=True) - _ELASTIC_GENERIC_WORDS
+    proper_num = _extract_proper_or_numeric_tokens(stem) - _ELASTIC_GENERIC_WORDS
+    df: dict[str, int] = {}
+    for b in pool_raw:
+        for t in cand_toks[b]:
+            if t in q_subst:
+                df[t] = df.get(t, 0) + 1
+    rare_cap = 1 if len(pool_raw) <= 4 else 2
+    q_specific = {
+        t
+        for t in (q_subst | proper_num)
+        if any(c.isdigit() for c in t)
+        or t in proper_num
+        or (0 < df.get(t, 0) <= rare_cap and len(t) >= 2)
+    }
+
+    covered_tokens: set[str] = set()
+    for a in admitted:
+        covered_tokens.update(cand_toks[a])
+
+    rel_cache: dict[str, float] = {b: float(relevance(b) or 0.0) for b in cand_toks}
+    max_admitted_rel = max((rel_cache[a] for a in admitted), default=0.0)
+    has_emb = max_admitted_rel > 0.0 or any(v > 0.0 for v in rel_cache.values())
+    top_rrf = float(rrf_scores.get(admitted[0], 0.0)) if rrf_scores else 0.0
+
+    def _edge_connected(b: str) -> bool:
+        b_adj = set(parents(b)) | set(children(b)) | set(successors(b)) | set(conflicts(b))
+        if b_adj & admitted_set:
+            return True
+        for a in admitted_set:
+            if (
+                b in parents(a)
+                or b in children(a)
+                or b in successors(a)
+                or b in conflicts(a)
+            ):
+                return True
+        return False
+
+    for b in pool_raw:
+        if b in admitted_set:
+            continue
+        cond_a = (
+            (rel_cache[b] >= policy.elastic_rel_ratio * max_admitted_rel)
+            if has_emb and max_admitted_rel > 0.0
+            else (
+                bool(rrf_scores)
+                and top_rrf > 0.0
+                and float(rrf_scores.get(b, 0.0)) >= policy.elastic_rrf_ratio * top_rrf
+            )
+        )
+        uncovered = q_specific - covered_tokens
+        cond_b = bool(uncovered and (uncovered & cand_toks[b]))
+        cond_c = _edge_connected(b)
+        if cond_a or cond_b or cond_c:
+            admitted.append(b)
+            admitted_set.add(b)
+            covered_tokens.update(cand_toks[b])
+            if rel_cache[b] > max_admitted_rel:
+                max_admitted_rel = rel_cache[b]
+
+    # Full unbounded explicit graph closure around admitted anchors
+    closure = list(admitted)
+    closure_set = set(admitted)
+    queue: deque[str] = deque(admitted)
+    while queue:
+        cur = queue.popleft()
+        for nxt in (*parents(cur), *children(cur), *successors(cur), *conflicts(cur)):
+            if nxt not in closure_set and _ok(nxt):
+                closure_set.add(nxt)
+                closure.append(nxt)
+                queue.append(nxt)
+    return admitted, closure
+
+
 def forgotten_targets(
     standing: Sequence[str],
     candidate_blocks: Sequence[str],
@@ -904,9 +1242,16 @@ def forgotten_targets(
     message: Callable[[str], RawMessage | None] = lambda _: None,
     blocks_of: Callable[[str], Sequence[str]] = lambda _: (),
     similarity: Callable[[str, str], float] | None = None,
+    explicit_forgotten: Sequence[tuple[str, str]] = (),
+    hard_isolation: bool = False,
+    embed_text: Callable[[str], Sequence[float]] | None = None,
+    matter_text: Callable[[str], str] | None = None,
+    all_records: Sequence[str] = (),
 ) -> tuple[set[str], set[str]]:
-    """Identify earlier SBs and records whose raw words are sealed by an un-reaffirmed standing
-    forget directive. Physical stores remain untouched."""
+    """Identify earlier SBs and records whose raw words are sealed by an un-reaffirmed forget
+    directive (explicit `forgets` / ARCHIVED lifecycle or legacy `FORGOT` SB).
+    When ``hard_isolation`` is True, also seal FORGOT directive SBs and their source/ack records
+    for zero pink-elephant readout. Physical stores remain untouched."""
     from mr_mem_aml.source_store import named_speaker
 
     forget_sbs = [
@@ -914,9 +1259,12 @@ def forgotten_targets(
         for b in standing
         if (st := step(b)) is not None and st.text and FORGOT.search(st.text.split("\n")[0])
     ]
-    if not forget_sbs:
+    explicit_pairs = [
+        (t, by) for t, by in explicit_forgotten if t
+    ]
+    if not forget_sbs and not explicit_pairs:
         return set(), set()
-    forget_set = set(forget_sbs)
+    forget_set = set(forget_sbs) | {by for _, by in explicit_pairs if by}
 
     def _is_human_msg(m: RawMessage) -> bool:
         return m.role == "user" or bool(named_speaker(m.speaker)) or m.role not in (
@@ -929,6 +1277,21 @@ def forgotten_targets(
 
     line_tok_cache: dict[str, set[str]] = {}
     cand_tok_cache: dict[str, set[str]] = {}
+    vec_cache: dict[str, tuple[float, ...]] = {}
+
+    def _cos_text(a: str, b: str) -> float:
+        if embed_text is None or not a.strip() or not b.strip():
+            return 0.0
+        for s in (a, b):
+            if s not in vec_cache:
+                vec_cache[s] = tuple(float(x) for x in embed_text(s))
+        va, vb = vec_cache[a], vec_cache[b]
+        if not va or len(va) != len(vb):
+            return 0.0
+        dot = sum(x * y for x, y in zip(va, vb, strict=False))
+        na = math.sqrt(sum(x * x for x in va))
+        nb = math.sqrt(sum(y * y for y in vb))
+        return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
 
     def _line_tokens(b: str) -> set[str]:
         """Target tokens strictly from the SB's compiled first-line person clause (never pooling
@@ -945,6 +1308,35 @@ def forgotten_targets(
         line_tok_cache[b] = toks
         return toks
 
+    def _forget_object_phrase(f_sb: str) -> str:
+        """Extract the forgotten object phrase strictly from `f_sb`'s own human raw span
+        (`ptr['own']`), stripping English/Chinese imperative forget prefixes."""
+        parts: list[str] = []
+        ptr = pointers(f_sb)
+        if ptr and ptr.get("chars") and isinstance(ptr.get("own"), dict):
+            for r, sp in ptr["own"].items():
+                if sp == []:
+                    continue
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    seg = cut_chars(m.text, sp).strip()
+                    if seg:
+                        parts.append(_strip_forget_prefix(seg))
+        elif ptr is None:
+            for r in sources(f_sb):
+                if (m := message(r)) is not None and _is_human_msg(m):
+                    seg = m.text.strip()
+                    if seg:
+                        parts.append(_strip_forget_prefix(seg))
+        raw_obj = " ".join(p for p in parts if p).strip()
+        if raw_obj:
+            return raw_obj
+        st = step(f_sb)
+        if st is not None and st.text:
+            first = STAMP.sub("", st.text.split("\n")[0])
+            person_clause = first.split("; the assistant")[0].split("，助手")[0]
+            return _strip_forget_prefix(person_clause)
+        return ""
+
     def _cand_tokens(b: str) -> set[str]:
         if b in cand_tok_cache:
             return cand_tok_cache[b]
@@ -952,6 +1344,8 @@ def forgotten_targets(
         ptr = pointers(b)
         if ptr and ptr.get("chars") and isinstance(ptr.get("own"), dict):
             for r, sp in ptr["own"].items():
+                if sp == []:
+                    continue
                 if (m := message(r)) is not None and _is_human_msg(m):
                     toks |= _subst_tokens(cut_chars(m.text, sp))
         else:
@@ -961,45 +1355,80 @@ def forgotten_targets(
         cand_tok_cache[b] = toks
         return toks
 
+    def _cand_matter(b: str) -> str:
+        if matter_text is not None:
+            mt = matter_text(b)
+            if mt:
+                return mt
+        st = step(b)
+        return STAMP.sub("", st.text.split("\n")[0]).strip() if st and st.text else ""
+
     all_blocks = [
         b
         for b in dict.fromkeys([*standing, *candidate_blocks])
         if (st := step(b)) is not None and st.text
     ]
-    sealed_blocks: set[str] = set()
+    sealed_blocks: set[str] = {t for t, _ in explicit_pairs}
     sealed_records: set[str] = set()
 
-    def _matches(
+    def _is_long_proper(t: str) -> bool:
+        return (len(t) >= 4) or (len(t) >= 2 and any(ord(c) > 127 for c in t))
+
+    def _matches_toks(
         target_toks: set[str],
+        cand_toks: set[str],
+        cand_b: str | None = None,
+    ) -> bool:
+        if not target_toks:
+            return False
+        shared = target_toks & cand_toks
+        if not shared:
+            return False
+        cov = len(shared) / len(target_toks)
+        if len(target_toks) >= 2:
+            return len(shared) >= 2 and cov >= 0.55
+        single = next(iter(target_toks))
+        if _is_long_proper(single):
+            return single in cand_toks
+        return cand_b is not None and bool(target_toks & _line_tokens(cand_b))
+
+    def _matches(
+        obj_phrase: str,
+        obj_toks: set[str],
+        line_toks: set[str],
         f_sb: str,
         cand_toks: set[str],
         cand_b: str | None = None,
     ) -> bool:
-        shared = target_toks & cand_toks
-        if not shared:
-            return False
-        cov = len(shared) / max(1, len(target_toks))
+        if _matches_toks(obj_toks, cand_toks, cand_b) or _matches_toks(
+            line_toks, cand_toks, cand_b
+        ):
+            return True
+        if cand_b is not None and embed_text is not None and obj_phrase:
+            if _cos_text(obj_phrase, _cand_matter(cand_b)) >= 0.58:
+                return True
         if cand_b is not None and similarity is not None:
-            sim = similarity(cand_b, f_sb)
-            if len(target_toks) >= 2:
-                if len(shared) >= 2 and cov >= 0.60 and sim >= 0.76:
-                    return True
-                return len(shared) >= 1 and sim >= 0.85
-            return len(shared) >= 1 and sim >= 0.82
-        # Pure-lexical path (no dense embedding provider or uncompiled raw record)
-        if len(target_toks) >= 2:
-            min_cov = 0.60 if cand_b is not None else 0.67
-            return len(shared) >= 2 and cov >= min_cov
-        if cand_b is not None:
-            return bool(target_toks & _line_tokens(cand_b))
+            union_toks = obj_toks | line_toks
+            shared = union_toks & cand_toks
+            if shared:
+                sim = similarity(cand_b, f_sb)
+                if len(union_toks) >= 2:
+                    cov = len(shared) / len(union_toks)
+                    if len(shared) >= 2 and cov >= 0.55 and sim >= 0.58:
+                        return True
+                    return len(shared) >= 1 and sim >= 0.85
+                return len(shared) >= 1 and sim >= 0.82
         return False
 
     for f_sb in forget_sbs:
         f_step = step(f_sb)
         if f_step is None:
             continue
-        target_toks = _line_tokens(f_sb)
-        if len(target_toks) < 2 and not any(len(t) >= 4 for t in target_toks):
+        obj_phrase = _forget_object_phrase(f_sb)
+        obj_toks = _subst_tokens(obj_phrase) if obj_phrase else set()
+        line_toks = _line_tokens(f_sb)
+        union_toks = obj_toks | line_toks
+        if len(union_toks) < 2 and not any(_is_long_proper(t) for t in union_toks):
             continue
 
         # Re-affirmation guard: a later human non-forget SB on the same matter un-seals it
@@ -1013,7 +1442,7 @@ def forgotten_targets(
             if bs.holder in ("assistant", "other") or bs.stance in ("hypothetical", "question"):
                 continue
             if _chrono_strictly_before(f_step, bs) and _matches(
-                target_toks, f_sb, _cand_tokens(b), b
+                obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b
             ):
                 reaffirmed = True
                 break
@@ -1025,7 +1454,7 @@ def forgotten_targets(
                 continue
             bs = step(b)
             if bs is not None and _chrono_strictly_before(bs, f_step):
-                if _matches(target_toks, f_sb, _cand_tokens(b), b):
+                if _matches(obj_phrase, obj_toks, line_toks, f_sb, _cand_tokens(b), b):
                     sealed_blocks.add(b)
 
         for r in candidate_records:
@@ -1036,22 +1465,80 @@ def forgotten_targets(
                 continue
             m_step = Step(m.text, m.time, True, m.place, (), m.session)
             if _chrono_strictly_before(m_step, f_step) and _matches(
-                target_toks, f_sb, _subst_tokens(m.text), None
+                obj_phrase, obj_toks, line_toks, f_sb, _subst_tokens(m.text), None
             ):
                 sealed_records.add(r)
 
+    if hard_isolation:
+        sealed_blocks.update(forget_set)
+
+    rec_pool = (
+        set(candidate_records)
+        | set(all_records)
+        | {r for b in sealed_blocks for r in sources(b)}
+    )
     if sealed_blocks:
-        rec_pool = set(candidate_records) | {r for b in sealed_blocks for r in sources(b)}
         for r in rec_pool:
             owners = [
                 b for b in blocks_of(r) if (st := step(b)) is not None and st.text
             ] or [b for b in sealed_blocks if r in sources(b)]
             if (
                 owners
-                and not (set(owners) & forget_set)
+                and (hard_isolation or not (set(owners) & forget_set))
                 and all(b in sealed_blocks for b in owners)
             ):
                 sealed_records.add(r)
+        # Collateral sealing 1: AI records co-occurring inside any sealed SB (unless owned by an
+        # unsealed independent SB).
+        for b in sealed_blocks:
+            for r in sources(b):
+                if r in sealed_records:
+                    continue
+                m = message(r)
+                if m is None or _is_human_msg(m):
+                    continue
+                ai_owners = [
+                    ob for ob in blocks_of(r) if (st := step(ob)) is not None and st.text
+                ]
+                if not ai_owners or all(ob in sealed_blocks for ob in ai_owners):
+                    sealed_records.add(r)
+    # Collateral sealing 2: adjacent same-session seq+1 assistant echo right after a sealed human
+    # message (closes u_hit=0 / a_hit=1 leakage without touching unrelated human topics).
+    if sealed_records:
+        place_to_rec = {
+            m.place: r
+            for r in rec_pool
+            if (m := message(r)) is not None and m.place is not None
+        }
+        for r_h in list(sealed_records):
+            m_h = message(r_h)
+            if m_h is None or not _is_human_msg(m_h) or m_h.place is None:
+                continue
+            r_next = place_to_rec.get((m_h.place[0], m_h.place[1] + 1))
+            if r_next is None or r_next in sealed_records:
+                continue
+            m_next = message(r_next)
+            if m_next is None or _is_human_msg(m_next):
+                continue
+            next_owners = [
+                ob for ob in blocks_of(r_next) if (st := step(ob)) is not None and st.text
+            ]
+            if not next_owners or all(ob in sealed_blocks for ob in next_owners):
+                sealed_records.add(r_next)
+            else:
+                has_indep_human = any(
+                    ob not in sealed_blocks
+                    and any(
+                        sr != r_h
+                        and sr not in sealed_records
+                        and (sm := message(sr)) is not None
+                        and _is_human_msg(sm)
+                        for sr in sources(ob)
+                    )
+                    for ob in next_owners
+                )
+                if not has_indep_human:
+                    sealed_records.add(r_next)
     return sealed_blocks, sealed_records
 
 
@@ -1078,6 +1565,7 @@ def compose(
     blocks_of: Callable[[str], Sequence[str]] = lambda record: (),
     hit_parts: dict[str, set[int] | None] | None = None,
     successors: Callable[[str], Sequence[str]] = lambda block: (),
+    conflicts: Callable[[str], Sequence[str]] = lambda block: (),
     hit_chars: dict[str, list | None] | None = None,
     pasted: Callable[[str], Sequence] = lambda record: (),
     extra_skeleton: Sequence[str] = (),
@@ -1088,6 +1576,13 @@ def compose(
     all_blocks: Sequence[str] = (),
     diversified: bool = False,
     sealed: tuple[set[str] | frozenset[str], set[str] | frozenset[str]] | None = None,
+    rrf_scores: dict[str, float] | None = None,
+    priority_anchors: Sequence[str] = (),
+    elastic_applied: bool = False,
+    explicit_forgotten: Sequence[tuple[str, str]] = (),
+    embed_text: Callable[[str], Sequence[float]] | None = None,
+    matter_text: Callable[[str], str] | None = None,
+    all_records: Sequence[str] = (),
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -1112,7 +1607,12 @@ def compose(
             known_threads = threads()
         return known_threads
 
-    if not diversified and policy.anchors == "ranked" and 0.0 < policy.mmr_lambda < 1.0:
+    if (
+        not diversified
+        and not policy.elastic_anchors
+        and policy.anchors == "ranked"
+        and 0.0 < policy.mmr_lambda < 1.0
+    ):
         t_map = _threads_cached() if policy.by_stretch else {}
         b_to_t = {b: t for t, x in t_map.items() for b in x.get("members", ())}
         ranked = select_diverse_anchors(
@@ -1131,7 +1631,9 @@ def compose(
     sealed_records: set[str] = set()
     if sealed is not None:
         sealed_blocks, sealed_records = set(sealed[0]), set(sealed[1])
-    elif policy.forget_scope and standing:
+    elif (policy.forget_scope or policy.hard_forget_isolation) and (
+        standing or explicit_forgotten
+    ):
         sealed_blocks, sealed_records = forgotten_targets(
             standing,
             [*all_blocks, *ranked, *hit_blocks],
@@ -1142,6 +1644,11 @@ def compose(
             message=message,
             blocks_of=blocks_of,
             similarity=similarity,
+            explicit_forgotten=explicit_forgotten,
+            hard_isolation=policy.hard_forget_isolation,
+            embed_text=embed_text,
+            matter_text=matter_text,
+            all_records=all_records,
         )
     if sealed_records:
         raw_records = [r for r in raw_records if r not in sealed_records]
@@ -1149,24 +1656,65 @@ def compose(
         if fill_records is not None:
             fill_records = [r for r in fill_records if r not in sealed_records]
 
-    top = list(ranked[: policy.sbs]) if policy.anchors == "ranked" or not hit_blocks else []
-    # ``hit_blocks``: the SB of each raw hit, in raw-search order
-    if policy.hit_anchors or policy.anchors == "hits":
-        hb = (
-            list(dict.fromkeys(hit_blocks))[: policy.hit_anchor_k]
-            if policy.hit_anchor_k > 0 and policy.anchors != "hits"
-            else hit_blocks
-        )
-        top = list(dict.fromkeys([*top, *hb]))
+    if policy.elastic_anchors:
+        if elastic_applied:
+            top = [b for b in dict.fromkeys([*ranked, *hit_blocks]) if b not in sealed_blocks]
+        else:
+            _, top = select_elastic_anchors(
+                question,
+                ranked,
+                hit_blocks if (policy.hit_anchors or policy.anchors == "hits") else (),
+                policy=policy,
+                step=step,
+                sources=sources,
+                pointers=pointers,
+                message=message,
+                parents=parents,
+                children=children,
+                successors=successors,
+                conflicts=conflicts,
+                relevance=relevance,
+                rrf_scores=rrf_scores,
+                priority_anchors=priority_anchors,
+                sealed_blocks=sealed_blocks,
+            )
+    else:
+        top = list(ranked[: policy.sbs]) if policy.anchors == "ranked" or not hit_blocks else []
+        # ``hit_blocks``: the SB of each raw hit, in raw-search order
+        if policy.hit_anchors or policy.anchors == "hits":
+            hb = (
+                list(dict.fromkeys(hit_blocks))[: policy.hit_anchor_k]
+                if policy.hit_anchor_k > 0 and policy.anchors != "hits"
+                else hit_blocks
+            )
+            top = list(dict.fromkeys([*top, *hb]))
+        if sealed_blocks:
+            top = [b for b in top if b not in sealed_blocks]
     # an earlier version stays findable but is not to be applied (user 11-10): a step later
     # settled (done, called off, replaced by a new arrangement) brings the step that settled it,
     # as one the search found, so the two are read together in the order they were said
     anchors = set(top)
-    settlements = {b: [s for s in successors(b) if s != b and step(s).text] for b in top}
+    settlements = {
+        b: [s for s in successors(b) if s != b and s not in sealed_blocks and step(s).text]
+        for b in top
+    }
     settled_tails = {s for updates in settlements.values() for s in updates}
-    top = list(dict.fromkeys(
-        x for b in top for x in (b, *(s for s in settlements[b] if s not in anchors))
-    ))
+    conflict_pairs = {
+        b: [c for c in conflicts(b) if c != b and c not in sealed_blocks and step(c).text]
+        for b in top
+    }
+    conflict_tails = {c for cs in conflict_pairs.values() for c in cs}
+    top = list(
+        dict.fromkeys(
+            x
+            for b in top
+            for x in (
+                b,
+                *(s for s in settlements[b] if s not in anchors),
+                *(c for c in conflict_pairs[b] if c not in anchors),
+            )
+        )
+    )
     # A short message can report several subjects. A settlement brings only the
     # user's part that updated this subject, unless another anchor found that message too.
     tail_spans: dict[str, list] = {}
@@ -1222,11 +1770,23 @@ def compose(
 
         # a request to forget is scoped to the one thing it names: given apart and said so, as
         # listed among the standing instructions it read as "keep away from all of this"
-        # (PersonaMem: related preferences never asked to be forgotten were avoided too)
-        forget = [
-            b for b in chain if policy.forget_scope and FORGOT.search(step(b).text.split("\n")[0])
-        ]
-        all_rest = [b for b in chain if b not in forget and b not in sealed_blocks]
+        # (PersonaMem: related preferences never asked to be forgotten were avoided too).
+        # Under hard_forget_isolation, FORGOT directives are physically sealed and never rendered
+        # (zero pink-elephant leakage).
+        if policy.hard_forget_isolation:
+            forget = []
+            all_rest = [
+                b
+                for b in chain
+                if b not in sealed_blocks and not FORGOT.search(step(b).text.split("\n")[0])
+            ]
+        else:
+            forget = [
+                b
+                for b in chain
+                if policy.forget_scope and FORGOT.search(step(b).text.split("\n")[0])
+            ]
+            all_rest = [b for b in chain if b not in forget and b not in sealed_blocks]
         if policy.standing_mode == "relevant":
             rest = [
                 b for b in all_rest if _st_has_overlap(b) or float(relevance(b) or 0.0) >= 0.38
@@ -1235,26 +1795,38 @@ def compose(
             rest = list(all_rest)
 
         if rest or forget:
-            standing_raw_entries: list[tuple[set[str], str]] = []
+            standing_raw_entries: list[tuple[str, set[str], str]] = []
             if rest and policy.sb_raw and policy.raw_under_sb:
+                # When multiple standing instructions compete and the question carries query terms,
+                # list every third-person SB stem but expand first-person imperative raw words only
+                # for standing directives overlapping the query or with relevance >= 0.38.
+                raw_eligible_rest = (
+                    [
+                        b
+                        for b in rest
+                        if _st_has_overlap(b) or float(relevance(b) or 0.0) >= 0.38
+                    ]
+                    if (
+                        len(rest) > 1
+                        and q_st_terms
+                        and (policy.standing_max_chars > 0 or policy.elastic_anchors)
+                    )
+                    else list(rest)
+                )
                 st_spans: dict[str, list | None] = {}
-                st_sb_chars: dict[str, int] = {}
                 st_owners: dict[str, set[str]] = {}
-                for b in rest:
-                    b_len = len(unmarked(step(b).text))
+                for b in raw_eligible_rest:
                     ptr = pointers(b)
                     if ptr is None:
                         for r in sources(b):
                             if r not in sealed_records:
                                 st_spans[r] = None
-                                st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
                                 st_owners.setdefault(r, set()).add(b)
                         continue
                     for d in [ptr["own"], *ptr["parts"]]:
                         for r, p in d.items():
-                            if r in sealed_records:
+                            if r in sealed_records or p == []:
                                 continue
-                            st_sb_chars[r] = st_sb_chars.get(r, 0) + b_len
                             st_owners.setdefault(r, set()).add(b)
                             if p is None or st_spans.get(r, []) is None or not ptr.get("chars"):
                                 st_spans[r] = None
@@ -1286,9 +1858,17 @@ def compose(
                         if cov * 20 >= len(m.text) * 17:
                             sp_r = None
                     given_st = own_words(m.text, sp_r, p_sp, lang)
-                    if len(given_st) > st_sb_chars.get(r, 0) + 60:
+                    sb_toks: set[str] = set()
+                    for ob in st_owners.get(r, ()):
+                        sb_toks.update(lexical_tokens(unmarked(step(ob).text)))
+                    raw_toks = set(lexical_tokens(given_st))
+                    has_extra_detail = bool(raw_toks - sb_toks) or bool(
+                        _STANDING_FORMAT_SYM_RE.search(given_st)
+                    )
+                    if given_st.strip() and has_extra_detail:
                         standing_raw_entries.append(
                             (
+                                r,
                                 st_owners.get(r, set()),
                                 f"[{at_m(m)} {who_of(m)}] {given_st}".replace("[ ", "[", 1),
                             )
@@ -1303,7 +1883,8 @@ def compose(
                 )
 
             emitted_rest = list(rest)
-            standing_raw_lines = [ln for _, ln in standing_raw_entries]
+            standing_raw_lines = [ln for _, _, ln in standing_raw_entries]
+            kept_raw_records: set[str] = {r for r, _, _ in standing_raw_entries}
             text = _render_st(emitted_rest, standing_raw_lines)
             cap = policy.standing_max_chars
             if cap > 0 and len(text) > cap:
@@ -1331,23 +1912,22 @@ def compose(
                         used += add
                 emitted_rest = [b for b in rest if b in kept_rest_set]
                 kept_raw: list[str] = []
+                kept_raw_records = set()
                 if emitted_rest:
                     used = len(_render_st(emitted_rest, []))
-                    for owners_b, raw_ln in standing_raw_entries:
+                    for rec_id, owners_b, raw_ln in standing_raw_entries:
                         if not (owners_b & kept_rest_set):
                             continue
                         if used + 1 + len(raw_ln) <= cap:
                             kept_raw.append(raw_ln)
+                            kept_raw_records.add(rec_id)
                             used += 1 + len(raw_ln)
                 text = _render_st(emitted_rest, kept_raw)
                 if len(text) > cap:
                     text = text[: max(1, cap - 1)].rstrip() + "…"
             emitted_standing = [*emitted_rest, *forget]
             if emitted_standing and text.strip():
-                for b in emitted_rest:
-                    for r in sources(b):
-                        if message(r) is not None:
-                            standing_raw_records.add(r)
+                standing_raw_records.update(kept_raw_records)
                 items.append(
                     {
                         "id": "standing",
@@ -1422,7 +2002,8 @@ def compose(
 
     # the fused search finds anchors; the Line around them finds the rest
     around = sorted(
-        near(top, parents, children, policy.reach) - seen, key=lambda b: (-_rel(b), b)
+        near(top, parents, children, policy.reach) - seen - sealed_blocks,
+        key=lambda b: (-_rel(b), b),
     )
     found = set(top)  # what the search found; the Line adds the rest
     max_found_rel = max((_rel(b) for b in found), default=0.0)
@@ -1433,7 +2014,11 @@ def compose(
             return True
         rb = _rel(b)
         return rb >= 0.25 and rb >= 0.75 * max_found_rel
-    top = [*top, *([] if policy.by_stretch else around[: policy.extend])]
+
+    top = [
+        *top,
+        *([] if (policy.by_stretch or policy.elastic_anchors) else around[: policy.extend]),
+    ]
     if (
         policy.thread_k and not policy.by_stretch
     ):  # the stretches the anchors are in: each with its steps nearest the question
@@ -1442,7 +2027,11 @@ def compose(
         thread_hits = list(dict.fromkeys(of_block[b] for b in top if b in found and b in of_block))
         thread_hits = thread_hits[: policy.thread_k]
         for n, t in enumerate(x for x in thread_hits if x in known):
-            mine = [b for b in known[t]["members"] if step(b).text and b not in seen]
+            mine = [
+                b
+                for b in known[t]["members"]
+                if step(b).text and b not in seen and b not in sealed_blocks
+            ]
             near_ = sorted(
                 sorted(mine, key=lambda b: (-_rel(b), b))[: policy.thread_sbs],
                 key=lambda b: (*_order(step(b)), b),
@@ -2060,9 +2649,10 @@ def compose(
                 - (reserve_tokens if protect else 0)
                 - (anchor_reserve_tokens if protect_anc else 0)
             )
+            uncapped_raw = policy.elastic_anchors and policy.readout_tokens == 0
             if (
                 (is_prom_rec and len(line) > promoted_budget[0])
-                or len(line) > chars_left
+                or (not uncapped_raw and len(line) > chars_left)
                 or (policy.sb_raw_tokens and cost > tokens_left)
             ):
                 if tails_left or is_prom_rec:
@@ -2224,8 +2814,8 @@ def compose(
         if policy.by_stretch
         else between(set(hits), parents, policy.gap)
     )
-    shown = (set(hits) | set(extra) | bridge_1gap) - seen
-    tails_left = shown & settled_tails
+    shown = (set(hits) | set(extra) | bridge_1gap) - seen - sealed_blocks
+    tails_left = shown & (settled_tails | conflict_tails)
     found_left = shown & found
     if policy.raw_under_sb:
         given = downward()
@@ -2242,8 +2832,42 @@ def compose(
         part_of = {b: t for t, x in known_parts.items() for b in x["members"] if b in shown}
         groups = [{b for b in shown if part_of.get(b) == t} for t in set(part_of.values())]
         groups += [{b} for b in shown if b not in part_of]
+        # Co-locate singleton/standalone contradicting pairs in the same group so both
+        # timestamped statements sit side-by-side chronologically.
+        if conflict_tails or any(conflicts(b) for b in shown):
+            g_map = {b: idx for idx, g in enumerate(groups) for b in g}
+            g_uf = list(range(len(groups)))
+
+            def _gfind(x: int) -> int:
+                while g_uf[x] != x:
+                    g_uf[x] = g_uf[g_uf[x]]
+                    x = g_uf[x]
+                return x
+
+            for b in shown:
+                for c in (*conflict_pairs.get(b, ()), *conflicts(b)):
+                    if c in g_map and b in g_map:
+                        ra, rb = _gfind(g_map[b]), _gfind(g_map[c])
+                        if ra != rb:
+                            ga_sz = sum(
+                                len(groups[k]) for k in range(len(groups)) if _gfind(k) == ra
+                            )
+                            gb_sz = sum(
+                                len(groups[k]) for k in range(len(groups)) if _gfind(k) == rb
+                            )
+                            if (
+                                (ga_sz == 1 or part_of.get(b) is None)
+                                and (gb_sz == 1 or part_of.get(c) is None)
+                            ) or (
+                                len(groups[g_map[b]]) == 1 and len(groups[g_map[c]]) == 1
+                            ):
+                                g_uf[rb] = ra
+            merged_groups: dict[int, set[str]] = {}
+            for idx, g in enumerate(groups):
+                merged_groups.setdefault(_gfind(idx), set()).update(g)
+            groups = list(merged_groups.values())
     else:
-        groups = pieces(shown, parents)
+        groups = pieces(shown, lambda b: [*parents(b), *conflicts(b)])
     has_tree_edges = tree_of is not None and bool(extra)
     if single_item or len(groups) <= 1:
         ordered_groups = sorted(groups, key=lambda g: min(rank.get(b, len(hits)) for b in g))
@@ -2334,6 +2958,8 @@ def compose(
                     linked_bs = [
                         *settlements.get(b, ()),
                         *successors(b),
+                        *conflict_pairs.get(b, ()),
+                        *conflicts(b),
                         *parents(b),
                         *children(b),
                     ]
@@ -2372,7 +2998,12 @@ def compose(
     inline: set[str] = set()
     if single_item and policy.by_stretch and ordered_groups:
         first = ordered_groups[0]
-        inline = {s for b in first & anchors for s in settlements[b] if s in shown} - first
+        inline = {
+            s
+            for b in first & anchors
+            for s in (*settlements[b], *conflict_pairs[b])
+            if s in shown
+        } - first
     score_top = max(len(top), len(ordered_groups))
     for i_prev in items:
         if i_prev["id"] == "standing":
@@ -2411,7 +3042,10 @@ def compose(
         listed = listed_by_idx.get(idx, "")
         # a stretch with no summary yet reads as a plain line, not an empty part header
         pid = part_of.get(chain[0])
-        has_part_sum = bool(pid and (known_parts[pid].get("summary") or "").strip())
+        same_part = bool(pid and all(part_of.get(x) == pid for x in chain))
+        has_part_sum = bool(same_part and (known_parts[pid].get("summary") or "").strip())
+        if policy.omit_singleton_stretch_summary and len(chain) == 1 and not (idx == 0 and inline):
+            has_part_sum = False
         items.append(
             {
                 "id": f"line:{head}",
@@ -2427,7 +3061,9 @@ def compose(
                 "score": float(score_top - idx),
                 "occurred_at": step(head).time,
                 "_evict_rank": best,
-                "_protect": bool(best == 0 or (g_clean & settled_tails)),
+                "_protect": bool(
+                    best == 0 or (g_clean & settled_tails) or (g_clean & conflict_tails)
+                ),
             }
         )
         if idx == 0 and inline:
@@ -2483,11 +3119,15 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
     """compose; with ``readout_tokens``, the readout without the carried words is measured first,
     and they get what it leaves."""
     policy = kw.pop("policy")
-    if kw.get("sealed") is None and policy.forget_scope and kw.get("standing"):
+    if (
+        kw.get("sealed") is None
+        and (policy.forget_scope or policy.hard_forget_isolation)
+        and (kw.get("standing") or kw.get("explicit_forgotten"))
+    ):
         kw = {
             **kw,
             "sealed": forgotten_targets(
-                kw["standing"],
+                kw.get("standing", ()),
                 [*kw.get("all_blocks", ()), *ranked, *kw.get("hit_blocks", ())],
                 [
                     *raw_records,
@@ -2500,6 +3140,11 @@ def compose_within(question: str, ranked: Sequence[str], raw_records: Sequence[s
                 message=kw.get("message", lambda _: None),
                 blocks_of=kw.get("blocks_of", lambda _: ()),
                 similarity=kw.get("similarity"),
+                explicit_forgotten=kw.get("explicit_forgotten", ()),
+                hard_isolation=policy.hard_forget_isolation,
+                embed_text=kw.get("embed_text"),
+                matter_text=kw.get("matter_text"),
+                all_records=kw.get("all_records", ()),
             ),
         }
     if not (policy.readout_tokens and policy.sb_raw):

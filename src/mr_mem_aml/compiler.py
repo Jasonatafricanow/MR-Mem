@@ -409,6 +409,10 @@ class CompiledBlock:
     logic: str = ""
     holder: str = ""
     stance: str = ""
+    # orthogonal compile-time relations: monotonic state update, irreversible contradiction, forget
+    updates: tuple[str, ...] = ()
+    contradicts: tuple[str, ...] = ()
+    forgets: tuple[str, ...] = ()
 
 
 def has_natural_breakpoint(
@@ -690,6 +694,7 @@ class SemanticCompiler:
                     analysis_same=same_pairs,
                     speakers=used_speakers,
                     interleaved=interleaved,
+                    auto_cohabit=True,
                 )
 
             def extract(raw: str):
@@ -699,6 +704,9 @@ class SemanticCompiler:
             data = self._ask_json(prompt, check, extract)
             raw_ans = answer[0] if answer else ""
             analysis_breaks = move_mode.extract_analysis_break_ms(raw_ans)
+            analysis_same = move_mode.extract_analysis_same_merges(
+                raw_ans, interleaved=interleaved
+            )
             sbs = move_mode.parse_step1_chat(
                 data,
                 used_roles,
@@ -710,6 +718,8 @@ class SemanticCompiler:
                 trimmed=trimmed_sources,
                 speakers=used_speakers,
                 interleaved=interleaved,
+                analysis_same=analysis_same,
+                sessions=sessions,
             )
             # the compiler stops where its SBs close (design 4.7); what it left opens the next
             # window
@@ -782,6 +792,9 @@ class SemanticCompiler:
                     under=sb.get("under"),
                     after=tuple(sb.get("after", [])),
                     settles=tuple(sb.get("settles", [])),
+                    updates=tuple(sb.get("updates", [])),
+                    contradicts=tuple(sb.get("contradicts", [])),
+                    forgets=tuple(sb.get("forgets", [])),
                     topic_break=bool(sb.get("break", False)),
                     matter=str(sb.get("matter") or ""),
                     logic=str(sb.get("logic") or ""),
@@ -884,6 +897,9 @@ def blocks_to_json(blocks: tuple[CompiledBlock, ...], version: str = PROMPT_VERS
                 **({"pointers": b.pointers} if b.pointers else {}),
                 **({"under": b.under} if b.under is not None else {}),
                 **({"after": list(b.after)} if b.after else {}),
+                **({"updates": list(b.updates)} if b.updates else {}),
+                **({"contradicts": list(b.contradicts)} if b.contradicts else {}),
+                **({"forgets": list(b.forgets)} if b.forgets else {}),
                 **({"break": True} if b.topic_break else {}),
                 **({"matter": b.matter} if b.matter else {}),
                 **({"logic": b.logic} if b.logic else {}),
@@ -911,6 +927,9 @@ def blocks_from_json(data: dict) -> tuple[CompiledBlock, ...]:
             pointers=b.get("pointers", ""),
             under=b.get("under"),
             after=tuple(b.get("after", ())),
+            updates=tuple(b.get("updates", ())),
+            contradicts=tuple(b.get("contradicts", ())),
+            forgets=tuple(b.get("forgets", ())),
             topic_break=b.get("break") is True,
             matter=str(b.get("matter") or ""),
             logic=str(b.get("logic") or ""),
