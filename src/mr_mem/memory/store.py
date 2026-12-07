@@ -133,6 +133,125 @@ class CanonicalMemoryStore:
             for row in self._conn.execute("SELECT payload FROM canonical_memory ORDER BY memory_id")
         )
 
+    def _transition_map(self) -> dict[str, datetime]:
+        try:
+            rows = self._conn.execute(
+                "SELECT memory_id, transitioned_at FROM lifecycle_transitions"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        out: dict[str, datetime] = {}
+        for mid, ts in rows:
+            dt = datetime.fromisoformat(ts)
+            out[mid] = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        return out
+
+    def _superseders_map(
+        self, memories: tuple[CommittedMemory, ...], scope: Scope
+    ) -> dict[str, list[datetime]]:
+        by_id = {m.memory_id: m for m in memories if m.scope == scope}
+        superseders: dict[str, list[datetime]] = {}
+        for m in by_id.values():
+            if m.supersedes_memory_id is not None:
+                superseders.setdefault(m.supersedes_memory_id, []).append(m.known_at)
+        try:
+            rows = self._conn.execute(
+                "SELECT from_memory_id, to_memory_id FROM semantic_relations "
+                "WHERE lifecycle_effect='supersede'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = ()
+        for frm, to in rows:
+            if to in by_id and frm in by_id:
+                superseders.setdefault(to, []).append(by_id[frm].known_at)
+        return superseders
+
+    def _is_active_at_loaded(
+        self,
+        memory: CommittedMemory,
+        cutoff_utc: datetime,
+        *,
+        transitions: dict[str, datetime],
+        superseders: dict[str, list[datetime]],
+        forgotten_at_cutoff: set[str] | None = None,
+        visible_records: set[str] | None = None,
+    ) -> bool:
+        if memory.known_at > cutoff_utc:
+            return False
+        if visible_records is not None:
+            if any(ref.record_id not in visible_records for ref in memory.provenance.source_refs):
+                return False
+        else:
+            if any(ref.occurred_at > cutoff_utc for ref in memory.provenance.source_refs):
+                return False
+        if forgotten_at_cutoff and memory.memory_id in forgotten_at_cutoff:
+            return False
+        if memory.lifecycle is MemoryLifecycle.ACTIVE:
+            return True
+        if memory.lifecycle in (MemoryLifecycle.INVALIDATED, MemoryLifecycle.ARCHIVED):
+            trans_at = transitions.get(memory.memory_id)
+            return trans_at is not None and trans_at > cutoff_utc
+        if memory.lifecycle is MemoryLifecycle.SUPERSEDED:
+            succ_times = superseders.get(memory.memory_id, ())
+            return bool(succ_times) and all(t > cutoff_utc for t in succ_times)
+        return False
+
+    def is_active_at(
+        self,
+        memory: CommittedMemory,
+        cutoff: datetime,
+        *,
+        forgotten_at_cutoff: set[str] | None = None,
+        visible_records: set[str] | None = None,
+    ) -> bool:
+        """Read-only check whether ``memory`` was ACTIVE at knowledge cutoff ``cutoff``."""
+        cutoff_utc = (
+            cutoff.astimezone(UTC) if cutoff.tzinfo is not None else cutoff.replace(tzinfo=UTC)
+        )
+        transitions = self._transition_map()
+        superseders = (
+            self._superseders_map(self.load_all(), memory.scope)
+            if memory.lifecycle is MemoryLifecycle.SUPERSEDED
+            else {}
+        )
+        return self._is_active_at_loaded(
+            memory,
+            cutoff_utc,
+            transitions=transitions,
+            superseders=superseders,
+            forgotten_at_cutoff=forgotten_at_cutoff,
+            visible_records=visible_records,
+        )
+
+    def active_ids_at(
+        self,
+        scope: Scope,
+        cutoff: datetime,
+        *,
+        forgotten_at_cutoff: set[str] | None = None,
+        visible_records: set[str] | None = None,
+    ) -> set[str]:
+        """Batch read-only set of memory_ids in ``scope`` that were ACTIVE at ``cutoff``."""
+        cutoff_utc = (
+            cutoff.astimezone(UTC) if cutoff.tzinfo is not None else cutoff.replace(tzinfo=UTC)
+        )
+        all_mems = self.load_all()
+        transitions = self._transition_map()
+        superseders = self._superseders_map(all_mems, scope)
+        return {
+            m.memory_id
+            for m in all_mems
+            if m.scope == scope
+            and self._is_active_at_loaded(
+                m,
+                cutoff_utc,
+                transitions=transitions,
+                superseders=superseders,
+                forgotten_at_cutoff=forgotten_at_cutoff,
+                visible_records=visible_records,
+            )
+        }
+
     def _insert(self, memory: CommittedMemory) -> None:
         payload = _encode(memory)
         row = self._conn.execute(

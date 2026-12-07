@@ -358,16 +358,72 @@ class AmlSourceStore:
                 ],
             )
 
-    def threads(self, user_id: str) -> dict[str, dict]:
+    def visible_records_at(self, user_id: str, cutoff: datetime) -> tuple[set[str], int]:
+        """Return (visible_record_ids, max_seq) for ``user_id`` at knowledge cutoff ``cutoff``.
+
+        A message is visible iff its request was received at or before ``cutoff`` (knowledge axis)
+        and, when the source supplied a message timestamp (``time_given == 1``), its ``occurred_at``
+        is also at or before ``cutoff`` (event axis).
+        """
+        cutoff_utc = (
+            cutoff.astimezone(UTC) if cutoff.tzinfo is not None else cutoff.replace(tzinfo=UTC)
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.record_id, m.seq, r.received_at, m.occurred_at, m.time_given "
+                "FROM messages m JOIN requests r ON m.request_id = r.request_id "
+                "WHERE m.user_id = ?",
+                (user_id,),
+            ).fetchall()
+        visible: set[str] = set()
+        max_seq = 0
+        for record_id, seq, received_iso, occurred_iso, time_given in rows:
+            rec_dt = datetime.fromisoformat(received_iso)
+            rec_utc = (
+                rec_dt.astimezone(UTC)
+                if rec_dt.tzinfo is not None
+                else rec_dt.replace(tzinfo=UTC)
+            )
+            if rec_utc > cutoff_utc:
+                continue
+            if time_given is None or bool(time_given):
+                occ_dt = datetime.fromisoformat(occurred_iso)
+                occ_utc = (
+                    occ_dt.astimezone(UTC)
+                    if occ_dt.tzinfo is not None
+                    else occ_dt.replace(tzinfo=UTC)
+                )
+                if occ_utc > cutoff_utc:
+                    continue
+            visible.add(record_id)
+            seq_int = int(seq)
+            if seq_int > max_seq:
+                max_seq = seq_int
+        return visible, max_seq
+
+    def threads(
+        self,
+        user_id: str,
+        *,
+        max_seq: int | None = None,
+        allowed_members: set[str] | None = None,
+    ) -> dict[str, dict]:
         """thread_id -> {"summary": the latest, "last_seq": its window's last message, "members":
         [...],
         "origin": {"thread", "step", "why"} when it branched off another thread's step}."""
         with self._lock:
-            versions = self._conn.execute(
-                "SELECT thread_id, summary, last_seq FROM threads WHERE user_id=? "
-                "ORDER BY last_seq, rowid",
-                (user_id,),
-            ).fetchall()
+            if max_seq is None:
+                versions = self._conn.execute(
+                    "SELECT thread_id, summary, last_seq FROM threads WHERE user_id=? "
+                    "ORDER BY last_seq, rowid",
+                    (user_id,),
+                ).fetchall()
+            else:
+                versions = self._conn.execute(
+                    "SELECT thread_id, summary, last_seq FROM threads "
+                    "WHERE user_id=? AND last_seq<=? ORDER BY last_seq, rowid",
+                    (user_id, max_seq),
+                ).fetchall()
             members = self._conn.execute(
                 "SELECT memory_id, thread_id FROM thread_members WHERE user_id=? ORDER BY rowid",
                 (user_id,),
@@ -381,9 +437,11 @@ class AmlSourceStore:
         for t, text, last in versions:
             out.setdefault(t, {"members": []}).update(summary=text, last_seq=last)
         for m, t in members:
+            if allowed_members is not None and m not in allowed_members:
+                continue
             out.setdefault(t, {"summary": "", "last_seq": 0, "members": []})["members"].append(m)
         for t, frm, step, why in origins:
-            if t in out:
+            if t in out and (allowed_members is None or not step or step in allowed_members):
                 out[t]["origin"] = {"thread": frm, "step": step, "why": why}
         return {t: info for t, info in out.items() if info["members"]}
 

@@ -278,7 +278,13 @@ class PathAReader:
         return items
 
     def search(
-        self, scope: Scope, query: str, *, limit: int, mode: SearchMode = "path_a"
+        self,
+        scope: Scope,
+        query: str,
+        *,
+        limit: int,
+        mode: SearchMode = "path_a",
+        allowed_memory_ids: set[str] | None = None,
     ) -> tuple[EvidenceItem, ...]:
         if mode not in ("baseline", "path_a"):
             raise ValueError("mode must be 'baseline' or 'path_a'")
@@ -290,16 +296,35 @@ class PathAReader:
         store = CanonicalMemoryStore(self.canonical_path, read_only=True)
         try:
             if self.raw_search is not None:
-                self._raw_read(scope, query, limit, mode, store, items, seen_memory, seen_source)
+                self._raw_read(
+                    scope,
+                    query,
+                    limit,
+                    mode,
+                    store,
+                    items,
+                    seen_memory,
+                    seen_source,
+                    allowed_memory_ids=allowed_memory_ids,
+                )
                 return tuple(items[:limit])
+            query_limit = 100 if allowed_memory_ids is not None else limit
             hits = self.retrieval.search(
-                MemoryRetrievalQuery(scope=scope, text=query, limit=limit),
-                budget=MemorySurfaceBudget(max_items=limit, max_characters=65536),
+                MemoryRetrievalQuery(scope=scope, text=query, limit=query_limit),
+                budget=MemorySurfaceBudget(max_items=query_limit, max_characters=65536),
             )
+            if allowed_memory_ids is not None:
+                hits = tuple(h for h in hits if h.memory.memory_id in allowed_memory_ids)[:limit]
             if mode == "path_a":
                 rank_of = {hit.memory.memory_id: position for position, hit in enumerate(hits, 1)}
                 items.extend(self._projection_items(
-                    scope, query, store, rank_of, seen_memory, seen_source,
+                    scope,
+                    query,
+                    store,
+                    rank_of,
+                    seen_memory,
+                    seen_source,
+                    allowed_memory_ids=allowed_memory_ids,
                 ))
             for hit in hits:
                 memory = hit.memory
@@ -320,7 +345,19 @@ class PathAReader:
             store.close()
         return tuple(items[:limit])
 
-    def _raw_read(self, scope, query, limit, mode, store, items, seen_memory, seen_source) -> None:
+    def _raw_read(
+        self,
+        scope,
+        query,
+        limit,
+        mode,
+        store,
+        items,
+        seen_memory,
+        seen_source,
+        *,
+        allowed_memory_ids: set[str] | None = None,
+    ) -> None:
         raw = list(self.raw_search(scope, query, limit))
         if mode == "path_a":
             # upward: a Block's rank is the best rank of a raw hit it was compiled from
@@ -329,9 +366,20 @@ class PathAReader:
                 for position, hit in enumerate(raw, 1):
                     for record_id in hit.record_ids:
                         for memory_id in self.blocks_for_record(record_id):
+                            if (
+                                allowed_memory_ids is not None
+                                and memory_id not in allowed_memory_ids
+                            ):
+                                continue
                             rank_of.setdefault(memory_id, position)
             items.extend(self._projection_items(
-                scope, query, store, rank_of, seen_memory, seen_source,
+                scope,
+                query,
+                store,
+                rank_of,
+                seen_memory,
+                seen_source,
+                allowed_memory_ids=allowed_memory_ids,
             ))
         for hit in raw:
             content = (f"[{_stamp(hit.occurred_at)}] {hit.content}"
@@ -347,7 +395,13 @@ class PathAReader:
         rank_of: dict[str, int],
         seen_memory: set[str],
         seen_source: set[str],
+        *,
+        allowed_memory_ids: set[str] | None = None,
     ) -> list[EvidenceItem]:
+        if allowed_memory_ids is not None:
+            # Projections (LCE baselines / open threads) are latest-state views; skip under as_of
+            # unless all supporting memories are within allowed_memory_ids.
+            return []
         items: list[EvidenceItem] = []
         heads = tuple(self.lce.accepted()) if self.lce is not None else ()
 

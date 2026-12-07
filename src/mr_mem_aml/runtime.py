@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, replace
@@ -287,6 +288,35 @@ def validate_add(payload: object, *, privacy: dict | None = None) -> dict:
     }
 
 
+def _parse_as_of(value: object) -> datetime:
+    """Parse ``as_of`` search parameter into an aware UTC datetime.
+
+    Accepts an ISO-8601 string with explicit timezone (or ``Z``) or Unix milliseconds (int/float).
+    Raises ``InvalidRequest`` on missing timezone, wrong type, or malformed timestamp.
+    """
+    if isinstance(value, bool):
+        raise InvalidRequest("as_of must be an ISO-8601 string with timezone or Unix milliseconds")
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise InvalidRequest("as_of must be a nonempty ISO-8601 string with timezone")
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise InvalidRequest("as_of must be a valid ISO-8601 timestamp") from exc
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            raise InvalidRequest("as_of must include timezone")
+        return dt.astimezone(UTC)
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise InvalidRequest("as_of must be finite Unix milliseconds")
+        try:
+            return datetime.fromtimestamp(value / 1000.0, tz=UTC)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise InvalidRequest("as_of timestamp out of range") from exc
+    raise InvalidRequest("as_of must be an ISO-8601 string with timezone or Unix milliseconds")
+
+
 def _echo(request: dict) -> dict:
     """AML Add contract: success=true plus the three identifiers echoed exactly."""
     return {
@@ -300,8 +330,15 @@ def _echo(request: dict) -> dict:
 class MemoryRuntime:
     """Single-writer composition; one instance per data directory."""
 
-    def __init__(self, config: RuntimeConfig, *, compiler: SemanticCompiler | None = None):
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        *,
+        compiler: SemanticCompiler | None = None,
+        clock: object | None = None,
+    ):
         self.config = config
+        self._clock = clock if clock is not None else _SystemClock()
         data = Path(config.data_dir)
         existed = data.exists()
         data.mkdir(parents=True, exist_ok=True)
@@ -955,7 +992,7 @@ class MemoryRuntime:
         rid = request["request_id"]
         try:
             status = self.source.put_request(
-                request, received_at=datetime.now(UTC), raw_messages=raw_msgs
+                request, received_at=self._clock.now(), raw_messages=raw_msgs
             )
         except RequestConflict as exc:
             raise ConflictingReplay(str(exc)) from exc
@@ -1316,7 +1353,7 @@ class MemoryRuntime:
         if known_nodes is None:
             known_nodes = getattr(self, "_pending_known_nodes", None)
         admission = self.core.semantic_admission(
-            sources=self.source, clock=_SystemClock(), origin_runtime_id=ORIGIN
+            sources=self.source, clock=self._clock, origin_runtime_id=ORIGIN
         )
         tree = self.tree_for(scope) if any(b.contradicts for b in blocks) else None
         committed = []
@@ -2553,7 +2590,7 @@ class MemoryRuntime:
                                     f_mem, MemoryLifecycle.ACTIVE, at=reaffirm_at
                                 )
                             lifecycle_changed.append(f_mid)
-                        tree.tense.unforget(f_mid)
+                        tree.tense.unforget(f_mid, at=max(reaffirm_at, memory.known_at))
         if lifecycle_changed:
             self._bump_generation(scope.user_id)
             if self.index is not None:
@@ -2616,7 +2653,7 @@ class MemoryRuntime:
                     all_nodes.setdefault(st.state_id, nid)
                 at_close = max(
                     (r.occurred_at for m in memories for r in m.provenance.source_refs),
-                    default=datetime.now(UTC),
+                    default=self._clock.now(),
                 )
                 _, progress = yield from self._progress_candidates(
                     tree, all_nodes, memories, at=at_close
@@ -2856,6 +2893,8 @@ class MemoryRuntime:
             type(readout_tokens) is not int or readout_tokens < 0
         ):
             raise InvalidRequest("readout_tokens must be a non-negative integer")
+        raw_as_of = payload.get("as_of")
+        cutoff = None if raw_as_of is None else _parse_as_of(raw_as_of)
         policy_overrides: dict = {}
         if not include_standing:
             policy_overrides["standing_mode"] = "off"
@@ -2893,6 +2932,7 @@ class MemoryRuntime:
                                 single_item=top_k == 1,
                                 profile=profile,
                                 policy_overrides=policy_overrides or None,
+                                cutoff=cutoff,
                             )
                             if i["content"].strip()
                         ],
@@ -2902,11 +2942,28 @@ class MemoryRuntime:
                     )
                 ]
             }
+        cctx = (
+            self._cutoff_context(scope, user_id.strip(), cutoff)
+            if cutoff is not None
+            else None
+        )
+        visible_records = None if cctx is None else cctx["visible_records"]
+        active_at_cutoff = None if cctx is None else cctx["active_ids"]
         raw_search = None
         if self.raw is not None:
             raw, source = self.raw, self.source
 
             def raw_search(scope, q, limit):
+                hits = (
+                    raw.search(scope.user_id or "", q, limit)
+                    if visible_records is None
+                    else raw.search(
+                        scope.user_id or "",
+                        q,
+                        limit,
+                        allow=lambda u: u.record_id in visible_records,
+                    )
+                )
                 return [
                     RawHit(
                         u.unit_id,
@@ -2915,21 +2972,49 @@ class MemoryRuntime:
                         u.occurred_at if source.time_given(u.record_id) else None,
                         (u.record_id,),
                     )
-                    for u, score in raw.search(scope.user_id or "", q, limit)
+                    for u, score in hits
                 ]
 
+        render_source = (
+            self.source.render
+            if visible_records is None
+            else (
+                lambda ref: self.source.render(ref)
+                if ref.record_id in visible_records
+                else None
+            )
+        )
+        blocks_for_record = (
+            (lambda record_id: self._blocks_by_record.get(record_id, ()))
+            if active_at_cutoff is None
+            else (
+                lambda record_id: tuple(
+                    b
+                    for b in self._blocks_by_record.get(record_id, ())
+                    if b in active_at_cutoff
+                )
+                if record_id in visible_records
+                else ()
+            )
+        )
         reader = PathAReader(
             canonical_path=self.canonical_path,
             retrieval=None if raw_search is not None else self._retrieval(),
             lce=None,
             policy=self.config.read_policy,
-            render_source=self.source.render,
+            render_source=render_source,
             embed=None if self.embedding is None else self._embed_cached,
             raw_search=raw_search,
-            blocks_for_record=lambda record_id: self._blocks_by_record.get(record_id, ()),
+            blocks_for_record=blocks_for_record,
             evidence_time=self._evidence_time,
         )
-        items = reader.search(scope, text[:4096], limit=top_k, mode=selected)
+        items = reader.search(
+            scope,
+            text[:4096],
+            limit=top_k,
+            mode=selected,
+            allowed_memory_ids=active_at_cutoff,
+        )
         return {
             "data": [
                 {
@@ -3179,15 +3264,72 @@ class MemoryRuntime:
             )
         return LineReadPolicy.of({"tz_minutes": self.config.tz_minutes, **base_cfg})
 
-    def _raw_records(self, user_id: str, text: str, policy) -> list[str]:
+    def _cutoff_context(self, scope, user_id: str, cutoff: datetime) -> dict:
+        """Compute the six-layer historical visibility snapshot at knowledge cutoff ``cutoff``."""
+        visible_records, max_seq = self.source.visible_records_at(user_id, cutoff)
+        tree = self.tree_for(scope)
+        mem_cache: dict[str, object] = {}
+
+        def _get(mid: str):
+            if mid not in mem_cache:
+                mem_cache[mid] = self.core.canonical.get(mid)
+            return mem_cache[mid]
+
+        def _known_at_cutoff(mem) -> bool:
+            if mem is None or mem.scope != scope or mem.known_at > cutoff:
+                return False
+            return all(ref.record_id in visible_records for ref in mem.provenance.source_refs)
+
+        explicit_forgotten: list[tuple[str, str]] = []
+        for f_mid, _, by_mid in tree.tense.forgotten_edges(cutoff=cutoff):
+            if not _known_at_cutoff(_get(f_mid)):
+                continue
+            if by_mid and not _known_at_cutoff(_get(by_mid)):
+                continue
+            explicit_forgotten.append((f_mid, by_mid))
+        forgotten_ids = {f_mid for f_mid, _ in explicit_forgotten}
+        active_ids = self.core.canonical.active_ids_at(
+            scope,
+            cutoff,
+            forgotten_at_cutoff=forgotten_ids,
+            visible_records=visible_records,
+        )
+        for m in self.core.canonical.load_all():
+            if m.scope != scope or m.memory_id in active_ids or m.memory_id in forgotten_ids:
+                continue
+            if m.lifecycle is MemoryLifecycle.ARCHIVED and _known_at_cutoff(m):
+                explicit_forgotten.append((m.memory_id, ""))
+                forgotten_ids.add(m.memory_id)
+        return {
+            "cutoff": cutoff,
+            "visible_records": visible_records,
+            "max_seq": max_seq,
+            "active_ids": active_ids,
+            "explicit_forgotten": tuple(explicit_forgotten),
+            "forgotten_ids": forgotten_ids,
+        }
+
+    def _raw_records(
+        self,
+        user_id: str,
+        text: str,
+        policy,
+        *,
+        visible_records: set[str] | None = None,
+    ) -> list[str]:
         """The raw search's messages in order (a message split into units counts once), as many
         as the readout takes: its head is the raw hits, the rest backs a fill."""
-        return list(
-            dict.fromkeys(
-                u.record_id
-                for u, _ in self.raw.search(user_id, text, max(policy.raw_k, policy.raw_fill))
+        hits = (
+            self.raw.search(user_id, text, max(policy.raw_k, policy.raw_fill))
+            if visible_records is None
+            else self.raw.search(
+                user_id,
+                text,
+                max(policy.raw_k, policy.raw_fill),
+                allow=lambda u: u.record_id in visible_records,
             )
         )
+        return list(dict.fromkeys(u.record_id for u, _ in hits))
 
     def _hyde_passage(self, text: str) -> str:
         """The hypothetical passage HyDE searches with ("" when it cannot be had: the question
@@ -3212,7 +3354,15 @@ class MemoryRuntime:
             )
             return ""
 
-    def _fuse(self, user_id: str, text: str, share: float):
+    def _fuse(
+        self,
+        user_id: str,
+        text: str,
+        share: float,
+        *,
+        visible_records: set[str] | None = None,
+        active_at_cutoff: set[str] | None = None,
+    ):
         """The two routes on the SBs (design 5.5): each SB by the best vector score of its
         messages and by its first line's, each over the question's best, averaged; the SBs at
         least ``share`` of the best, best first. The raw hits: messages at that share of the best
@@ -3220,6 +3370,8 @@ class MemoryRuntime:
         import numpy as np
 
         units = self.raw.near(user_id, text, 0.0)
+        if visible_records is not None:
+            units = [(u, s) for u, s in units if u.record_id in visible_records]
         if not units:
             return [], [], {}
         top = units[0][1] or 1.0
@@ -3238,7 +3390,8 @@ class MemoryRuntime:
             b
             for r in best
             for b in self._blocks_by_record.get(r, ())
-            if self.core.canonical.get(b) is not None
+            if (active_at_cutoff is None or b in active_at_cutoff)
+            and self.core.canonical.get(b) is not None
         }
 
         def refs(b: str) -> list[str]:
@@ -3271,71 +3424,117 @@ class MemoryRuntime:
         ]
         return chosen, records, {r: parts.get(r) for r in records}
 
-    def _read_fns(self, scope, user_id: str, text: str) -> dict:
+    def _read_fns(
+        self,
+        scope,
+        user_id: str,
+        text: str,
+        *,
+        cutoff: datetime | None = None,
+        cctx: dict | None = None,
+    ) -> dict:
         """What line_read.compose asks of this history: the Line, the SBs and the words, by id.
         Owner thread. Apart from _line_read so that a reader over several compiled histories
         can answer each id from the history that holds it."""
         from mr_mem_aml import line_read
 
+        if cutoff is not None and cctx is None:
+            cctx = self._cutoff_context(scope, user_id, cutoff)
+        visible_records: set[str] | None = None if cctx is None else cctx["visible_records"]
+        max_seq: int | None = None if cctx is None else cctx["max_seq"]
+        active_at_cutoff: set[str] | None = None if cctx is None else cctx["active_ids"]
+
         tree = self.tree_for(scope)
         # now: the person's latest message, so a replayed or offline history reads as it stood then
-        lines, far, now = (
-            tree.lines,
-            datetime(9999, 1, 1, tzinfo=UTC),
-            self.source.last_time(user_id) or datetime.now(UTC),
+        lines, far = tree.lines, datetime(9999, 1, 1, tzinfo=UTC)
+        edge_cutoff = cutoff if cutoff is not None else far
+        now = (
+            cutoff
+            if cutoff is not None
+            else (self.source.last_time(user_id) or self._clock.now())
         )
 
         def nodes(block: str):
             return lines.nodes_for_state(block)
 
         def parents(block: str, kind: str | None = None) -> list[str]:
+            if active_at_cutoff is None:
+                return list(
+                    dict.fromkeys(
+                        lines.get_node(p).block_id
+                        for n in nodes(block)
+                        for p in lines.parents_at(n.node_id, edge_cutoff, kind=kind)
+                    )
+                )
             return list(
                 dict.fromkeys(
-                    lines.get_node(p).block_id
+                    bid
                     for n in nodes(block)
-                    for p in lines.parents_at(n.node_id, far, kind=kind)
+                    for p in lines.parents_at(n.node_id, edge_cutoff, kind=kind)
+                    if (bid := lines.get_node(p).block_id) in active_at_cutoff
                 )
             )
 
         def children(block: str, kind: str | None = None) -> list[str]:
+            if active_at_cutoff is None:
+                return list(
+                    dict.fromkeys(
+                        lines.get_node(c).block_id
+                        for n in nodes(block)
+                        for c in lines.children_at(n.node_id, edge_cutoff, kind=kind)
+                    )
+                )
             return list(
                 dict.fromkeys(
-                    lines.get_node(c).block_id
+                    bid
                     for n in nodes(block)
-                    for c in lines.children_at(n.node_id, far, kind=kind)
+                    for c in lines.children_at(n.node_id, edge_cutoff, kind=kind)
+                    if (bid := lines.get_node(c).block_id) in active_at_cutoff
                 )
             )
 
         steps: dict[str, line_read.Step] = {}
-        places = self.source.places(user_id)
-        session_at = self.source.session_times(user_id)
+        raw_places = self.source.places(user_id)
+        raw_session_at = self.source.session_times(user_id)
+        if visible_records is None:
+            places = raw_places
+            session_at = raw_session_at
+        else:
+            places = {r: pos for r, pos in raw_places.items() if r in visible_records}
+            session_at = {r: t for r, t in raw_session_at.items() if r in visible_records}
         user_gen = self._user_generation.get(user_id, 0)
         gen_key = (user_id, user_gen)
-        mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
-        mem_map = mem_store.get(gen_key)
-        if mem_map is None:
-            for old_k in [k for k in mem_store if k[0] == user_id]:
-                mem_store.pop(old_k, None)
-            if len(mem_store) >= 64:
-                mem_store.pop(next(iter(mem_store)), None)
+        if cutoff is None:
+            mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
+            mem_map = mem_store.get(gen_key)
+            if mem_map is None:
+                for old_k in [k for k in mem_store if k[0] == user_id]:
+                    mem_store.pop(old_k, None)
+                if len(mem_store) >= 64:
+                    mem_store.pop(next(iter(mem_store)), None)
+                mem_map = {}
+                mem_store[gen_key] = mem_map
+        else:
             mem_map = {}
-            mem_store[gen_key] = mem_map
 
         def _get_mem(mid: str):
             if mid not in mem_map:
                 mem_map[mid] = self.core.canonical.get(mid)
             return mem_map[mid]
 
-        msg_store = self.__dict__.setdefault("_msg_gen_cache", {})
-        msg_key = (user_id, user_gen, len(places))
-        msg_map = msg_store.get(msg_key)
-        if msg_map is None:
-            for old_k in [k for k in msg_store if k[0] == user_id]:
-                msg_store.pop(old_k, None)
-            if len(msg_store) >= 64:
-                msg_store.pop(next(iter(msg_store)), None)
+        if cutoff is None:
+            msg_store = self.__dict__.setdefault("_msg_gen_cache", {})
+            msg_key = (user_id, user_gen, len(places))
+            msg_map = msg_store.get(msg_key)
+            if msg_map is None:
+                for old_k in [k for k in msg_store if k[0] == user_id]:
+                    msg_store.pop(old_k, None)
+                if len(msg_store) >= 64:
+                    msg_store.pop(next(iter(msg_store)), None)
+                msg_map = {}
+                msg_store[msg_key] = msg_map
+        else:
             msg_map = {}
-            msg_store[msg_key] = msg_map
 
         def _get_msg(record: str):
             if record not in msg_map:
@@ -3347,10 +3546,17 @@ class MemoryRuntime:
 
         @cache
         def direct_settlers(block: str) -> tuple[str, ...]:
+            if active_at_cutoff is None:
+                return tuple(
+                    b for b in tree.tense.settled_by(block, now)
+                    if b != block and (m := _get_mem(b)) is not None
+                    and m.scope == scope and m.lifecycle is MemoryLifecycle.ACTIVE and m.content
+                )
             return tuple(
                 b for b in tree.tense.settled_by(block, now)
-                if b != block and (m := _get_mem(b)) is not None
-                and m.scope == scope and m.lifecycle is MemoryLifecycle.ACTIVE and m.content
+                if b != block and b in active_at_cutoff
+                and (m := _get_mem(b)) is not None
+                and m.scope == scope and m.content
             )
 
         def step(block: str) -> line_read.Step:
@@ -3390,10 +3596,16 @@ class MemoryRuntime:
                     if got and min(got) not in later:
                         later.append(min(got))
                 attrs = {} if memory is None else dict(memory.attributes)
+                is_confirmed = (
+                    bool(on) and bool(tree.confirmed(on[0].node_id, now))
+                    if active_at_cutoff is None
+                    else bool(on)
+                    and (bool(tree.tense.said_happened(block)) or bool(direct_settlers(block)))
+                )
                 steps[block] = line_read.Step(
                     "" if memory is None else memory.content,
                     min(given) if given else None,
-                    bool(on) and bool(tree.confirmed(on[0].node_id, now)),
+                    is_confirmed,
                     min(at) if at else None,
                     tuple(later),
                     None
@@ -3434,9 +3646,19 @@ class MemoryRuntime:
 
         def sources(block: str) -> list[str]:
             memory = _get_mem(block)
-            return [] if memory is None else [r.record_id for r in memory.provenance.source_refs]
+            if memory is None:
+                return []
+            if visible_records is None:
+                return [r.record_id for r in memory.provenance.source_refs]
+            return [
+                r.record_id
+                for r in memory.provenance.source_refs
+                if r.record_id in visible_records
+            ]
 
         def message(record: str):
+            if visible_records is not None and record not in visible_records:
+                return None
             m, _tg = _get_msg(record)
             return (
                 None
@@ -3451,12 +3673,17 @@ class MemoryRuntime:
                 )
             )
 
-        standing = [
-            b
-            for b in self._standing.get(scope, ())
-            if (m := _get_mem(b)) is not None
-            and m.lifecycle is MemoryLifecycle.ACTIVE
-        ]
+        if active_at_cutoff is None:
+            standing = [
+                b
+                for b in self._standing.get(scope, ())
+                if (m := _get_mem(b)) is not None
+                and m.lifecycle is MemoryLifecycle.ACTIVE
+            ]
+        else:
+            standing = [
+                b for b in self._standing.get(scope, ()) if b in active_at_cutoff
+            ]
         question: list = []
         tok_cache: dict[str, set[str]] = {}
 
@@ -3513,50 +3740,75 @@ class MemoryRuntime:
             return len(tl & tr) / ((len(tl) * len(tr)) ** 0.5)
 
         all_blocks = list(
-            dict.fromkeys(b for r in places for b in self._blocks_by_record.get(r, ()))
+            dict.fromkeys(
+                b
+                for r in places
+                for b in self._blocks_by_record.get(r, ())
+                if active_at_cutoff is None or b in active_at_cutoff
+            )
         )
         # Bidirectional conflict map over ACTIVE memories in this scope (contradicts_memory_ids)
         # and explicit archived/forgotten pairs (from TenseStore.forgotten & ARCHIVED lifecycle).
-        conflict_store = self.__dict__.setdefault("_conflict_gen_cache", {})
-        cached_cg = conflict_store.get(gen_key)
-        if cached_cg is None:
-            for old_k in [k for k in conflict_store if k[0] == user_id]:
-                conflict_store.pop(old_k, None)
-            if len(conflict_store) >= 64:
-                conflict_store.pop(next(iter(conflict_store)), None)
-            cmap: dict[str, list[str]] = {}
-            archived_ids: list[str] = []
+        if cutoff is None:
+            conflict_store = self.__dict__.setdefault("_conflict_gen_cache", {})
+            cached_cg = conflict_store.get(gen_key)
+            if cached_cg is None:
+                for old_k in [k for k in conflict_store if k[0] == user_id]:
+                    conflict_store.pop(old_k, None)
+                if len(conflict_store) >= 64:
+                    conflict_store.pop(next(iter(conflict_store)), None)
+                cmap: dict[str, list[str]] = {}
+                archived_ids: list[str] = []
+                for m in self.core.canonical.load_all():
+                    if m.scope != scope:
+                        continue
+                    if m.lifecycle is MemoryLifecycle.ARCHIVED:
+                        archived_ids.append(m.memory_id)
+                        continue
+                    if m.lifecycle is not MemoryLifecycle.ACTIVE:
+                        continue
+                    for cid in m.contradicts_memory_ids:
+                        if cid == m.memory_id:
+                            continue
+                        cm = _get_mem(cid)
+                        if (
+                            cm is not None
+                            and cm.scope == scope
+                            and cm.lifecycle is MemoryLifecycle.ACTIVE
+                        ):
+                            lst_a = cmap.setdefault(m.memory_id, [])
+                            if cid not in lst_a:
+                                lst_a.append(cid)
+                            lst_b = cmap.setdefault(cid, [])
+                            if m.memory_id not in lst_b:
+                                lst_b.append(m.memory_id)
+                tense_pairs = [(f_mid, by_mid) for f_mid, _, by_mid in tree.tense.forgotten_edges()]
+                tense_targets = {f_mid for f_mid, _ in tense_pairs}
+                for aid in archived_ids:
+                    if aid not in tense_targets:
+                        tense_pairs.append((aid, ""))
+                cached_cg = (cmap, tuple(tense_pairs))
+                conflict_store[gen_key] = cached_cg
+            conflict_map, explicit_forgotten = cached_cg
+        else:
+            cmap = {}
+            assert active_at_cutoff is not None and cctx is not None
             for m in self.core.canonical.load_all():
-                if m.scope != scope:
-                    continue
-                if m.lifecycle is MemoryLifecycle.ARCHIVED:
-                    archived_ids.append(m.memory_id)
-                    continue
-                if m.lifecycle is not MemoryLifecycle.ACTIVE:
+                if m.scope != scope or m.memory_id not in active_at_cutoff:
                     continue
                 for cid in m.contradicts_memory_ids:
-                    if cid == m.memory_id:
+                    if cid == m.memory_id or cid not in active_at_cutoff:
                         continue
                     cm = _get_mem(cid)
-                    if (
-                        cm is not None
-                        and cm.scope == scope
-                        and cm.lifecycle is MemoryLifecycle.ACTIVE
-                    ):
+                    if cm is not None and cm.scope == scope:
                         lst_a = cmap.setdefault(m.memory_id, [])
                         if cid not in lst_a:
                             lst_a.append(cid)
                         lst_b = cmap.setdefault(cid, [])
                         if m.memory_id not in lst_b:
                             lst_b.append(m.memory_id)
-            tense_pairs = [(f_mid, by_mid) for f_mid, _, by_mid in tree.tense.forgotten_edges()]
-            tense_targets = {f_mid for f_mid, _ in tense_pairs}
-            for aid in archived_ids:
-                if aid not in tense_targets:
-                    tense_pairs.append((aid, ""))
-            cached_cg = (cmap, tuple(tense_pairs))
-            conflict_store[gen_key] = cached_cg
-        conflict_map, explicit_forgotten = cached_cg
+            conflict_map = cmap
+            explicit_forgotten = cctx["explicit_forgotten"]
 
         def conflicts(block: str) -> list[str]:
             return list(conflict_map.get(block, ()))
@@ -3570,8 +3822,28 @@ class MemoryRuntime:
             "message": message, "standing": standing, "relevance": relevance,
             "span": lambda block, record: self._spans.get(block, {}).get(record),
             "pointers": self._pointers.get,
-            "threads": lambda: self.source.threads(user_id),
-            "blocks_of": lambda r: self._blocks_by_record.get(r, ()),
+            "threads": (
+                (lambda: self.source.threads(user_id))
+                if cutoff is None
+                else (
+                    lambda: self.source.threads(
+                        user_id, max_seq=max_seq, allowed_members=active_at_cutoff
+                    )
+                )
+            ),
+            "blocks_of": (
+                (lambda r: self._blocks_by_record.get(r, ()))
+                if active_at_cutoff is None
+                else (
+                    lambda r: tuple(
+                        b
+                        for b in self._blocks_by_record.get(r, ())
+                        if b in active_at_cutoff
+                    )
+                    if r in visible_records
+                    else ()
+                )
+            ),
             "successors": successors,
             "conflicts": conflicts,
             "pasted": self._pasted,
@@ -3583,43 +3855,73 @@ class MemoryRuntime:
             "all_records": list(places),
         }
 
-    def _select_piece_hits(self, scope, user_id: str, text: str, policy) -> dict:
+    def _select_piece_hits(
+        self,
+        scope,
+        user_id: str,
+        text: str,
+        policy,
+        *,
+        cutoff: datetime | None = None,
+        cctx: dict | None = None,
+    ) -> dict:
         """Shared upward/subordinate evidence selection for piece readout and decision_hits."""
         import collections
 
         from mr_mem.memory.retrieval import MemoryRetrievalQuery
         from mr_mem_aml import line_read
 
+        if cutoff is not None and cctx is None:
+            cctx = self._cutoff_context(scope, user_id, cutoff)
+        visible_records: set[str] | None = None if cctx is None else cctx["visible_records"]
+        max_seq: int | None = None if cctx is None else cctx["max_seq"]
+        active_at_cutoff: set[str] | None = None if cctx is None else cctx["active_ids"]
+
         user_gen = self._user_generation.get(user_id, 0)
         compiled_ranges = self.source.compiled_seq_ranges(user_id)
-        meta = self.source.record_meta(user_id)
+        if max_seq is not None:
+            compiled_ranges = tuple(
+                (lo, min(hi, max_seq)) for lo, hi in compiled_ranges if lo <= max_seq
+            )
+        raw_meta = self.source.record_meta(user_id)
+        meta = (
+            raw_meta
+            if visible_records is None
+            else {r: v for r, v in raw_meta.items() if r in visible_records}
+        )
         gen_key = (user_id, user_gen)
         meta_key = (user_id, user_gen, len(meta))
 
-        mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
-        mem_map = mem_store.get(gen_key)
-        if mem_map is None:
-            for old_k in [k for k in mem_store if k[0] == user_id]:
-                mem_store.pop(old_k, None)
-            if len(mem_store) >= 64:
-                mem_store.pop(next(iter(mem_store)), None)
+        if cutoff is None:
+            mem_store = self.__dict__.setdefault("_mem_gen_cache", {})
+            mem_map = mem_store.get(gen_key)
+            if mem_map is None:
+                for old_k in [k for k in mem_store if k[0] == user_id]:
+                    mem_store.pop(old_k, None)
+                if len(mem_store) >= 64:
+                    mem_store.pop(next(iter(mem_store)), None)
+                mem_map = {}
+                mem_store[gen_key] = mem_map
+        else:
             mem_map = {}
-            mem_store[gen_key] = mem_map
 
         def _get_mem(mid: str):
             if mid not in mem_map:
                 mem_map[mid] = self.core.canonical.get(mid)
             return mem_map[mid]
 
-        owners_store = self.__dict__.setdefault("_owners_gen_cache", {})
-        owners_map = owners_store.get(meta_key)
-        if owners_map is None:
-            for old_k in [k for k in owners_store if k[0] == user_id]:
-                owners_store.pop(old_k, None)
-            if len(owners_store) >= 64:
-                owners_store.pop(next(iter(owners_store)), None)
+        if cutoff is None:
+            owners_store = self.__dict__.setdefault("_owners_gen_cache", {})
+            owners_map = owners_store.get(meta_key)
+            if owners_map is None:
+                for old_k in [k for k in owners_store if k[0] == user_id]:
+                    owners_store.pop(old_k, None)
+                if len(owners_store) >= 64:
+                    owners_store.pop(next(iter(owners_store)), None)
+                owners_map = {}
+                owners_store[meta_key] = owners_map
+        else:
             owners_map = {}
-            owners_store[meta_key] = owners_map
 
         def _owners_fast(unit) -> tuple[str, ...]:
             uid = unit.unit_id
@@ -3630,11 +3932,14 @@ class MemoryRuntime:
                     if uid.startswith("piece:")
                     else self._whole_owners.get(unit.record_id, ())
                 )
-                got = tuple(
-                    b
-                    for b in blocks
-                    if (m := _get_mem(b)) is not None and m.lifecycle is MemoryLifecycle.ACTIVE
-                )
+                if active_at_cutoff is None:
+                    got = tuple(
+                        b
+                        for b in blocks
+                        if (m := _get_mem(b)) is not None and m.lifecycle is MemoryLifecycle.ACTIVE
+                    )
+                else:
+                    got = tuple(b for b in blocks if b in active_at_cutoff)
                 owners_map[uid] = got
             return got
 
@@ -3738,20 +4043,47 @@ class MemoryRuntime:
                     hu_chars_cache[b] = tot
             return 0 < hu_chars_cache[b] <= 4000
 
-        fns = self._read_fns(scope, user_id, text)
+        fns = self._read_fns(scope, user_id, text, cutoff=cutoff, cctx=cctx)
         if (policy.forget_scope or policy.hard_forget_isolation) and (
             fns["standing"] or fns["explicit_forgotten"] or fns["all_blocks"]
         ):
-            forget_store = self.__dict__.setdefault("_forget_gen_cache", {})
-            f_key = (
-                user_id,
-                user_gen,
-                len(meta),
-                bool(self.embedding is not None),
-                bool(policy.hard_forget_isolation),
-            )
-            cached_seal = forget_store.get(f_key)
-            if cached_seal is None:
+            if cutoff is None:
+                forget_store = self.__dict__.setdefault("_forget_gen_cache", {})
+                f_key = (
+                    user_id,
+                    user_gen,
+                    len(meta),
+                    bool(self.embedding is not None),
+                    bool(policy.hard_forget_isolation),
+                )
+                cached_seal = forget_store.get(f_key)
+                if cached_seal is None:
+                    sb_s, rec_s = line_read.forgotten_targets(
+                        fns["standing"],
+                        fns["all_blocks"],
+                        list(meta),
+                        step=fns["step"],
+                        sources=fns["sources"],
+                        pointers=fns["pointers"],
+                        message=fns["message"],
+                        blocks_of=fns["blocks_of"],
+                        similarity=fns["similarity"] if self.embedding is not None else None,
+                        explicit_forgotten=fns["explicit_forgotten"],
+                        hard_isolation=policy.hard_forget_isolation,
+                        embed_text=fns["embed_text"],
+                        matter_text=fns["matter_text"],
+                        all_records=list(meta),
+                        parents=fns["parents"],
+                        threads=fns["threads"],
+                    )
+                    for old_k in [k for k in forget_store if k[0] == user_id]:
+                        forget_store.pop(old_k, None)
+                    if len(forget_store) >= 64:
+                        forget_store.pop(next(iter(forget_store)), None)
+                    cached_seal = (frozenset(sb_s), frozenset(rec_s))
+                    forget_store[f_key] = cached_seal
+                sealed_blocks, sealed_records = cached_seal
+            else:
                 sb_s, rec_s = line_read.forgotten_targets(
                     fns["standing"],
                     fns["all_blocks"],
@@ -3770,13 +4102,7 @@ class MemoryRuntime:
                     parents=fns["parents"],
                     threads=fns["threads"],
                 )
-                for old_k in [k for k in forget_store if k[0] == user_id]:
-                    forget_store.pop(old_k, None)
-                if len(forget_store) >= 64:
-                    forget_store.pop(next(iter(forget_store)), None)
-                cached_seal = (frozenset(sb_s), frozenset(rec_s))
-                forget_store[f_key] = cached_seal
-            sealed_blocks, sealed_records = cached_seal
+                sealed_blocks, sealed_records = frozenset(sb_s), frozenset(rec_s)
 
         unadopt_q_cache: dict[str, bool] = {}
         person_tok_cache: dict[str, set[str]] = {}
@@ -3868,7 +4194,16 @@ class MemoryRuntime:
         pre_seal_raw_rank: dict[str, int] = {}
         pre_seal_sb_rank: dict[str, int] = {}
         if policy.told_finds:
-            raw_told = self.raw.search(user_id, text, min(policy.raw_k, 100))
+            raw_told = (
+                self.raw.search(user_id, text, min(policy.raw_k, 100))
+                if visible_records is None
+                else self.raw.search(
+                    user_id,
+                    text,
+                    min(policy.raw_k, 100),
+                    allow=lambda u: u.record_id in visible_records,
+                )
+            )
             for idx_u, (unit, _) in enumerate(raw_told):
                 if unit.record_id not in pre_seal_raw_rank:
                     pre_seal_raw_rank[unit.record_id] = idx_u
@@ -3876,6 +4211,8 @@ class MemoryRuntime:
         else:
             def _is_finder_unit(unit) -> bool:
                 r = unit.record_id
+                if visible_records is not None and r not in visible_records:
+                    return False
                 if r in sealed_records:
                     return False
                 u_bs = _owners_fast(unit)
@@ -3902,7 +4239,16 @@ class MemoryRuntime:
             human_top_terms = {
                 t for u, _ in finder_units[:5] for t in lexical_tokens(u.text)
             }
-            mixed_units = self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
+            mixed_units = (
+                self.raw.search(user_id, text, min(max(policy.raw_k * 2, 20), 100))
+                if visible_records is None
+                else self.raw.search(
+                    user_id,
+                    text,
+                    min(max(policy.raw_k * 2, 20), 100),
+                    allow=lambda u: u.record_id in visible_records,
+                )
+            )
             for m_idx, (unit, _) in enumerate(mixed_units):
                 if unit.record_id not in pre_seal_raw_rank:
                     pre_seal_raw_rank[unit.record_id] = m_idx
@@ -4013,38 +4359,50 @@ class MemoryRuntime:
         def _is_active_sb(mid: str) -> bool:
             if mid in sealed_blocks:
                 return False
+            if active_at_cutoff is not None:
+                return mid in active_at_cutoff
             m = _get_mem(mid)
             return m is not None and m.lifecycle is MemoryLifecycle.ACTIVE
 
         sb_search = None if self.index is None else self.index.retrieval()
+        sb_cand_limit = 100 if cutoff is not None else min(policy.sb_k, 100)
         raw_sb_cands = (
             []
             if sb_search is None
             else sb_search.search(
-                MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
+                MemoryRetrievalQuery(scope=scope, text=text, limit=sb_cand_limit)
             )
         )
         for s_idx, c in enumerate(raw_sb_cands):
+            if active_at_cutoff is not None and (
+                c.memory_id not in active_at_cutoff and c.memory_id not in sealed_blocks
+            ):
+                continue
             if c.memory_id not in pre_seal_sb_rank:
                 pre_seal_sb_rank[c.memory_id] = s_idx
         sb_hits = [c.memory_id for c in raw_sb_cands if _is_active_sb(c.memory_id)]
+        if cutoff is not None:
+            sb_hits = sb_hits[: min(policy.sb_k, 100)]
+        logic_cand_limit = 100 if cutoff is not None else min(policy.logic_k, 100)
         logic_hits = (
             [
                 c.memory_id
                 for c in self.index.search_logic(
-                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=logic_cand_limit)
                 )
                 if (c.score or 0.0) >= policy.logic_min_sim and _is_active_sb(c.memory_id)
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
         )
+        if cutoff is not None:
+            logic_hits = logic_hits[: min(policy.logic_k, 100)]
         stretch_hits: list[list[str]] = []
         best: list[str] = []
         known_closed: dict[str, dict] = {}
         if policy.thread_locate:
             known_closed = {
-                t: x for t, x in self.source.threads(user_id).items() if x.get("summary")
+                t: x for t, x in fns["threads"]().items() if x.get("summary")
             }
             if self.embedding is not None and known_closed:
                 import numpy as np
@@ -4109,7 +4467,7 @@ class MemoryRuntime:
         base_sbs = policy.sbs
         if policy.by_stretch and policy.converge:
             # the question is placed on parts of the line; an SB in no part stands for itself
-            parts = self.source.threads(user_id)
+            parts = fns["threads"]()
             part_of = {b: t for t, x in parts.items() for b in x["members"]}
             located = line_read.converging_parts(
                 [
@@ -4145,7 +4503,7 @@ class MemoryRuntime:
         ):
             # Additive Monopoly-Relief MMR: never evict any top-`sbs` RRF anchor;
             # append up to 2 diverse cross-stretch anchors only when a stretch holds >= 3 slots.
-            t_all = self.source.threads(user_id)
+            t_all = fns["threads"]()
             b_to_t = {b: t for t, x in t_all.items() for b in x.get("members", ())}
             top_slice = rrf_ranked[: policy.sbs]
             st_counts = collections.Counter(
@@ -4258,7 +4616,12 @@ class MemoryRuntime:
         if not policy.told_finds and found:
             ai_ok_direct = {b for b in found if b not in sealed_blocks and _sb_allows_ai_raw(b)}
             if ai_ok_direct:
-                places_map = self.source.places(user_id)
+                raw_places_map = self.source.places(user_id)
+                places_map = (
+                    raw_places_map
+                    if visible_records is None
+                    else {r: pos for r, pos in raw_places_map.items() if r in visible_records}
+                )
                 by_place = {pos: rec for rec, pos in places_map.items()}
                 for b in ai_ok_direct:
                     mem = _get_mem(b)
@@ -4288,7 +4651,10 @@ class MemoryRuntime:
                     user_id,
                     text,
                     min(max(policy.raw_k * 2, 20), 100),
-                    allow=lambda u: _is_ai_rec(u.record_id)
+                    allow=lambda u: (
+                        visible_records is None or u.record_id in visible_records
+                    )
+                    and _is_ai_rec(u.record_id)
                     and u.record_id not in sealed_records
                     and bool(
                         ai_ok_direct
@@ -4365,6 +4731,8 @@ class MemoryRuntime:
         policy,
         *,
         base_sbs: int | None = None,
+        cutoff: datetime | None = None,
+        cctx: dict | None = None,
     ) -> tuple[list[str], list[str], object]:
         """Build/reuse CSLS multi-relational space and run horizon-gated Evidence Forest."""
         if policy.pathb_skeleton_chars <= 0 or self.index is None:
@@ -4376,6 +4744,9 @@ class MemoryRuntime:
             select_skeleton,
         )
 
+        visible_records: set[str] | None = None if cctx is None else cctx["visible_records"]
+        active_at_cutoff: set[str] | None = None if cctx is None else cctx["active_ids"]
+
         sbs_limit = base_sbs if base_sbs is not None else policy.sbs
         direct_found = set(ranked[:sbs_limit]) | set(hit_blocks)
 
@@ -4385,21 +4756,33 @@ class MemoryRuntime:
             and not policy.pathb_backfill
             and policy.pathb_min_history_chars > 0
         ):
-            places_map = self.source.places(user_id)
-            hist_store = self.__dict__.setdefault("_hist_chars_cache", {})
-            h_key = (user_id, user_gen, len(places_map))
-            hist_chars = hist_store.get(h_key)
-            if hist_chars is None:
-                for old_k in [k for k in hist_store if k[0] == user_id]:
-                    hist_store.pop(old_k, None)
-                if len(hist_store) >= 64:
-                    hist_store.pop(next(iter(hist_store)), None)
+            raw_places_map = self.source.places(user_id)
+            places_map = (
+                raw_places_map
+                if visible_records is None
+                else {r: pos for r, pos in raw_places_map.items() if r in visible_records}
+            )
+            if cutoff is None:
+                hist_store = self.__dict__.setdefault("_hist_chars_cache", {})
+                h_key = (user_id, user_gen, len(places_map))
+                hist_chars = hist_store.get(h_key)
+                if hist_chars is None:
+                    for old_k in [k for k in hist_store if k[0] == user_id]:
+                        hist_store.pop(old_k, None)
+                    if len(hist_store) >= 64:
+                        hist_store.pop(next(iter(hist_store)), None)
+                    hist_chars = sum(
+                        len(m.content)
+                        for rid in places_map
+                        if (m := self.source.message_by_record(rid)) is not None
+                    )
+                    hist_store[h_key] = hist_chars
+            else:
                 hist_chars = sum(
                     len(m.content)
                     for rid in places_map
                     if (m := self.source.message_by_record(rid)) is not None
                 )
-                hist_store[h_key] = hist_chars
             activate = (
                 hist_chars >= policy.pathb_min_history_chars
                 or line_read.is_chronological_query(text)
@@ -4416,9 +4799,14 @@ class MemoryRuntime:
             policy.pathb_stretch_k,
             policy.pathb_stretch_min_sim,
         )
-        cached = self._pathb_cache.get(cache_key)
+        cached = self._pathb_cache.get(cache_key) if cutoff is None else None
         if cached is None:
-            vecs = self.index.vectors_for_scope(scope)
+            raw_vecs = self.index.vectors_for_scope(scope)
+            vecs = (
+                raw_vecs
+                if active_at_cutoff is None
+                else {mid: v for mid, v in raw_vecs.items() if mid in active_at_cutoff}
+            )
             sb_order: dict[str, int] = {}
             sb_texts: dict[str, str] = {}
             sb_parents_map: dict[str, list[str]] = {}
@@ -4467,7 +4855,7 @@ class MemoryRuntime:
             space = build_two_scale_space(
                 vecs,
                 sb_order,
-                self.source.threads(user_id),
+                fns["threads"](),
                 sb_k=policy.pathb_sb_k,
                 sb_min_sim=policy.pathb_sb_min_sim,
                 stretch_k=policy.pathb_stretch_k,
@@ -4477,9 +4865,10 @@ class MemoryRuntime:
                 sb_settled_by=sb_settled_map,
                 sealed_sbs=sealed_sbs,
             )
-            if len(self._pathb_cache) >= 64:
-                self._pathb_cache.pop(next(iter(self._pathb_cache)), None)
-            self._pathb_cache[cache_key] = (space, sb_order)
+            if cutoff is None:
+                if len(self._pathb_cache) >= 64:
+                    self._pathb_cache.pop(next(iter(self._pathb_cache)), None)
+                self._pathb_cache[cache_key] = (space, sb_order)
         else:
             space, sb_order = cached
 
@@ -4493,7 +4882,7 @@ class MemoryRuntime:
                 return 0
             return len(m.content.split("\n")[0]) + 15
 
-        threads_map = self.source.threads(user_id)
+        threads_map = fns["threads"]()
 
         def unit_hdr_len(unit_id: str) -> int:
             info = threads_map.get(unit_id)
@@ -4557,7 +4946,15 @@ class MemoryRuntime:
         return extra_skeleton, [], (space.tree_of_sb if extra_skeleton else None)
 
     def _line_read_pieces(
-        self, scope, user_id: str, text: str, policy, *, single_item=False
+        self,
+        scope,
+        user_id: str,
+        text: str,
+        policy,
+        *,
+        single_item=False,
+        cutoff: datetime | None = None,
+        cctx: dict | None = None,
     ) -> list[dict]:
         """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
         brings its SB by the index. Down: an SB that was found brings the person's own words it
@@ -4566,7 +4963,9 @@ class MemoryRuntime:
         their SBs (where in the history to look)."""
         from mr_mem_aml import line_read
 
-        sel = self._select_piece_hits(scope, user_id, text, policy)
+        sel = self._select_piece_hits(
+            scope, user_id, text, policy, cutoff=cutoff, cctx=cctx
+        )
         ranked = sel["ranked"]
         rrf_ranked = sel["rrf_ranked"]
         base_sbs = sel["base_sbs"]
@@ -4579,8 +4978,18 @@ class MemoryRuntime:
         fns = sel["fns"]
         policy = sel["policy"]
         extra_skeleton, promoted_raw_sbs, tree_of = self._select_pathb(
-            scope, user_id, text, rrf_ranked, hit_blocks, fns, policy, base_sbs=base_sbs
+            scope,
+            user_id,
+            text,
+            rrf_ranked,
+            hit_blocks,
+            fns,
+            policy,
+            base_sbs=base_sbs,
+            cutoff=cutoff,
+            cctx=cctx,
         )
+        fallback_blocks_of = fns["blocks_of"]
         return line_read.compose_within(
             text,
             ranked,
@@ -4603,7 +5012,7 @@ class MemoryRuntime:
                 **fns,
                 "blocks_of": lambda r: orphan_ai_host[r]
                 if r in orphan_ai_host
-                else owners.get(r, self._blocks_by_record.get(r, ())),
+                else owners.get(r, fallback_blocks_of(r)),
             },
         )
 
@@ -4616,6 +5025,7 @@ class MemoryRuntime:
         single_item=False,
         profile: str | None = None,
         policy_overrides: dict | None = None,
+        cutoff: datetime | None = None,
     ) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
         plus raw snippets. Owner thread: reads the source, canonical and Line stores."""
@@ -4625,16 +5035,33 @@ class MemoryRuntime:
         policy = self._read_policy(profile=profile)
         if policy_overrides:
             policy = replace(policy, **policy_overrides)
+        cctx = self._cutoff_context(scope, user_id, cutoff) if cutoff is not None else None
         if self.config.raw_pieces:
-            return self._line_read_pieces(scope, user_id, text, policy, single_item=single_item)
+            if cutoff is None:
+                return self._line_read_pieces(
+                    scope, user_id, text, policy, single_item=single_item
+                )
+            return self._line_read_pieces(
+                scope,
+                user_id,
+                text,
+                policy,
+                single_item=single_item,
+                cutoff=cutoff,
+                cctx=cctx,
+            )
+        visible_records: set[str] | None = None if cctx is None else cctx["visible_records"]
+        active_at_cutoff: set[str] | None = None if cctx is None else cctx["active_ids"]
         # P1's raw list: its head finds the anchors; with raw_fill the whole list backs the Lines up
         # (LCE shares P1's evidence: what the Lines do not cover is still given, as P1 gives it)
-        pool = self._raw_records(user_id, text, policy)
+        pool = self._raw_records(user_id, text, policy, visible_records=visible_records)
         # the parts of a message its hits are (raw_split): record -> paragraphs, None = whole
         hit_parts: dict[str, set[int] | None] = {}
         if policy.raw_near:
             records = []
             for u, _ in self.raw.near(user_id, text, policy.raw_near):
+                if visible_records is not None and u.record_id not in visible_records:
+                    continue
                 if u.record_id not in hit_parts:
                     records.append(u.record_id)
                     hit_parts[u.record_id] = set(u.paras) if u.paras else None
@@ -4646,14 +5073,24 @@ class MemoryRuntime:
             records = pool[: policy.raw_k]
         fused_blocks: list[str] | None = None
         if policy.fuse_near and self.embedding is not None:
-            fused_blocks, records, hit_parts = self._fuse(user_id, text, policy.fuse_near)
+            fused_blocks, records, hit_parts = self._fuse(
+                user_id,
+                text,
+                policy.fuse_near,
+                visible_records=visible_records,
+                active_at_cutoff=active_at_cutoff,
+            )
         if policy.judge and self.decision is not None and records:
             # the decision model judges each raw hit alone (with its time and its SB); a hit it
             # drops brings no SB as an anchor (experimental, 11-08: calls on the owner thread)
             cards = []
             for r in records:
                 m = self.source.message_by_record(r)
-                blocks = self._blocks_by_record.get(r, ())
+                blocks = [
+                    b
+                    for b in self._blocks_by_record.get(r, ())
+                    if active_at_cutoff is None or b in active_at_cutoff
+                ]
                 sb = next((c.content for b in blocks if (c := self.core.canonical.get(b))), "")
                 at = (
                     (m.occurred_at + timedelta(minutes=policy.tz_minutes)).strftime("%Y-%m-%d")
@@ -4682,7 +5119,17 @@ class MemoryRuntime:
             if hypo:
                 from mr_mem.memory.providers.hybrid import HyDEAugmentedProvider
 
-                extra = [u.record_id for u, _ in self.raw.search(user_id, hypo, policy.raw_k)]
+                hyde_hits = (
+                    self.raw.search(user_id, hypo, policy.raw_k)
+                    if visible_records is None
+                    else self.raw.search(
+                        user_id,
+                        hypo,
+                        policy.raw_k,
+                        allow=lambda u: u.record_id in visible_records,
+                    )
+                )
+                extra = [u.record_id for u, _ in hyde_hits]
                 score: dict[str, float] = {}
                 for ranked_ in (records, extra):
                     for n, r in enumerate(dict.fromkeys(ranked_)):
@@ -4690,33 +5137,42 @@ class MemoryRuntime:
                 records = sorted(score, key=lambda r: -score[r])[: policy.raw_k]
                 if sb_search is not None:
                     sb_search = HyDEAugmentedProvider(sb_search, _FixedExpander(hypo))
+
         def _is_active_legacy(mid: str) -> bool:
+            if active_at_cutoff is not None:
+                return mid in active_at_cutoff
             m = self.core.canonical.get(mid)
             return m is not None and m.lifecycle is MemoryLifecycle.ACTIVE
 
+        sb_cand_limit = 100 if cutoff is not None else min(policy.sb_k, 100)
         sb_hits = (
             []
             if sb_search is None
             else [
                 c.memory_id
                 for c in sb_search.search(
-                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.sb_k, 100))
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=sb_cand_limit)
                 )
                 if _is_active_legacy(c.memory_id)
             ]
         )
+        if cutoff is not None:
+            sb_hits = sb_hits[: min(policy.sb_k, 100)]
+        logic_cand_limit = 100 if cutoff is not None else min(policy.logic_k, 100)
         logic_hits = (
             [
                 c.memory_id
                 for c in self.index.search_logic(
-                    MemoryRetrievalQuery(scope=scope, text=text, limit=min(policy.logic_k, 100))
+                    MemoryRetrievalQuery(scope=scope, text=text, limit=logic_cand_limit)
                 )
                 if (c.score or 0.0) >= policy.logic_min_sim and _is_active_legacy(c.memory_id)
             ]
             if policy.logic_k > 0 and self.index is not None and hasattr(self.index, "search_logic")
             else []
         )
-        fns = self._read_fns(scope, user_id, text)
+        if cutoff is not None:
+            logic_hits = logic_hits[: min(policy.logic_k, 100)]
+        fns = self._read_fns(scope, user_id, text, cutoff=cutoff, cctx=cctx)
         relevance = fns["relevance"]
 
         raw_ranked, rrf_scores = line_read.rank_blocks_scored(
@@ -4754,7 +5210,12 @@ class MemoryRuntime:
             uncompiled_records=[
                 r
                 for r in records
-                if not any(self.core.canonical.get(b) for b in self._blocks_by_record.get(r, ()))
+                if not any(
+                    _is_active_legacy(b)
+                    if active_at_cutoff is not None
+                    else self.core.canonical.get(b)
+                    for b in self._blocks_by_record.get(r, ())
+                )
             ],
             lang=self.language_of(user_id),
             policy=policy,
