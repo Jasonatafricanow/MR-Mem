@@ -127,10 +127,19 @@ class TenseStore:
                 PRIMARY KEY (memory_id, settled_at, by_memory_id));
             CREATE TABLE IF NOT EXISTS forgotten (
                 memory_id TEXT NOT NULL, forgotten_at TEXT NOT NULL, by_memory_id TEXT NOT NULL,
+                unforgotten_at TEXT,
                 PRIMARY KEY (memory_id, forgotten_at, by_memory_id));
             """
         )
+        f_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(forgotten)")}
+        if "unforgotten_at" not in f_cols:
+            self.conn.execute("ALTER TABLE forgotten ADD COLUMN unforgotten_at TEXT")
         self.conn.commit()
+
+    @staticmethod
+    def _to_utc(value: datetime | str) -> datetime:
+        dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
     def close(self) -> None:
         self.conn.close()
@@ -159,38 +168,72 @@ class TenseStore:
         with self.conn:
             self.conn.execute(
                 "DELETE FROM forgotten WHERE memory_id = ? AND by_memory_id = ? "
-                "AND forgotten_at <> ?",
+                "AND forgotten_at <> ? AND unforgotten_at IS NULL",
                 (memory_id, by, at.isoformat()),
             )
             self.conn.execute(
-                "INSERT OR IGNORE INTO forgotten VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO forgotten(memory_id, forgotten_at, by_memory_id, "
+                "unforgotten_at) VALUES (?, ?, ?, NULL)",
                 (memory_id, at.isoformat(), by),
             )
 
-    def unforget(self, memory_id: str) -> None:
-        """Remove active forget edge(s) when a later human statement explicitly reaffirms it."""
+    def unforget(self, memory_id: str, *, at: datetime | None = None) -> None:
+        """Mark active forget edge(s) restored at ``at`` (or remove if ``at`` is None)."""
         with self.conn:
-            self.conn.execute("DELETE FROM forgotten WHERE memory_id = ?", (memory_id,))
+            if at is None:
+                self.conn.execute(
+                    "DELETE FROM forgotten WHERE memory_id = ? AND unforgotten_at IS NULL",
+                    (memory_id,),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE forgotten SET unforgotten_at = ? "
+                    "WHERE memory_id = ? AND unforgotten_at IS NULL",
+                    (at.isoformat(), memory_id),
+                )
 
-    def forgotten_edges(self) -> list[tuple[str, str, str]]:
-        """Return (memory_id, forgotten_at_iso, by_memory_id) tuples in chronological order."""
-        return [
-            (r[0], r[1], r[2])
-            for r in self.conn.execute(
-                "SELECT memory_id, forgotten_at, by_memory_id FROM forgotten "
-                "ORDER BY forgotten_at, memory_id, by_memory_id"
-            )
-        ]
+    def forgotten_edges(
+        self, *, cutoff: datetime | None = None
+    ) -> list[tuple[str, str, str]]:
+        """Return (memory_id, forgotten_at_iso, by_memory_id) tuples in chronological order.
 
-    def forgotten_ids(self) -> set[str]:
-        return {
-            r[0] for r in self.conn.execute("SELECT DISTINCT memory_id FROM forgotten")
-        }
+        When ``cutoff`` is None, returns currently active forget edges (``unforgotten_at IS NULL``).
+        When ``cutoff`` is given, returns edges active at ``cutoff``:
+        ``forgotten_at <= cutoff`` and (``unforgotten_at IS NULL`` or ``unforgotten_at > cutoff``).
+        """
+        if cutoff is None:
+            return [
+                (r[0], r[1], r[2])
+                for r in self.conn.execute(
+                    "SELECT memory_id, forgotten_at, by_memory_id FROM forgotten "
+                    "WHERE unforgotten_at IS NULL "
+                    "ORDER BY forgotten_at, memory_id, by_memory_id"
+                )
+            ]
+        cutoff_utc = self._to_utc(cutoff)
+        out: list[tuple[str, str, str]] = []
+        for mem_id, f_iso, by_id, unf_iso in self.conn.execute(
+            "SELECT memory_id, forgotten_at, by_memory_id, unforgotten_at FROM forgotten "
+            "ORDER BY forgotten_at, memory_id, by_memory_id"
+        ):
+            if self._to_utc(f_iso) > cutoff_utc:
+                continue
+            if unf_iso is not None and self._to_utc(unf_iso) <= cutoff_utc:
+                continue
+            out.append((mem_id, f_iso, by_id))
+        return out
 
-    def forgetter_ids(self) -> set[str]:
-        return {
-            r[0] for r in self.conn.execute("SELECT DISTINCT by_memory_id FROM forgotten")
-        }
+    def forgotten_ids(self, *, cutoff: datetime | None = None) -> set[str]:
+        return {m for m, _, _ in self.forgotten_edges(cutoff=cutoff)}
+
+    def forgetter_ids(self, *, cutoff: datetime | None = None) -> set[str]:
+        return {by for _, _, by in self.forgotten_edges(cutoff=cutoff)}
+
+    def said_happened(self, memory_id: str) -> bool | None:
+        row = self.conn.execute(
+            "SELECT happened FROM said WHERE memory_id = ?", (memory_id,)
+        ).fetchone()
+        return None if row is None else bool(row[0])
 
     def side(
         self, memory_id: str, now: datetime, content: str, tz: timedelta = timedelta(0)
@@ -204,22 +247,27 @@ class TenseStore:
             return None
         if row[0] or ((end := stated_end(content)) is not None and end - tz <= now):
             return PAST
-        settled = self.conn.execute(
-            "SELECT 1 FROM settled WHERE memory_id = ? AND settled_at <= ? LIMIT 1",
-            (memory_id, now.isoformat()),
-        ).fetchone()
+        now_utc = self._to_utc(now)
+        settled = any(
+            self._to_utc(r[0]) <= now_utc
+            for r in self.conn.execute(
+                "SELECT settled_at FROM settled WHERE memory_id = ?", (memory_id,)
+            )
+        )
         return PAST if settled else DAY
 
     def settled_by(self, memory_id: str, now: datetime) -> list[str]:
         """The Blocks that settled this one by ``now``, in order."""
+        now_utc = self._to_utc(now)
         return list(
             dict.fromkeys(
-                r[0]
+                r[1]
                 for r in self.conn.execute(
-                    "SELECT by_memory_id FROM settled WHERE memory_id = ? AND settled_at <= ? "
+                    "SELECT settled_at, by_memory_id FROM settled WHERE memory_id = ? "
                     "ORDER BY settled_at, by_memory_id",
-                    (memory_id, now.isoformat()),
+                    (memory_id,),
                 )
+                if self._to_utc(r[0]) <= now_utc
             )
         )
 
@@ -232,13 +280,14 @@ class TenseStore:
         ).fetchone()
         if row is None:
             return None
-        return (
-            bool(row[0])
-            or self.conn.execute(
-                "SELECT 1 FROM settled WHERE memory_id = ? AND settled_at <= ? LIMIT 1",
-                (memory_id, now.isoformat()),
-            ).fetchone()
-            is not None
+        if row[0]:
+            return True
+        now_utc = self._to_utc(now)
+        return any(
+            self._to_utc(r[0]) <= now_utc
+            for r in self.conn.execute(
+                "SELECT settled_at FROM settled WHERE memory_id = ?", (memory_id,)
+            )
         )
 
 
