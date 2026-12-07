@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -622,6 +623,69 @@ class MemoryProductStore:
         if thread.status is not ThreadStatus.OPEN:
             raise ValueError("thread is not OPEN")
         return thread
+
+    def purge_memories(
+        self,
+        scope: Scope,
+        dead_memory_ids: Collection[str],
+        *,
+        dead_node_ids: Collection[str] = (),
+    ) -> int:
+        """Delete attention rows and delete/shrink threads referencing ``dead_memory_ids``."""
+        self._writable()
+        dead = set(dead_memory_ids)
+        dead_nodes = set(dead_node_ids)
+        if not dead and not dead_nodes:
+            return 0
+        removed = 0
+        with self._conn:
+            if dead and self._table_exists("memory_attention"):
+                dead_list = list(dead)
+                for i in range(0, len(dead_list), 400):
+                    chunk = dead_list[i : i + 400]
+                    placeholders = ",".join("?" * len(chunk))
+                    cur = self._conn.execute(
+                        f"DELETE FROM memory_attention WHERE memory_id IN ({placeholders})",
+                        chunk,
+                    )
+                    removed += cur.rowcount
+            if self._table_exists("memory_threads"):
+                rows = self._conn.execute(
+                    "SELECT thread_id, payload FROM memory_threads"
+                ).fetchall()
+                for tid, payload in rows:
+                    thread = _decode_thread(payload)
+                    if thread.scope != scope:
+                        continue
+                    new_origin = tuple(m for m in thread.origin_memory_ids if m not in dead)
+                    new_current = tuple(m for m in thread.current_support_ids if m not in dead)
+                    new_anchor = (
+                        None
+                        if thread.anchor_node_id in dead_nodes
+                        else thread.anchor_node_id
+                    )
+                    if not new_origin or not new_current:
+                        self._conn.execute(
+                            "DELETE FROM memory_threads WHERE thread_id=?",
+                            (tid,),
+                        )
+                        removed += 1
+                    elif (
+                        new_origin != thread.origin_memory_ids
+                        or new_current != thread.current_support_ids
+                        or new_anchor != thread.anchor_node_id
+                    ):
+                        updated = replace(
+                            thread,
+                            origin_memory_ids=new_origin,
+                            current_support_ids=new_current,
+                            anchor_node_id=new_anchor,
+                        )
+                        self._conn.execute(
+                            "UPDATE memory_threads SET payload=? WHERE thread_id=?",
+                            (_encode_thread(updated), tid),
+                        )
+        return removed
 
     def _put_thread(self, thread: MemoryThread) -> None:
         with self._conn:

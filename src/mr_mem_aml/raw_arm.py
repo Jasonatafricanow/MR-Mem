@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -302,6 +303,43 @@ class RawArm:
                         index.ids = [index.ids[n] for n in keep]
             for unit_id in gone:
                 self._by_id.pop(unit_id, None)
+
+    def remove_records(self, record_ids: Collection[str]) -> int:
+        """Physically remove all indexed units belonging to any record_id in ``record_ids``."""
+        targets = set(record_ids)
+        if not targets:
+            return 0
+        with self._lock:
+            gone: set[str] = set()
+            for rid in targets:
+                gone.update(self._of_record.pop(rid, set()))
+            for uid, unit in list(self._by_id.items()):
+                if unit.record_id in targets:
+                    gone.add(uid)
+            if not gone:
+                return 0
+            affected_users = {self._by_id[u].user_id for u in gone if u in self._by_id}
+            for user_id in affected_users:
+                index = self._users[user_id]
+                for unit_id in gone:
+                    unit = index.units.pop(unit_id, None)
+                    if unit is None:
+                        continue
+                    index.lengths.pop(unit_id, None)
+                    for term in set(lexical_tokens(unit.text)):
+                        posting = index.postings.get(term)
+                        if posting is not None:
+                            posting.pop(unit_id, None)
+                            if not posting:
+                                del index.postings[term]
+                if index.vectors is not None and index.ids:
+                    keep = [n for n, u in enumerate(index.ids) if u not in gone]
+                    if len(keep) != len(index.ids):
+                        index.vectors = index.vectors[keep] if keep else None
+                        index.ids = [index.ids[n] for n in keep]
+            for unit_id in gone:
+                self._by_id.pop(unit_id, None)
+            return len(gone)
 
     # -- read -------------------------------------------------------------
 

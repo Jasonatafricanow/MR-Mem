@@ -20,16 +20,22 @@ request, so one compiled dataset can be evaluated in both modes.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.audit import AuditLedger
+from mr_mem_aml.config import RuntimeConfig, tenant_data_dir
 from mr_mem_aml.redaction import sanitize_log_text
 from mr_mem_aml.runtime import (
     CompileFailed,
@@ -45,32 +51,201 @@ MAX_BODY = 64 * 1024 * 1024
 
 
 class RuntimeHost:
-    """Owns a MemoryRuntime on one dedicated thread and serializes store access."""
+    """Owns a MemoryRuntime on one dedicated thread and serializes store access.
 
-    def __init__(self, factory) -> None:
-        self._owner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mr-mem-owner")
-        self.runtime: MemoryRuntime = self._owner.submit(factory).result()
-        concurrency = getattr(self.runtime.config, "compile_concurrency", 1)
-        self._compile_slots = threading.Semaphore(max(1, concurrency))
-        self._user_locks: dict[str, threading.Lock] = {}
+    When ``tenant_isolation == 'per_user'``, lazily manages one isolated child
+    ``RuntimeHost`` per ``user_id`` under ``data_dir / 'tenants' / <slug>_<hash>``
+    while sharing ``_compile_slots`` and the top-level ``audit.sqlite`` ledger.
+    """
+
+    def __init__(
+        self,
+        factory,
+        *,
+        config: RuntimeConfig | None = None,
+        _compile_slots: threading.Semaphore | None = None,
+        _is_tenant_child: bool = False,
+    ) -> None:
+        self._factory = factory
+        self._is_tenant_child = _is_tenant_child
         self._guard = threading.Lock()
+        self._closing = False
+        self._tenants: dict[str, RuntimeHost] = {}
+        self._tenant_dirs: dict[Path, str] = {}
+        self._user_locks: dict[str, threading.Lock] = {}
+        self._bg: dict[str, dict] = {}
+        self._bg_pool: ThreadPoolExecutor | None = None
+        self.audit: AuditLedger | None = None
+
+        if (
+            config is not None
+            and not _is_tenant_child
+            and getattr(config, "tenant_isolation", "shared") == "per_user"
+        ):
+            self._init_per_user(config, _compile_slots)
+            return
+
+        self._owner: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mr-mem-owner"
+        )
+        self.runtime: MemoryRuntime | None = self._owner.submit(
+            self._invoke_root_factory, config
+        ).result()
+        self.config: RuntimeConfig = self.runtime.config
+
+        if (
+            not _is_tenant_child
+            and getattr(self.config, "tenant_isolation", "shared") == "per_user"
+        ):
+            cfg = self.config
+            try:
+                self._owner.submit(self.runtime.close).result()
+            finally:
+                self._owner.shutdown(wait=True)
+            self._owner = None
+            self.runtime = None
+            self._init_per_user(cfg, _compile_slots)
+            return
+
+        self._tenant_isolation = "shared"
+        concurrency = getattr(self.config, "compile_concurrency", 1)
+        self._compile_slots = _compile_slots or threading.Semaphore(max(1, concurrency))
         # background compile (config background_compile): Add returns once the raw text is
         # stored and searchable; a user's due windows compile here, one user at a time per user
-        self._background = getattr(self.runtime.config, "background_compile", None)
-        self._bg: dict[str, dict] = {}
-        self._closing = False
+        self._background = getattr(self.config, "background_compile", None)
         self._bg_pool = (
             ThreadPoolExecutor(max(2, 2 * concurrency), thread_name_prefix="mr-mem-compile")
             if self._background
             else None
         )
+        if not _is_tenant_child:
+            self.audit = AuditLedger(Path(self.config.data_dir) / "audit.sqlite")
         if self._background:
             # after a restart nothing would kick a user whose Adds are all in: what was left to
             # compile waited for that user's first Search, which then found only raw hits
             for user in self.call(self.runtime.source.users_with_pending):
                 self._kick(user)
 
+    def _invoke_root_factory(self, config: RuntimeConfig | None) -> MemoryRuntime:
+        if config is not None and self._factory_accepts_config():
+            return self._factory(config)
+        return self._factory()
+
+    def _factory_accepts_config(self) -> bool:
+        try:
+            sig = inspect.signature(self._factory)
+        except (TypeError, ValueError):
+            return False
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if params:
+            return True
+        return any(p.kind == p.VAR_POSITIONAL for p in sig.parameters.values())
+
+    def _init_per_user(
+        self, config: RuntimeConfig, _compile_slots: threading.Semaphore | None
+    ) -> None:
+        self._tenant_isolation = "per_user"
+        self.config = config
+        self._owner = None
+        self.runtime = None
+        concurrency = getattr(config, "compile_concurrency", 1)
+        self._compile_slots = _compile_slots or threading.Semaphore(max(1, concurrency))
+        self._background = getattr(config, "background_compile", None)
+        root = Path(config.data_dir)
+        existed = root.exists()
+        root.mkdir(parents=True, exist_ok=True)
+        if not existed and os.name != "nt":
+            os.chmod(root, 0o700)
+        self.audit = AuditLedger(root / "audit.sqlite")
+
+    def _build_tenant_runtime(self, tenant_cfg: RuntimeConfig) -> MemoryRuntime:
+        if self._factory_accepts_config():
+            return self._factory(tenant_cfg)
+        return MemoryRuntime(tenant_cfg)
+
+    def _open_tenant_dir(self, user_id: str, tdir: Path) -> RuntimeHost:
+        tenants_root = Path(self.config.data_dir) / "tenants"
+        if not tenants_root.exists():
+            tenants_root.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(tenants_root, 0o700)
+        existed = tdir.exists()
+        tdir.mkdir(parents=True, exist_ok=True)
+        if not existed and os.name != "nt":
+            os.chmod(tdir, 0o700)
+        tcfg = replace(self.config, data_dir=tdir, tenant_isolation="shared")
+        child = RuntimeHost(
+            lambda c=tcfg: self._build_tenant_runtime(c),
+            _compile_slots=self._compile_slots,
+            _is_tenant_child=True,
+        )
+        self._tenants[user_id] = child
+        self._tenant_dirs[tdir.resolve()] = user_id
+        return child
+
+    def _tenant_host(self, user_id: str) -> RuntimeHost:
+        if self._tenant_isolation != "per_user":
+            return self
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        with self._guard:
+            if self._closing:
+                raise RuntimeError("RuntimeHost is closing")
+            child = self._tenants.get(user_id)
+            if child is not None:
+                return child
+            tdir = tenant_data_dir(self.config.data_dir, user_id)
+            return self._open_tenant_dir(user_id, tdir)
+
+    def _discover_existing_tenants(self) -> list[RuntimeHost]:
+        if self._tenant_isolation != "per_user":
+            return [self]
+        tenants_root = Path(self.config.data_dir) / "tenants"
+        if tenants_root.is_dir():
+            for entry in sorted(tenants_root.iterdir()):
+                if not entry.is_dir():
+                    continue
+                if not (
+                    (entry / "aml_source.sqlite").is_file()
+                    or (entry / "memory.sqlite").is_file()
+                ):
+                    continue
+                resolved = entry.resolve()
+                with self._guard:
+                    if self._closing or resolved in self._tenant_dirs:
+                        continue
+                    uid = self._probe_tenant_user_id(entry) or entry.name
+                    if uid in self._tenants:
+                        self._tenant_dirs[resolved] = uid
+                        continue
+                    self._open_tenant_dir(uid, entry)
+        with self._guard:
+            return list(self._tenants.values())
+
+    @staticmethod
+    def _probe_tenant_user_id(tdir: Path) -> str | None:
+        src = tdir / "aml_source.sqlite"
+        if not src.is_file():
+            return None
+        try:
+            con = sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                for table in ("messages", "requests"):
+                    row = con.execute(f"SELECT user_id FROM {table} LIMIT 1").fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        return row[0]
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     def call(self, fn, *args, **kwargs):
+        assert self._owner is not None
         return self._owner.submit(fn, *args, **kwargs).result()
 
     def _user_lock(self, payload: object) -> threading.Lock:
@@ -79,6 +254,10 @@ class RuntimeHost:
             return self._user_locks.setdefault(user, threading.Lock())
 
     def add(self, payload: object) -> dict:
+        if self._tenant_isolation == "per_user":
+            if not isinstance(payload, dict):
+                raise InvalidRequest("JSON object required")
+            return self._tenant_host(payload.get("user_id")).add(payload)
         runtime = self.runtime
         arrived = time.monotonic()
         self._warm_add(payload)
@@ -352,6 +531,10 @@ class RuntimeHost:
                 return
 
     def search(self, payload: object, mode: str | None) -> dict:
+        if self._tenant_isolation == "per_user":
+            if not isinstance(payload, dict):
+                raise InvalidRequest("JSON object required")
+            return self._tenant_host(payload.get("user_id")).search(payload, mode)
         runtime = self.runtime
         if (
             runtime.config.compile_before_search
@@ -394,6 +577,10 @@ class RuntimeHost:
         return found
 
     def discover(self, payload: object) -> dict:
+        if self._tenant_isolation == "per_user":
+            if not isinstance(payload, dict):
+                raise InvalidRequest("JSON object required")
+            return self._tenant_host(payload.get("user_id")).discover(payload)
         runtime = self.runtime
         if (
             runtime.config.compile_before_search
@@ -413,10 +600,36 @@ class RuntimeHost:
         self._warm(payload)
         return self.call(runtime.discover_logic, payload)
 
+    def purge(self, payload: object) -> dict:
+        """Six-layer physical cascade purge for a user, session, or specific record_ids."""
+        if not isinstance(payload, dict):
+            raise InvalidRequest("JSON object required")
+        user_id = payload.get("user_id")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        if self._tenant_isolation == "per_user":
+            return self._tenant_host(user_id).purge(payload)
+        session_id = payload.get("session_id")
+        record_ids = payload.get("record_ids")
+        with self._user_lock({"user_id": user_id}):
+            return self.call(
+                self.runtime.purge,
+                user_id,
+                session_id=session_id,
+                record_ids=record_ids,
+            )
+
     def flush(self, user_id: str | None = None) -> dict:
         """Compile what is left of one user's history (or every user's), tail included: as Add does,
         under that user's lock with the model call off the owner thread, so a user still adding
         is never compiled from two threads at once."""
+        if self._tenant_isolation == "per_user":
+            if user_id:
+                return self._tenant_host(user_id).flush(user_id)
+            windows = 0
+            for child in self._discover_existing_tenants():
+                windows += int(child.flush().get("windows", 0))
+            return {"status": "ok", "windows": windows}
         runtime = self.runtime
         users = [user_id] if user_id else list(self.call(runtime.source.users_to_flush))
         windows = 0
@@ -438,15 +651,67 @@ class RuntimeHost:
         return {"status": "ok", "windows": windows}
 
     def health(self) -> dict:
+        audit_info = None
+        if self.audit is not None:
+            chain_ok, entries, _ = self.audit.verify_chain()
+            audit_info = {"entries": entries, "chain_ok": chain_ok}
+        if self._tenant_isolation == "per_user":
+            tenants = self._discover_existing_tenants()
+            sub_healths = [child.health() for child in tenants]
+            deferred_list = [
+                item
+                for h in sub_healths
+                for item in h.get("windows_deferred_list", [])
+            ][:50]
+            bg_info = (
+                {
+                    "users_compiling": sum(
+                        int((h.get("background_compile") or {}).get("users_compiling", 0))
+                        for h in sub_healths
+                    ),
+                    "window_failures": sum(
+                        int((h.get("background_compile") or {}).get("window_failures", 0))
+                        for h in sub_healths
+                    ),
+                }
+                if self._background
+                else {"configured": False}
+            )
+            body = {
+                "status": "ok",
+                "search_mode": self.config.search_mode,
+                "dense": self.config.embedding is not None,
+                "hyde": self.config.hyde,
+                "compile_concurrency": self.config.compile_concurrency,
+                "tenant_isolation": "per_user",
+                "tenants": len(tenants),
+                "windows_deferred": sum(int(h.get("windows_deferred", 0)) for h in sub_healths),
+                "windows_deferred_list": deferred_list,
+                "compile_failed_kept_raw": sum(
+                    int(h.get("compile_failed_kept_raw", 0)) for h in sub_healths
+                ),
+                "compile_rejected": sum(int(h.get("compile_rejected", 0)) for h in sub_healths),
+                "compile_capped": sum(int(h.get("compile_capped", 0)) for h in sub_healths),
+                "stretch_calls": sum(int(h.get("stretch_calls", 0)) for h in sub_healths),
+                "stretch_skipped_no_bp": sum(
+                    int(h.get("stretch_skipped_no_bp", 0)) for h in sub_healths
+                ),
+                "decision": {"configured": bool(self.config.decision)},
+                "background_compile": bg_info,
+            }
+            if audit_info is not None:
+                body["audit"] = audit_info
+            return body
         runtime = self.runtime
         config = runtime.config
         deferred = self.call(runtime.source.deferred_windows)
-        return {
+        body = {
             "status": "ok",
             "search_mode": config.search_mode,
             "dense": runtime.index is not None,
             "hyde": config.hyde,
             "compile_concurrency": config.compile_concurrency,
+            "tenant_isolation": "shared",
             # windows refused or failing validation, passed over until `mr-mem-aml backfill`
             "windows_deferred": len(deferred),
             "windows_deferred_list": [
@@ -478,8 +743,22 @@ class RuntimeHost:
                 else {"configured": False}
             ),
         }
+        if audit_info is not None:
+            body["audit"] = audit_info
+        return body
 
     def close(self) -> None:
+        if self._tenant_isolation == "per_user":
+            with self._guard:
+                self._closing = True
+                children = list(self._tenants.values())
+                self._tenants.clear()
+                self._tenant_dirs.clear()
+            for child in children:
+                child.close()
+            if self.audit is not None:
+                self.audit.close()
+            return
         if self._bg_pool is not None:
             with self._guard:
                 self._closing = True
@@ -489,12 +768,16 @@ class RuntimeHost:
             # a window cut short recompiles from its journal at the next start
             self._bg_pool.shutdown(wait=False, cancel_futures=True)
         try:
-            self.call(self.runtime.close)
+            if self.runtime is not None and self._owner is not None:
+                self.call(self.runtime.close)
         finally:
-            self._owner.shutdown(wait=True)
+            if self._owner is not None:
+                self._owner.shutdown(wait=True)
+            if self.audit is not None:
+                self.audit.close()
 
 
-VALID_CAPABILITIES = frozenset({"memory.read", "memory.write", "admin"})
+VALID_CAPABILITIES = frozenset({"memory.read", "memory.write", "memory.purge", "admin"})
 
 
 def _parse_scoped_tokens(raw: str) -> dict[str, dict]:
@@ -624,6 +907,23 @@ def make_handler(
                 return self._send(404, {"error": "not found"})
             self._send(200, host.health())
 
+        def _audit(
+            self,
+            event_type: str,
+            principal_id: str,
+            target_user_id: str,
+            status_code: int,
+            meta: dict | None = None,
+        ) -> None:
+            if host.audit is not None:
+                host.audit.record(
+                    event_type=event_type,
+                    principal_id=principal_id,
+                    target_user_id=target_user_id,
+                    status_code=status_code,
+                    meta=meta,
+                )
+
         def do_POST(self):  # noqa: N802
             route = self.path.rstrip("/")
             principal = self._authenticate()
@@ -635,6 +935,7 @@ def make_handler(
                     "",
                     401,
                 )
+                self._audit("auth_denied", "anonymous", "", 401, {"route": route})
                 return self._send(401, {"error": "unauthorized"})
             length = int(self.headers.get("Content-Length") or 0)
             if length == 0 and route == "/admin/flush":
@@ -648,6 +949,7 @@ def make_handler(
                     return self._send(400, {"error": "invalid JSON"})
             started = time.monotonic()
             user = payload.get("user_id") if isinstance(payload, dict) else None
+            user_str = user if isinstance(user, str) else ""
 
             if route == "/admin/flush":
                 if "admin" not in principal["capabilities"]:
@@ -658,7 +960,40 @@ def make_handler(
                         sanitize_log_text(user if user is not None else "", limit=64),
                         403,
                     )
+                    self._audit(
+                        "auth_denied",
+                        principal["principal_id"],
+                        user_str,
+                        403,
+                        {"route": route},
+                    )
                     return self._send(403, {"error": "forbidden: admin capability required"})
+            elif route == "/admin/purge":
+                allowed_users = principal["user_ids"]
+                user_ok = (
+                    isinstance(user, str)
+                    and bool(user.strip())
+                    and ("*" in allowed_users or user in allowed_users)
+                )
+                can_purge = "admin" in principal["capabilities"] or (
+                    "memory.purge" in principal["capabilities"] and user_ok
+                )
+                if not can_purge:
+                    log.warning(
+                        "auth_denied route=%s principal=%s target_user=%s status=%d",
+                        route,
+                        principal["principal_id"],
+                        sanitize_log_text(user if user is not None else "", limit=64),
+                        403,
+                    )
+                    self._audit(
+                        "auth_denied",
+                        principal["principal_id"],
+                        user_str,
+                        403,
+                        {"route": route},
+                    )
+                    return self._send(403, {"error": "forbidden: purge capability or scope denied"})
             elif route in ("/add", "/search", "/discover") and principal["kind"] == "scoped":
                 req_cap = "memory.write" if route == "/add" else "memory.read"
                 allowed_users = principal["user_ids"]
@@ -675,9 +1010,17 @@ def make_handler(
                         sanitize_log_text(user if user is not None else "", limit=64),
                         403,
                     )
+                    self._audit(
+                        "auth_denied",
+                        principal["principal_id"],
+                        user_str,
+                        403,
+                        {"route": route},
+                    )
                     return self._send(403, {"error": "forbidden: scope or capability denied"})
 
             def done(body: dict) -> None:  # one line per request: who, how long, what came back
+                elapsed_ms = int((time.monotonic() - started) * 1000)
                 kinds = ""
                 if route == "/search":
                     count: dict[str, int] = {}
@@ -698,9 +1041,37 @@ def make_handler(
                     "%s user=%s status=200 ms=%d%s",
                     route,
                     user,
-                    (time.monotonic() - started) * 1000,
+                    elapsed_ms,
                     kinds,
                 )
+                if route == "/add":
+                    msgs = payload.get("messages") if isinstance(payload, dict) else None
+                    self._audit(
+                        "add",
+                        principal["principal_id"],
+                        user_str,
+                        200,
+                        {
+                            "request_id": body.get("request_id", ""),
+                            "messages": len(msgs) if isinstance(msgs, list) else 0,
+                            "blocks": int(body.get("blocks", 0)),
+                            "ms": elapsed_ms,
+                        },
+                    )
+                elif route in ("/search", "/discover"):
+                    raw_q = payload.get("query", "") if isinstance(payload, dict) else ""
+                    q_hash = hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
+                    self._audit(
+                        "search" if route == "/search" else "discover",
+                        principal["principal_id"],
+                        user_str,
+                        200,
+                        {
+                            "result_count": len(body.get("data", [])),
+                            "query_sha256_16": q_hash,
+                            "ms": elapsed_ms,
+                        },
+                    )
                 self._send(200, body)
 
             try:
@@ -711,7 +1082,33 @@ def make_handler(
                 if route == "/discover":
                     return done(host.discover(payload))
                 if route == "/admin/flush":
-                    return self._send(200, host.flush())
+                    target_uid = user if isinstance(user, str) and user.strip() else None
+                    res = host.flush(target_uid)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    self._audit(
+                        "flush",
+                        principal["principal_id"],
+                        target_uid or "",
+                        200,
+                        {"windows": int(res.get("windows", 0)), "ms": elapsed_ms},
+                    )
+                    return self._send(200, res)
+                if route == "/admin/purge":
+                    res = host.purge(payload)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    self._audit(
+                        "purge",
+                        principal["principal_id"],
+                        user_str,
+                        200,
+                        {
+                            "purged_records": int(res.get("purged_records", 0)),
+                            "purged_memories": int(res.get("purged_memories", 0)),
+                            "trimmed_memories": int(res.get("trimmed_memories", 0)),
+                            "ms": elapsed_ms,
+                        },
+                    )
+                    return self._send(200, res)
                 return self._send(404, {"error": "not found"})
             except ConflictingReplay as exc:
                 # 409 is retried by AML; a payload conflict is permanent.
@@ -781,7 +1178,7 @@ def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
 
 
 def serve(config: RuntimeConfig) -> None:
-    host = RuntimeHost(lambda: MemoryRuntime(config))
+    host = RuntimeHost(MemoryRuntime, config=config)
     server = build_server(config, host)
     log.info(
         "MR-Mem Path A listening on http://%s:%s (mode=%s, compile_concurrency=%s)",

@@ -32,7 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -580,6 +580,77 @@ class LineGraphStore:
         if commit:
             self.conn.commit()
         return added
+
+    def purge_memories(self, memory_ids: Collection[str]) -> tuple[set[str], set[str]]:
+        """Physically delete all nodes/states/edges/memberships for ``memory_ids`` and empty lines.
+
+        Returns ``(deleted_node_ids, deleted_line_ids)``.
+        """
+        dead = list(dict.fromkeys(memory_ids))
+        if not dead:
+            return set(), set()
+        deleted_nodes: set[str] = set()
+        deleted_lines: set[str] = set()
+        with self.conn:
+            for i in range(0, len(dead), 400):
+                chunk = dead[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                self.conn.execute(
+                    f"DELETE FROM line_node_states WHERE state_id IN ({placeholders})",
+                    chunk,
+                )
+                for (nid,) in self.conn.execute(
+                    f"SELECT node_id FROM line_nodes WHERE block_id IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    deleted_nodes.add(str(nid))
+            # Also drop any node whose states all vanished.
+            for (nid,) in self.conn.execute(
+                "SELECT n.node_id FROM line_nodes n "
+                "WHERE NOT EXISTS (SELECT 1 FROM line_node_states s WHERE s.node_id = n.node_id)"
+            ).fetchall():
+                deleted_nodes.add(str(nid))
+            node_list = list(deleted_nodes)
+            for i in range(0, len(node_list), 400):
+                chunk = node_list[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                self.conn.execute(
+                    f"DELETE FROM line_node_states WHERE node_id IN ({placeholders})",
+                    chunk,
+                )
+                self.conn.execute(
+                    f"DELETE FROM line_edge_revisions WHERE parent_node_id IN ({placeholders}) "
+                    f"OR child_node_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                )
+                self.conn.execute(
+                    f"DELETE FROM line_edges WHERE parent_node_id IN ({placeholders}) "
+                    f"OR child_node_id IN ({placeholders})",
+                    [*chunk, *chunk],
+                )
+                self.conn.execute(
+                    f"DELETE FROM line_node_memberships WHERE node_id IN ({placeholders})",
+                    chunk,
+                )
+                self.conn.execute(
+                    f"DELETE FROM line_nodes WHERE node_id IN ({placeholders})",
+                    chunk,
+                )
+            for (lid,) in self.conn.execute(
+                "SELECT l.line_id FROM lines l "
+                "WHERE NOT EXISTS (SELECT 1 FROM line_nodes n WHERE n.line_id = l.line_id)"
+            ).fetchall():
+                deleted_lines.add(str(lid))
+            if deleted_lines:
+                line_list = list(deleted_lines)
+                for i in range(0, len(line_list), 400):
+                    chunk = line_list[i : i + 400]
+                    placeholders = ",".join("?" * len(chunk))
+                    self.conn.execute(
+                        f"DELETE FROM lines WHERE line_id IN ({placeholders})",
+                        chunk,
+                    )
+        return deleted_nodes, deleted_lines
 
     def reset_derived(self) -> None:
         """Delete the rebuildable Line graph generation (metadata is kept)."""

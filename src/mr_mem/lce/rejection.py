@@ -21,6 +21,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -194,6 +195,44 @@ class RejectionStore:
                      _text(authority_ref, "authority_ref"), current.rejection_id),
                 )
         return self.get(rejection_id)
+
+    def purge_memories(
+        self,
+        memory_ids: Collection[str],
+        *,
+        region_ids: Collection[str] = (),
+        record_ids: Collection[str] = (),
+    ) -> int:
+        """Physically delete derived rejections referencing purged memories, records, or lines."""
+        dead_refs = set(memory_ids) | set(record_ids)
+        dead_regions = set(region_ids)
+        if not dead_refs and not dead_regions:
+            return 0
+        to_delete: list[str] = []
+        rows = self._conn.execute(
+            "SELECT rejection_id, region_id, source_refs_json, authority_ref, "
+            "reopening_authority_ref FROM derived_rejections"
+        ).fetchall()
+        for rid, region_id, refs_json, auth_ref, reopen_ref in rows:
+            refs = set(json.loads(str(refs_json)))
+            if (
+                str(region_id) in dead_regions
+                or str(auth_ref) in dead_refs
+                or (reopen_ref is not None and str(reopen_ref) in dead_refs)
+                or bool(refs & dead_refs)
+            ):
+                to_delete.append(str(rid))
+        if not to_delete:
+            return 0
+        with self._conn:
+            for i in range(0, len(to_delete), 400):
+                chunk = to_delete[i : i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                self._conn.execute(
+                    f"DELETE FROM derived_rejections WHERE rejection_id IN ({placeholders})",
+                    chunk,
+                )
+        return len(to_delete)
 
     def list(self, *, region_id: str | None = None) -> tuple[Rejection, ...]:
         if region_id is None:

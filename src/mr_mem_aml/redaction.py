@@ -24,7 +24,9 @@ VALID_TRUST_ZONES = ("local", "cloud")
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
-_BEARER_TOKEN_RE = re.compile(r"(?i:\b(?:bearer|token))[\s:=]+[A-Za-z0-9._~+/=-]{12,}")
+_BEARER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?i:bearer|token)[\s:=]+[A-Za-z0-9._~+/=-]{12,}"
+)
 _KV_SECRET_RE = re.compile(
     r"(?i:((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?(?:key|token)"
     r"|password|x-api-key)\s*[:=]\s*['\"]?))[A-Za-z0-9._~+/=-]{8,}"
@@ -82,12 +84,31 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+def _is_probable_bank_card(digits: str) -> bool:
+    if not (14 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
 def redact_pii_text(text: str) -> str:
     if not text:
         return text
     out = _EMAIL_RE.sub("[EMAIL]", text)
     out = _ID_CARD_RE.sub("[ID_CARD]", out)
-    out = _BANK_CARD_RE.sub("[BANK_CARD]", out)
+    out = _BANK_CARD_RE.sub(
+        lambda m: "[BANK_CARD]" if _is_probable_bank_card(m.group(0)) else m.group(0),
+        out,
+    )
     out = _PHONE_RE.sub("[PHONE]", out)
     return out
 
