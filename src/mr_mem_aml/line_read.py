@@ -1812,6 +1812,7 @@ def compose(
     embed_text: Callable[[str], Sequence[float]] | None = None,
     matter_text: Callable[[str], str] | None = None,
     all_records: Sequence[str] = (),
+    pre_seal_hits: tuple[dict[str, int], dict[str, int]] | None = None,
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -2048,12 +2049,24 @@ def compose(
         # Under hard_forget_isolation (fact-hard-seal + scoped-tombstone): forgotten facts and
         # echoes are physically sealed (`u_hit=0, a_hit=0`), while concise third-person FORGET
         # tombstone lines stay available on-demand (never expanding raw directive/ack text).
+        # Because upstream retrieval strips sealed/ARCHIVED targets before compose(), align full
+        # `question` (stem + options) AND pre-filter raw/SB hits against BOTH `f_sb` and its
+        # bound sealed/ARCHIVED target `target_mid` (readable via canonical.get).
         if policy.hard_forget_isolation:
-            q_stem_terms = substantive_query_tokens(question, stem_only=True)
+            q_full_terms = substantive_query_tokens(question, stem_only=False)
+            pre_raw_rk, pre_sb_rk = pre_seal_hits if pre_seal_hits is not None else ({}, {})
             explicit_by_to_targets: dict[str, list[str]] = {}
             for t_mid, by_mid in explicit_forgotten:
-                if by_mid:
+                if by_mid and t_mid:
                     explicit_by_to_targets.setdefault(by_mid, []).append(t_mid)
+
+            st_prev_map: dict[str, str] = {}
+            for _tid, info in (_threads_cached() or {}).items():
+                mems = [b for b in (info.get("members") or ()) if (st_o := step(b)) and st_o.text]
+                if len(mems) >= 2:
+                    ordered = sorted(mems, key=lambda b: (*_order(step(b)), b))
+                    for idx in range(1, len(ordered)):
+                        st_prev_map[ordered[idx]] = ordered[idx - 1]
 
             def _forget_obj_terms(fb: str) -> set[str]:
                 first = STAMP.sub("", step(fb).text.split("\n")[0])
@@ -2064,39 +2077,109 @@ def compose(
                     if len(t) > 1 and t not in _FORGET_META_WORDS
                 }
 
+            def _target_cand_terms(t_mid: str) -> set[str]:
+                toks: set[str] = set()
+                st_t = step(t_mid)
+                if st_t is not None and st_t.text:
+                    first = STAMP.sub("", st_t.text.split("\n")[0])
+                    toks |= {
+                        t
+                        for t in lexical_tokens(first)
+                        if len(t) > 1 and t not in _FORGET_META_WORDS
+                    }
+                ptr_t = pointers(t_mid)
+                if ptr_t and ptr_t.get("chars") and isinstance(ptr_t.get("own"), dict):
+                    for r, sp in ptr_t["own"].items():
+                        if sp == []:
+                            continue
+                        if (m := message(r)) is not None and is_human(m):
+                            toks |= {
+                                t
+                                for t in lexical_tokens(cut_chars(m.text, sp))
+                                if len(t) > 1 and t not in _FORGET_META_WORDS
+                            }
+                else:
+                    for r in sources(t_mid):
+                        if (m := message(r)) is not None and is_human(m):
+                            toks |= {
+                                t
+                                for t in lexical_tokens(m.text)
+                                if len(t) > 1 and t not in _FORGET_META_WORDS
+                            }
+                return toks
+
             if (
                 len(all_forget_pool) <= 2
                 and sum(len(said_as_first(fb)) for fb in all_forget_pool) <= 360
             ):
                 forget = list(all_forget_pool)
             else:
-                scored_forget: list[tuple[tuple[int, int, int, float], str]] = []
+                top_nf_rel = max(
+                    (float(relevance(b) or 0.0) for b in top[:3]),
+                    default=0.0,
+                )
+                scored_forget: list[tuple[tuple[int, float, int, int], float, str]] = []
                 for fb in all_forget_pool:
-                    direct_hit = int(fb in active_cands_for_forget)
-                    linked_targets = [
-                        *parents(fb),
-                        *explicit_by_to_targets.get(fb, ()),
-                    ]
-                    target_rel = max(
+                    linked_targets: list[str] = list(
+                        dict.fromkeys(
+                            [
+                                *explicit_by_to_targets.get(fb, ()),
+                                *(p for p in parents(fb) if p in sealed_blocks),
+                                *(
+                                    [st_prev_map[fb]]
+                                    if fb in st_prev_map and st_prev_map[fb] in sealed_blocks
+                                    else []
+                                ),
+                            ]
+                        )
+                    )
+                    fb_and_targets = [fb, *linked_targets]
+                    rk_raw = min(
                         (
-                            float(relevance(t) or 0.0)
-                            for t in linked_targets
-                            if t in sealed_blocks
+                            pre_raw_rk[r]
+                            for b in fb_and_targets
+                            for r in sources(b)
+                            if r in pre_raw_rk
                         ),
+                        default=99,
+                    )
+                    rk_sb = min(
+                        (pre_sb_rk[b] for b in fb_and_targets if b in pre_sb_rk),
+                        default=99,
+                    )
+                    direct_hit = int(
+                        fb in active_cands_for_forget or rk_raw <= 6 or rk_sb <= 3
+                    )
+                    r_max = max(
+                        (float(relevance(b) or 0.0) for b in fb_and_targets),
                         default=0.0,
                     )
-                    sealed_hit = int(
-                        any(t in active_cands_for_forget for t in linked_targets)
-                        or target_rel >= 0.35
-                    )
-                    f_obj = _forget_obj_terms(fb)
-                    q_obj_ov = len(q_stem_terms & f_obj) if (q_stem_terms and f_obj) else 0
-                    rel_fb = max(float(relevance(fb) or 0.0), target_rel)
-                    if direct_hit or sealed_hit or q_obj_ov > 0 or rel_fb >= 0.38:
-                        scored_forget.append(((sealed_hit, direct_hit, q_obj_ov, rel_fb), fb))
+                    union_terms = _forget_obj_terms(fb)
+                    for t_mid in linked_targets:
+                        union_terms |= _target_cand_terms(t_mid)
+                    q_ov = len(q_full_terms & union_terms) if (q_full_terms and union_terms) else 0
+                    if top_nf_rel > 0.0:
+                        admit = (
+                            (direct_hit or r_max >= 0.95 * top_nf_rel)
+                            and r_max >= 0.75 * top_nf_rel
+                        )
+                    else:
+                        admit = bool(direct_hit or q_ov >= 2)
+                    if admit:
+                        scored_forget.append(
+                            ((direct_hit, r_max, -rk_raw, q_ov), r_max, fb)
+                        )
                 scored_forget.sort(key=lambda x: x[0], reverse=True)
-                chosen_f = [fb for _, fb in scored_forget[:4]]
-                forget = sorted(chosen_f, key=lambda b: (*_order(step(b)), b))
+                if scored_forget:
+                    best_r = scored_forget[0][1]
+                    chosen_f = [
+                        fb
+                        for _, r_m, fb in scored_forget[:2]
+                        if best_r <= 0.0 or r_m >= 0.85 * best_r
+                    ]
+                    forget = sorted(chosen_f, key=lambda b: (*_order(step(b)), b))
+                else:
+                    forget = []
             all_rest = [
                 b
                 for b in chain

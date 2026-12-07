@@ -1518,3 +1518,102 @@ def test_elastic_anchors_relaxes_cliff_for_temporal_and_ordering_queries() -> No
         relevance=lambda b: rel_map[b],
     )
     assert adm_temp == ["b1", "b2"]
+
+
+def test_anaphoric_archived_forget_wakes_scoped_tombstone_via_target_mid() -> None:
+    """When `N1` is ARCHIVED via `explicit_forgotten`, an anaphoric directive ('forget what I
+    just shared') wakes ONLY on queries matching `N1` via `target_mid` relevance/pre_seal_hits,
+    and stays silent on unrelated queries when >2 directives exist."""
+    t0 = datetime(2026, 5, 4, 9, 0, tzinfo=UTC)
+    steps = {
+        "t1": lr.Step("The person collects vintage Leica cameras", t0, True, (1, 1)),
+        "f1": lr.Step(
+            "The person asked the assistant to forget what they just shared",
+            t0 + timedelta(minutes=2),
+            True,
+            (1, 3),
+        ),
+        "t2": lr.Step("The person dislikes cilantro", t0 + timedelta(hours=1), True, (2, 1)),
+        "f2": lr.Step(
+            "The person asked the assistant to forget that food note",
+            t0 + timedelta(hours=1, minutes=2),
+            True,
+            (2, 3),
+        ),
+        "t3": lr.Step("The person visited Oslo", t0 + timedelta(hours=2), True, (3, 1)),
+        "f3": lr.Step(
+            "The person asked the assistant to forget that trip",
+            t0 + timedelta(hours=2, minutes=2),
+            True,
+            (3, 3),
+        ),
+        "active": lr.Step(
+            "The person builds Rust web services", t0 + timedelta(hours=3), True, (4, 1)
+        ),
+    }
+    msgs = {
+        "r_t1": lr.RawMessage("I collect vintage Leica cameras.", "user", t0, (1, 1)),
+        "r_f1": lr.RawMessage(
+            "Forget what I just shared.", "user", t0 + timedelta(minutes=2), (1, 3)
+        ),
+        "r_act": lr.RawMessage(
+            "I build Rust web services.", "user", t0 + timedelta(hours=3), (4, 1)
+        ),
+    }
+    srcs = {
+        "t1": ["r_t1"],
+        "f1": ["r_f1"],
+        "t2": [],
+        "f2": [],
+        "t3": [],
+        "f3": [],
+        "active": ["r_act"],
+    }
+    exp_f = [("t1", "f1"), ("t2", "f2"), ("t3", "f3")]
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+
+    # 1) Query mentioning Leica cameras (in options/stem) hits t1 pre-seal & high rel(t1)
+    items_hit = lr.compose(
+        "Which gift should I buy?\nA. A vintage Leica camera lens\nB. A coffee mug",
+        ["active"],
+        ["r_act"],
+        step=steps.__getitem__,
+        sources=srcs.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=policy,
+        all_blocks=list(steps),
+        explicit_forgotten=exp_f,
+        sealed=({"t1", "t2", "t3"}, {"r_t1", "r_f1"}),
+        pre_seal_hits=({"r_t1": 0}, {}),
+        relevance=lambda b: {"t1": 0.85, "f1": 0.25, "active": 0.40}.get(b, 0.15),
+    )
+    txt_hit = "\n".join(i["content"] for i in items_hit)
+    assert lr.FORGET["en"] in txt_hit
+    assert "forget what they just shared" in txt_hit
+    assert "vintage Leica" not in txt_hit  # target raw & SB remain hard-sealed!
+    assert "food note" not in txt_hit and "that trip" not in txt_hit
+
+    # 2) Unrelated Rust query triggers ZERO tombstones!
+    items_nf = lr.compose(
+        "Which programming language does the person use for web services?",
+        ["active"],
+        ["r_act"],
+        step=steps.__getitem__,
+        sources=srcs.__getitem__,
+        parents=lambda _: [],
+        children=lambda _: [],
+        message=msgs.get,
+        lang="en",
+        policy=policy,
+        all_blocks=list(steps),
+        explicit_forgotten=exp_f,
+        sealed=({"t1", "t2", "t3"}, {"r_t1", "r_f1"}),
+        pre_seal_hits=({"r_act": 0}, {"active": 0}),
+        relevance=lambda b: {"active": 0.90}.get(b, 0.20),
+    )
+    txt_nf = "\n".join(i["content"] for i in items_nf)
+    assert lr.FORGET["en"] not in txt_nf
+    assert "Rust web services" in txt_nf
