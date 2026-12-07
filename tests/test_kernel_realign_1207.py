@@ -21,11 +21,12 @@ Covers:
      `CommittedMemory.contradicts_memory_ids` with both memories `ACTIVE`; searching either side
      places both timestamped utterances together in one group with zero forbidden internal tags.
    - `_link_steps` reserves >= 4 rare-entity lexical slots for non-open historical facts.
-4. Prompt subtraction of `holder`/`stance` + deterministic `ANALYSIS` `COHABIT` merging:
+4. Prompt subtraction of `holder`/`stance` + dedicated `CONFLICT` structural container:
    - `step1_prompt_topic` and `step1_prompt` (zh/en) no longer ask for `holder` or `stance`.
    - Deterministic `holder` derivation and non-assertive question/hypothetical guard when omitted.
-   - `ANALYSIS` `M3: same M1` / `M3：同 M1` split across `M1-M2` and `M3-M4` merges cleanly
-     in Python with 0 retries and exact `b<idx>` reference remapping.
+   - Active `contradicts_memory_ids` pairs break the multi-SB stretch deadlock (`ga_sz >= 2`)
+     and render inside a dedicated `CONFLICT[lang]` reconciliation container (both timestamps
+     and exact human words side-by-side), with zero perturbation when no conflict edge is active.
 """
 
 from __future__ import annotations
@@ -988,6 +989,7 @@ def test_updates_monotonic_evolution_vs_contradicts_kernel_bidirectional_binding
             line_items = [i for i in res["data"] if i["id"].startswith("line:")]
             assert len(line_items) == 1
             body = line_items[0]["content"]
+            assert body.startswith(lr.CONFLICT["zh"])
             assert "2026-03-10" in body and "3小时42分" in body
             assert "2026-04-10" in body and "太伤膝盖了" in body
             assert body.index("3小时42分") < body.index("太伤膝盖了")
@@ -1053,7 +1055,7 @@ def test_link_steps_guarantees_four_lexical_slots_for_non_open_historical_facts(
 
 
 # ---------------------------------------------------------------------------
-# 4. Prompt subtraction (`holder`/`stance`) + deterministic `COHABIT` merging
+# 4. Prompt subtraction (`holder`/`stance`) + `CONFLICT` container readout
 # ---------------------------------------------------------------------------
 
 
@@ -1170,141 +1172,130 @@ def test_step1_prompts_omit_holder_and_stance_and_pipeline_runs_without_them(
         rt.close()
 
 
-def test_analysis_cohabit_merges_split_same_matter_and_remaps_b_refs(tmp_path: Path) -> None:
-    raw_en = (
-        "ANALYSIS:\n"
-        "Person and assistant discuss database and cache.\n"
-        "M1: new: choose PostgreSQL\n"
-        "M3: same M1\n"
-        "M5: new: add Redis cache\n"
-        "M7: new: tune connection pool\n"
-        "JSON:\n"
-        + json.dumps(
-            [
-                {
-                    "turns": "M1-M2",
-                    "text": "The person decides to use PostgreSQL",
-                    "matter": "Decides to use PostgreSQL",
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": False,
-                },
-                {
-                    "turns": "M3-M4",
-                    "text": "The person adds a GIN index on PostgreSQL",
-                    "matter": "Adds a GIN index on PostgreSQL",
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": False,
-                    "after": ["b1"],
-                },
-                {
-                    "turns": "M5-M6",
-                    "text": "The person plans Redis cache beside PostgreSQL",
-                    "matter": "Plans Redis cache",
-                    "when": "after",
-                    "status": "likely",
-                    "standing": False,
-                    "after": ["b2"],
-                },
-                {
-                    "turns": "M7-M8",
-                    "text": "The person tunes pool size for Redis and PostgreSQL",
-                    "matter": "Tunes pool size",
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": False,
-                    "after": ["b2", "b3"],
-                    "settles": ["b3"],
-                },
-            ]
-        )
-        + "\nSTOP: M8"
-    )
-    roles = ["user", "assistant"] * 4
-    texts = [
-        "Let's use PostgreSQL.",
-        "Sure.",
-        "Also add a GIN index.",
-        "Will do.",
-        "Let's add Redis cache next week.",
-        "Noted.",
-        "Actually Redis cache is done; set pool size to 32.",
-        "Configured.",
-    ]
-    sbs = mv.extract_step1_chat(raw_en, roles, [1] * 8, texts, sessions=["s1"] * 8)
-    # M1-M2 and M3-M4 deterministically merged into 1 SB; total 3 SBs instead of 4
-    assert len(sbs) == 3
-    assert sbs[0]["sources"] == [0, 1, 2, 3]
-    assert "PostgreSQL" in sbs[0]["situation"] and "GIN index" in sbs[0]["situation"]
-    assert "PostgreSQL" in sbs[0]["matter"] and "GIN index" in sbs[0]["matter"]
-    # Self-link b1 dropped on merged block; subsequent b2 -> b1, b3 -> b2 cleanly!
-    assert sbs[0]["after"] == []
-    assert sbs[1]["after"] == ["b1"]
-    assert sbs[2]["after"] == ["b1", "b2"]
-    assert sbs[2]["settles"] == ["b2"]
+def test_conflict_container_breaks_stretch_deadlock_and_preserves_zero_perturbation() -> None:
+    """Active contradicts_memory_ids pairs MUST break the multi-SB stretch deadlock (ga_sz >= 2),
+    render inside dedicated CONFLICT[lang] reconciliation containers in chronological order with
+    both timestamps & exact human words, and leave conflict-free readouts 100% untouched."""
+    policy = lr.LineReadPolicy.of({"profile": "elastic"})
+    t1 = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 3, 2, 11, 0, tzinfo=UTC)
+    t3 = datetime(2026, 3, 3, 12, 0, tzinfo=UTC)
+    t4 = datetime(2026, 3, 4, 13, 0, tzinfo=UTC)
+    t5 = datetime(2026, 3, 5, 14, 0, tzinfo=UTC)
 
-    # End-to-end via SemanticCompiler: 0 extra Step 1 retry calls!
-    backend = _Step1WithAutoStretchBackend([raw_en])
-    rt = _runtime(tmp_path, backend, size=8)
-    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=UTC)
-    try:
-        rt.add(
-            {
-                "request_id": "r1",
-                "user_id": "u1",
-                "session_id": "s1",
-                "messages": [
-                    {
-                        "role": r,
-                        "content": txt,
-                        "timestamp": _ts(t0 + timedelta(seconds=i * 10)),
-                    }
-                    for i, (r, txt) in enumerate(zip(roles, texts, strict=True))
-                ],
-            }
-        )
-        rt.flush("u1")
-        assert rt.compiler.backend_calls()["step1"] == 1
-        assert len(rt.core.canonical.load_all()) == 3
-    finally:
-        rt.close()
+    # b_early is standalone; b_late lives inside a 3-SB stretch {b_s1, b_s2, b_late} (gb_sz=3 >= 2)
+    steps_map = {
+        "b_early": lr.Step(
+            text="The person states they prefer Bootstrap 5.3.0 [confirmed; before]",
+            time=t1,
+            past=True,
+            place=(1, 1),
+        ),
+        "b_s1": lr.Step(
+            text="The person sets up the CSS grid layout [confirmed; before]",
+            time=t2,
+            past=True,
+            place=(1, 2),
+        ),
+        "b_s2": lr.Step(
+            text="The person adjusts navbar breakpoints [confirmed; before]",
+            time=t3,
+            past=True,
+            place=(1, 3),
+        ),
+        "b_late": lr.Step(
+            text=(
+                "The person states they never implemented any Bootstrap components"
+                " [confirmed; before]"
+            ),
+            time=t4,
+            past=True,
+            place=(1, 4),
+        ),
+        "b_other": lr.Step(
+            text="The person checks deployment logs [confirmed; before]",
+            time=t5,
+            past=True,
+            place=(1, 5),
+        ),
+    }
+    msgs = {
+        "r_early": lr.RawMessage(
+            role="user",
+            text="I prefer Bootstrap 5.3.0 and already used its card classes.",
+            time=t1,
+            place=(1, 1),
+        ),
+        "r_s1": lr.RawMessage(role="user", text="Configured CSS grid.", time=t2, place=(1, 2)),
+        "r_s2": lr.RawMessage(role="user", text="Adjusted navbar.", time=t3, place=(1, 3)),
+        "r_late": lr.RawMessage(
+            role="user",
+            text="I have never implemented any Bootstrap components in this project.",
+            time=t4,
+            place=(1, 4),
+        ),
+        "r_other": lr.RawMessage(role="user", text="Checked logs.", time=t5, place=(1, 5)),
+    }
+    srcs = {
+        "b_early": ("r_early",),
+        "b_s1": ("r_s1",),
+        "b_s2": ("r_s2",),
+        "b_late": ("r_late",),
+        "b_other": ("r_other",),
+    }
+    ptrs = {k: {"own": {v[0]: None}, "parts": []} for k, v in srcs.items()}
+    threads_data = {
+        "th_big": {
+            "summary": "Frontend layout and styling work",
+            "members": ["b_s1", "b_s2", "b_late"],
+        }
+    }
+    common_kw = dict(
+        policy=policy,
+        step=lambda b: steps_map[b],
+        sources=lambda b: srcs[b],
+        pointers=lambda b: ptrs[b],
+        message=lambda r: msgs.get(r),
+        blocks_of=lambda r: [k for k, v in srcs.items() if r in v],
+        parents=lambda b: ("b_s1",) if b == "b_s2" else (("b_s2",) if b == "b_late" else ()),
+        children=lambda b: ("b_s2",) if b == "b_s1" else (("b_late",) if b == "b_s2" else ()),
+        threads=lambda: threads_data,
+        lang="en",
+    )
 
-    # Safety guards: do NOT merge when standing=True (or break=True / contradicts / forgets)
-    raw_guarded = (
-        "ANALYSIS:\n"
-        "人与助手。\n"
-        "M1：新：主题一\n"
-        "M3：同 M1\n"
-        "JSON:\n"
-        + json.dumps(
-            [
-                {
-                    "turns": "M1-M2",
-                    "text": "人提出长期偏好",
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": True,
-                },
-                {
-                    "turns": "M3-M4",
-                    "text": "人补充细节",
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": False,
-                },
-            ],
-            ensure_ascii=False,
-        )
+    # 1) With active contradicts edge across standalone <-> 3-SB stretch:
+    #    extracted into ONE dedicated CONFLICT["en"] item in chronological order!
+    conflict_map = {"b_early": ("b_late",), "b_late": ("b_early",)}
+    items_conflict = lr.compose(
+        "Did the person implement Bootstrap components in this project?",
+        ["b_early", "b_s1", "b_s2", "b_late"],
+        ["r_early", "r_late"],
+        conflicts=lambda b: conflict_map.get(b, ()),
+        **common_kw,
     )
-    guarded = mv.extract_step1_chat(
-        raw_guarded,
-        ["user", "assistant", "user", "assistant"],
-        [1, 1, 1, 1],
-        ["偏好A", "好", "补充B", "好"],
-        sessions=["s1", "s1", "s1", "s1"],
+    c_items = [it for it in items_conflict if it["content"].startswith(lr.CONFLICT["en"])]
+    assert len(c_items) == 1
+    c_body = c_items[0]["content"]
+    assert "2026-03-01" in c_body and "Bootstrap 5.3.0" in c_body
+    assert "2026-03-04" in c_body and "never implemented any Bootstrap components" in c_body
+    assert c_body.index("Bootstrap 5.3.0") < c_body.index("never implemented any Bootstrap")
+    # Unrelated stretch members stay in their own stretch item, NOT mixed into CONFLICT container
+    assert "CSS grid" not in c_body and "navbar" not in c_body
+    assert not re.search(r"\[(confirmed|likely|negated|unknown)(?:; [^\]]*)?\]", c_body)
+    other_items = [it for it in items_conflict if it is not c_items[0]]
+    assert any("CSS grid" in it["content"] and "navbar" in it["content"] for it in other_items)
+
+    # 2) Zero-perturbation invariant: when shown has NO active conflict edge,
+    #    CONFLICT header NEVER appears!
+    items_clean = lr.compose(
+        "What did the person check in logs?",
+        ["b_other", "b_s1", "b_s2"],
+        ["r_other"],
+        conflicts=lambda b: conflict_map.get(b, ()),
+        **common_kw,
     )
-    assert len(guarded) == 2
+    assert not any(lr.CONFLICT["en"] in it["content"] for it in items_clean)
+    assert not any(lr.CONFLICT["zh"] in it["content"] for it in items_clean)
 
 
 def test_elastic_closure_blocks_sibling_backflow_and_gates_cross_stretch_after() -> None:

@@ -1403,158 +1403,6 @@ def _derive_holder(
     return ""
 
 
-def _split_situation_stamp(situation: str) -> tuple[str, str]:
-    m = re.match(r"^(.*?)(\s+\[(?:confirmed|likely|negated|unknown)(?:; [^\]]*)?\])$", situation)
-    if m:
-        return m.group(1).strip(), m.group(2)
-    return situation.strip(), ""
-
-
-def _join_clauses(left: str, right: str) -> str:
-    l_clean = left.strip().rstrip("。；;.")
-    r_clean = right.strip()
-    if not l_clean:
-        return r_clean
-    if not r_clean or r_clean.rstrip("。；;.") in l_clean:
-        return left.strip()
-    sep = "；" if _CJK.search(l_clean + r_clean) else "; "
-    return f"{l_clean}{sep}{r_clean}"
-
-
-def _merge_pointer_map(dst: dict, src: dict, *, is_chars: bool) -> dict:
-    merged = dict(dst)
-    for k, sp in src.items():
-        if k not in merged:
-            merged[k] = sp
-        elif merged[k] is None or sp is None:
-            merged[k] = None
-        elif is_chars:
-            raw_iv = [list(x) for x in merged[k]] + [list(x) for x in sp]
-            raw_iv.sort()
-            out_iv: list[list[int]] = []
-            for a, b_ in raw_iv:
-                if out_iv and a <= out_iv[-1][1]:
-                    out_iv[-1][1] = max(out_iv[-1][1], b_)
-                else:
-                    out_iv.append([a, b_])
-            merged[k] = out_iv
-        else:
-            seen_items = list(merged[k])
-            for x in sp:
-                if x not in seen_items:
-                    seen_items.append(x)
-            merged[k] = sorted(seen_items, key=span_key)
-    return merged
-
-
-def _cohabit_merge(
-    out: list[dict],
-    analysis_same: Sequence[tuple[int, int]],
-    *,
-    sessions: Sequence[str] | None = None,
-) -> None:
-    """Deterministically merge adjacent split SBs that ANALYSIS already marked as `same`/`同`
-    (BoundaryPolicy.COHABIT in Python, 0 extra LLM calls), remapping all `b<idx>` refs."""
-    if not analysis_same or len(out) < 2:
-        return
-    pairs = list(analysis_same)
-    changed = True
-    while changed and len(out) >= 2:
-        changed = False
-        for anchor_i, follow_i in pairs:
-            idx_a = next((i for i, b in enumerate(out) if anchor_i in b["sources"]), None)
-            idx_f = next((i for i, b in enumerate(out) if follow_i in b["sources"]), None)
-            if idx_a is None or idx_f is None or idx_f != idx_a + 1:
-                continue
-            left, right = out[idx_a], out[idx_f]
-            if left.get("break") or right.get("break"):
-                continue
-            if left.get("standing") or right.get("standing"):
-                continue
-            if (
-                left.get("contradicts")
-                or right.get("contradicts")
-                or left.get("forgets")
-                or right.get("forgets")
-            ):
-                continue
-            if sessions is not None:
-                sess_set = {
-                    sessions[i]
-                    for i in (*left["sources"], *right["sources"])
-                    if 0 <= i < len(sessions)
-                }
-                if len(sess_set) > 1:
-                    continue
-            # Merge right into left
-            left["sources"] = sorted(set(left["sources"]) | set(right["sources"]))
-            merged_spans = dict(left.get("spans") or {})
-            for k, sp in (right.get("spans") or {}).items():
-                if k in merged_spans:
-                    merged_spans[k] = sorted(set(merged_spans[k]) | set(sp), key=span_key)
-                else:
-                    merged_spans[k] = list(sp)
-            left["spans"] = merged_spans
-            l_ptr = left["pointers"]
-            r_ptr = right["pointers"]
-            is_chars = bool(l_ptr.get("chars") or r_ptr.get("chars"))
-            l_ptr["own"] = _merge_pointer_map(l_ptr["own"], r_ptr["own"], is_chars=is_chars)
-            l_ptr["parts"] = [*(l_ptr.get("parts") or []), *(r_ptr.get("parts") or [])]
-            if l_ptr.get("pasted") or r_ptr.get("pasted"):
-                l_ptr["pasted"] = _merge_pointer_map(
-                    l_ptr.get("pasted") or {}, r_ptr.get("pasted") or {}, is_chars=is_chars
-                )
-            if is_chars:
-                l_ptr["chars"] = True
-                l_ptr["missed"] = int(bool(l_ptr.get("missed") or r_ptr.get("missed")))
-            l_txt, l_stamp = _split_situation_stamp(left["situation"])
-            r_txt, r_stamp = _split_situation_stamp(right["situation"])
-            joined_txt = _join_clauses(l_txt, r_txt)
-            left["situation"] = f"{joined_txt}{r_stamp or l_stamp}"
-            if left.get("matter") or right.get("matter"):
-                left["matter"] = _join_clauses(left.get("matter") or "", right.get("matter") or "")
-            if not left.get("logic") and right.get("logic"):
-                left["logic"] = right["logic"]
-            left["happened"] = bool(left.get("happened", True) and right.get("happened", True))
-            if left.get("holder") != "self" and right.get("holder") == "self":
-                left["holder"] = "self"
-            elif not left.get("holder") and right.get("holder"):
-                left["holder"] = right["holder"]
-            if not left.get("stance") and right.get("stance"):
-                left["stance"] = right["stance"]
-            for field in ("after", "settles", "updates"):
-                combined = list(left.get(field) or [])
-                for ref in right.get(field) or []:
-                    if ref not in combined:
-                        combined.append(ref)
-                left[field] = combined
-
-            old_len = len(out)
-            del out[idx_f]
-            old_to_new = {
-                k: (k if k < idx_f else (idx_a if k == idx_f else k - 1))
-                for k in range(old_len)
-            }
-            for new_idx, sb in enumerate(out):
-                if sb.get("under") is not None:
-                    u_new = old_to_new.get(sb["under"])
-                    sb["under"] = None if u_new is None or u_new == new_idx else u_new
-                for field in _REF_FIELDS:
-                    remapped: list[str] = []
-                    for ref in sb.get(field) or []:
-                        if ref.startswith("b") and ref[1:].isdecimal():
-                            old_j = int(ref[1:]) - 1
-                            new_j = old_to_new.get(old_j)
-                            if new_j is None or new_j >= new_idx:
-                                continue
-                            ref = f"b{new_j + 1}"
-                        if ref not in remapped:
-                            remapped.append(ref)
-                    sb[field] = remapped
-            changed = True
-            break
-
-
 def parse_step1_chat(
     data: object,
     roles: list[str],
@@ -1567,8 +1415,6 @@ def parse_step1_chat(
     *,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
-    analysis_same: Sequence[tuple[int, int]] | None = None,
-    sessions: Sequence[str] | None = None,
 ) -> list[dict]:
     """SBs of the chat step 1 (STEP1_CHAT) as parse_step1_slim4 gives them, nested ones (next)
     unfolded: "situation" is the text and its [status; when]; "under" the SB of this window it
@@ -1714,8 +1560,6 @@ def parse_step1_chat(
             for field in ("settles", "updates", "contradicts", "forgets"):
                 if sb.get(field):
                     sb[field] = []
-    if analysis_same:
-        _cohabit_merge(out, analysis_same, sessions=sessions)
     return out
 
 
@@ -1730,13 +1574,11 @@ def extract_step1_chat(
     *,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
-    sessions: Sequence[str] | None = None,
 ) -> list[dict]:
     """Parse raw Step 1 chat output (ANALYSIS + JSON + optional STOP), applying deterministic
-    ANALYSIS breakpoint propagation and COHABIT same-matter merging."""
+    ANALYSIS breakpoint propagation."""
     data = extract_after_json(raw_answer.split("STOP:")[0])
     analysis_breaks = extract_analysis_break_ms(raw_answer)
-    analysis_same = extract_analysis_same_merges(raw_answer, interleaved=interleaved)
     return parse_step1_chat(
         data,
         roles,
@@ -1748,8 +1590,6 @@ def extract_step1_chat(
         trimmed=trimmed,
         speakers=speakers,
         interleaved=interleaved,
-        analysis_same=analysis_same,
-        sessions=sessions,
     )
 
 
@@ -1894,7 +1734,6 @@ def check_step1_chat(
     analysis_same: Sequence[tuple[int, int]] | None = None,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
-    auto_cohabit: bool = False,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1913,8 +1752,6 @@ def check_step1_chat(
         trimmed=trimmed,
         speakers=speakers,
         interleaved=interleaved,
-        analysis_same=analysis_same if auto_cohabit else None,
-        sessions=sessions,
     )
     if trimmed:
         touched = {i for t in trimmed for i in (*t["retained"], *t["trimmed"])}
@@ -1962,7 +1799,7 @@ def check_step1_chat(
         if missing:
             names = ", ".join(f"M{i + 1}" for i in sorted(missing))
             raise ValueError(f"Corrected SBs still lack source spans for {names}")
-    if analysis_same and not auto_cohabit:
+    if analysis_same:
         limit = done if done is not None else len(roles)
         by_msg: dict[int, set[int]] = {}
         for idx, sb in enumerate(sbs):
