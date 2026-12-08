@@ -261,8 +261,8 @@ def test_per_user_tenant_physical_isolation(tmp_path: Path) -> None:
         config=cfg,
     )
     try:
-        alice_secret = "ALICE_UNIQUE_MARKER_9911"
-        bob_secret = "BOB_UNIQUE_MARKER_8822"
+        alice_secret = "ALICE_UNIQUE_MARKER_9911"  # gitleaks:allow
+        bob_secret = "BOB_UNIQUE_MARKER_8822"  # gitleaks:allow
         ts_ms = int(datetime(2026, 6, 2, 10, 0, tzinfo=UTC).timestamp() * 1000)
 
         host.add(
@@ -348,7 +348,7 @@ def test_fine_grained_purge_and_multisource_support_delta(tmp_path: Path) -> Non
     try:
         t1 = datetime(2026, 6, 3, 10, 0, tzinfo=UTC)
         t2 = t1 + timedelta(minutes=5)
-        sensitive_token = "ULTRA_SENSITIVE_PHRASE_X9Z7"
+        sensitive_token = "ULTRA_SENSITIVE_PHRASE_X9Z7"  # gitleaks:allow
         surviving_token = "SURVIVING_PROJECT_ALPHA_42"
 
         rt.add(

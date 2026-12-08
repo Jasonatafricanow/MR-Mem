@@ -1042,3 +1042,385 @@ def test_p2_5_telemetry_per_user_and_mixed_layout_discovery(
         assert cnt == 0
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. [R2-1] PathAReader._projection_items filters by support set instead of
+#    blanket-returning [] when allowed_memory_ids is set (forget & as_of).
+# ---------------------------------------------------------------------------
+
+
+def test_r2_1_path_a_reader_projection_support_set_filter_under_forget_and_as_of(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock(datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+    authorizer = _AllowAllAuthorizer()
+    binder = UserContextBinder(authorizer)
+    resolver = _SimpleWorkbenchResolver()
+    scope_u = Scope(ScopeDomain.USER, user_id="u_proj")
+    scoped_lce = _FakeScopedLce(scope_u)
+
+    canonical_path = tmp_path / "proj_canonical.sqlite"
+    engine = HostMemoryEngine(
+        canonical_path,
+        clock=clock,
+        lce_factory=lambda s: scoped_lce if s == scope_u else _FakeScopedLce(s),
+    )
+    try:
+        sess_w = engine.bind_session(
+            binder=binder,
+            authorizer=authorizer,
+            resolvers=resolver,
+            authenticated_principal_id="p1",
+            workspace_id="ws1",
+            target_user_id="u_proj",
+            capability="memory.write",
+        )
+
+        # t1 (June 1): forgotten topic memory
+        ref_f = SourceRef(
+            source_namespace=WorkbenchEventSourceReader.NAMESPACE,
+            session_id="ws1",
+            record_id="ev-forgot-1",
+            occurred_at=clock.now(),
+            revision="v1",
+        )
+        resolver.put("ws1", "ev-forgot-1", ref_f, "Studio Wi-Fi password is SecretFox88.")
+        rec_forgot = sess_w.write(
+            content="Studio Wi-Fi password is SecretFox88.",
+            source_refs=(ref_f,),
+        )
+        scoped_lce.add_unit(
+            _FakeLceUnit(
+                baseline_id="base-forgot",
+                region_id="reg-forgot",
+                revision_number=1,
+                content="Studio Wi-Fi password is SecretFox88.",
+                supporting_memory_ids=(rec_forgot.memory_id,),
+            )
+        )
+
+        # t2 (June 2): active Thread on an unrelated topic
+        clock.advance(86400)
+        ref_t = SourceRef(
+            source_namespace=WorkbenchEventSourceReader.NAMESPACE,
+            session_id="ws1",
+            record_id="ev-thread-1",
+            occurred_at=clock.now(),
+            revision="v1",
+        )
+        resolver.put(
+            "ws1", "ev-thread-1", ref_t, "Evaluating Rust versus Go for gateway proxy."
+        )
+        rec_thread = sess_w.write(
+            content="Evaluating Rust versus Go for gateway proxy.",
+            source_refs=(ref_t,),
+            thread_signal=ThreadSignal(
+                action="track",
+                question="Rust vs Go for gateway proxy?",
+                summary="Benchmarking both languages",
+            ),
+        )
+
+        # t3 (June 3) & t4 (June 5): active LCE baseline with 2 supporting memories
+        clock.advance(86400)
+        ref_l1 = SourceRef(
+            source_namespace=WorkbenchEventSourceReader.NAMESPACE,
+            session_id="ws1",
+            record_id="ev-lce-1",
+            occurred_at=clock.now(),
+            revision="v1",
+        )
+        resolver.put(
+            "ws1", "ev-lce-1", ref_l1, "Deployment region candidate is Frankfurt eu-central-1."
+        )
+        rec_l1 = sess_w.write(
+            content="Deployment region candidate is Frankfurt eu-central-1.",
+            source_refs=(ref_l1,),
+        )
+
+        clock.advance(2 * 86400)
+        ref_l2 = SourceRef(
+            source_namespace=WorkbenchEventSourceReader.NAMESPACE,
+            session_id="ws1",
+            record_id="ev-lce-2",
+            occurred_at=clock.now(),
+            revision="v1",
+        )
+        resolver.put(
+            "ws1", "ev-lce-2", ref_l2, "Deployment region finalized as Frankfurt eu-central-1."
+        )
+        rec_l2 = sess_w.write(
+            content="Deployment region finalized as Frankfurt eu-central-1.",
+            source_refs=(ref_l2,),
+        )
+        scoped_lce.add_unit(
+            _FakeLceUnit(
+                baseline_id="base-region",
+                region_id="reg-region",
+                revision_number=1,
+                content="Production region is Frankfurt eu-central-1.",
+                supporting_memory_ids=(rec_l1.memory_id, rec_l2.memory_id),
+            )
+        )
+
+        core = MemoryCore(canonical_path)
+        try:
+            retrieval = MemoryRetrievalService(
+                store=core.canonical,
+                provider=BM25RetrievalProvider(core.canonical.load_all()),
+            )
+            reader = PathAReader(
+                canonical_path=canonical_path,
+                retrieval=retrieval,
+                lce=scoped_lce,
+                policy=ReadPolicy(lce_limit=5, thread_limit=5),
+            )
+
+            # 1. Real-time forget sealing: 1 memory forgotten -> unrelated Thread & LCE survive
+            allowed_after_forget = {
+                rec_thread.memory_id,
+                rec_l1.memory_id,
+                rec_l2.memory_id,
+            }
+            res_thread = reader.search(
+                scope_u,
+                "gateway proxy Rust Go",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_after_forget,
+            )
+            assert any(i.kind == "thread" for i in res_thread)
+
+            res_lce = reader.search(
+                scope_u,
+                "Frankfurt deployment region",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_after_forget,
+            )
+            assert any(i.kind == "lce" and i.item_id == "lce:base-region" for i in res_lce)
+
+            res_forgot = reader.search(
+                scope_u,
+                "Wi-Fi password SecretFox88",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_after_forget,
+            )
+            assert all("SecretFox88" not in i.content for i in res_forgot)
+            assert not any(i.item_id == "lce:base-forgot" for i in res_forgot)
+
+            # 2. as_of earlier than rec_l2 (June 4): LCE baseline hidden, earlier Thread preserved
+            as_of_mid = datetime(2026, 6, 4, 0, 0, tzinfo=UTC)
+            allowed_mid = core.canonical.active_ids_at(scope_u, as_of_mid) - {
+                rec_forgot.memory_id
+            }
+            res_lce_mid = reader.search(
+                scope_u,
+                "Frankfurt deployment region",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_mid,
+            )
+            assert not any(i.item_id == "lce:base-region" for i in res_lce_mid)
+
+            res_thread_mid = reader.search(
+                scope_u,
+                "gateway proxy Rust Go",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_mid,
+            )
+            assert any(i.kind == "thread" for i in res_thread_mid)
+
+            # 3. as_of earlier than rec_thread (June 1 12:00): Thread also hidden
+            as_of_before_thread = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+            allowed_early = core.canonical.active_ids_at(scope_u, as_of_before_thread) - {
+                rec_forgot.memory_id
+            }
+            res_thread_early = reader.search(
+                scope_u,
+                "gateway proxy Rust Go",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_early,
+            )
+            assert not any(i.kind == "thread" for i in res_thread_early)
+
+            # 4. as_of later than all supporting memories (June 6): both Thread and LCE preserved
+            as_of_late = datetime(2026, 6, 6, 0, 0, tzinfo=UTC)
+            allowed_late = core.canonical.active_ids_at(scope_u, as_of_late) - {
+                rec_forgot.memory_id
+            }
+            res_lce_late = reader.search(
+                scope_u,
+                "Frankfurt deployment region",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_late,
+            )
+            assert any(i.item_id == "lce:base-region" for i in res_lce_late)
+
+            res_thread_late = reader.search(
+                scope_u,
+                "gateway proxy Rust Go",
+                limit=10,
+                mode="path_a",
+                allowed_memory_ids=allowed_late,
+            )
+            assert any(i.kind == "thread" for i in res_thread_late)
+        finally:
+            core.close()
+    finally:
+        engine.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. [R2-2] decision_hits enforces hard_forget_isolation under instance-level
+#     or request-level policy_profile="production_assistant" (raw_pieces=True)
+#     even when line_read does not set hard_forget_isolation=True.
+# ---------------------------------------------------------------------------
+
+
+def test_r2_2_decision_hits_production_profile_zero_forget_leak_without_flag(
+    tmp_path: Path,
+) -> None:
+    # Case A: instance-level policy_profile="production_assistant", no hard_forget_isolation flag
+    cfg_inst = RuntimeConfig(
+        data_dir=tmp_path / "inst_prod",
+        compiler={"type": "command", "argv": ["true"]},
+        search_mode="path_a",
+        policy_profile="production_assistant",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={"profile": "aml"},
+        compile_before_search=True,
+    )
+    rt_inst = MemoryRuntime(cfg_inst, compiler=SemanticCompiler(_OfflineCompilerBackend()))
+    try:
+        rt_inst.add(
+            {
+                "request_id": "req-inst-1",
+                "user_id": "u_inst",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "My vault passphrase is ObsidianKey-4412.",
+                        "timestamp": _ms("2026-06-01T10:00:00+00:00"),
+                    },
+                ],
+            }
+        )
+        rt_inst.add(
+            {
+                "request_id": "req-inst-2",
+                "user_id": "u_inst",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Please forget my vault passphrase ObsidianKey-4412.",
+                        "timestamp": _ms("2026-06-02T10:00:00+00:00"),
+                    },
+                ],
+            }
+        )
+        rt_inst.flush("u_inst")
+
+        _, hits_inst, _ = rt_inst.decision_hits(
+            {"user_id": "u_inst", "query": "What is my vault passphrase ObsidianKey-4412?"}
+        )
+        assert all("ObsidianKey-4412" not in h.content for h in hits_inst)
+        assert all("forget" not in h.content.lower() for h in hits_inst)
+    finally:
+        rt_inst.close()
+
+    # Case B: request-level policy_profile="production_assistant" over aml_benchmark instance
+    cfg_req = RuntimeConfig(
+        data_dir=tmp_path / "req_prod",
+        compiler={"type": "command", "argv": ["true"]},
+        search_mode="path_a",
+        policy_profile="aml_benchmark",
+        raw_base=True,
+        raw_pieces=True,
+        line_read={"profile": "aml"},
+        compile_before_search=True,
+    )
+    rt_req = MemoryRuntime(cfg_req, compiler=SemanticCompiler(_OfflineCompilerBackend()))
+    try:
+        rt_req.add(
+            {
+                "request_id": "req-r-1",
+                "user_id": "u_req",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "My backup PIN is CrimsonPin-8831.",
+                        "timestamp": _ms("2026-06-01T10:00:00+00:00"),
+                    },
+                ],
+            }
+        )
+        rt_req.add(
+            {
+                "request_id": "req-r-2",
+                "user_id": "u_req",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Please forget my backup PIN CrimsonPin-8831.",
+                        "timestamp": _ms("2026-06-02T10:00:00+00:00"),
+                    },
+                ],
+            }
+        )
+        rt_req.flush("u_req")
+
+        _, hits_req, _ = rt_req.decision_hits(
+            {
+                "user_id": "u_req",
+                "query": "What is my backup PIN CrimsonPin-8831?",
+                "policy_profile": "production_assistant",
+                "profile": "compact",
+            }
+        )
+        assert all("CrimsonPin-8831" not in h.content for h in hits_req)
+        assert all("forget" not in h.content.lower() for h in hits_req)
+    finally:
+        rt_req.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. [R2-3] per_user telemetry for a nonexistent user_id scans 0 tenant dirs
+# ---------------------------------------------------------------------------
+
+
+def test_r2_3_telemetry_per_user_nonexistent_user_scans_zero_tenants(
+    tmp_path: Path,
+) -> None:
+    data_root = tmp_path / "per_user_data"
+    _seed_deferred_tenant(data_root, "alice", "Alice likes espresso.")
+    _seed_deferred_tenant(data_root, "bob", "Bob likes matcha.")
+
+    rep_missing = collect_structural_telemetry(
+        data_root, user_id="nonexistent_user", tenant_isolation="per_user"
+    )
+    assert rep_missing["layout"] == "per_user"
+    assert rep_missing["tenants_scanned"] == 0
+    assert rep_missing["overview"]["messages_count"] == 0
+
+    rep_auto_missing = collect_structural_telemetry(data_root, user_id="nonexistent_user")
+    assert rep_auto_missing["layout"] == "per_user"
+    assert rep_auto_missing["tenants_scanned"] == 0
+    assert rep_auto_missing["overview"]["messages_count"] == 0
+
+    rep_alice = collect_structural_telemetry(
+        data_root, user_id="alice", tenant_isolation="per_user"
+    )
+    assert rep_alice["layout"] == "per_user"
+    assert rep_alice["tenants_scanned"] == 1
+    assert rep_alice["overview"]["messages_count"] == 1
