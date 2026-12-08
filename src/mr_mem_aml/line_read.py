@@ -197,6 +197,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": False,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "origin_after_rel_ratio": 0.55,
         "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": False,
         "hard_forget_isolation": False,
@@ -242,6 +243,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": False,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "origin_after_rel_ratio": 0.55,
         "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": False,
         "hard_forget_isolation": False,
@@ -286,6 +288,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": True,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "origin_after_rel_ratio": 0.55,
         "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": True,
         "hard_forget_isolation": True,
@@ -477,6 +480,10 @@ class LineReadPolicy:
     elastic_anchors: bool = False
     elastic_rel_ratio: float = 0.72
     elastic_rrf_ratio: float = 0.55
+    # Relevance threshold ratio (relative to max_admitted_rel) when following `after` edges across
+    # two stretches linked by an explicit `origin` edge. Default 0.55 matches normal cross-stretch
+    # `after` gating; values < 0.55 relax crossing linked stretches.
+    origin_after_rel_ratio: float = 0.55
     # >0 with elastic_anchors and thread_locate: drill top-k query-relevant active SBs from up to
     # the top-2 high-confidence compact closed stretches (members <= 12, sim >= 0.75 * best_sim)
     # as additional elastic anchor seeds when rel >= 0.55 * max_admitted_rel (0 = disabled).
@@ -503,6 +510,8 @@ class LineReadPolicy:
             raise ValueError(
                 "line_read elastic_rel_ratio and elastic_rrf_ratio must be in (0, 1]"
             )
+        if not (0.0 < policy.origin_after_rel_ratio <= 1.0):
+            raise ValueError("line_read origin_after_rel_ratio must be in (0, 1]")
         if policy.logic_k < 0 or not 0.0 <= policy.logic_min_sim < 1.0:
             raise ValueError("line_read needs logic_k >= 0 and logic_min_sim in [0, 1)")
         if policy.adopted_ai_max_chars < 0:
@@ -1382,8 +1391,13 @@ def select_elastic_anchors(
             return True
         if has_emb and max_admitted_rel > 0.0:
             pa, pb = sb_to_part.get(cur), sb_to_part.get(nxt)
-            if pa and pb and (pa, pb) in linked_stretches:
-                return _rel_of(nxt) >= 0.42 * max_admitted_rel
+            if (
+                policy.origin_after_rel_ratio < 0.55
+                and pa
+                and pb
+                and (pa, pb) in linked_stretches
+            ):
+                return _rel_of(nxt) >= policy.origin_after_rel_ratio * max_admitted_rel
             return _rel_of(nxt) >= 0.55 * max_admitted_rel
         return cur in admitted_set
 
