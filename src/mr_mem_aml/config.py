@@ -10,6 +10,8 @@ from typing import Any
 
 from mr_mem.integrations.path_a_read import ReadPolicy
 
+POLICY_PROFILES = ("aml_benchmark", "production_assistant")
+
 
 def tenant_data_dir(root: Path | str, user_id: str) -> Path:
     """Deterministic, traversal-safe per-user data directory under ``root / 'tenants'``."""
@@ -32,6 +34,7 @@ class RuntimeConfig:
     data_dir: Path
     compiler: dict[str, Any]
     search_mode: str = "path_a"  # path_a | baseline
+    policy_profile: str = "aml_benchmark"  # aml_benchmark | production_assistant
     context_messages: int = 20
     # the person's offset from UTC in minutes (480: Beijing). The message times the compiler
     # reads, the stretch layer's time ranges and the dates the terminator compares are the
@@ -151,6 +154,10 @@ class RuntimeConfig:
             raise ValueError("compile_window max_messages must be an integer >= 1")
         if self.search_mode not in ("path_a", "baseline"):
             raise ValueError("search_mode must be 'path_a' or 'baseline'")
+        if self.policy_profile not in POLICY_PROFILES:
+            raise ValueError(
+                "policy_profile must be 'aml_benchmark' or 'production_assistant'"
+            )
         if self.tenant_isolation not in ("shared", "per_user"):
             raise ValueError("tenant_isolation must be 'shared' or 'per_user'")
         if self.hyde not in ("off", "fallback", "augmented"):

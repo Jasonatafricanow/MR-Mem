@@ -53,7 +53,7 @@ from mr_mem_aml.compiler import (
     carried_stretches,
     has_natural_breakpoint,
 )
-from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.config import POLICY_PROFILES, RuntimeConfig
 from mr_mem_aml.moves import allows_settlement, is_noise
 from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.redaction import sanitize_log_text, scrub_ingest_text
@@ -3060,9 +3060,22 @@ class MemoryRuntime:
 
     # -- Search ---------------------------------------------------------
 
-    def search(self, payload: object, *, mode: str | None = None) -> dict:
+    def search(
+        self,
+        payload: object,
+        *,
+        mode: str | None = None,
+        policy_profile: str | None = None,
+    ) -> dict:
         if not isinstance(payload, dict):
             raise InvalidRequest("JSON object required")
+        effective_policy_profile = (
+            self.config.policy_profile if policy_profile is None else policy_profile
+        )
+        if effective_policy_profile not in POLICY_PROFILES:
+            raise InvalidRequest(
+                "policy_profile must be 'aml_benchmark' or 'production_assistant'"
+            )
         query, user_id = payload.get("query"), payload.get("user_id")
         if not isinstance(query, str) or not query.strip():
             raise InvalidRequest("query must be a nonempty string")
@@ -3105,38 +3118,42 @@ class MemoryRuntime:
         if self.config.append_options and options:
             text = text + "\n" + "\n".join(str(o) for o in options)
         if selected == "path_a" and self.config.line_read is not None:
-            return {
-                "data": [
-                    {
-                        "id": item["id"],
-                        "content": item["content"],
-                        "score": item["score"],
-                        **(
-                            {"created_at": item["occurred_at"].isoformat()}
-                            if item["occurred_at"]
-                            else {}
-                        ),
-                    }
-                    for item in _within(
-                        [
-                            i
-                            for i in self._line_read(
-                                scope,
-                                user_id.strip(),
-                                text[:4096],
-                                single_item=top_k == 1,
-                                profile=profile,
-                                policy_overrides=policy_overrides or None,
-                                cutoff=cutoff,
-                            )
-                            if i["content"].strip()
-                        ],
-                        # a decision note is fitted in by RuntimeHost.search only when there is
-                        # one (a slot kept always left top_k=1 with nothing)
-                        top_k,
-                    )
-                ]
-            }
+            data = [
+                {
+                    "id": item["id"],
+                    "content": item["content"],
+                    "score": item["score"],
+                    **(
+                        {"created_at": item["occurred_at"].isoformat()}
+                        if item["occurred_at"]
+                        else {}
+                    ),
+                }
+                for item in _within(
+                    [
+                        i
+                        for i in self._line_read(
+                            scope,
+                            user_id.strip(),
+                            text[:4096],
+                            single_item=top_k == 1,
+                            profile=profile,
+                            policy_overrides=policy_overrides or None,
+                            cutoff=cutoff,
+                            policy_profile=effective_policy_profile,
+                        )
+                        if i["content"].strip()
+                    ],
+                    # a decision note is fitted in by RuntimeHost.search only when there is
+                    # one (a slot kept always left top_k=1 with nothing)
+                    top_k,
+                )
+            ]
+            if effective_policy_profile == "production_assistant":
+                data = self._apply_production_policy(
+                    scope, user_id.strip(), text[:4096], data, cutoff=cutoff
+                )
+            return {"data": data}
         cctx = (
             self._cutoff_context(scope, user_id.strip(), cutoff)
             if cutoff is not None
@@ -3210,18 +3227,178 @@ class MemoryRuntime:
             mode=selected,
             allowed_memory_ids=active_at_cutoff,
         )
-        return {
-            "data": [
-                {
-                    "id": item.item_id,
-                    "content": item.content,
-                    "score": item.score,
-                    **({"created_at": item.occurred_at.isoformat()} if item.occurred_at else {}),
-                }
-                for item in items[:top_k]
-                if item.content.strip()
-            ]
+        data = [
+            {
+                "id": item.item_id,
+                "content": item.content,
+                "score": item.score,
+                **({"created_at": item.occurred_at.isoformat()} if item.occurred_at else {}),
+            }
+            for item in items[:top_k]
+            if item.content.strip()
+        ]
+        if effective_policy_profile == "production_assistant":
+            data = self._apply_production_policy(
+                scope, user_id.strip(), text[:4096], data, cutoff=cutoff
+            )
+        return {"data": data}
+
+    def _query_hit_forgotten(
+        self,
+        scope: Scope,
+        user_id: str,
+        query: str,
+        *,
+        cutoff: datetime | None = None,
+    ) -> bool:
+        """Return True iff the query matches a forgotten/sealed memory or directive."""
+        from mr_mem_aml import line_read
+
+        cctx = self._cutoff_context(scope, user_id, cutoff) if cutoff is not None else None
+        fns = self._read_fns(scope, user_id, query, cutoff=cutoff, cctx=cctx)
+        all_records = (
+            list(cctx["visible_records"])
+            if cctx is not None
+            else [m.record_id for m in self.source.messages_between(user_id, 0, 2**62)]
+        )
+        standing = list(fns["standing"])
+        all_blocks = list(fns["all_blocks"])
+        explicit_forgotten = list(fns["explicit_forgotten"])
+        if not (standing or explicit_forgotten or all_blocks):
+            return False
+
+        sealed_blocks, sealed_records = line_read.forgotten_targets(
+            standing,
+            all_blocks,
+            all_records,
+            step=fns["step"],
+            sources=fns["sources"],
+            pointers=fns["pointers"],
+            message=fns["message"],
+            blocks_of=fns["blocks_of"],
+            similarity=fns["similarity"] if self.embedding is not None else None,
+            explicit_forgotten=explicit_forgotten,
+            hard_isolation=True,
+            embed_text=fns["embed_text"],
+            matter_text=fns["matter_text"],
+            all_records=all_records,
+            parents=fns["parents"],
+            threads=fns["threads"],
+        )
+        standing_set = set(standing)
+        explicit_targets = {t for t, _ in explicit_forgotten if t}
+        explicit_bys = {by for _, by in explicit_forgotten if by}
+        forget_sbs = {
+            b
+            for b in dict.fromkeys([*standing, *all_blocks, *explicit_bys])
+            if (
+                b in explicit_bys
+                or (
+                    (st := fns["step"](b)) is not None
+                    and st.text
+                    and line_read._is_forget_directive_sb(
+                        st.text, is_standing=(b in standing_set)
+                    )
+                )
+            )
         }
+        check_blocks = set(sealed_blocks) | explicit_targets | forget_sbs
+        if not check_blocks and not sealed_records:
+            return False
+
+        if self.raw is not None and sealed_records:
+            visible = None if cctx is None else cctx["visible_records"]
+            pre_hits = (
+                self.raw.search(user_id, query, 20)
+                if visible is None
+                else self.raw.search(
+                    user_id, query, 20, allow=lambda u: u.record_id in visible
+                )
+            )
+            if any(u.record_id in sealed_records for u, _ in pre_hits):
+                return True
+
+        q_toks = line_read.substantive_query_tokens(query, stem_only=False)
+        if not q_toks:
+            q_toks = {
+                t
+                for t in lexical_tokens(query)
+                if len(t) > 1 and t not in line_read._FORGET_META_WORDS
+            }
+        if q_toks:
+            for b in check_blocks:
+                st = fns["step"](b)
+                b_text = st.text if st is not None else ""
+                if not b_text:
+                    mem = self.core.canonical.get(b)
+                    b_text = mem.content if mem is not None else ""
+                if not b_text:
+                    continue
+                b_toks = {
+                    t
+                    for t in lexical_tokens(b_text)
+                    if len(t) > 1 and t not in line_read._FORGET_META_WORDS
+                }
+                if q_toks & b_toks:
+                    return True
+            for r in sealed_records:
+                msg = self.source.message_by_record(r)
+                if msg is None or not msg.content:
+                    continue
+                r_toks = {
+                    t
+                    for t in lexical_tokens(msg.content)
+                    if len(t) > 1 and t not in line_read._FORGET_META_WORDS
+                }
+                if q_toks & r_toks:
+                    return True
+
+        if self.embedding is not None and check_blocks:
+            q_vec = self._embed_cached(query)
+            q_norm = math.sqrt(sum(x * x for x in q_vec))
+            if q_norm > 0.0:
+                for b in check_blocks:
+                    b_text = fns["matter_text"](b)
+                    if not b_text:
+                        st = fns["step"](b)
+                        b_text = st.text if st is not None else ""
+                    if not b_text:
+                        continue
+                    b_vec = self._embed_cached(b_text)
+                    b_norm = math.sqrt(sum(x * x for x in b_vec))
+                    if b_norm > 0.0:
+                        cos = sum(x * y for x, y in zip(q_vec, b_vec, strict=False)) / (
+                            q_norm * b_norm
+                        )
+                        if cos >= 0.45:
+                            return True
+        return False
+
+    def _apply_production_policy(
+        self,
+        scope: Scope,
+        user_id: str,
+        query: str,
+        data: list[dict],
+        *,
+        cutoff: datetime | None = None,
+    ) -> list[dict]:
+        """Production assistant policy: inject zero-leakage tombstone or no-evidence status
+        when effective business evidence is empty; leave non-empty evidence untouched."""
+        if data:
+            return data
+        from mr_mem_aml import line_read
+        from mr_mem_aml.moves import _CJK, _WORD
+
+        cjk = len(_CJK.findall(query))
+        words = len(_WORD.findall(query))
+        if cjk or words:
+            lang = "zh" if cjk and cjk >= words else "en"
+        else:
+            lang = self.language_of(user_id)
+        if self._query_hit_forgotten(scope, user_id, query, cutoff=cutoff):
+            return [line_read.policy_meta_item("forgotten_tombstone", lang)]
+        return [line_read.policy_meta_item("no_recorded_evidence", lang)]
 
     def discover_logic(self, payload: object) -> dict:
         """Discover cross-domain underlying logic bridges or query-seeded logic resonances.
@@ -5150,6 +5327,7 @@ class MemoryRuntime:
         single_item=False,
         cutoff: datetime | None = None,
         cctx: dict | None = None,
+        policy_profile: str = "aml_benchmark",
     ) -> list[dict]:
         """The readout as designed (5.5, user 11-13). Up: the raw search hits pieces, a piece
         brings its SB by the index. Down: an SB that was found brings the person's own words it
@@ -5203,6 +5381,7 @@ class MemoryRuntime:
             priority_anchors=sel.get("priority_anchors", ()),
             elastic_applied=bool(sel.get("elastic_applied", False)),
             pre_seal_hits=sel.get("pre_seal_hits"),
+            policy_profile=policy_profile,
             **{
                 **fns,
                 "blocks_of": lambda r: orphan_ai_host[r]
@@ -5221,6 +5400,7 @@ class MemoryRuntime:
         profile: str | None = None,
         policy_overrides: dict | None = None,
         cutoff: datetime | None = None,
+        policy_profile: str = "aml_benchmark",
     ) -> list[dict]:
         """Readout by the upward index (line_read.py): raw hits -> SBs -> the Line around them,
         plus raw snippets. Owner thread: reads the source, canonical and Line stores."""
@@ -5232,9 +5412,18 @@ class MemoryRuntime:
             policy = replace(policy, **policy_overrides)
         cctx = self._cutoff_context(scope, user_id, cutoff) if cutoff is not None else None
         if self.config.raw_pieces:
-            if cutoff is None:
+            if cutoff is None and policy_profile == "aml_benchmark":
                 return self._line_read_pieces(
                     scope, user_id, text, policy, single_item=single_item
+                )
+            if cutoff is None:
+                return self._line_read_pieces(
+                    scope,
+                    user_id,
+                    text,
+                    policy,
+                    single_item=single_item,
+                    policy_profile=policy_profile,
                 )
             return self._line_read_pieces(
                 scope,
@@ -5244,6 +5433,7 @@ class MemoryRuntime:
                 single_item=single_item,
                 cutoff=cutoff,
                 cctx=cctx,
+                policy_profile=policy_profile,
             )
         visible_records: set[str] | None = None if cctx is None else cctx["visible_records"]
         active_at_cutoff: set[str] | None = None if cctx is None else cctx["active_ids"]
@@ -5417,6 +5607,7 @@ class MemoryRuntime:
             hit_blocks=hit_blocks,
             single_item=single_item,
             rrf_scores=rrf_scores,
+            policy_profile=policy_profile,
             **fns,
         )
 
