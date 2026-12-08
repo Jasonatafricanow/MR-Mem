@@ -403,7 +403,16 @@ class PathAReader:
             # unless all supporting memories are within allowed_memory_ids.
             return []
         items: list[EvidenceItem] = []
-        heads = tuple(self.lce.accepted()) if self.lce is not None else ()
+        raw_heads = tuple(self.lce.accepted()) if self.lce is not None else ()
+        heads = tuple(
+            u
+            for u in raw_heads
+            if bool(u.supporting_memory_ids)
+            and all(
+                (m := store.get(mid)) is not None and m.scope == scope
+                for mid in u.supporting_memory_ids
+            )
+        )
 
         def newest_evidence(memory_ids) -> datetime | None:
             times = [m.occurred_at for mid in memory_ids
@@ -437,9 +446,13 @@ class PathAReader:
                                else ())
                     if earlier:
                         head += "\nEarlier understanding: " + " -> ".join(earlier)
+                    parent_id = f"lce:{u.baseline_id}"
                     items.append(EvidenceItem(
-                        f"lce:{u.baseline_id}", "lce", self._matter(head, support), score, known,
+                        parent_id, "lce", self._matter(head, support), score, known,
                     ))
+                    if self.policy.include_source_text:
+                        refs = [r for m in support for r in m.provenance.source_refs]
+                        items.extend(self._source_items(parent_id, refs, seen_source, score))
                     continue
                 items.append(EvidenceItem(
                     f"lce:{u.baseline_id}", "lce",
@@ -487,10 +500,14 @@ class PathAReader:
                             + (f" | last update {_stamp(known)}" if known else "")
                             + f"] {t.open_question}")
                     tail = f"Current state: {t.working_summary}" if t.working_summary else ""
+                    parent_id = f"thread:{t.thread_id}"
                     items.append(EvidenceItem(
-                        f"thread:{t.thread_id}", "thread", self._matter(head, support, tail),
+                        parent_id, "thread", self._matter(head, support, tail),
                         score, known,
                     ))
+                    if self.policy.include_source_text:
+                        refs = [r for m in support for r in m.provenance.source_refs]
+                        items.extend(self._source_items(parent_id, refs, seen_source, score))
                     continue
                 items.append(EvidenceItem(
                     f"thread:{t.thread_id}", "thread",

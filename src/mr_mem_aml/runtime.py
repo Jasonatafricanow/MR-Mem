@@ -40,7 +40,11 @@ from mr_mem.memory.providers.hybrid import (
     PromptHyDEExpander,
     RetrievalArm,
 )
-from mr_mem.memory.retrieval import MemoryRetrievalService
+from mr_mem.memory.retrieval import (
+    MemoryRetrievalQuery,
+    MemoryRetrievalService,
+    RetrievedMemoryCandidate,
+)
 from mr_mem_aml.compiler import (
     PROMPT_VERSION,
     CommandBackend,
@@ -942,6 +946,120 @@ class MemoryRuntime:
                 else HyDEAugmentedProvider(provider, expander)
             )
         return MemoryRetrievalService(store=self.core.canonical, provider=provider)
+
+    def _as_of_retrieval(
+        self, scope: Scope, allowed_ids: set[str]
+    ) -> MemoryRetrievalService:
+        """Build a read-only historical retrieval service over blocks active at cutoff."""
+        canonical = self.core.canonical
+
+        class _AsOfCanonicalStore:
+            def get(self, memory_id: str):
+                if memory_id not in allowed_ids:
+                    return None
+                memory = canonical.get(memory_id)
+                if memory is None:
+                    return None
+                if memory.lifecycle is MemoryLifecycle.ACTIVE:
+                    return memory
+                return replace(memory, lifecycle=MemoryLifecycle.ACTIVE)
+
+        historical_memories = tuple(
+            replace(m, lifecycle=MemoryLifecycle.ACTIVE)
+            if m.lifecycle is not MemoryLifecycle.ACTIVE
+            else m
+            for m in canonical.load_all()
+            if m.memory_id in allowed_ids
+        )
+        lexical = BM25RetrievalProvider(historical_memories)
+        provider = lexical
+        if self.index is not None and self.embedding is not None and allowed_ids:
+            all_vectors = self.index.vectors_for_scope(scope)
+            scoped_vectors = {
+                mid: vec for mid, vec in all_vectors.items() if mid in allowed_ids
+            }
+            if scoped_vectors:
+                embed_fn = self._embed_cached
+
+                class _AsOfDenseProvider:
+                    def search(
+                        self, query: MemoryRetrievalQuery
+                    ) -> tuple[RetrievedMemoryCandidate, ...]:
+                        q_vec = embed_fn(query.text)
+                        q_norm = math.sqrt(sum(x * x for x in q_vec))
+                        if q_norm <= 0.0:
+                            return ()
+                        scored: list[tuple[float, str]] = []
+                        for mid, vec in scoped_vectors.items():
+                            v_norm = math.sqrt(sum(x * x for x in vec))
+                            if v_norm <= 0.0:
+                                continue
+                            cos = sum(
+                                a * b for a, b in zip(q_vec, vec, strict=False)
+                            ) / (q_norm * v_norm)
+                            scored.append((cos, mid))
+                        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+                        return tuple(
+                            RetrievedMemoryCandidate(
+                                memory_id=mid, provider="dense_as_of", score=score
+                            )
+                            for score, mid in scored[: query.limit]
+                        )
+
+                provider = HybridRRFProvider(
+                    (
+                        RetrievalArm("bm25", lexical),
+                        RetrievalArm("dense", _AsOfDenseProvider()),
+                    )
+                )
+        return MemoryRetrievalService(store=_AsOfCanonicalStore(), provider=provider)
+
+    def _sealed_targets(
+        self,
+        scope: Scope,
+        user_id: str,
+        query: str,
+        *,
+        cutoff: datetime | None = None,
+        cctx: dict | None = None,
+        hard_isolation: bool = False,
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        """Compute forgotten/sealed (blocks, records) at the optional historical cutoff."""
+        from mr_mem_aml import line_read
+
+        if cutoff is not None and cctx is None:
+            cctx = self._cutoff_context(scope, user_id, cutoff)
+        all_records = (
+            list(cctx["visible_records"])
+            if cctx is not None
+            else list(self.source.record_meta(user_id))
+        )
+        if not all_records and not any(
+            m.scope == scope for m in self.core.canonical.load_all()
+        ):
+            return frozenset(), frozenset()
+        fns = self._read_fns(scope, user_id, query, cutoff=cutoff, cctx=cctx)
+        if not (fns["standing"] or fns["explicit_forgotten"] or fns["all_blocks"]):
+            return frozenset(), frozenset()
+        sb_s, rec_s = line_read.forgotten_targets(
+            fns["standing"],
+            fns["all_blocks"],
+            all_records,
+            step=fns["step"],
+            sources=fns["sources"],
+            pointers=fns["pointers"],
+            message=fns["message"],
+            blocks_of=fns["blocks_of"],
+            similarity=fns["similarity"] if self.embedding is not None else None,
+            explicit_forgotten=fns["explicit_forgotten"],
+            hard_isolation=hard_isolation,
+            embed_text=fns["embed_text"],
+            matter_text=fns["matter_text"],
+            all_records=all_records,
+            parents=fns["parents"],
+            threads=fns["threads"],
+        )
+        return frozenset(sb_s), frozenset(rec_s)
 
     # -- Add ------------------------------------------------------------
 
@@ -3411,21 +3529,47 @@ class MemoryRuntime:
         )
         visible_records = None if cctx is None else cctx["visible_records"]
         active_at_cutoff = None if cctx is None else cctx["active_ids"]
+        hard_isolation = bool(
+            effective_policy_profile == "production_assistant"
+            or (self.config.line_read or {}).get("hard_forget_isolation")
+        )
+        sealed_blocks, sealed_records = self._sealed_targets(
+            scope,
+            user_id.strip(),
+            text[:4096],
+            cutoff=cutoff,
+            cctx=cctx,
+            hard_isolation=hard_isolation,
+        )
+        if active_at_cutoff is not None:
+            effective_allowed_ids: set[str] | None = set(active_at_cutoff) - set(sealed_blocks)
+        elif sealed_blocks:
+            effective_allowed_ids = {
+                m.memory_id
+                for m in self.core.canonical.load_all()
+                if m.scope == scope
+                and m.lifecycle is MemoryLifecycle.ACTIVE
+                and m.memory_id not in sealed_blocks
+            }
+        else:
+            effective_allowed_ids = None
         raw_search = None
         if self.raw is not None:
             raw, source = self.raw, self.source
 
             def raw_search(scope, q, limit):
-                hits = (
-                    raw.search(scope.user_id or "", q, limit)
-                    if visible_records is None
-                    else raw.search(
+                if visible_records is None and not sealed_records:
+                    hits = raw.search(scope.user_id or "", q, limit)
+                else:
+                    hits = raw.search(
                         scope.user_id or "",
                         q,
                         limit,
-                        allow=lambda u: u.record_id in visible_records,
+                        allow=lambda u: (
+                            (visible_records is None or u.record_id in visible_records)
+                            and u.record_id not in sealed_records
+                        ),
                     )
-                )
                 return [
                     RawHit(
                         u.unit_id,
@@ -3437,31 +3581,36 @@ class MemoryRuntime:
                     for u, score in hits
                 ]
 
-        render_source = (
-            self.source.render
-            if visible_records is None
-            else (
-                lambda ref: self.source.render(ref)
-                if ref.record_id in visible_records
-                else None
-            )
-        )
-        blocks_for_record = (
-            (lambda record_id: self._blocks_by_record.get(record_id, ()))
-            if active_at_cutoff is None
-            else (
-                lambda record_id: tuple(
-                    b
-                    for b in self._blocks_by_record.get(record_id, ())
-                    if b in active_at_cutoff
-                )
-                if record_id in visible_records
-                else ()
-            )
-        )
+        if visible_records is None and not sealed_records:
+            render_source = self.source.render
+        else:
+
+            def render_source(ref):
+                if ref.record_id in sealed_records:
+                    return None
+                if visible_records is not None and ref.record_id not in visible_records:
+                    return None
+                return self.source.render(ref)
+
+        def blocks_for_record(record_id: str):
+            if record_id in sealed_records:
+                return ()
+            if visible_records is not None and record_id not in visible_records:
+                return ()
+            blocks = self._blocks_by_record.get(record_id, ())
+            if effective_allowed_ids is not None:
+                return tuple(b for b in blocks if b in effective_allowed_ids)
+            return blocks
+
+        if raw_search is not None:
+            retrieval = None
+        elif cutoff is not None:
+            retrieval = self._as_of_retrieval(scope, effective_allowed_ids or set())
+        else:
+            retrieval = self._retrieval()
         reader = PathAReader(
             canonical_path=self.canonical_path,
-            retrieval=None if raw_search is not None else self._retrieval(),
+            retrieval=retrieval,
             lce=None,
             policy=self.config.read_policy,
             render_source=render_source,
@@ -3475,7 +3624,7 @@ class MemoryRuntime:
             text[:4096],
             limit=top_k,
             mode=selected,
-            allowed_memory_ids=active_at_cutoff,
+            allowed_memory_ids=effective_allowed_ids,
         )
         data = [
             {
@@ -3823,6 +3972,10 @@ class MemoryRuntime:
         user_id, question = payload["user_id"].strip(), payload["query"].strip()
         if self.raw is None:
             return question, [], self.language_of(user_id)
+        scope = user_scope(user_id)
+        raw_as_of = payload.get("as_of")
+        cutoff = None if raw_as_of is None else _parse_as_of(raw_as_of)
+        cctx = self._cutoff_context(scope, user_id, cutoff) if cutoff is not None else None
         text = question
         options = payload.get("options")
         if self.config.append_options and options:
@@ -3831,7 +3984,9 @@ class MemoryRuntime:
         policy = self._read_policy()
         limit = self.decision.hits if self.decision is not None else 30
         if self.config.raw_pieces or not policy.told_finds:
-            sel = self._select_piece_hits(user_scope(user_id), user_id, q_text, policy)
+            sel = self._select_piece_hits(
+                scope, user_id, q_text, policy, cutoff=cutoff, cctx=cctx
+            )
             records = sel["given"][:limit]
             chars = sel["chars"]
             is_ai_rec = sel["is_ai_rec"]
@@ -3855,7 +4010,25 @@ class MemoryRuntime:
                     )
                 )
             return question, hits, self.language_of(user_id)
-        records = self._raw_records(user_id, q_text, policy)[:limit]
+        visible_records = None if cctx is None else cctx["visible_records"]
+        _, sealed_records = self._sealed_targets(
+            scope,
+            user_id,
+            q_text,
+            cutoff=cutoff,
+            cctx=cctx,
+            hard_isolation=bool(
+                policy.hard_forget_isolation
+                or self.config.policy_profile == "production_assistant"
+            ),
+        )
+        records = [
+            r
+            for r in self._raw_records(
+                user_id, q_text, policy, visible_records=visible_records
+            )
+            if (visible_records is None or r in visible_records) and r not in sealed_records
+        ][:limit]
         hits = [
             Message(
                 m.role,

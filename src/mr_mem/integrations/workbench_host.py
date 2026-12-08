@@ -5,6 +5,7 @@ is not an irrevocable grant: every source read rechecks current permissions.
 """
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -17,6 +18,17 @@ def _nonblank(value: str, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be nonempty")
     return value
+
+
+def _accepts_expected_ref(fn: object) -> bool:
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "expected_ref" or param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 class UserContextAuthorizer(Protocol):
@@ -81,7 +93,13 @@ class WorkbenchEventResolver(Protocol):
         self, *, context: BoundUserContext, event_id: str
     ) -> SourceRef | None: ...
 
-    def render_event(self, *, context: BoundUserContext, event_id: str) -> str | None: ...
+    def render_event(
+        self,
+        *,
+        context: BoundUserContext,
+        event_id: str,
+        expected_ref: SourceRef | None = None,
+    ) -> str | None: ...
 
 
 class WorkbenchEventSourceReader(SourceRefReader):
@@ -136,9 +154,18 @@ class WorkbenchEventSourceReader(SourceRefReader):
             user_id=self._context.user_id,
             action=self._context.capability,
         )
-        return self._resolver.render_event(
+        if _accepts_expected_ref(self._resolver.render_event):
+            return self._resolver.render_event(
+                context=self._context, event_id=ref.record_id, expected_ref=ref
+            )
+        text = self._resolver.render_event(
             context=self._context, event_id=ref.record_id
         )
+        if text is None:
+            return None
+        if self.current_ref(scope, ref) != ref:
+            return None
+        return text
 
 
 OPERATIONAL_NAMESPACE_SUFFIXES: tuple[str, ...] = (
@@ -180,6 +207,7 @@ class HostRecordResolver(Protocol):
         source_namespace: str,
         session_id: str,
         record_id: str,
+        expected_ref: SourceRef | None = None,
     ) -> str | None: ...
 
 
@@ -216,10 +244,22 @@ class _WrappedWorkbenchResolver:
         source_namespace: str,
         session_id: str,
         record_id: str,
+        expected_ref: SourceRef | None = None,
     ) -> str | None:
         if not self._matches(context, source_namespace, session_id):
             return None
-        return self._resolver.render_event(context=context, event_id=record_id)
+        if _accepts_expected_ref(self._resolver.render_event):
+            return self._resolver.render_event(
+                context=context, event_id=record_id, expected_ref=expected_ref
+            )
+        text = self._resolver.render_event(context=context, event_id=record_id)
+        if text is None:
+            return None
+        if expected_ref is not None:
+            current = self._resolver.current_event_ref(context=context, event_id=record_id)
+            if current != expected_ref:
+                return None
+        return text
 
 
 def wrap_workbench_resolver(resolver: WorkbenchEventResolver) -> HostRecordResolver:
@@ -283,12 +323,25 @@ class RoutingHostSourceReader(SourceRefReader):
             return None
         # Recheck authorization after ref verification to close revocation races.
         self._assert_authorized()
-        return resolver.render_record(
+        if _accepts_expected_ref(resolver.render_record):
+            return resolver.render_record(
+                context=self._context,
+                source_namespace=ref.source_namespace,
+                session_id=ref.session_id,
+                record_id=ref.record_id,
+                expected_ref=ref,
+            )
+        text = resolver.render_record(
             context=self._context,
             source_namespace=ref.source_namespace,
             session_id=ref.session_id,
             record_id=ref.record_id,
         )
+        if text is None:
+            return None
+        if self.current_ref(scope, ref) != ref:
+            return None
+        return text
 
 
 def assert_experiential_source(
