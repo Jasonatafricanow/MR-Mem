@@ -2,8 +2,10 @@ name: quality
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "dev"]
   pull_request:
+    branches: ["main", "dev"]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -16,6 +18,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,aml,lce]"
       - run: ruff check src tests
+      - run: python scripts/smoke_offline.py
       - run: pytest
       - run: python -m pip install build
       - run: python -m build --wheel
