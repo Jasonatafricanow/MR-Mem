@@ -1039,7 +1039,7 @@ def test_single_user_multi_session_parallel_windows(tmp_path):
             said = (f"会话{k}问一。", "好。", f"会话{k}问二。", "好。")
             assert host.add(payload(f"s{k}", f"r{k}", 10 * k, *said))["blocks"] == 0
         assert host.flush("u")["windows"] == 8
-        assert backend.peak == 4  # compile_concurrency, all of it, for one user
+        assert backend.peak == 1  # single user's episodes compile strictly serially in time order
         assert backend.calls == 16  # one step 1 and one step 2 per episode
         rt = host.runtime
         with rt.source._lock:
