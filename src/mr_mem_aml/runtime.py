@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass, replace
@@ -1793,11 +1794,102 @@ class MemoryRuntime:
                 return by_ev >= target_at
         return not self._said_after(target, setter)
 
+    def _extract_own_quote(self, memory, max_chars: int) -> str:
+        """Owner thread only: extract a compact read-only excerpt of the person's own words
+        for a historical SB, strictly skipping assistant messages and pasted spans."""
+        if max_chars <= 0:
+            return ""
+        from mr_mem_aml.line_read import cut_chars
+        from mr_mem_aml.moves import _without, item_spans
+
+        ptr = self._pointers.get(memory.memory_id) or {}
+        own_map = ptr.get("own") if isinstance(ptr.get("own"), dict) else None
+        is_chars = bool(ptr.get("chars"))
+        pasted_map = ptr.get("pasted") if isinstance(ptr.get("pasted"), dict) else {}
+        rids = (
+            list(own_map.keys())
+            if own_map
+            else [r.record_id for r in memory.provenance.source_refs]
+        )
+        parts: list[str] = []
+        acc_len = 0
+        for rid in rids:
+            msg = self.source.message_by_record(rid)
+            if msg is None or msg.role != "user":
+                continue
+            text = msg.content or ""
+            if not text.strip():
+                continue
+            if rid in pasted_map and pasted_map[rid] is None:
+                continue
+            raw_pasted: list = []
+            if rid in pasted_map and isinstance(pasted_map[rid], list | tuple):
+                raw_pasted.extend(pasted_map[rid])
+            for sp in self._pasted(rid):
+                raw_pasted.append(sp)
+            char_pasted: list[list[int]] = []
+            para_pasted: list = []
+            for item in raw_pasted:
+                if (
+                    isinstance(item, list | tuple)
+                    and len(item) == 2
+                    and all(isinstance(v, int) for v in item)
+                ):
+                    char_pasted.append([int(item[0]), int(item[1])])
+                elif isinstance(item, int) or (
+                    isinstance(item, list | tuple) and len(item) == 3
+                ):
+                    para_pasted.append(item)
+            if para_pasted:
+                char_pasted.extend(item_spans(text, para_pasted))
+            if is_chars and own_map is not None and rid in own_map:
+                own_sp = own_map[rid]
+                if own_sp == []:
+                    continue
+                base_spans = (
+                    [[0, len(text)]]
+                    if own_sp is None
+                    else [
+                        [int(x[0]), int(x[1])]
+                        for x in own_sp
+                        if isinstance(x, list | tuple) and len(x) == 2
+                    ]
+                )
+            else:
+                base_spans = [[0, len(text)]]
+            if not base_spans:
+                continue
+            clean_spans = _without(base_spans, char_pasted, text) if char_pasted else base_spans
+            if not clean_spans:
+                continue
+            piece = cut_chars(text, clean_spans)
+            if piece:
+                parts.append(piece)
+                acc_len += len(piece) + 1
+                if acc_len >= max_chars * 2:
+                    break
+        if not parts:
+            return ""
+        flat = re.sub(r"\s+", " ", " ".join(parts)).strip()
+        if not flat:
+            return ""
+        if len(flat) > max_chars:
+            if max_chars <= 1:
+                return flat[:max_chars]
+            flat = flat[: max_chars - 1].rstrip() + "…"
+        return flat
+
     def _link_pool(self, user_id: str, scope, messages) -> dict:
         """Owner thread: the earlier steps step 1 may link to (design 4.6, user 11-11), and
         this window's own words to wake older ones with. Only steps said before this window;
         the selection and numbering happen in _link_steps, off the owner thread."""
         from mr_mem_aml.line_read import STAMP
+
+        ci = self.config.compile_input or {}
+        raw_quote_chars = ci.get("step1_step_quote_chars", 120)
+        quote_chars = max(0, int(raw_quote_chars)) if raw_quote_chars is not None else 0
+        raw_quote_top_k = ci.get("step1_step_quote_top_k", 8)
+        quote_top_k = max(0, int(raw_quote_top_k)) if raw_quote_top_k is not None else 0
 
         tree = self.tree_for(scope)
         far = datetime(9999, 1, 1, tzinfo=UTC)
@@ -1837,11 +1929,13 @@ class MemoryRuntime:
             if not keys:
                 continue
             text_plain = STAMP.sub("", memory.content.split("\n")[0]).strip()
+            own_quote = self._extract_own_quote(memory, quote_chars) if quote_chars > 0 else ""
             pool[memory.memory_id] = {
                 "id": memory.memory_id,
                 "node": node_of[memory.memory_id],
                 "text": text_plain,
                 "matter": self._matter_text(memory),
+                "own_quote": own_quote,
                 "at": at,
                 # the source gave no time: "at" is only the order (when it was taken in)
                 "timed": any(
@@ -1866,6 +1960,7 @@ class MemoryRuntime:
             ][-40:],
             "tz": self.config.tz_minutes,
             "lang": self.language_of(user_id),
+            "quote_top_k": quote_top_k if quote_chars > 0 else 0,
         }
 
     def _link_steps(self, info: dict) -> dict:
@@ -1883,17 +1978,30 @@ class MemoryRuntime:
             return {"steps": [], "known": {}}
 
         chosen: dict[str, dict] = {}
-
-        def take(entry: dict) -> None:
-            if entry["id"] in chosen:
-                return
-            if any(self._same_step(entry, other) for other in chosen.values()):
-                return  # one copy of a step compiled in forked sessions
-            chosen[entry["id"]] = entry
+        woken_order: list[str] = []
+        woken_seen: set[str] = set()
 
         recent = sorted(
             (e for e in pool.values() if e["mine"]), key=lambda e: e["at"]
         )
+        immediate_recent_ids = {e["id"] for e in recent[-6:]}
+
+        def take(entry: dict, *, woken: bool = False) -> None:
+            eid = entry["id"]
+            if woken and eid not in immediate_recent_ids and eid not in woken_seen:
+                if eid in chosen:
+                    woken_seen.add(eid)
+                    woken_order.append(eid)
+                    return
+            if eid in chosen:
+                return
+            if any(self._same_step(entry, other) for other in chosen.values()):
+                return  # one copy of a step compiled in forked sessions
+            chosen[eid] = entry
+            if woken and eid not in immediate_recent_ids and eid not in woken_seen:
+                woken_seen.add(eid)
+                woken_order.append(eid)
+
         for entry in recent[-12:]:  # this session's latest steps
             take(entry)
         day = sorted((e for e in pool.values() if e["open"]), key=lambda e: e["at"])
@@ -1952,7 +2060,7 @@ class MemoryRuntime:
             older_open = day[:-6]
             older_closed = [e for e in older if not e["open"]]
             for entry in near(older_open)[:4]:  # in-progress intentions woken (design 4.6)
-                take(entry)
+                take(entry, woken=True)
             if older_open:
                 by_id = {e["id"]: e for e in older_open}
                 lex_open = _rank_entity_lexical(
@@ -1961,11 +2069,11 @@ class MemoryRuntime:
                     {eid: lex_text(e) for eid, e in by_id.items()},
                 )
                 for eid in lex_open[:2]:
-                    take(by_id[eid])
+                    take(by_id[eid], woken=True)
             for entry in near(older):  # any earlier step woken, other sessions included
                 if len(chosen) >= MAX_CANDIDATES - 4:
                     break
-                take(entry)
+                take(entry, woken=True)
             # Reserve at least 4 rare-entity lexical slots exclusively for non-open historical
             # completed facts across all sessions (no day window), preventing older_open from
             # crowding out cross-session historical facts.
@@ -1981,7 +2089,7 @@ class MemoryRuntime:
                     if len(chosen) >= MAX_CANDIDATES or closed_added >= 4:
                         break
                     before_n = len(chosen)
-                    take(by_closed[eid])
+                    take(by_closed[eid], woken=True)
                     if len(chosen) > before_n:
                         closed_added += 1
             rem_older = [e for e in older if e["id"] not in chosen]
@@ -1994,7 +2102,7 @@ class MemoryRuntime:
                 ):
                     if len(chosen) >= MAX_CANDIDATES:
                         break
-                    take(by_id[eid])
+                    take(by_id[eid], woken=True)
         elif queries and older:
             older_open = [e for e in day[:-6] if e["id"] not in chosen]
             older_closed = [e for e in older if not e["open"]]
@@ -2005,7 +2113,7 @@ class MemoryRuntime:
                     list(by_open),
                     {eid: lex_text(e) for eid, e in by_open.items()},
                 )[:4]:
-                    take(by_open[eid])
+                    take(by_open[eid], woken=True)
             rem_closed = [e for e in older_closed if e["id"] not in chosen]
             closed_added = 0
             if rem_closed:
@@ -2018,7 +2126,7 @@ class MemoryRuntime:
                     if len(chosen) >= MAX_CANDIDATES:
                         break
                     before_n = len(chosen)
-                    take(by_closed[eid])
+                    take(by_closed[eid], woken=True)
                     if len(chosen) > before_n:
                         closed_added += 1
             rem_older = [e for e in older if e["id"] not in chosen]
@@ -2031,13 +2139,23 @@ class MemoryRuntime:
                 )[: max(0, 12 - closed_added)]:
                     if len(chosen) >= MAX_CANDIDATES:
                         break
-                    take(by_id[eid])
+                    take(by_id[eid], woken=True)
         steps = sorted(chosen.values(), key=lambda e: (e["at"], e["id"]))[:MAX_CANDIDATES]
+        shown_ids = {e["id"] for e in steps}
+        quote_top_k = int(info.get("quote_top_k", 0) or 0)
+        quoted_ids: set[str] = set()
+        if quote_top_k > 0:
+            for eid in woken_order:
+                if len(quoted_ids) >= quote_top_k:
+                    break
+                if eid in shown_ids and chosen[eid].get("own_quote"):
+                    quoted_ids.add(eid)
         tz = timedelta(minutes=info["tz"])
         lang = info["lang"]
         here = {"zh": "本会话", "en": "this session"}[lang]
         elsewhere = {"zh": "其他会话", "en": "other session"}[lang]
         ongoing = {"zh": "进行中", "en": "in progress"}[lang]
+        quote_label = "原话参考" if lang == "zh" else "own-words ref"
         lines, known = [], {}
         for n, entry in enumerate(steps, 1):
             ref = f"N{n}"
@@ -2046,12 +2164,15 @@ class MemoryRuntime:
             when_prefix = (
                 (entry["at"] + tz).strftime("%Y-%m-%d %H:%M ") if entry["timed"] else ""
             )
-            lines.append(
+            line = (
                 # no time shown where the source gave none: the model would work out
                 # "next week" from the day the message was taken in
                 f"{ref} [{when_prefix}{where}"
                 f"{' ' + ongoing if entry['open'] else ''}] {entry['text'][:200]}"
             )
+            if entry["id"] in quoted_ids and entry.get("own_quote"):
+                line = f'{line} | {quote_label}: "{entry["own_quote"]}"'
+            lines.append(line)
         return {"steps": lines, "known": known,
                 "open_refs": [f"N{i}" for i, entry in enumerate(steps, 1) if entry["open"]]}
 
@@ -2327,14 +2448,93 @@ class MemoryRuntime:
                 )
             )
         )
+
+        def _fallback_substage_summary(o_idx: list[int], s_idx: list[int]) -> str:
+            mems = [open_mems[k] for k in o_idx] + [committed[i] for i in s_idx]
+            if not mems:
+                return ""
+            if len(mems) == 1:
+                return self._plain_sb(mems[0])[:300]
+            return f"{self._plain_sb(mems[0])[:140]} … {self._plain_sb(mems[-1])[:140]}"
+
+        raw_stretches: list[dict] = list(got["stretches"])
+        open_summary_unsplit = got.get("open_summary") or ""
+        open_from_unsplit = got.get("open_from")
+        if (
+            max_open > 0
+            and not open_split
+            and open_t
+            and len(open_mems) > max_open
+            and open_summary_unsplit
+        ):
+            open_split = True
+            raw_stretches = [
+                {
+                    "sbs": [],
+                    "open_sbs": list(range(len(open_mems))),
+                    "joins_open": True,
+                    "from": open_from_unsplit,
+                    "from_prev_substage": False,
+                    "closed": True,
+                    "summary": open_summary_unsplit,
+                },
+                *raw_stretches,
+            ]
+            open_summary_unsplit = ""
+            open_from_unsplit = None
+
+        if max_open > 0:
+            expanded_stretches: list[dict] = []
+            for s in raw_stretches:
+                o_idx = [i for i in (s.get("open_sbs") or ()) if 0 <= i < len(open_mems)]
+                s_idx = list(s["sbs"])
+                items = [("o", k) for k in o_idx] + [("s", i) for i in s_idx]
+                if len(items) <= max_open:
+                    expanded_stretches.append(s)
+                    continue
+                chunks = [items[p : p + max_open] for p in range(0, len(items), max_open)]
+                if any(kind == "o" for chunk in chunks[1:] for kind, _ in chunk) and open_t:
+                    open_split = True
+                base_summary = str(s.get("summary") or "").strip()
+                for ci_idx, chunk in enumerate(chunks):
+                    c_o = [k for kind, k in chunk if kind == "o"]
+                    c_s = [i for kind, i in chunk if kind == "s"]
+                    is_last = ci_idx == len(chunks) - 1
+                    c_closed = bool(s.get("closed")) if is_last else True
+                    if c_closed:
+                        c_summary = base_summary or _fallback_substage_summary(c_o, c_s)
+                    else:
+                        c_summary = ""
+                    expanded_stretches.append(
+                        {
+                            "sbs": c_s,
+                            "open_sbs": c_o,
+                            "joins_open": bool(c_o),
+                            "from": s["from"] if ci_idx == 0 else None,
+                            "from_prev_substage": (
+                                bool(s.get("from_prev_substage")) if ci_idx == 0 else True
+                            ),
+                            "closed": c_closed,
+                            "summary": c_summary,
+                        }
+                    )
+            raw_stretches = expanded_stretches
+
         if open_split:
             for k in omitted_open:
                 standalone[open_mems[k].memory_id] = open_t
         kept_open_t = False
-        for s in got["stretches"]:
+        over_cap = max_open > 0 and (len(open_sbs) + len(sbs)) > max_open
+        last_stretch_info: tuple[str, str] | None = (
+            (open_t, open_mems[-1].memory_id)
+            if (not open_split and open_t and open_mems and open_summary_unsplit)
+            else None
+        )
+        for s in raw_stretches:
             o_idx = [i for i in (s.get("open_sbs") or ()) if 0 <= i < len(open_mems)]
             s_idx = s["sbs"]
             total_len = len(o_idx) + len(s_idx)
+            from_prev = bool(s.get("from_prev_substage"))
             if open_split and o_idx:
                 if not kept_open_t and total_len >= 2:
                     t = open_t
@@ -2343,13 +2543,25 @@ class MemoryRuntime:
                         self._record_stretch_origin(
                             earlier, s["from"], t, live, node_of, origins, taken_in
                         )
+                    elif from_prev and last_stretch_info is not None and t != last_stretch_info[0]:
+                        origins[t] = {
+                            "thread": last_stretch_info[0],
+                            "step": last_stretch_info[1],
+                            "why": "substage_continuation",
+                        }
                     for i in s_idx:
                         threads[i] = t
                     summaries[t] = s["summary"]
+                    last_mem_id = (
+                        committed[s_idx[-1]].memory_id
+                        if s_idx
+                        else open_mems[o_idx[-1]].memory_id
+                    )
+                    last_stretch_info = (t, last_mem_id)
                 else:
                     for k in o_idx:
                         standalone[open_mems[k].memory_id] = open_t
-                    if total_len >= 2 or s["from"] is not None:
+                    if total_len >= 2 or s["from"] is not None or from_prev:
                         t = f"t:{open_mems[o_idx[0]].memory_id}"
                         for k in o_idx:
                             taken_in[open_mems[k].memory_id] = t
@@ -2357,9 +2569,25 @@ class MemoryRuntime:
                             self._record_stretch_origin(
                                 earlier, s["from"], t, live, node_of, origins, taken_in
                             )
+                        elif (
+                            from_prev
+                            and last_stretch_info is not None
+                            and t != last_stretch_info[0]
+                        ):
+                            origins[t] = {
+                                "thread": last_stretch_info[0],
+                                "step": last_stretch_info[1],
+                                "why": "substage_continuation",
+                            }
                         for i in s_idx:
                             threads[i] = t
                         summaries[t] = s["summary"]
+                        last_mem_id = (
+                            committed[s_idx[-1]].memory_id
+                            if s_idx
+                            else open_mems[o_idx[-1]].memory_id
+                        )
+                        last_stretch_info = (t, last_mem_id)
                 continue
             if not s_idx:
                 continue
@@ -2372,13 +2600,35 @@ class MemoryRuntime:
                     self._record_stretch_origin(
                         earlier, s["from"], t, live, node_of, origins, taken_in
                     )
+                elif (
+                    last_stretch_info is not None
+                    and t != last_stretch_info[0]
+                    and (
+                        from_prev
+                        or (
+                            over_cap
+                            and not sbs_breaks[first]
+                            and first not in session_starts
+                        )
+                    )
+                ):
+                    origins[t] = {
+                        "thread": last_stretch_info[0],
+                        "step": last_stretch_info[1],
+                        "why": "substage_continuation",
+                    }
             # no links here (user 11-11): step 1 wrote each SB's links; the order inside a
             # stretch is not a link, and "from" is provenance of the summary, not an edge
             for i in s_idx:
                 threads[i] = t
             summaries[t] = s["summary"]  # "" while the stretch is still open
-        if not open_split and open_t and len(open_mems) > 1 and got.get("open_summary"):
-            summaries[open_t] = got["open_summary"]
+            last_stretch_info = (t, committed[s_idx[-1]].memory_id)
+        if not open_split and open_t and len(open_mems) > 1 and open_summary_unsplit:
+            summaries[open_t] = open_summary_unsplit
+            if open_from_unsplit is not None:
+                self._record_stretch_origin(
+                    earlier, open_from_unsplit, open_t, live, node_of, origins, taken_in
+                )
         # a course of one SB that closed and takes nothing up: no stretch, no summary
         for t in [t for t, text_ in summaries.items() if text_ and t != open_t]:
             if threads.count(t) == 1 and t not in origins and t not in taken_in.values():
@@ -3385,7 +3635,7 @@ class MemoryRuntime:
     ) -> list[dict]:
         """Production assistant policy: inject zero-leakage tombstone or no-evidence status
         when effective business evidence is empty; leave non-empty evidence untouched."""
-        if data:
+        if any(item.get("id") not in ("standing", "decision-note") for item in data):
             return data
         from mr_mem_aml import line_read
         from mr_mem_aml.moves import _CJK, _WORD
@@ -3397,8 +3647,8 @@ class MemoryRuntime:
         else:
             lang = self.language_of(user_id)
         if self._query_hit_forgotten(scope, user_id, query, cutoff=cutoff):
-            return [line_read.policy_meta_item("forgotten_tombstone", lang)]
-        return [line_read.policy_meta_item("no_recorded_evidence", lang)]
+            return [*data, line_read.policy_meta_item("forgotten_tombstone", lang)]
+        return [*data, line_read.policy_meta_item("no_recorded_evidence", lang)]
 
     def discover_logic(self, payload: object) -> dict:
         """Discover cross-domain underlying logic bridges or query-seeded logic resonances.
@@ -4771,6 +5021,7 @@ class MemoryRuntime:
             logic_hits = logic_hits[: min(policy.logic_k, 100)]
         stretch_hits: list[list[str]] = []
         best: list[str] = []
+        stretch_sims: dict[str, float] = {}
         known_closed: dict[str, dict] = {}
         if policy.thread_locate:
             known_closed = {
@@ -4780,12 +5031,14 @@ class MemoryRuntime:
                 import numpy as np
 
                 q = np.array(self._embed_cached(text))
+                q_norm = float(np.linalg.norm(q))
 
                 def near(t: str) -> float:
                     v = np.array(self._embed_cached(known_closed[t]["summary"]))
-                    return float(q @ v) / (float(np.linalg.norm(q) * np.linalg.norm(v)) or 1.0)
+                    return float(q @ v) / (q_norm * float(np.linalg.norm(v)) or 1.0)
 
-                best = sorted(known_closed, key=lambda t: (-near(t), t))
+                stretch_sims = {t: near(t) for t in known_closed}
+                best = sorted(known_closed, key=lambda t: (-stretch_sims[t], t))
             else:
                 terms = set(lexical_tokens(text))
                 best = sorted(
@@ -4935,6 +5188,36 @@ class MemoryRuntime:
             hit_blocks = hit_blocks[: policy.hit_anchor_k]
         elastic_applied = False
         if policy.elastic_anchors:
+            drill_candidates: list[str] = []
+            if (
+                policy.stretch_drill_k > 0
+                and policy.thread_locate > 0
+                and best
+                and stretch_sims
+            ):
+                best_stretch_sim = stretch_sims.get(best[0], 0.0)
+                if best_stretch_sim > 0.0:
+                    rel_fn = fns["relevance"]
+                    for tid in best[:2]:
+                        if stretch_sims.get(tid, 0.0) < 0.75 * best_stretch_sim:
+                            continue
+                        raw_members = known_closed[tid].get("members") or ()
+                        if not raw_members or len(raw_members) > 12:
+                            continue
+                        active_members = [
+                            b
+                            for b in raw_members
+                            if _is_active_sb(b) and b not in sealed_blocks
+                        ]
+                        if not active_members:
+                            continue
+                        ranked_members = sorted(
+                            enumerate(active_members),
+                            key=lambda ib: (-rel_fn(ib[1]), ib[0]),
+                        )
+                        for _, b in ranked_members[: policy.stretch_drill_k]:
+                            if b not in drill_candidates:
+                                drill_candidates.append(b)
             _, closure = line_read.select_elastic_anchors(
                 text,
                 ranked,
@@ -4953,6 +5236,7 @@ class MemoryRuntime:
                 priority_anchors=ai_priority_joint[:1],
                 sealed_blocks=sealed_blocks,
                 threads=fns["threads"],
+                drill_candidates=drill_candidates,
             )
             closure = [b for b in closure if _is_active_sb(b)]
             closure_set = set(closure)

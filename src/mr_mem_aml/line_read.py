@@ -197,6 +197,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": False,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": False,
         "hard_forget_isolation": False,
         "chronology": "auto",
@@ -241,6 +242,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": False,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": False,
         "hard_forget_isolation": False,
         "chronology": "auto",
@@ -284,6 +286,7 @@ PROFILES: dict[str, dict[str, object]] = {
         "elastic_anchors": True,
         "elastic_rel_ratio": 0.72,
         "elastic_rrf_ratio": 0.55,
+        "stretch_drill_k": 0,
         "omit_singleton_stretch_summary": True,
         "hard_forget_isolation": True,
         "chronology": "auto",
@@ -474,6 +477,10 @@ class LineReadPolicy:
     elastic_anchors: bool = False
     elastic_rel_ratio: float = 0.72
     elastic_rrf_ratio: float = 0.55
+    # >0 with elastic_anchors and thread_locate: drill top-k query-relevant active SBs from up to
+    # the top-2 high-confidence compact closed stretches (members <= 12, sim >= 0.75 * best_sim)
+    # as additional elastic anchor seeds when rel >= 0.55 * max_admitted_rel (0 = disabled).
+    stretch_drill_k: int = 0
     # When True and a by_stretch group in `shown` holds only 1 SB, omit the repeated PART header
     # and part_summary(pid) and emit the SB and its raw words directly.
     omit_singleton_stretch_summary: bool = False
@@ -502,6 +509,8 @@ class LineReadPolicy:
             raise ValueError("line_read adopted_ai_max_chars must be >= 0")
         if policy.hit_anchor_k < 0 or policy.pathb_raw_max_chars < 0:
             raise ValueError("line_read hit_anchor_k and pathb_raw_max_chars must be >= 0")
+        if policy.stretch_drill_k < 0:
+            raise ValueError("line_read stretch_drill_k must be >= 0")
         if policy.assistant not in ("step", "told", "told_raw"):
             raise ValueError("line_read assistant must be 'step', 'told' or 'told_raw'")
         if policy.anchors not in ("ranked", "hits"):
@@ -1205,6 +1214,7 @@ def select_elastic_anchors(
     priority_anchors: Sequence[str] = (),
     sealed_blocks: set[str] | frozenset[str] = frozenset(),
     threads: Callable[[], dict[str, dict]] | None = None,
+    drill_candidates: Sequence[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Unbounded structural elastic anchor selection:
     1) Unconditionally admit rank-1 anchor (`ranked[0]`) and rank-1 `priority_anchors`.
@@ -1293,10 +1303,17 @@ def select_elastic_anchors(
     top_rrf = float(rrf_scores.get(admitted[0], 0.0)) if rrf_scores else 0.0
 
     sb_to_part: dict[str, str] = {}
+    linked_stretches: set[tuple[str, str]] = set()
     if threads is not None:
         for tid, info in (threads() or {}).items():
             for mb in info.get("members") or ():
                 sb_to_part[mb] = tid
+            orig = info.get("origin")
+            if isinstance(orig, dict):
+                orig_tid = orig.get("thread")
+                if isinstance(orig_tid, str) and orig_tid and orig_tid != tid:
+                    linked_stretches.add((tid, orig_tid))
+                    linked_stretches.add((orig_tid, tid))
 
     def _same_stretch(a: str, b: str) -> bool:
         pa = sb_to_part.get(a)
@@ -1351,10 +1368,22 @@ def select_elastic_anchors(
             rel_cache[b] = float(relevance(b) or 0.0)
         return rel_cache[b]
 
+    if policy.stretch_drill_k > 0 and drill_candidates:
+        for b in drill_candidates:
+            if b in admitted_set or not _ok(b):
+                continue
+            if has_emb and max_admitted_rel > 0.0 and _rel_of(b) < 0.55 * max_admitted_rel:
+                continue
+            admitted.append(b)
+            admitted_set.add(b)
+
     def _can_follow_after(cur: str, nxt: str) -> bool:
         if _same_stretch(cur, nxt):
             return True
         if has_emb and max_admitted_rel > 0.0:
+            pa, pb = sb_to_part.get(cur), sb_to_part.get(nxt)
+            if pa and pb and (pa, pb) in linked_stretches:
+                return _rel_of(nxt) >= 0.42 * max_admitted_rel
             return _rel_of(nxt) >= 0.55 * max_admitted_rel
         return cur in admitted_set
 

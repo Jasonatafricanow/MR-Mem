@@ -317,10 +317,11 @@ class RuntimeHost:
 
     def _run_episodes(self, user: str, final: bool) -> int:
         """A backlog of two or more episodes (runtime.plan_episodes): each episode compiled on
-        its own, whole step 1 + step 2, its windows in order, up to compile_concurrency
-        episodes at once - a sliding wave, the next one starting as one ends. The step 1 prompt
-        and its STEPS stay as they are; an episode just sees the earlier steps compiled by
-        then. Called under the user's lock. Returns the number of windows compiled."""
+        its own, whole step 1 + step 2, its windows in order, strictly serially in chronological
+        order for the same user so each later episode sees the cross-session STEPS, settles,
+        updates, contradicts, and forgets stored by earlier episodes. Different users still
+        compile concurrently via `self._compile_slots`. Called under the user's lock. Returns
+        the number of windows compiled."""
         runtime = self.runtime
         episodes = self.call(runtime.plan_episodes, user, final)
         if len(episodes) < 2:
@@ -340,29 +341,20 @@ class RuntimeHost:
                 done += 1
             return done
 
-        workers = min(len(episodes), max(1, runtime.config.compile_concurrency))
-        windows, failures = 0, []
-        # oldest first: the pool hands out queued episodes in submission (FIFO) order, so each
-        # episode that starts later sees the cross-session STEPS and settles candidates the
-        # earlier ones have already stored
+        windows = 0
+        # oldest first, strictly serial per user so cross-session causal visibility is 100% intact
         ordered = sorted(episodes, key=lambda e: e[0])
-        with ThreadPoolExecutor(workers, thread_name_prefix="mr-mem-episode") as pool:
-            for future in [pool.submit(run, e) for e in ordered]:
-                try:
-                    windows += future.result()
-                except Exception as exc:  # noqa: BLE001 - the other episodes still finish
-                    failures.append(exc)
-        for exc in failures:
-            if isinstance(exc, CompileTransient):
-                raise exc
-        for exc in failures:
-            if not isinstance(exc, CompileFailed):
-                raise exc
-        for exc in failures:  # raw stays searchable; the episode's rest goes to the next pass
-            runtime.window_failures += 1
-            log.warning(
-                "episode of %s not compiled yet: %s", user, sanitize_log_text(exc, limit=300)
-            )
+        for episode in ordered:
+            try:
+                windows += run(episode)
+            except CompileTransient:
+                raise
+            except CompileFailed as exc:
+                # raw stays searchable; the episode's rest goes to the next pass
+                runtime.window_failures += 1
+                log.warning(
+                    "episode of %s not compiled yet: %s", user, sanitize_log_text(exc, limit=300)
+                )
         return windows
 
     def _drive_steps(self, steps):

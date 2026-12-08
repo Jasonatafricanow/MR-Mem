@@ -863,18 +863,55 @@ class SemanticCompiler:
                 "settles": {},
                 "open_settles": {},
             }
+        oversize_retried = False
+
         def check(d):
-            return move_mode.parse_stretches(
-                d, len(sbs), len(earlier), len(progress), n_open=len(open_sbs),
-                breaks=breaks, session_starts=sessions, flush_closed=flush_closed,
-            )
+            nonlocal oversize_retried
+            try:
+                return move_mode.parse_stretches(
+                    d,
+                    len(sbs),
+                    len(earlier),
+                    len(progress),
+                    n_open=len(open_sbs),
+                    breaks=breaks,
+                    session_starts=sessions,
+                    flush_closed=flush_closed,
+                    max_open=max_open,
+                    enforce_max_open=not oversize_retried,
+                )
+            except ValueError as exc:
+                if not oversize_retried and "split into substages" in str(exc):
+                    oversize_retried = True
+                raise
 
         data = self._ask_json(
-            move_mode.stretch_prompt(lang, sbs, open_sbs, earlier, progress,
-                                     breaks=breaks, session_starts=sessions,
-                                     flush_closed=flush_closed), check, stage="stretch"
+            move_mode.stretch_prompt(
+                lang,
+                sbs,
+                open_sbs,
+                earlier,
+                progress,
+                breaks=breaks,
+                session_starts=sessions,
+                flush_closed=flush_closed,
+                max_open=max_open,
+            ),
+            check,
+            stage="stretch",
         )
-        return check(data)
+        return move_mode.parse_stretches(
+            data,
+            len(sbs),
+            len(earlier),
+            len(progress),
+            n_open=len(open_sbs),
+            breaks=breaks,
+            session_starts=sessions,
+            flush_closed=flush_closed,
+            max_open=max_open,
+            enforce_max_open=False,
+        )
 
 
 
