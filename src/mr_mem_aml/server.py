@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from mr_mem_aml.audit import AuditLedger
-from mr_mem_aml.config import RuntimeConfig, tenant_data_dir
+from mr_mem_aml.config import POLICY_PROFILES, RuntimeConfig, tenant_data_dir
 from mr_mem_aml.redaction import sanitize_log_text
 from mr_mem_aml.runtime import (
     CompileFailed,
@@ -530,11 +530,25 @@ class RuntimeHost:
                     timer.start()
                 return
 
-    def search(self, payload: object, mode: str | None) -> dict:
+    def search(
+        self,
+        payload: object,
+        mode: str | None,
+        *,
+        policy_profile: str | None = None,
+    ) -> dict:
+        if policy_profile is not None:
+            policy_profile = policy_profile.strip()
+            if policy_profile not in POLICY_PROFILES:
+                raise InvalidRequest(
+                    "X-MRMem-Policy-Profile must be 'aml_benchmark' or 'production_assistant'"
+                )
         if self._tenant_isolation == "per_user":
             if not isinstance(payload, dict):
                 raise InvalidRequest("JSON object required")
-            return self._tenant_host(payload.get("user_id")).search(payload, mode)
+            return self._tenant_host(payload.get("user_id")).search(
+                payload, mode, policy_profile=policy_profile
+            )
         runtime = self.runtime
         if (
             runtime.config.compile_before_search
@@ -554,7 +568,9 @@ class RuntimeHost:
             else:
                 self.flush(payload["user_id"])  # nothing to do once the history is compiled
         self._warm(payload)
-        found = self.call(runtime.search, payload, mode=mode)
+        found = self.call(
+            runtime.search, payload, mode=mode, policy_profile=policy_profile
+        )
         if (
             runtime.decision is not None
             and runtime.decision.notes
@@ -680,6 +696,7 @@ class RuntimeHost:
             body = {
                 "status": "ok",
                 "search_mode": self.config.search_mode,
+                "policy_profile": self.config.policy_profile,
                 "dense": self.config.embedding is not None,
                 "hyde": self.config.hyde,
                 "compile_concurrency": self.config.compile_concurrency,
@@ -708,6 +725,7 @@ class RuntimeHost:
         body = {
             "status": "ok",
             "search_mode": config.search_mode,
+            "policy_profile": config.policy_profile,
             "dense": runtime.index is not None,
             "hyde": config.hyde,
             "compile_concurrency": config.compile_concurrency,
@@ -1031,6 +1049,8 @@ def make_handler(
                             if i.startswith("thread:")
                             else "raw"
                             if i.startswith("raw:")
+                            else "meta"
+                            if i.startswith("meta:")
                             else i
                             if i in ("standing", "decision-note")
                             else "line"
@@ -1078,7 +1098,18 @@ def make_handler(
                 if route == "/add":
                     return done(host.add(payload))
                 if route == "/search":
-                    return done(host.search(payload, self.headers.get("X-MRMem-Search-Mode")))
+                    policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
+                    if policy_hdr is None:
+                        return done(
+                            host.search(payload, self.headers.get("X-MRMem-Search-Mode"))
+                        )
+                    return done(
+                        host.search(
+                            payload,
+                            self.headers.get("X-MRMem-Search-Mode"),
+                            policy_profile=policy_hdr,
+                        )
+                    )
                 if route == "/discover":
                     return done(host.discover(payload))
                 if route == "/admin/flush":

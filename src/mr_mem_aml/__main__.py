@@ -1,4 +1,4 @@
-"""``mr-mem-aml serve|check --config runtime.json`` and ``mr-mem-aml fetch-model``."""
+"""``mr-mem-aml serve|check|backfill|telemetry`` and ``mr-mem-aml fetch-model``."""
 
 from __future__ import annotations
 
@@ -107,13 +107,19 @@ def _backfill(config: RuntimeConfig, override: str | None, user: str | None) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mr-mem-aml")
-    parser.add_argument("command", choices=("serve", "check", "fetch-model", "backfill"))
-    parser.add_argument("--config", help="runtime JSON (serve, check, backfill)")
+    parser.add_argument(
+        "command", choices=("serve", "check", "fetch-model", "backfill", "telemetry")
+    )
+    parser.add_argument("--config", help="runtime JSON (serve, check, backfill, telemetry)")
+    parser.add_argument(
+        "--data-dir",
+        help="telemetry: path to compiled store directory (alternative to --config)",
+    )
     parser.add_argument(
         "--compiler-override",
         help="backfill: JSON with a compiler spec (or {\"compiler\": {...}}) to recompile with",
     )
-    parser.add_argument("--user", help="backfill: only this user_id")
+    parser.add_argument("--user", help="backfill/telemetry: only this user_id")
     parser.add_argument("--model", default=None,
                         help="fetch-model: a FastEmbed model name (overrides --preset)")
     parser.add_argument("--preset", choices=sorted(MODEL_PRESETS), default="en",
@@ -137,6 +143,15 @@ def main(argv: list[str] | None = None) -> int:
                            "model_dir": str(path)}},
             indent=1,
         ))
+        return 0
+    if args.command == "telemetry":
+        if not args.data_dir and not args.config:
+            parser.error("telemetry needs --data-dir or --config")
+        from mr_mem_aml.telemetry import collect_structural_telemetry
+
+        target_dir = args.data_dir if args.data_dir else RuntimeConfig.load(args.config).data_dir
+        report = collect_structural_telemetry(target_dir, user_id=args.user)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     if not args.config:
         parser.error(f"{args.command} needs --config")
