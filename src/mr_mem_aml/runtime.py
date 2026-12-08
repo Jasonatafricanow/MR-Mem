@@ -3981,7 +3981,11 @@ class MemoryRuntime:
         if self.config.append_options and options:
             text = text + "\n" + "\n".join(str(o) for o in options)
         q_text = text[:4096]
-        policy = self._read_policy()
+        req_profile = payload.get("profile")
+        effective_policy_profile = payload.get("policy_profile") or self.config.policy_profile
+        policy = self._read_policy(profile=req_profile)
+        if effective_policy_profile == "production_assistant" and not policy.hard_forget_isolation:
+            policy = replace(policy, hard_forget_isolation=True)
         limit = self.decision.hits if self.decision is not None else 30
         if self.config.raw_pieces or not policy.told_finds:
             sel = self._select_piece_hits(
@@ -4019,7 +4023,7 @@ class MemoryRuntime:
             cctx=cctx,
             hard_isolation=bool(
                 policy.hard_forget_isolation
-                or self.config.policy_profile == "production_assistant"
+                or effective_policy_profile == "production_assistant"
             ),
         )
         records = [

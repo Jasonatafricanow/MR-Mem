@@ -110,10 +110,13 @@ def _discover_stores(
     )
 
     def _select_tenant_dirs() -> list[Path]:
-        if user_id is not None and tenants_root.is_dir():
+        if user_id is not None:
+            if not tenants_root.is_dir():
+                return []
             candidate = tenant_data_dir(root, user_id)
             if candidate.is_dir() and _has_store_files(candidate):
                 return [candidate]
+            return []
         return list(all_tenant_dirs)
 
     if tenant_isolation == "per_user":

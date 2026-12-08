@@ -398,10 +398,6 @@ class PathAReader:
         *,
         allowed_memory_ids: set[str] | None = None,
     ) -> list[EvidenceItem]:
-        if allowed_memory_ids is not None:
-            # Projections (LCE baselines / open threads) are latest-state views; skip under as_of
-            # unless all supporting memories are within allowed_memory_ids.
-            return []
         items: list[EvidenceItem] = []
         raw_heads = tuple(self.lce.accepted()) if self.lce is not None else ()
         heads = tuple(
@@ -411,6 +407,10 @@ class PathAReader:
             and all(
                 (m := store.get(mid)) is not None and m.scope == scope
                 for mid in u.supporting_memory_ids
+            )
+            and (
+                allowed_memory_ids is None
+                or all(mid in allowed_memory_ids for mid in u.supporting_memory_ids)
             )
         )
 
@@ -474,7 +474,14 @@ class PathAReader:
                     for t in product.list_threads(
                         scope, status=ThreadStatus.OPEN, include_suppressed=False
                     )
-                    if not (
+                    if (
+                        allowed_memory_ids is None
+                        or (
+                            bool(t.handoff_memory_ids)
+                            and all(mid in allowed_memory_ids for mid in t.handoff_memory_ids)
+                        )
+                    )
+                    and not (
                         (at := head_at.get(THREAD_REGION_PREFIX + t.thread_id)) is not None
                         and (mine := newest_evidence(t.handoff_memory_ids)) is not None
                         and at >= mine
