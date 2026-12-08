@@ -2,8 +2,11 @@
 
 > Detailed rationale, state authority and full flow: [WORKBENCH_DESIGN_RATIONALE.md](WORKBENCH_DESIGN_RATIONALE.md).
 
-Status: draft integration adapter, **not connected to production Agent Host**.
-Aligns with MR-Mem ADR-0001 (source authority stays with the host).
+Status: in-process host seam and multi-namespace adapter implemented (offline
+verified), **not yet connected to a live production Agent Host or WorkBench SQL
+deployment**.
+Aligns with MR-Mem ADR-0001 (source authority stays with the host) and
+Mind-Runtime ADR-0036 Decision 3 & Step P (in-process unified seam).
 
 ## Three-state ownership
 
@@ -26,9 +29,18 @@ https://claude.com/resources/articles/building-always-on-agents
 - `UserContextBinder.bind` authorizes exactly one `Scope(USER, user_id)` and
   one `memory.read` or `memory.write` capability. It does not grant a
   permanent token.
-- `WorkbenchEventSourceReader` takes an explicit current `authorizer` and
-  rechecks its authorization on **every** `current_ref` and `render_source`.
-  Revocation after context creation must fail closed.
+- `WorkbenchEventSourceReader` (single-namespace) and `RoutingHostSourceReader`
+  (multi-namespace over `HostRecordResolver`, with `wrap_workbench_resolver`
+  for `agent-workbench.task-event`) take an explicit current `authorizer` and
+  recheck its authorization on **every** `current_ref` and `render_source`
+  (rechecked again before hydration to close revocation races). Unregistered
+  namespaces and cross-scope/workspace references are rejected before touching
+  host resolvers; revocation after context creation must fail closed
+  (`PermissionError`).
+- `assert_experiential_source` blocks operational receipts/acknowledgements
+  (namespace suffixes `.op-receipt`, `.delivery-ack`, `.run-status`,
+  `.timer-tick` or `source_kind` in `operational_receipt`, `delivery_ack`,
+  `tool_status`, `run_outcome`, `timer_tick`) from entering semantic memory.
 - Its `WorkbenchEventResolver` receives the verified `BoundUserContext`
   and MUST check task/event-level visibility, retention and deletion at SQL
   access time; a shared workspace does not imply full visibility.
@@ -63,13 +75,49 @@ mean the Agent Host is itself in a suspended tool call.
 delivery/acknowledgement alone must not be admitted as a user emotion,
 preference, changed relationship or long-term user commitment.
 
+## In-process host seam & Agent tool facade (`host_seam.py`)
+
+- `HostMemoryEngine` owns one canonical MR-Mem database (`MemoryCore`), a
+  generation-aware lexical `BM25RetrievalProvider` (optionally RRF-fused with
+  `extra_retrieval` via `1/(60+rank)`), optional LCE (`lce=None` works out of
+  the box with zero `lce-core` dependency), and a default `ReadPolicy` that
+  returns compiled SBs together with reauthorized host source passages in one
+  `search` call (`include_source_text=True`, `source_text_for_hits=True`,
+  `projection_shape="matter"`).
+- `HostMemoryEngine.bind_session(...)` issues a `BoundMemorySession` bound to a
+  single authenticated principal, workspace, `Scope(USER, user_id)` and
+  capability (`memory.read` or `memory.write`).
+- Host governance hooks (ADR-0036 Step P, host-only, never exposed as LLM tools):
+  - `BoundMemorySession.get_by_id(memory_id)` requires `memory.read`, rechecks
+    authorization, returns `None` for cross-scope IDs, and preserves full
+    `MemoryLifecycle` (`ACTIVE`, `SUPERSEDED`, `INVALIDATED`, `ARCHIVED`).
+  - `BoundMemorySession.invalidate_source(ref, deleted=...)` requires
+    `memory.write`, rechecks authorization, invalidates affected memories via
+    `canonical.invalidate_source`, and bumps the engine's retrieval generation.
+- Online Agent tool facade:
+  - `agent_memory_tool_schemas()` exports exactly two strict JSON Schemas
+    (`memory_write` and `memory_search`, `additionalProperties: False`) with
+    **no** identity or scope fields (`user_id`, `principal_id`, `workspace_id`,
+    `scope`, `capability`).
+  - `dispatch_agent_memory_tool(session, tool_name, arguments)` rejects unknown
+    tool names and any undeclared/injected arguments (`ValueError`).
+  - `BoundMemorySession.search(..., as_of=...)` supports bitemporal historical
+    replay over memories that were `ACTIVE` at `cutoff` (including those later
+    `SUPERSEDED` or `INVALIDATED` at HEAD) while enforcing `ref.occurred_at <=
+    cutoff` and live host reauthorization during source hydration.
+
 ## Tests
 
-`python -m unittest tests.test_workbench_host`
+- `python -m unittest tests.test_workbench_host`
+- `pytest tests/test_host_seam_tools_1207.py -q`
 
-Offline tests include default-deny, read/write isolation, cross-workspace
-source checks, stale revision rejection and grant revocation after binding.
-No live Agent Host, model or LCE integration is claimed.
+Offline tests cover default-deny, read/write isolation, cross-workspace and
+shared-workspace user isolation, stale revision/deletion rejection,
+`invalidate_source`, post-bind grant revocation (fail-closed), retry
+idempotency without spurious Thread maturity, operational receipt rejection,
+bitemporal `as_of` replay across `SUPERSEDED`/`INVALIDATED` transitions, and
+prompt-injection argument rejection. No live production Agent Host, SQL
+deployment, or LLM call is claimed.
 
 
 ## Progressive Delegation boundary

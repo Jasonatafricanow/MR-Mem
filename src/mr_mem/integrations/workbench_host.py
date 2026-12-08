@@ -5,6 +5,7 @@ is not an irrevocable grant: every source read rechecks current permissions.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -138,3 +139,179 @@ class WorkbenchEventSourceReader(SourceRefReader):
         return self._resolver.render_event(
             context=self._context, event_id=ref.record_id
         )
+
+
+OPERATIONAL_NAMESPACE_SUFFIXES: tuple[str, ...] = (
+    ".op-receipt",
+    ".delivery-ack",
+    ".run-status",
+    ".timer-tick",
+)
+OPERATIONAL_SOURCE_KINDS: frozenset[str] = frozenset(
+    {
+        "operational_receipt",
+        "delivery_ack",
+        "tool_status",
+        "run_outcome",
+        "timer_tick",
+    }
+)
+_OPERATIONAL_EXACT_NAMESPACES: frozenset[str] = frozenset(
+    suffix.lstrip(".") for suffix in OPERATIONAL_NAMESPACE_SUFFIXES
+)
+
+
+class HostRecordResolver(Protocol):
+    """Generalized host-owned resolver for multi-namespace native sources."""
+
+    def current_record_ref(
+        self,
+        *,
+        context: BoundUserContext,
+        source_namespace: str,
+        session_id: str,
+        record_id: str,
+    ) -> SourceRef | None: ...
+
+    def render_record(
+        self,
+        *,
+        context: BoundUserContext,
+        source_namespace: str,
+        session_id: str,
+        record_id: str,
+    ) -> str | None: ...
+
+
+class _WrappedWorkbenchResolver:
+    """Adapt single-namespace WorkbenchEventResolver into HostRecordResolver."""
+
+    def __init__(self, resolver: WorkbenchEventResolver) -> None:
+        self._resolver = resolver
+
+    def _matches(
+        self, context: BoundUserContext, source_namespace: str, session_id: str
+    ) -> bool:
+        return (
+            source_namespace == WorkbenchEventSourceReader.NAMESPACE
+            and session_id == context.workspace_id
+        )
+
+    def current_record_ref(
+        self,
+        *,
+        context: BoundUserContext,
+        source_namespace: str,
+        session_id: str,
+        record_id: str,
+    ) -> SourceRef | None:
+        if not self._matches(context, source_namespace, session_id):
+            return None
+        return self._resolver.current_event_ref(context=context, event_id=record_id)
+
+    def render_record(
+        self,
+        *,
+        context: BoundUserContext,
+        source_namespace: str,
+        session_id: str,
+        record_id: str,
+    ) -> str | None:
+        if not self._matches(context, source_namespace, session_id):
+            return None
+        return self._resolver.render_event(context=context, event_id=record_id)
+
+
+def wrap_workbench_resolver(resolver: WorkbenchEventResolver) -> HostRecordResolver:
+    """Wrap a WorkbenchEventResolver for RoutingHostSourceReader."""
+    return _WrappedWorkbenchResolver(resolver)
+
+
+class RoutingHostSourceReader(SourceRefReader):
+    """Multi-namespace native source reader with fail-closed per-access reauthorization."""
+
+    def __init__(
+        self,
+        context: BoundUserContext,
+        authorizer: UserContextAuthorizer,
+        resolvers: Mapping[str, HostRecordResolver],
+        *,
+        enforce_workspace_session: bool = False,
+    ) -> None:
+        if type(enforce_workspace_session) is not bool:
+            raise ValueError("enforce_workspace_session must be bool")
+        self._context = context
+        self._authorizer = authorizer
+        self._resolvers: dict[str, HostRecordResolver] = {
+            _nonblank(ns, "source_namespace"): resolver for ns, resolver in resolvers.items()
+        }
+        self._enforce_workspace_session = enforce_workspace_session
+
+    def _lookup_resolver(self, scope: Scope, ref: SourceRef) -> HostRecordResolver | None:
+        if scope != self._context.scope or not ref.record_id:
+            return None
+        if self._enforce_workspace_session and ref.session_id != self._context.workspace_id:
+            return None
+        return self._resolvers.get(ref.source_namespace)
+
+    def _assert_authorized(self) -> None:
+        self._authorizer.assert_allowed(
+            principal_id=self._context.principal_id,
+            workspace_id=self._context.workspace_id,
+            user_id=self._context.user_id,
+            action=self._context.capability,
+        )
+
+    def current_ref(self, scope: Scope, ref: SourceRef) -> SourceRef | None:
+        resolver = self._lookup_resolver(scope, ref)
+        if resolver is None:
+            return None
+        self._assert_authorized()
+        current = resolver.current_record_ref(
+            context=self._context,
+            source_namespace=ref.source_namespace,
+            session_id=ref.session_id,
+            record_id=ref.record_id,
+        )
+        return current if current == ref else None
+
+    def render_source(self, scope: Scope, ref: SourceRef) -> str | None:
+        resolver = self._lookup_resolver(scope, ref)
+        if resolver is None:
+            return None
+        if self.current_ref(scope, ref) is None:
+            return None
+        # Recheck authorization after ref verification to close revocation races.
+        self._assert_authorized()
+        return resolver.render_record(
+            context=self._context,
+            source_namespace=ref.source_namespace,
+            session_id=ref.session_id,
+            record_id=ref.record_id,
+        )
+
+
+def assert_experiential_source(
+    refs: Sequence[SourceRef],
+    attributes: Sequence[tuple[str, str]] = (),
+) -> None:
+    """Reject operational receipts/acknowledgements from entering semantic memory."""
+    message = "operational receipts cannot be admitted as experiential semantic memory"
+    for ref in refs:
+        ns = ref.source_namespace.strip().casefold()
+        if (
+            ns in _OPERATIONAL_EXACT_NAMESPACES
+            or ns in OPERATIONAL_NAMESPACE_SUFFIXES
+            or any(ns.endswith(suffix) for suffix in OPERATIONAL_NAMESPACE_SUFFIXES)
+        ):
+            raise ValueError(message)
+    for pair in attributes:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            continue
+        key, value = pair
+        if (
+            key == "source_kind"
+            and isinstance(value, str)
+            and value.strip().casefold() in OPERATIONAL_SOURCE_KINDS
+        ):
+            raise ValueError(message)
