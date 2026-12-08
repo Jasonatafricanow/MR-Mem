@@ -2004,7 +2004,7 @@ class MemoryRuntime:
         from mr_mem_aml.line_read import STAMP
 
         ci = self.config.compile_input or {}
-        raw_quote_chars = ci.get("step1_step_quote_chars", 120)
+        raw_quote_chars = ci.get("step1_step_quote_chars", 0)
         quote_chars = max(0, int(raw_quote_chars)) if raw_quote_chars is not None else 0
         raw_quote_top_k = ci.get("step1_step_quote_top_k", 8)
         quote_top_k = max(0, int(raw_quote_top_k)) if raw_quote_top_k is not None else 0
@@ -2470,6 +2470,8 @@ class MemoryRuntime:
         ci = self.config.compile_input or {}
         raw_max_open = ci.get("max_open_stretch", 12)
         max_open = int(raw_max_open) if raw_max_open is not None else 0
+        split_oversize = bool(ci.get("split_oversize_stretches", False))
+        split_max_open = max_open if split_oversize else 0
         if not has_natural_breakpoint(
             sbs_breaks, len(open_sbs), flush_closed=flush_closed, max_open=max_open
         ):
@@ -2522,6 +2524,7 @@ class MemoryRuntime:
                     session_starts=session_starts,
                     flush_closed=flush_closed,
                     max_open=max_open,
+                    split_oversize=split_oversize,
                 ),
                 lang,
                 sbs,
@@ -2579,10 +2582,10 @@ class MemoryRuntime:
         open_summary_unsplit = got.get("open_summary") or ""
         open_from_unsplit = got.get("open_from")
         if (
-            max_open > 0
+            split_max_open > 0
             and not open_split
             and open_t
-            and len(open_mems) > max_open
+            and len(open_mems) > split_max_open
             and open_summary_unsplit
         ):
             open_split = True
@@ -2601,16 +2604,18 @@ class MemoryRuntime:
             open_summary_unsplit = ""
             open_from_unsplit = None
 
-        if max_open > 0:
+        if split_max_open > 0:
             expanded_stretches: list[dict] = []
             for s in raw_stretches:
                 o_idx = [i for i in (s.get("open_sbs") or ()) if 0 <= i < len(open_mems)]
                 s_idx = list(s["sbs"])
                 items = [("o", k) for k in o_idx] + [("s", i) for i in s_idx]
-                if len(items) <= max_open:
+                if len(items) <= split_max_open:
                     expanded_stretches.append(s)
                     continue
-                chunks = [items[p : p + max_open] for p in range(0, len(items), max_open)]
+                chunks = [
+                    items[p : p + split_max_open] for p in range(0, len(items), split_max_open)
+                ]
                 if any(kind == "o" for chunk in chunks[1:] for kind, _ in chunk) and open_t:
                     open_split = True
                 base_summary = str(s.get("summary") or "").strip()
@@ -2642,7 +2647,7 @@ class MemoryRuntime:
             for k in omitted_open:
                 standalone[open_mems[k].memory_id] = open_t
         kept_open_t = False
-        over_cap = max_open > 0 and (len(open_sbs) + len(sbs)) > max_open
+        over_cap = split_max_open > 0 and (len(open_sbs) + len(sbs)) > split_max_open
         last_stretch_info: tuple[str, str] | None = (
             (open_t, open_mems[-1].memory_id)
             if (not open_split and open_t and open_mems and open_summary_unsplit)
@@ -3106,11 +3111,31 @@ class MemoryRuntime:
                     continue
                 if not self._has_human_own_source(memory):
                     continue
-                mem_toks = _subst(self._wake_lex_text(memory))
+                mem_wake_text = self._wake_lex_text(memory)
+                mem_toks = _subst(mem_wake_text)
+                ptr = self._pointers.get(memory.memory_id) or {}
+                own_map = ptr.get("own") if isinstance(ptr.get("own"), dict) else None
+                is_chars = bool(ptr.get("chars"))
                 for sr in memory.provenance.source_refs:
                     m_raw = self.source.message_by_record(sr.record_id)
-                    if m_raw is not None and m_raw.role == "user":
-                        mem_toks |= _subst(m_raw.content)
+                    if m_raw is None or m_raw.role != "user":
+                        continue
+                    if own_map is not None:
+                        if sr.record_id not in own_map:
+                            continue
+                        own_sp = own_map[sr.record_id]
+                        if own_sp == []:
+                            continue
+                        if is_chars and own_sp is not None:
+                            spans = [
+                                [int(x[0]), int(x[1])]
+                                for x in own_sp
+                                if isinstance(x, list | tuple) and len(x) == 2
+                            ]
+                            if spans:
+                                mem_toks |= _subst(line_read.cut_chars(m_raw.content, spans))
+                            continue
+                    mem_toks |= _subst(m_raw.content)
                 reaffirm_at = (
                     self._evidence_time(memory)
                     or max(
@@ -3137,15 +3162,28 @@ class MemoryRuntime:
                             continue
                     except ValueError:
                         pass
-                    f_toks = _subst(self._wake_lex_text(f_mem))
+                    f_wake_text = self._wake_lex_text(f_mem)
+                    f_toks = _subst(f_wake_text)
                     shared = f_toks & mem_toks
                     is_match = False
                     if len(f_toks) >= 2:
-                        is_match = len(shared) >= 2 and (len(shared) / len(f_toks)) >= 0.55
+                        ratio = len(shared) / len(f_toks)
+                        is_match = (len(shared) >= 2 and ratio >= 0.70) or (
+                            len(shared) >= 6 and ratio >= 0.55
+                        )
                     elif len(f_toks) == 1:
                         single = next(iter(f_toks))
                         is_long_cjk = len(single) >= 2 and any(ord(c) > 127 for c in single)
                         is_match = (len(single) >= 4 or is_long_cjk) and single in mem_toks
+                    if is_match and self.embedding is not None:
+                        import numpy as np
+
+                        v_new = np.asarray(self._embed_cached(mem_wake_text), dtype=float)
+                        v_f = np.asarray(self._embed_cached(f_wake_text), dtype=float)
+                        denom = float(np.linalg.norm(v_new) * np.linalg.norm(v_f))
+                        sim = float(v_new @ v_f) / denom if denom > 0.0 else 0.0
+                        if sim < 0.68:
+                            is_match = False
                     if is_match:
                         if f_mem.lifecycle is not MemoryLifecycle.ACTIVE:
                             with self.core.canonical._transaction():

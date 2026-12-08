@@ -843,6 +843,7 @@ class SemanticCompiler:
         session_starts: set[int] | None = None,
         flush_closed: bool = False,
         max_open: int = 0,
+        split_oversize: bool = False,
     ) -> dict:
         """The stretch layer: a window's SBs cut into stretches, the closed ones summarized, and
         the steps in progress they settle (moves.parse_stretches). Touches no store.
@@ -864,6 +865,7 @@ class SemanticCompiler:
                 "open_settles": {},
             }
         oversize_retried = False
+        split_max_open = max_open if split_oversize else 0
 
         def check(d):
             nonlocal oversize_retried
@@ -877,7 +879,7 @@ class SemanticCompiler:
                     breaks=breaks,
                     session_starts=sessions,
                     flush_closed=flush_closed,
-                    max_open=max_open,
+                    max_open=split_max_open,
                     enforce_max_open=not oversize_retried,
                 )
             except ValueError as exc:
@@ -895,7 +897,7 @@ class SemanticCompiler:
                 breaks=breaks,
                 session_starts=sessions,
                 flush_closed=flush_closed,
-                max_open=max_open,
+                max_open=split_max_open,
             ),
             check,
             stage="stretch",
@@ -909,7 +911,7 @@ class SemanticCompiler:
             breaks=breaks,
             session_starts=sessions,
             flush_closed=flush_closed,
-            max_open=max_open,
+            max_open=split_max_open,
             enforce_max_open=False,
         )
 
