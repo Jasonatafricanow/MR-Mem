@@ -121,9 +121,7 @@ STEP1 = {
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
         '":"...","happened":true,"matter":"...","logic":null}}]}}\n'
         "\n"
-        "STEPS（更早的步骤；行末若附「原话参考」仅供核对指代、数值更新 updates、"
-        "事实冲突 contradicts、承接 after 与落定 settles，新产出的 SB 句干严禁违反规则"
-        "抄写具体数值、日期或代码）：\n{steps}\n\n"
+        "STEPS（更早的步骤）：\n{steps}\n\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
         "{context}\n"
         "\n"
@@ -192,9 +190,7 @@ STEP1 = {
         '{{"moves":[{{"msg":"M5","about":["M3","M4"],"situation":"...","move'
         '":"...","happened":true,"matter":"...","logic":null}}]}}\n'
         "\n"
-        'STEPS (earlier steps; any trailing "own-words ref" is read-only for verifying '
-        "coreference, numeric updates, factual contradicts, after, and settles — never violate "
-        "SB rules by copying raw numbers, dates, or code into new SB text):\n{steps}\n\n"
+        "STEPS (earlier steps):\n{steps}\n\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
         "{context}\n"
         "\n"
@@ -416,6 +412,24 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
 
+_STEP1_QUOTE_NOTE = {
+    "zh": (
+        "；行末若附「原话参考」仅供核对指代、数值更新 updates、"
+        "事实冲突 contradicts、承接 after 与落定 settles，新产出的 SB 句干严禁违反规则"
+        "抄写具体数值、日期或代码"
+    ),
+    "en": (
+        '; any trailing "own-words ref" is read-only for verifying coreference, '
+        "numeric updates, factual contradicts, after, and settles — never violate "
+        "SB rules by copying raw numbers, dates, or code into new SB text"
+    ),
+}
+
+
+def _has_step_quotes(steps: Sequence[str] | None) -> bool:
+    return bool(steps) and any(" | 原话参考: " in s or " | own-words ref: " in s for s in steps)
+
+
 def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequence[str] = ()) -> str:
     """new / context: {"role", "text", "time"?, "session"?}; NEW messages are M1, M2 ... in order.
     Sessions are marked A, B ... (order of first appearance) only when more than one is present."""
@@ -425,7 +439,21 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequenc
         if len(order) > 1
         else (lambda m: "")
     )
-    return STEP1[lang].format(
+    template = STEP1[lang]
+    if _has_step_quotes(steps):
+        if lang == "zh":
+            template = template.replace(
+                "STEPS（更早的步骤）：\n",
+                f"STEPS（更早的步骤{_STEP1_QUOTE_NOTE['zh']}）：\n",
+                1,
+            )
+        else:
+            template = template.replace(
+                "STEPS (earlier steps):\n",
+                f"STEPS (earlier steps{_STEP1_QUOTE_NOTE['en']}):\n",
+                1,
+            )
+    return template.format(
         steps="\n".join(steps) or "-",
         settlement_rule=SETTLEMENT_RULE[lang],
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
@@ -779,9 +807,7 @@ STEP1_TOPIC = {
         '不是自然断点的不写 break；人的消息里有贴进来的文字时加上 "pasted":"M3.2-M3.4"。）\n'
         "JSON 之后另起一行写 STOP: M<k>，k 是你编到的最后一条消息。\n"
         "\n"
-        "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent；"
-        "行末若附「原话参考」仅供核对指代、数值更新 updates、事实冲突 contradicts、"
-        "承接 after 与落定 settles，新产出的 SB 句干严禁违反规则抄写具体数值、日期或代码）：\n"
+        "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n"
         "{steps}\n"
         "\n"
         "CONTEXT（之前的消息，只供理解，不编译）：\n"
@@ -975,9 +1001,7 @@ STEP1_TOPIC = {
         "After the JSON write a line STOP: M<k>, the last message you compiled.\n"
         "\n"
         "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
-        'other agents; any trailing "own-words ref" is read-only for verifying coreference, '
-        "numeric updates, factual contradicts, after, and settles — never violate SB rules by "
-        "copying raw numbers, dates, or code into new SB text):\n"
+        "other agents):\n"
         "{steps}\n"
         "\n"
         "CONTEXT (earlier messages, for understanding only, not compiled):\n"
@@ -1112,6 +1136,22 @@ def step1_prompt_topic(
     if interleaved:
         marker = "\nSTEPS"
         template = template.replace(marker, _INTERLEAVED_NOTE[lang] + marker, 1)
+    if _has_step_quotes(steps):
+        if lang == "zh":
+            template = template.replace(
+                "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n",
+                "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent"
+                f"{_STEP1_QUOTE_NOTE['zh']}）：\n",
+                1,
+            )
+        else:
+            template = template.replace(
+                "STEPS (earlier steps to link to, not compiled; they may come from other sessions "
+                "or other agents):\n",
+                "STEPS (earlier steps to link to, not compiled; they may come from other sessions "
+                f"or other agents{_STEP1_QUOTE_NOTE['en']}):\n",
+                1,
+            )
     return template.format(
         settlement_rule=SETTLEMENT_RULE[lang],
         cap=ANSWER_SBS,
