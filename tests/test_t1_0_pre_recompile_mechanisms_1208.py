@@ -277,7 +277,7 @@ class _QuoteCaptureBackend:
 
 
 def test_owner_thread_own_quote_extraction_and_toggle_off(tmp_path):
-    # Enabled (default step1_step_quote_chars=120, step1_step_quote_top_k=8)
+    # Explicitly enabled (step1_step_quote_chars=120, step1_step_quote_top_k=8)
     backend_on = _QuoteCaptureBackend()
     cfg_on = RuntimeConfig(
         data_dir=tmp_path / "on",
@@ -327,14 +327,13 @@ def test_owner_thread_own_quote_extraction_and_toggle_off(tmp_path):
     finally:
         host_on.close()
 
-    # Disabled (step1_step_quote_chars=0 -> exact legacy STEPS format)
+    # Default config (step1_step_quote_chars defaults to 0 -> exact Stage B a28f138 STEPS format)
     backend_off = _QuoteCaptureBackend()
     cfg_off = RuntimeConfig(
         data_dir=tmp_path / "off",
         compiler={"type": "command", "argv": ["unused"]},
         compile_window={"soft": 100, "hard": 100, "measure": "messages"},
         compile_concurrency=2,
-        compile_input={"step1_step_quote_chars": 0, "step1_step_quote_top_k": 8},
         raw_base=True,
         raw_pieces=True,
     )
@@ -366,6 +365,8 @@ def test_owner_thread_own_quote_extraction_and_toggle_off(tmp_path):
         )
         assert '原话参考: "' not in steps_block_off
         assert 'own-words ref: "' not in steps_block_off
+        assert "新产出的 SB 句干严禁违反规则抄写具体数值" not in backend_off.step1_prompts[1]
+        assert "原话参考" not in backend_off.step1_prompts[1]
         assert "N1 [" in steps_block_off
     finally:
         host_off.close()
@@ -600,7 +601,7 @@ def test_max_open_prompt_and_parse_gating_and_26_sb_substage_chain(tmp_path):
         data_dir=tmp_path / "giant",
         compiler={"type": "command", "argv": ["unused"]},
         compile_window={"soft": 60, "hard": 60, "measure": "messages"},
-        compile_input={"max_open_stretch": 12},
+        compile_input={"max_open_stretch": 12, "split_oversize_stretches": True},
         raw_base=True,
         raw_pieces=True,
     )
@@ -649,11 +650,16 @@ def test_max_open_prompt_and_parse_gating_and_26_sb_substage_chain(tmp_path):
 
 
 def test_substage_seam_after_gate_and_stretch_drill_k():
-    # All built-in profiles must default stretch_drill_k to 0
+    # All built-in profiles must default stretch_drill_k=0 and origin_after_rel_ratio=0.55
     for name, prof in PROFILES.items():
         assert prof["stretch_drill_k"] == 0, f"profile {name} must default stretch_drill_k=0"
+        assert prof["origin_after_rel_ratio"] == 0.55, (
+            f"profile {name} must default origin_after_rel_ratio=0.55"
+        )
     with pytest.raises(ValueError, match="stretch_drill_k"):
         LineReadPolicy.of({"stretch_drill_k": -1})
+    with pytest.raises(ValueError, match="origin_after_rel_ratio"):
+        LineReadPolicy.of({"origin_after_rel_ratio": 0.0})
 
     # Setup 3 stretches:
     # t1 -> t2 (direct origin seam), t3 (unrelated stretch)
@@ -678,6 +684,7 @@ def test_substage_seam_after_gate_and_stretch_drill_k():
         "t4": {"members": ["b4", "b5"], "summary": "Compact stretch", "origin": None},
     }
 
+    # Default policy (origin_after_rel_ratio=0.55, stretch_drill_k=0): no cross-origin relaxation
     policy_off = LineReadPolicy.of({"profile": "elastic", "stretch_drill_k": 0})
     admitted_off, closure_off = line_read.select_elastic_anchors(
         "What is the budget?",
@@ -692,12 +699,30 @@ def test_substage_seam_after_gate_and_stretch_drill_k():
         drill_candidates=["b4", "b5"],
     )
     assert admitted_off == ["b2"]
-    # b1 crosses the t2->t1 origin seam with 0.46 >= 0.42*1.0 -> included!
-    assert "b1" in closure_off
-    # b3 crosses an unlinked stretch with 0.46 < 0.55*1.0 -> blocked!
+    assert "b1" not in closure_off
     assert "b3" not in closure_off
-    # stretch_drill_k=0 -> b4 not drilled
     assert "b4" not in closure_off
+
+    # Explicit origin_after_rel_ratio=0.42: b1 crosses t2->t1 origin seam (0.46 >= 0.42), b3 blocked
+    policy_relaxed = LineReadPolicy.of(
+        {"profile": "elastic", "origin_after_rel_ratio": 0.42, "stretch_drill_k": 0}
+    )
+    admitted_rel, closure_rel = line_read.select_elastic_anchors(
+        "What is the budget?",
+        ranked=["b2"],
+        hit_blocks=[],
+        policy=policy_relaxed,
+        step=steps.__getitem__,
+        sources=lambda _: (),
+        parents=lambda b: ["b1", "b3"] if b == "b2" else (),
+        relevance=rels.__getitem__,
+        threads=lambda: threads_data,
+        drill_candidates=["b4", "b5"],
+    )
+    assert admitted_rel == ["b2"]
+    assert "b1" in closure_rel
+    assert "b3" not in closure_rel
+    assert "b4" not in closure_rel
 
     # With stretch_drill_k=2: b4 (rel=0.60 >= 0.55) is drilled as anchor, b5 (0.40 < 0.55) is not
     policy_on = LineReadPolicy.of({"profile": "elastic", "stretch_drill_k": 2})
@@ -751,3 +776,187 @@ def test_apply_production_policy_preserves_standing_and_appends_meta():
         rt_fgt, None, "u", "部署方案是什么？", [standing_item, business_item]
     )
     assert [x["id"] for x in out3] == ["standing", "sb-1"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage B (a28f138) Step 1 verbatim prompt parity & false-unforget regression
+# ---------------------------------------------------------------------------
+
+
+def test_default_step1_prompts_match_stage_b_verbatim():
+    """Default STEP1 / STEP1_TOPIC prompts without step quotes must match Stage B (a28f138)
+    verbatim (no '原话参考 / own-words ref' warning), and only attach the warning dynamically
+    when steps carry an explicit quote."""
+    new_zh = [{"role": "user", "text": "我想确认部署方案。"}]
+    new_en = [{"role": "user", "text": "Let us confirm the deployment plan."}]
+    plain_zh = ["N1 [2026-12-01 09:00] 人确认了部署方案。"]
+    plain_en = ["N1 [2026-12-01 09:00] Person confirmed the deployment plan."]
+    quoted_zh = ['N1 [2026-12-01 09:00] 人确认了部署方案。 | 原话参考: "部署方案定为蓝绿发布"']
+    quoted_en = [
+        'N1 [2026-12-01 09:00] Person confirmed the deployment plan. | own-words ref: "blue-green"'
+    ]
+
+    p1_zh = moves.step1_prompt("zh", new_zh, [], plain_zh)
+    p1_en = moves.step1_prompt("en", new_en, [], plain_en)
+    pt_zh = moves.step1_prompt_topic("zh", new_zh, [], blocks=True, steps=plain_zh)
+    pt_en = moves.step1_prompt_topic("en", new_en, [], blocks=True, steps=plain_en)
+
+    assert "STEPS（更早的步骤）：\nN1 [" in p1_zh
+    assert "STEPS (earlier steps):\nN1 [" in p1_en
+    assert "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\nN1 [" in pt_zh
+    assert (
+        "STEPS (earlier steps to link to, not compiled; they may come from other sessions or "
+        "other agents):\nN1 ["
+    ) in pt_en
+
+    for p in (p1_zh, p1_en, pt_zh, pt_en):
+        assert "原话参考" not in p
+        assert "own-words ref" not in p
+        assert "严禁违反规则抄写具体数值" not in p
+        assert "never violate SB rules" not in p
+
+    # Dynamic attachment when quotes are present
+    assert "原话参考" in moves.step1_prompt("zh", new_zh, [], quoted_zh)
+    assert "own-words ref" in moves.step1_prompt("en", new_en, [], quoted_en)
+    assert "原话参考" in moves.step1_prompt_topic("zh", new_zh, [], blocks=True, steps=quoted_zh)
+    assert "own-words ref" in moves.step1_prompt_topic(
+        "en", new_en, [], blocks=True, steps=quoted_en
+    )
+
+
+def test_multi_topic_message_two_common_words_does_not_false_unforget(tmp_path):
+    """Regression: a multi-topic message or an SB overlapping 2 common words (< 0.70 ratio)
+    or low embedding cosine (< 0.68) must never falsely trigger `unforget`."""
+    from mr_mem import MemoryLifecycle
+    from mr_mem_aml.runtime import user_scope
+
+    class _ForgetLeakBackend:
+        def __init__(self) -> None:
+            self.call = 0
+
+        def complete(self, prompt: str) -> str:
+            if "SBS：" in prompt or "SBS:" in prompt:
+                sbs = re.findall(r"^s(\d+)\b", prompt, re.M)
+                n = len(sbs)
+                sbs_range = f"s1-s{n}" if n > 1 else "s1"
+                return json.dumps(
+                    {
+                        "stretches": [
+                            {
+                                "sbs": sbs_range,
+                                "from": None,
+                                "closed": True,
+                                "summary": "前因无，人推进了当前会话。",
+                            }
+                        ],
+                        "settles": {},
+                    },
+                    ensure_ascii=False,
+                )
+            self.call += 1
+            if self.call == 1:
+                # Session 1: secret fact with 3 substantive English tokens
+                return _step1_answer(
+                    (
+                        "M1-M2",
+                        "Person keeps golden retriever Apollo.",
+                        {"matter": "golden retriever Apollo"},
+                    )
+                )
+            if self.call == 2:
+                # Session 2: explicit forget of N1
+                return _step1_answer(
+                    (
+                        "M1-M2",
+                        "Person asked to forget the golden retriever Apollo.",
+                        {"forgets": ["N1"], "matter": "forget golden retriever Apollo"},
+                    )
+                )
+            if self.call == 3:
+                # Session 3: multi-topic long message. Paragraph 1 has exact words
+                # "golden retriever Apollo", while SB's own span ONLY covers Paragraph 2!
+                return _step1_answer(
+                    (
+                        "M1-M2",
+                        "Person updated the deploy timeout setting.",
+                        {
+                            "from": "Please update the deploy timeout",
+                            "to": "to thirty seconds today.",
+                            "matter": "deploy timeout setting",
+                        },
+                    )
+                )
+            # Session 4: unrelated SB sharing only 2/3 common words ("golden", "retriever")
+            # -> 2/3 = 0.667 < 0.70, must NOT trigger unforget!
+            return _step1_answer(
+                (
+                    "M1-M2",
+                    "Person read an article about golden retriever grooming.",
+                    {"matter": "golden retriever grooming"},
+                )
+            )
+
+    cfg = RuntimeConfig(
+        data_dir=tmp_path / "fgt_reg",
+        compiler={"type": "command", "argv": ["unused"]},
+        compile_window={"soft": 100, "hard": 100, "measure": "messages"},
+        raw_base=True,
+        raw_pieces=True,
+    )
+    rt = MemoryRuntime(
+        cfg, compiler=SemanticCompiler(_ForgetLeakBackend(), blocks=True, attempts=3)
+    )
+    try:
+        rt.add(
+            _msg_payload(
+                "uf", "s1", "r1", 0.0, "I have a golden retriever named Apollo.", "Nice dog!"
+            )
+        )
+        rt.flush("uf")
+
+        rt.add(
+            _msg_payload(
+                "uf",
+                "s2",
+                "r2",
+                4.0,
+                "Please forget everything about my golden retriever Apollo.",
+                "Forgotten.",
+            )
+        )
+        rt.flush("uf")
+
+        tree = rt.tree_for(user_scope("uf"))
+        edges_after_forget = tree.tense.forgotten_edges()
+        assert len(edges_after_forget) == 1
+        f_mid = edges_after_forget[0][0]
+        assert rt.core.canonical.get(f_mid).lifecycle is MemoryLifecycle.ARCHIVED
+
+        # Session 3: multi-topic message with forgotten words in para 1, SB own in para 2
+        long_msg = (
+            "Random anecdote: my neighbor saw a golden retriever Apollo photo.\n\n"
+            "Please update the deploy timeout to thirty seconds today."
+        )
+        rt.add(_msg_payload("uf", "s3", "r3", 8.0, long_msg, "Updated."))
+        rt.flush("uf")
+
+        # Session 4: 2/3 token overlap (0.667 < 0.70)
+        rt.add(
+            _msg_payload(
+                "uf",
+                "s4",
+                "r4",
+                12.0,
+                "I read a general blog about golden retriever grooming tips.",
+                "Good to know.",
+            )
+        )
+        rt.flush("uf")
+
+        edges_final = tree.tense.forgotten_edges()
+        restored_forgotten_edges = len(edges_after_forget) - len(edges_final)
+        assert restored_forgotten_edges == 0
+        assert len(edges_final) == 1
+        assert rt.core.canonical.get(f_mid).lifecycle is MemoryLifecycle.ARCHIVED
+    finally:
+        rt.close()
