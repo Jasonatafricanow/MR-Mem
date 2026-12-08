@@ -568,20 +568,31 @@ class RuntimeHost:
             and runtime.decision.notes
             and (mode or runtime.config.search_mode) == "path_a"
         ):
-            # the decision model's calls off the owner thread; the hits read on it
-            question, hits, lang = self.call(runtime.decision_hits, payload)
-            note = runtime.decision.note(question, hits, lang)
-            if note:
-                from mr_mem_aml.runtime import _within
+            data = found.get("data") or []
+            only_meta = bool(data) and all(
+                str(item.get("id") or "").startswith("meta:") for item in data
+            )
+            if not only_meta:
+                # the decision model's calls off the owner thread; the hits read on it
+                question, hits, lang = self.call(runtime.decision_hits, payload)
+                if hits:
+                    note = runtime.decision.note(question, hits, lang)
+                    if note:
+                        from mr_mem_aml.runtime import _within
 
-                first = found["data"][0]["score"] if found["data"] else 0.0
-                found["data"] = _within(  # within top_k, the furthest stretch summary out first
-                    [
-                        {"id": "decision-note", "content": note, "score": float(first) + 1.0},
-                        *found["data"],
-                    ],
-                    payload.get("top_k", 100),
-                )
+                        first = data[0]["score"] if data else 0.0
+                        # within top_k, the furthest stretch summary out first
+                        found["data"] = _within(
+                            [
+                                {
+                                    "id": "decision-note",
+                                    "content": note,
+                                    "score": float(first) + 1.0,
+                                },
+                                *data,
+                            ],
+                            payload.get("top_k", 100),
+                        )
         return found
 
     def discover(self, payload: object) -> dict:
