@@ -94,26 +94,41 @@ def _has_store_files(directory: Path) -> bool:
     )
 
 
-def _discover_stores(root: Path, user_id: str | None) -> tuple[str, list[Path]]:
+def _discover_stores(
+    root: Path, user_id: str | None, tenant_isolation: str | None = None
+) -> tuple[str, list[Path]]:
     if not root.exists():
         raise FileNotFoundError(f"data_dir does not exist: {root}")
     if not root.is_dir():
         raise NotADirectoryError(f"data_dir is not a directory: {root}")
 
-    if _has_store_files(root):
-        return "shared", [root]
-
     tenants_root = root / "tenants"
-    if tenants_root.is_dir():
-        if user_id is not None:
+    all_tenant_dirs = (
+        sorted(d for d in tenants_root.iterdir() if d.is_dir() and _has_store_files(d))
+        if tenants_root.is_dir()
+        else []
+    )
+
+    def _select_tenant_dirs() -> list[Path]:
+        if user_id is not None and tenants_root.is_dir():
             candidate = tenant_data_dir(root, user_id)
             if candidate.is_dir() and _has_store_files(candidate):
-                return "per_user", [candidate]
-        dirs = sorted(
-            d for d in tenants_root.iterdir() if d.is_dir() and _has_store_files(d)
-        )
-        return "per_user", dirs
+                return [candidate]
+        return list(all_tenant_dirs)
 
+    if tenant_isolation == "per_user":
+        return "per_user", _select_tenant_dirs()
+
+    if tenant_isolation == "shared":
+        return ("shared", [root]) if _has_store_files(root) else ("empty", [])
+
+    has_root = _has_store_files(root)
+    if has_root and all_tenant_dirs:
+        return "mixed", [root, *_select_tenant_dirs()]
+    if has_root:
+        return "shared", [root]
+    if tenants_root.is_dir():
+        return "per_user", _select_tenant_dirs()
     return "empty", []
 
 
@@ -143,15 +158,20 @@ def _has_own_pointer(attrs: dict[str, Any]) -> bool:
 
 
 def collect_structural_telemetry(
-    data_dir: Path | str, *, user_id: str | None = None
+    data_dir: Path | str,
+    *,
+    user_id: str | None = None,
+    tenant_isolation: str | None = None,
 ) -> dict[str, Any]:
     """Scan a compiled MR-Mem store read-only and return 6 structural metric groups."""
     root = Path(data_dir)
     if user_id is not None and (not isinstance(user_id, str) or not user_id.strip()):
         raise ValueError("user_id must be a nonempty string when provided")
+    if tenant_isolation is not None and tenant_isolation not in ("shared", "per_user"):
+        raise ValueError("tenant_isolation must be 'shared' or 'per_user' when provided")
     target_user = user_id.strip() if user_id is not None else None
 
-    layout, store_dirs = _discover_stores(root, target_user)
+    layout, store_dirs = _discover_stores(root, target_user, tenant_isolation)
 
     users: set[str] = set()
     requests_count = 0

@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -185,6 +185,7 @@ class HostMemoryEngine:
         origin_runtime_id: str = "host-seam",
         clock: Clock | None = None,
         lce: Any | None = None,
+        lce_factory: Callable[[Scope], Any] | None = None,
         embed: Embed | None = None,
         extra_retrieval: RetrievalProvider | None = None,
         read_policy: ReadPolicy | None = None,
@@ -194,6 +195,8 @@ class HostMemoryEngine:
         self.origin_runtime_id = origin_runtime_id
         self.clock: Clock = clock if clock is not None else _UtcSystemClock()
         self.lce = lce
+        self._lce_factory = lce_factory
+        self._scoped_lce: dict[Scope, Any] = {}
         self.embed = embed
         self.extra_retrieval = extra_retrieval
         self.read_policy = (
@@ -277,7 +280,30 @@ class HostMemoryEngine:
             reader=reader,
         )
 
+    def lce_for_scope(self, scope: Scope) -> Any | None:
+        """Return the scope-isolated LCE instance for ``scope``."""
+        if self._lce_factory is not None:
+            instance = self._scoped_lce.get(scope)
+            if instance is None:
+                instance = self._lce_factory(scope)
+                self._scoped_lce[scope] = instance
+            if instance is not None:
+                lce_scope = getattr(instance, "scope", None)
+                if lce_scope is not None and lce_scope != scope:
+                    raise PermissionError("LCE instance scope mismatch")
+            return instance
+        if self.lce is not None:
+            lce_scope = getattr(self.lce, "scope", None)
+            if lce_scope is not None and lce_scope != scope:
+                raise PermissionError("LCE instance scope mismatch")
+        return self.lce
+
     def close(self) -> None:
+        for instance in self._scoped_lce.values():
+            closer = getattr(instance, "close", None)
+            if callable(closer):
+                closer()
+        self._scoped_lce.clear()
         self._core.close()
 
     def __enter__(self) -> HostMemoryEngine:
@@ -426,7 +452,7 @@ class BoundMemorySession:
             ingest = apply_block_signals(
                 canonical=self._engine.core.canonical,
                 products=self._engine.core.products,
-                lce=self._engine.lce,
+                lce=self._engine.lce_for_scope(self._context.scope),
                 scope=self._context.scope,
                 blocks=(
                     BlockSignals(
@@ -490,7 +516,7 @@ class BoundMemorySession:
             reader = PathAReader(
                 canonical_path=self._engine.canonical_path,
                 retrieval=retrieval,
-                lce=self._engine.lce,
+                lce=self._engine.lce_for_scope(self._context.scope),
                 policy=self._engine.read_policy,
                 render_source=_as_of_render_source,
                 embed=self._engine.embed,
@@ -516,7 +542,7 @@ class BoundMemorySession:
         reader = PathAReader(
             canonical_path=self._engine.canonical_path,
             retrieval=retrieval,
-            lce=self._engine.lce,
+            lce=self._engine.lce_for_scope(self._context.scope),
             policy=self._engine.read_policy,
             render_source=_live_render_source,
             embed=self._engine.embed,
