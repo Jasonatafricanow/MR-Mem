@@ -99,6 +99,45 @@ CONFLICT_WITH = {
     "zh": "（与 {} 显式冲突）",
     "en": "(explicitly contradicts {})",
 }
+META_FORGOTTEN_TOMBSTONE = {
+    "zh": (
+        "【记忆库状态：与当前问题相关的历史记录已按用户此前的遗忘指令封存；"
+        "请勿提及、复述或追问已要求遗忘的事项】"
+    ),
+    "en": (
+        "[Memory status: Matching historical records were sealed per the person's earlier "
+        "forget request; do not mention, reconstruct, or ask follow-up questions about "
+        "forgotten items]"
+    ),
+}
+META_NO_RECORDED_EVIDENCE = {
+    "zh": (
+        "【记忆库状态：当前用户的历史记录中未检索到与该问题相关的已存证据；"
+        "请勿凭空编造未记录的过往事实】"
+    ),
+    "en": (
+        "[Memory status: No recorded evidence matching this query was found in the person's "
+        "history; do not fabricate unrecorded past facts]"
+    ),
+}
+
+
+def policy_meta_item(kind: str, lang: str) -> dict:
+    """Build a zero-score production_assistant status item (never emitted in aml_benchmark)."""
+    loc = "zh" if lang == "zh" else "en"
+    if kind == "forgotten_tombstone":
+        return {
+            "id": "meta:forgotten_tombstone",
+            "content": META_FORGOTTEN_TOMBSTONE[loc],
+            "score": 0.0,
+        }
+    if kind == "no_recorded_evidence":
+        return {
+            "id": "meta:no_recorded_evidence",
+            "content": META_NO_RECORDED_EVIDENCE[loc],
+            "score": 0.0,
+        }
+    raise ValueError(f"unknown policy meta kind: {kind}")
 FORGOT = re.compile(
     r"\bforget\b|\bforgotten\b|忘掉|忘记|忘了", re.I
 )  # an SB written as a request to forget
@@ -1844,6 +1883,7 @@ def compose(
     matter_text: Callable[[str], str] | None = None,
     all_records: Sequence[str] = (),
     pre_seal_hits: tuple[dict[str, int], dict[str, int]] | None = None,
+    policy_profile: str = "aml_benchmark",
 ) -> list[dict]:
     """Evidence items: the person's standing instructions and preferences first, whatever the
     question (they apply to what is asked, not to what it is about), then Line pieces ("line"),
@@ -2323,7 +2363,7 @@ def compose(
                 )
 
             emitted_rest = list(rest)
-            emitted_forget = list(forget)
+            emitted_forget = [] if policy_profile == "production_assistant" else list(forget)
             standing_raw_lines = [ln for _, _, ln in standing_raw_entries]
             kept_raw_records: set[str] = {r for r, _, _ in standing_raw_entries}
             text = _render_st(emitted_rest, standing_raw_lines, emitted_forget)
