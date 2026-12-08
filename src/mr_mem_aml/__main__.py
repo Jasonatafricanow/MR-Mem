@@ -75,29 +75,98 @@ def _check(config: RuntimeConfig, *, check_decision: bool = False) -> int:
     return 0 if ok else 1
 
 
-def _backfill(config: RuntimeConfig, override: str | None, user: str | None) -> int:
-    """Recompile the windows deferred by refusals or failed validation (see /health)."""
+def _build_override_compiler(config: RuntimeConfig, override: str | None):
+    if not override:
+        return None
     from pathlib import Path
 
     from mr_mem_aml.compiler import SemanticCompiler
-    from mr_mem_aml.runtime import MemoryRuntime, build_backend
+    from mr_mem_aml.runtime import build_backend
+
+    spec = json.loads(Path(override).read_text(encoding="utf-8"))
+    spec = spec.get("compiler", spec)
+    ci = config.compile_input or {}
+    return SemanticCompiler(
+        build_backend(spec),
+        scene=config.scene,
+        assistant_head=ci.get("assistant_head", 0),
+        agent_steps=bool(ci.get("agent_steps", True)),
+        allow_interleaved=bool(ci.get("allow_interleaved", False)),
+        blocks=bool(ci.get("blocks", config.scene == "chat")),
+        tz_minutes=config.tz_minutes,
+    )
+
+
+def _has_backfill_store(directory) -> bool:
+    return (directory / "aml_source.sqlite").is_file() or (directory / "memory.sqlite").is_file()
+
+
+def _backfill(config: RuntimeConfig, override: str | None, user: str | None) -> int:
+    """Recompile the windows deferred by refusals or failed validation (see /health)."""
+    import dataclasses
+    from pathlib import Path
+
+    from mr_mem_aml.config import tenant_data_dir
+    from mr_mem_aml.runtime import MemoryRuntime
+
+    compiler = _build_override_compiler(config, override)
+
+    if config.tenant_isolation == "per_user":
+        if user is not None:
+            tdir = tenant_data_dir(config.data_dir, user)
+            if not tdir.is_dir() or not _has_backfill_store(tdir):
+                print(
+                    json.dumps(
+                        {"status": "ok", "done": [], "deferred": []},
+                        ensure_ascii=False,
+                        indent=1,
+                    )
+                )
+                return 0
+            tenant_cfg = dataclasses.replace(
+                config, data_dir=tdir, tenant_isolation="shared"
+            )
+            runtime = MemoryRuntime(tenant_cfg)
+            try:
+                result = runtime.backfill(compiler=compiler, user_id=user)
+            finally:
+                runtime.close()
+            print(json.dumps(result, ensure_ascii=False, indent=1))
+            return 0 if not result["deferred"] else 1
+
+        tenants_root = Path(config.data_dir) / "tenants"
+        tenant_dirs = (
+            sorted(d for d in tenants_root.iterdir() if d.is_dir() and _has_backfill_store(d))
+            if tenants_root.is_dir()
+            else []
+        )
+        all_done: list[str] = []
+        all_deferred: list[str] = []
+        per_tenant: dict[str, dict] = {}
+        for tdir in tenant_dirs:
+            tenant_cfg = dataclasses.replace(
+                config, data_dir=tdir, tenant_isolation="shared"
+            )
+            runtime = MemoryRuntime(tenant_cfg)
+            try:
+                res = runtime.backfill(compiler=compiler, user_id=None)
+            finally:
+                runtime.close()
+            all_done.extend(res["done"])
+            all_deferred.extend(res["deferred"])
+            per_tenant[tdir.name] = res
+        summary = {
+            "status": "ok",
+            "done": all_done,
+            "deferred": all_deferred,
+            "tenants_scanned": len(tenant_dirs),
+            "tenants": per_tenant,
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=1))
+        return 0 if not all_deferred else 1
 
     runtime = MemoryRuntime(config)
     try:
-        compiler = None
-        if override:
-            spec = json.loads(Path(override).read_text(encoding="utf-8"))
-            spec = spec.get("compiler", spec)
-            ci = config.compile_input or {}
-            compiler = SemanticCompiler(
-                build_backend(spec),
-                scene=config.scene,
-                assistant_head=ci.get("assistant_head", 0),
-                agent_steps=bool(ci.get("agent_steps", True)),
-                allow_interleaved=bool(ci.get("allow_interleaved", False)),
-                blocks=bool(ci.get("blocks", config.scene == "chat")),
-                tz_minutes=config.tz_minutes,
-            )
         result = runtime.backfill(compiler=compiler, user_id=user)
     finally:
         runtime.close()
@@ -149,8 +218,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("telemetry needs --data-dir or --config")
         from mr_mem_aml.telemetry import collect_structural_telemetry
 
-        target_dir = args.data_dir if args.data_dir else RuntimeConfig.load(args.config).data_dir
-        report = collect_structural_telemetry(target_dir, user_id=args.user)
+        cfg = RuntimeConfig.load(args.config) if args.config else None
+        target_dir = args.data_dir if args.data_dir else cfg.data_dir
+        tenant_isolation = cfg.tenant_isolation if cfg is not None else None
+        report = collect_structural_telemetry(
+            target_dir, user_id=args.user, tenant_isolation=tenant_isolation
+        )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     if not args.config:
