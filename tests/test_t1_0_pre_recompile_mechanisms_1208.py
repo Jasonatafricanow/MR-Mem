@@ -1,4 +1,4 @@
-"""Offline T1-0 acceptance tests for pre-recompile mechanism fixes and T1-1 breakthroughs."""
+"""Offline acceptance tests for T1-0 production mechanism fixes and Stage B prompt parity."""
 
 from __future__ import annotations
 
@@ -10,12 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-import pytest
-
-from mr_mem_aml import line_read, moves
+from mr_mem_aml import moves
 from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.line_read import PROFILES, LineReadPolicy, Step
 from mr_mem_aml.runtime import MemoryRuntime
 from mr_mem_aml.server import RuntimeHost
 
@@ -226,205 +223,7 @@ def test_single_user_episodes_strictly_serial_and_multi_user_concurrent(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# 2. Owner-thread own_quote pre-extraction & Step 1 woken STEPS read-only ref
-# ---------------------------------------------------------------------------
-
-
-class _QuoteCaptureBackend:
-    def __init__(self) -> None:
-        self.step1_prompts: list[str] = []
-
-    def complete(self, prompt: str) -> str:
-        if "SBS：" in prompt or "SBS:" in prompt:
-            sbs = re.findall(r"^s(\d+)\b", prompt, re.M)
-            n = len(sbs)
-            sbs_range = f"s1-s{n}" if n > 1 else "s1"
-            return json.dumps(
-                {
-                    "stretches": [
-                        {
-                            "sbs": sbs_range,
-                            "from": None,
-                            "closed": True,
-                            "summary": "前因无，人确认了测试参数。",
-                        }
-                    ],
-                    "settles": {},
-                },
-                ensure_ascii=False,
-            )
-        self.step1_prompts.append(prompt)
-        if "PASTED_SECRET_BLOCK" in prompt:
-            return _step1_answer(
-                (
-                    "M1-M2",
-                    "人决定把数据库连接池上限调高并转贴了日志。",
-                    {
-                        "from": "我决定把数据库",
-                        "to": "调到 64 个。",
-                        "pasted": "M1.2",
-                        "matter": "数据库连接池上限调整方案",
-                    },
-                )
-            )
-        return _step1_answer(
-            (
-                "M1-M2",
-                "人询问数据库连接池配置是否需要修改。",
-                {"matter": "询问数据库连接池配置"},
-            )
-        )
-
-
-def test_owner_thread_own_quote_extraction_and_toggle_off(tmp_path):
-    # Explicitly enabled (step1_step_quote_chars=120, step1_step_quote_top_k=8)
-    backend_on = _QuoteCaptureBackend()
-    cfg_on = RuntimeConfig(
-        data_dir=tmp_path / "on",
-        compiler={"type": "command", "argv": ["unused"]},
-        compile_window={"soft": 100, "hard": 100, "measure": "messages"},
-        compile_concurrency=2,
-        compile_input={"step1_step_quote_chars": 120, "step1_step_quote_top_k": 8},
-        raw_base=True,
-        raw_pieces=True,
-    )
-    host_on = RuntimeHost(
-        lambda: MemoryRuntime(
-            cfg_on, compiler=SemanticCompiler(backend_on, blocks=True, attempts=3)
-        )
-    )
-    try:
-        user_msg_1 = (
-            "我决定把数据库连接池\n   上限调到 64 个。\n\n"
-            "PASTED_SECRET_BLOCK_DO_NOT_LEAK 999999"
-        )
-        ai_msg_1 = "AI_SECRET_REPLY_DO_NOT_LEAK 888888"
-        host_on.add(_msg_payload("uq", "s1", "r1", 0.0, user_msg_1, ai_msg_1))
-        host_on.flush("uq")
-
-        # Next session wakes s1's SB via lexical match on "数据库连接池"
-        host_on.add(
-            _msg_payload(
-                "uq",
-                "s2",
-                "r2",
-                5.0,
-                "我今天想再确认一下数据库连接池的上限设置。",
-                "好的，马上核对。",
-            )
-        )
-        host_on.flush("uq")
-        assert len(backend_on.step1_prompts) == 2
-        steps_block = (
-            backend_on.step1_prompts[1].split("STEPS", 1)[1].split("CONTEXT", 1)[0]
-        )
-        assert '原话参考: "' in steps_block
-        assert "上限调到 64 个" in steps_block
-        assert "PASTED_SECRET_BLOCK_DO_NOT_LEAK" not in steps_block
-        assert "AI_SECRET_REPLY_DO_NOT_LEAK" not in steps_block
-        # Verify guardrail is present in prompt
-        assert "新产出的 SB 句干严禁违反规则抄写具体数值" in backend_on.step1_prompts[1]
-    finally:
-        host_on.close()
-
-    # Default config (step1_step_quote_chars defaults to 0 -> exact Stage B a28f138 STEPS format)
-    backend_off = _QuoteCaptureBackend()
-    cfg_off = RuntimeConfig(
-        data_dir=tmp_path / "off",
-        compiler={"type": "command", "argv": ["unused"]},
-        compile_window={"soft": 100, "hard": 100, "measure": "messages"},
-        compile_concurrency=2,
-        raw_base=True,
-        raw_pieces=True,
-    )
-    host_off = RuntimeHost(
-        lambda: MemoryRuntime(
-            cfg_off, compiler=SemanticCompiler(backend_off, blocks=True, attempts=3)
-        )
-    )
-    try:
-        user_msg_1 = (
-            "我决定把数据库连接池\n   上限调到 64 个。\n\n"
-            "PASTED_SECRET_BLOCK_DO_NOT_LEAK 999999"
-        )
-        host_off.add(_msg_payload("uq", "s1", "r1", 0.0, user_msg_1, "AI_SECRET_REPLY"))
-        host_off.flush("uq")
-        host_off.add(
-            _msg_payload(
-                "uq",
-                "s2",
-                "r2",
-                5.0,
-                "我今天想再确认一下数据库连接池的上限设置。",
-                "好的。",
-            )
-        )
-        host_off.flush("uq")
-        steps_block_off = (
-            backend_off.step1_prompts[1].split("STEPS", 1)[1].split("CONTEXT", 1)[0]
-        )
-        assert '原话参考: "' not in steps_block_off
-        assert 'own-words ref: "' not in steps_block_off
-        assert "新产出的 SB 句干严禁违反规则抄写具体数值" not in backend_off.step1_prompts[1]
-        assert "原话参考" not in backend_off.step1_prompts[1]
-        assert "N1 [" in steps_block_off
-    finally:
-        host_off.close()
-
-
-def test_link_steps_quote_top_k_only_woken_not_immediate_recent():
-    """Pure in-memory _link_steps attaches own_quote only to woken entries up to quote_top_k,
-    never to immediate recent[-6:] entries, and respects English label."""
-    rt = SimpleNamespace(embedding=None, _same_step=lambda a, b: False)
-    pool = {}
-    base = T0
-    # 6 immediate recent entries in current session (mine=True)
-    for i in range(6):
-        pool[f"rec_{i}"] = {
-            "id": f"rec_{i}",
-            "node": f"node_rec_{i}",
-            "text": f"Person talks about recent item {i} alpha.",
-            "matter": f"recent item {i} alpha",
-            "own_quote": f"recent raw quote {i}",
-            "at": base + timedelta(minutes=100 + i),
-            "timed": True,
-            "keys": {("s_cur", i)},
-            "session": "s_cur",
-            "mine": True,
-            "open": False,
-        }
-    # 4 older historical entries from other sessions matching query token "quantum"
-    for i in range(4):
-        pool[f"old_{i}"] = {
-            "id": f"old_{i}",
-            "node": f"node_old_{i}",
-            "text": f"Person discusses quantum budget {i}.",
-            "matter": f"quantum budget {i}",
-            "own_quote": f"quantum raw quote {i}",
-            "at": base + timedelta(minutes=i),
-            "timed": True,
-            "keys": {(f"s_old_{i}", i)},
-            "session": f"s_old_{i}",
-            "mine": False,
-            "open": False,
-        }
-    info = {
-        "pool": pool,
-        "sessions": {"s_cur"},
-        "queries": ["What happened to the quantum budget?"],
-        "tz": 0,
-        "lang": "en",
-        "quote_top_k": 2,
-    }
-    out = MemoryRuntime._link_steps(rt, info)
-    quoted_lines = [line for line in out["steps"] if ' | own-words ref: "' in line]
-    assert len(quoted_lines) == 2
-    assert all("quantum raw quote" in line for line in quoted_lines)
-    assert not any("recent raw quote" in line for line in out["steps"])
-
-
-# ---------------------------------------------------------------------------
-# 3. open_from edge drop fix + Step 2 max_open=12 substage split & origin chain
+# 2. open_from edge drop fix
 # ---------------------------------------------------------------------------
 
 
@@ -522,224 +321,9 @@ def test_open_from_recorded_when_unsplit_open_stretch_closes(tmp_path):
         rt.close()
 
 
-def test_max_open_prompt_and_parse_gating_and_26_sb_substage_chain(tmp_path):
-    # 1) Normal <=12 window: prompt and parse_stretches have 0 substage rule injection
-    sbs_small = [{"text": f"步骤 {i}", "time": ""} for i in range(10)]
-    p_small = moves.stretch_prompt("zh", sbs_small, [], [], [], max_open=12)
-    assert "子阶段容量限制" not in p_small
-
-    # 2) >12 window: prompt injects substage capacity rule; >18 raises ValueError once for retry
-    sbs_big = [{"text": f"步骤 {i}", "time": ""} for i in range(26)]
-    p_big = moves.stretch_prompt("zh", sbs_big, [], [], [], max_open=12)
-    assert "子阶段容量限制" in p_big
-    with pytest.raises(ValueError, match="split into substages"):
-        moves.parse_stretches(
-            {
-                "stretches": [
-                    {"sbs": "s1-s26", "from": None, "closed": True, "summary": "整段摘要"}
-                ],
-                "settles": {},
-            },
-            n_sbs=26,
-            n_earlier=0,
-            n_progress=0,
-            max_open=12,
-        )
-
-    # Support from="prev"
-    parsed_prev = moves.parse_stretches(
-        {
-            "stretches": [
-                {"sbs": "s1-s12", "from": None, "closed": True, "summary": "阶段一摘要"},
-                {"sbs": "s13-s24", "from": "prev", "closed": True, "summary": "阶段二摘要"},
-                {"sbs": "s25-s26", "from": "prev", "closed": True, "summary": "阶段三摘要"},
-            ],
-            "settles": {},
-        },
-        n_sbs=26,
-        n_earlier=0,
-        n_progress=0,
-        flush_closed=True,
-        max_open=12,
-    )
-    assert parsed_prev["stretches"][0]["from_prev_substage"] is False
-    assert parsed_prev["stretches"][1]["from_prev_substage"] is True
-    assert parsed_prev["stretches"][2]["from_prev_substage"] is True
-
-    # 3) End-to-end runtime fallback: even if model ignores retry and returns 1 giant 26-SB stretch,
-    #    _stretch deterministically splits into <=12 substages with summaries and origin chain,
-    #    and never defers the window.
-    stretch_calls = {"n": 0}
-
-    class _GiantStretchBackend:
-        def complete(self, prompt: str) -> str:
-            if "SBS：" in prompt or "SBS:" in prompt:
-                stretch_calls["n"] += 1
-                # Always return a single giant stretch over all 26 SBs (tests 1 retry + fallback)
-                return json.dumps(
-                    {
-                        "stretches": [
-                            {
-                                "sbs": "s1-s26",
-                                "from": None,
-                                "closed": True,
-                                "summary": "前因无，人连续推进了 26 步排障工作。",
-                            }
-                        ],
-                        "settles": {},
-                    },
-                    ensure_ascii=False,
-                )
-            # Step 1: emit 26 SBs with no topic_break
-            items = [
-                (f"M{2 * i + 1}-M{2 * i + 2}", f"人推进第 {i + 1} 步排障。", {})
-                for i in range(26)
-            ]
-            return _step1_answer(*items)
-
-    cfg = RuntimeConfig(
-        data_dir=tmp_path / "giant",
-        compiler={"type": "command", "argv": ["unused"]},
-        compile_window={"soft": 60, "hard": 60, "measure": "messages"},
-        compile_input={"max_open_stretch": 12, "split_oversize_stretches": True},
-        raw_base=True,
-        raw_pieces=True,
-    )
-    rt = MemoryRuntime(
-        cfg, compiler=SemanticCompiler(_GiantStretchBackend(), blocks=True, attempts=3)
-    )
-    try:
-        pairs = []
-        for i in range(26):
-            pairs.extend([f"推进第 {i + 1} 步排障。", f"收到第 {i + 1} 步。"])
-        rt.add(_msg_payload("ug", "sg1", "rg1", 0.0, *pairs))
-        res = rt.flush("ug")
-        assert res["windows"] == 1
-        assert rt.window_failures == 0
-        # 1 initial oversize attempt + 1 self-correction retry = 2 stretch calls
-        assert stretch_calls["n"] == 2
-
-        threads = rt.source.threads("ug")
-        assert len(threads) == 3  # 12 + 12 + 2
-        sizes = sorted(len(info["members"]) for info in threads.values())
-        assert sizes == [2, 12, 12]
-        assert all(info["summary"] for info in threads.values())
-
-        # Verify complete origin chain: t0 <- t1 <- t2
-        roots = [tid for tid, info in threads.items() if info.get("origin") is None]
-        assert len(roots) == 1
-        t0 = roots[0]
-        children_map = {
-            info["origin"]["thread"]: tid
-            for tid, info in threads.items()
-            if info.get("origin") is not None
-        }
-        assert t0 in children_map
-        t1 = children_map[t0]
-        assert t1 in children_map
-        t2 = children_map[t1]
-        assert threads[t1]["origin"]["why"] == "substage_continuation"
-        assert threads[t2]["origin"]["why"] == "substage_continuation"
-    finally:
-        rt.close()
-
-
 # ---------------------------------------------------------------------------
-# 4. Read-side substage seam after gate, stretch_drill_k, and standing + meta:*
+# 3. Production policy standing + meta:* handling
 # ---------------------------------------------------------------------------
-
-
-def test_substage_seam_after_gate_and_stretch_drill_k():
-    # All built-in profiles must default stretch_drill_k=0 and origin_after_rel_ratio=0.55
-    for name, prof in PROFILES.items():
-        assert prof["stretch_drill_k"] == 0, f"profile {name} must default stretch_drill_k=0"
-        assert prof["origin_after_rel_ratio"] == 0.55, (
-            f"profile {name} must default origin_after_rel_ratio=0.55"
-        )
-    with pytest.raises(ValueError, match="stretch_drill_k"):
-        LineReadPolicy.of({"stretch_drill_k": -1})
-    with pytest.raises(ValueError, match="origin_after_rel_ratio"):
-        LineReadPolicy.of({"origin_after_rel_ratio": 0.0})
-
-    # Setup 3 stretches:
-    # t1 -> t2 (direct origin seam), t3 (unrelated stretch)
-    # b1 in t1 (rel=0.46), b2 in t2 (rel=1.0, anchor), b3 in t3 (rel=0.46)
-    # b2 has parents [b1, b3]
-    steps = {
-        "b1": Step("Person set initial budget.", T0, True),
-        "b2": Step("Person updated budget.", T0 + timedelta(hours=1), True),
-        "b3": Step("Person unrelated old note.", T0 - timedelta(hours=1), True),
-        "b4": Step("Compact stretch drilled step.", T0 + timedelta(hours=2), True),
-        "b5": Step("Low rel compact step.", T0 + timedelta(hours=3), True),
-    }
-    rels = {"b1": 0.46, "b2": 1.0, "b3": 0.46, "b4": 0.60, "b5": 0.40}
-    threads_data = {
-        "t1": {"members": ["b1"], "summary": "Budget stage 1", "origin": None},
-        "t2": {
-            "members": ["b2"],
-            "summary": "Budget stage 2",
-            "origin": {"thread": "t1", "step": "b1", "why": "substage_continuation"},
-        },
-        "t3": {"members": ["b3"], "summary": "Unrelated stretch", "origin": None},
-        "t4": {"members": ["b4", "b5"], "summary": "Compact stretch", "origin": None},
-    }
-
-    # Default policy (origin_after_rel_ratio=0.55, stretch_drill_k=0): no cross-origin relaxation
-    policy_off = LineReadPolicy.of({"profile": "elastic", "stretch_drill_k": 0})
-    admitted_off, closure_off = line_read.select_elastic_anchors(
-        "What is the budget?",
-        ranked=["b2"],
-        hit_blocks=[],
-        policy=policy_off,
-        step=steps.__getitem__,
-        sources=lambda _: (),
-        parents=lambda b: ["b1", "b3"] if b == "b2" else (),
-        relevance=rels.__getitem__,
-        threads=lambda: threads_data,
-        drill_candidates=["b4", "b5"],
-    )
-    assert admitted_off == ["b2"]
-    assert "b1" not in closure_off
-    assert "b3" not in closure_off
-    assert "b4" not in closure_off
-
-    # Explicit origin_after_rel_ratio=0.42: b1 crosses t2->t1 origin seam (0.46 >= 0.42), b3 blocked
-    policy_relaxed = LineReadPolicy.of(
-        {"profile": "elastic", "origin_after_rel_ratio": 0.42, "stretch_drill_k": 0}
-    )
-    admitted_rel, closure_rel = line_read.select_elastic_anchors(
-        "What is the budget?",
-        ranked=["b2"],
-        hit_blocks=[],
-        policy=policy_relaxed,
-        step=steps.__getitem__,
-        sources=lambda _: (),
-        parents=lambda b: ["b1", "b3"] if b == "b2" else (),
-        relevance=rels.__getitem__,
-        threads=lambda: threads_data,
-        drill_candidates=["b4", "b5"],
-    )
-    assert admitted_rel == ["b2"]
-    assert "b1" in closure_rel
-    assert "b3" not in closure_rel
-    assert "b4" not in closure_rel
-
-    # With stretch_drill_k=2: b4 (rel=0.60 >= 0.55) is drilled as anchor, b5 (0.40 < 0.55) is not
-    policy_on = LineReadPolicy.of({"profile": "elastic", "stretch_drill_k": 2})
-    admitted_on, closure_on = line_read.select_elastic_anchors(
-        "What is the budget?",
-        ranked=["b2"],
-        hit_blocks=[],
-        policy=policy_on,
-        step=steps.__getitem__,
-        sources=lambda _: (),
-        parents=lambda b: ["b1", "b3"] if b == "b2" else (),
-        relevance=rels.__getitem__,
-        threads=lambda: threads_data,
-        drill_candidates=["b4", "b5"],
-    )
-    assert "b4" in admitted_on and "b4" in closure_on
-    assert "b5" not in admitted_on and "b5" not in closure_on
 
 
 def test_apply_production_policy_preserves_standing_and_appends_meta():
@@ -779,22 +363,17 @@ def test_apply_production_policy_preserves_standing_and_appends_meta():
 
 
 # ---------------------------------------------------------------------------
-# 5. Stage B (a28f138) Step 1 verbatim prompt parity & false-unforget regression
+# 4. Stage B (a28f138) Step 1 verbatim prompt parity & false-unforget regression
 # ---------------------------------------------------------------------------
 
 
 def test_default_step1_prompts_match_stage_b_verbatim():
-    """Default STEP1 / STEP1_TOPIC prompts without step quotes must match Stage B (a28f138)
-    verbatim (no '原话参考 / own-words ref' warning), and only attach the warning dynamically
-    when steps carry an explicit quote."""
+    """Default STEP1 / STEP1_TOPIC prompts must match Stage B (a28f138) verbatim
+    with no quote-note injection."""
     new_zh = [{"role": "user", "text": "我想确认部署方案。"}]
     new_en = [{"role": "user", "text": "Let us confirm the deployment plan."}]
     plain_zh = ["N1 [2026-12-01 09:00] 人确认了部署方案。"]
     plain_en = ["N1 [2026-12-01 09:00] Person confirmed the deployment plan."]
-    quoted_zh = ['N1 [2026-12-01 09:00] 人确认了部署方案。 | 原话参考: "部署方案定为蓝绿发布"']
-    quoted_en = [
-        'N1 [2026-12-01 09:00] Person confirmed the deployment plan. | own-words ref: "blue-green"'
-    ]
 
     p1_zh = moves.step1_prompt("zh", new_zh, [], plain_zh)
     p1_en = moves.step1_prompt("en", new_en, [], plain_en)
@@ -814,14 +393,6 @@ def test_default_step1_prompts_match_stage_b_verbatim():
         assert "own-words ref" not in p
         assert "严禁违反规则抄写具体数值" not in p
         assert "never violate SB rules" not in p
-
-    # Dynamic attachment when quotes are present
-    assert "原话参考" in moves.step1_prompt("zh", new_zh, [], quoted_zh)
-    assert "own-words ref" in moves.step1_prompt("en", new_en, [], quoted_en)
-    assert "原话参考" in moves.step1_prompt_topic("zh", new_zh, [], blocks=True, steps=quoted_zh)
-    assert "own-words ref" in moves.step1_prompt_topic(
-        "en", new_en, [], blocks=True, steps=quoted_en
-    )
 
 
 def test_multi_topic_message_two_common_words_does_not_false_unforget(tmp_path):

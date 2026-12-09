@@ -372,7 +372,7 @@ def test_v2_runtime_additive_mmr_adoption_guard_and_generation_cache(tmp_path: P
         rt.close()
 
 
-def test_v2_deploy_and_example_configs_enable_by_stretch_and_horizon_forest():
+def test_v2_deploy_and_example_configs_enable_elastic_profile():
     repo_root = Path(__file__).resolve().parents[1]
     for rel in (
         "deploy/runtime.server.json",
@@ -383,13 +383,18 @@ def test_v2_deploy_and_example_configs_enable_by_stretch_and_horizon_forest():
         assert cfg.raw_pieces is True, rel
         assert cfg.append_options is True, rel
         pol = lr.LineReadPolicy.of(cfg.line_read)
+        assert pol.elastic_anchors is True, rel
+        assert pol.hard_forget_isolation is True, rel
+        assert pol.omit_singleton_stretch_summary is True, rel
         assert pol.by_stretch is True, rel
+        assert pol.raw_k == 12, rel
+        assert pol.sb_k == 12, rel
+        assert pol.sbs == 12, rel
         assert pol.thread_locate == 10, rel
         assert pol.told_finds is False, rel
         assert pol.standing_max_chars == 1200, rel
         assert pol.chronology == "auto", rel
-        assert pol.pathb_skeleton_chars == 3500, rel
-        assert pol.pathb_mode == "forest", rel
-        assert pol.pathb_min_history_chars == 200_000, rel
-        assert pol.pathb_raw_chars == 2400, rel
-        assert pol.pathb_max_promoted == 4, rel
+        assert pol.readout_tokens == 110000, rel
+        assert pol.pathb_skeleton_chars == 0, rel
+        assert pol.pathb_raw_chars == 0, rel
+        assert pol.pathb_max_promoted == 0, rel
