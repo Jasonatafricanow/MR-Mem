@@ -1,0 +1,812 @@
+"""Zero-dependency UTF-8 JSON-RPC 2.0 stdio MCP Server for MR-Mem.
+
+Supports two operating modes:
+- Remote mode (``--url`` / ``MR_MEM_URL``): proxies via ``MrMemClient`` to an
+  existing ``mr-mem-aml`` HTTP server with dual-token support.
+- Embedded mode (``--config`` / ``MR_MEM_CONFIG`` or ``--data-dir`` /
+  ``MR_MEM_DATA_DIR``, default ``~/.mr-mem``): runs ``RuntimeHost`` in-process.
+  When no compiler API key is configured, raw-base pass-through search works
+  out of the box and uncompiled windows can be backfilled later.
+
+Entrypoints: ``mr-mem-mcp`` and ``python -m mr_mem.mcp_server``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from mr_mem import __version__
+from mr_mem.client import (
+    MrMemClient,
+    MrMemError,
+    MrMemValidationError,
+    normalize_timestamp_ms,
+)
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+_EMPTY_META_ID = "meta:no_recorded_evidence"
+
+log = logging.getLogger("mr_mem.mcp_server")
+
+
+def _filter_empty_meta(res: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(res.get("data"), list):
+        return res
+    filtered = [
+        item
+        for item in res["data"]
+        if not (isinstance(item, dict) and str(item.get("id", "")) == _EMPTY_META_ID)
+    ]
+    return {**res, "data": filtered}
+
+
+def _normalize_messages(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_messages = arguments.get("messages")
+    if raw_messages is None:
+        content = arguments.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise MrMemValidationError("either 'messages' or nonempty 'content' is required")
+        role = arguments.get("role", "user")
+        if not isinstance(role, str) or not role.strip():
+            raise MrMemValidationError("role must be a nonempty string")
+        single: dict[str, Any] = {"role": role.strip(), "content": content}
+        if "timestamp" in arguments and arguments["timestamp"] is not None:
+            single["timestamp"] = arguments["timestamp"]
+        if isinstance(arguments.get("speaker"), str) and arguments["speaker"].strip():
+            single["speaker"] = arguments["speaker"].strip()
+        raw_messages = [single]
+
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise MrMemValidationError("messages must be a nonempty list")
+
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_messages):
+        if not isinstance(item, dict):
+            raise MrMemValidationError(f"messages[{idx}] must be an object")
+        msg = dict(item)
+        if "timestamp" in msg:
+            try:
+                ts_ms = normalize_timestamp_ms(msg["timestamp"])
+            except ValueError as exc:
+                raise MrMemValidationError(f"messages[{idx}].timestamp: {exc}") from exc
+            if ts_ms is None:
+                msg.pop("timestamp", None)
+            else:
+                msg["timestamp"] = ts_ms
+        normalized.append(msg)
+    return normalized
+
+
+class _RemoteBackend:
+    mode = "remote"
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        user_id: str,
+        token_env: str | None = None,
+        admin_token_env: str | None = None,
+    ) -> None:
+        self.client = MrMemClient(
+            url,
+            user_id=user_id,
+            token_env=token_env,
+            admin_token_env=admin_token_env,
+            policy_profile="production_assistant",
+            search_mode="path_a",
+            read_profile="elastic",
+        )
+        self.compiler_configured: bool | None = None
+
+    def add(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.add(
+            messages=messages,
+            session_id=session_id,
+            request_id=request_id,
+            user_id=user_id,
+        )
+
+    def search(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 8,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.search(
+            query,
+            top_k=top_k,
+            as_of=as_of,
+            filter_empty_meta=True,
+            policy_profile="production_assistant",
+            search_mode="path_a",
+            read_profile="elastic",
+            user_id=user_id,
+        )
+
+    def discover(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 3,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.discover(query, top_k=top_k, as_of=as_of, user_id=user_id)
+
+    def purge(
+        self,
+        *,
+        user_id: str,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.client.purge(
+            session_id=session_id,
+            record_ids=record_ids,
+            user_id=user_id,
+        )
+
+    def health(self) -> dict[str, Any]:
+        return self.client.health()
+
+    def close(self) -> None:
+        return None
+
+
+class _EmbeddedBackend:
+    mode = "embedded"
+
+    def __init__(
+        self,
+        *,
+        config_path: str | None = None,
+        data_dir: str | None = None,
+    ) -> None:
+        from mr_mem_aml.config import RuntimeConfig
+        from mr_mem_aml.runtime import MemoryRuntime
+        from mr_mem_aml.server import RuntimeHost
+
+        if config_path:
+            cfg = RuntimeConfig.load(config_path)
+            self.compiler_configured = True
+        else:
+            root = Path(data_dir).expanduser().resolve() if data_dir else (Path.home() / ".mr-mem")
+            key_env = None
+            for candidate in ("MR_MEM_COMPILER_API_KEY", "OPENAI_API_KEY"):
+                if os.environ.get(candidate, "").strip():
+                    key_env = candidate
+                    break
+            if key_env is not None:
+                compiler_spec: dict[str, Any] = {
+                    "type": "openai",
+                    "base_url": os.environ.get(
+                        "MR_MEM_COMPILER_BASE_URL", "https://api.openai.com/v1"
+                    ),
+                    "api_key_env": key_env,
+                    "model": os.environ.get("MR_MEM_COMPILER_MODEL", "gpt-4o-mini"),
+                }
+                self.compiler_configured = True
+            else:
+                compiler_spec = {
+                    "type": "command",
+                    "argv": [sys.executable, "-c", "import sys; sys.exit(1)"],
+                    "timeout": 5,
+                }
+                self.compiler_configured = False
+
+            cfg = RuntimeConfig(
+                data_dir=root,
+                compiler=compiler_spec,
+                search_mode="path_a",
+                policy_profile="production_assistant",
+                tenant_isolation="per_user",
+                raw_base=True,
+                raw_pieces=True,
+                line_read={
+                    "profile": "elastic",
+                    "told_finds": False,
+                    "readout_tokens": 110000,
+                },
+                keep_raw_on_compile_failure=True,
+                defer_failed_windows=True,
+                compile_before_search=False,
+            )
+        self.host = RuntimeHost(MemoryRuntime, config=cfg)
+
+    def add(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id
+        if req_id is None:
+            canonical = json.dumps(
+                {"user_id": user_id, "session_id": session_id, "messages": messages},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            req_id = "req-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+        return self.host.add(
+            {
+                "request_id": req_id,
+                "user_id": user_id,
+                "session_id": session_id,
+                "messages": messages,
+            }
+        )
+
+    def search(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 8,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "query": query,
+            "top_k": int(top_k),
+            "profile": "elastic",
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of
+        res = self.host.search(payload, "path_a", policy_profile="production_assistant")
+        return _filter_empty_meta(res)
+
+    def discover(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 3,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "query": query,
+            "top_k": int(top_k),
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self.host.discover(payload)
+
+    def purge(
+        self,
+        *,
+        user_id: str,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"user_id": user_id}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if record_ids is not None:
+            payload["record_ids"] = list(record_ids)
+        return self.host.purge(payload)
+
+    def health(self) -> dict[str, Any]:
+        return self.host.health()
+
+    def close(self) -> None:
+        self.host.close()
+
+
+class MrMemMcpServer:
+    """Line-delimited JSON-RPC 2.0 MCP server for MR-Mem."""
+
+    def __init__(
+        self,
+        backend: _RemoteBackend | _EmbeddedBackend,
+        *,
+        user_id: str = "default",
+        allow_multi_user: bool = False,
+        enable_purge: bool = False,
+    ) -> None:
+        self.backend = backend
+        self.user_id = user_id
+        self.allow_multi_user = bool(allow_multi_user)
+        self.enable_purge = bool(enable_purge)
+
+    def _resolve_user(self, arguments: dict[str, Any]) -> str:
+        if "user_id" in arguments and arguments["user_id"] is not None:
+            if not self.allow_multi_user:
+                if str(arguments["user_id"]) != self.user_id:
+                    raise MrMemValidationError(
+                        "cross-tenant user_id override is disabled (single-tenant lock active)"
+                    )
+                return self.user_id
+            uid = arguments["user_id"]
+            if not isinstance(uid, str) or not uid.strip():
+                raise MrMemValidationError("user_id must be a nonempty string")
+            return uid.strip()
+        return self.user_id
+
+    def _tool_definitions(self) -> list[dict[str, Any]]:
+        def _with_user(props: dict[str, Any]) -> dict[str, Any]:
+            if self.allow_multi_user:
+                return {
+                    "user_id": {
+                        "type": "string",
+                        "description": f"Target tenant user_id (default: {self.user_id})",
+                    },
+                    **props,
+                }
+            return props
+
+        tools: list[dict[str, Any]] = [
+            {
+                "name": "memory_search",
+                "description": (
+                    "Search MR-Mem long-term memory for a query using elastic Path A readout. "
+                    "Reads latest frontier by default (as_of omitted) and filters empty meta."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": _with_user(
+                        {
+                            "query": {"type": "string", "description": "Search query."},
+                            "top_k": {
+                                "type": "integer",
+                                "default": 8,
+                                "minimum": 1,
+                                "maximum": 100,
+                                "description": "Maximum results to return (default 8).",
+                            },
+                            "as_of": {
+                                "type": "string",
+                                "description": (
+                                    "Optional timezone-aware ISO-8601 bitemporal cutoff. "
+                                    "Omit to read the latest frontier."
+                                ),
+                            },
+                        }
+                    ),
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "memory_add",
+                "description": (
+                    "Store new conversation messages or a single note in MR-Mem. "
+                    "Accepts Unix ms or timezone-aware ISO-8601 timestamps."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": _with_user(
+                        {
+                            "messages": {
+                                "type": "array",
+                                "description": "List of {role, content, timestamp?, speaker?}.",
+                                "items": {"type": "object"},
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Shortcut for adding a single message.",
+                            },
+                            "role": {
+                                "type": "string",
+                                "default": "user",
+                                "description": "Role for single-message shortcut (default: user).",
+                            },
+                            "timestamp": {
+                                "description": (
+                                    "Optional Unix ms integer or timezone-aware ISO-8601 string."
+                                )
+                            },
+                            "speaker": {"type": "string"},
+                            "session_id": {
+                                "type": "string",
+                                "default": "mcp",
+                                "description": "Session identifier (default: mcp).",
+                            },
+                            "request_id": {
+                                "type": "string",
+                                "description": "Optional idempotency request_id.",
+                            },
+                        }
+                    ),
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "memory_discover",
+                "description": (
+                    "Orthogonal V_logic retrieval for troubleshooting, architecture, and "
+                    "causal mechanism recall."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": _with_user(
+                        {
+                            "query": {"type": "string", "description": "Discovery query."},
+                            "top_k": {
+                                "type": "integer",
+                                "default": 3,
+                                "minimum": 1,
+                                "maximum": 50,
+                            },
+                            "as_of": {
+                                "type": "string",
+                                "description": "Optional timezone-aware ISO-8601 cutoff.",
+                            },
+                        }
+                    ),
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "memory_status",
+                "description": "Inspect MR-Mem connection mode, tenant scope, and runtime health.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        ]
+
+        if self.enable_purge:
+            tools.append(
+                {
+                    "name": "memory_purge",
+                    "description": (
+                        "Irreversible six-layer physical cascade purge by session_id, "
+                        "record_ids, or entire user (requires confirm_entire_user=true)."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "session_id": {"type": "string"},
+                                "record_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "confirm_entire_user": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": (
+                                        "Must be true when purging all data for a user."
+                                    ),
+                                },
+                            }
+                        ),
+                        "additionalProperties": False,
+                    },
+                }
+            )
+        return tools
+
+    def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "memory_search":
+            uid = self._resolve_user(arguments)
+            query = arguments.get("query")
+            if not isinstance(query, str) or not query.strip():
+                raise MrMemValidationError("query must be a nonempty string")
+            top_k = arguments.get("top_k", 8)
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+                raise MrMemValidationError("top_k must be an integer >= 1")
+            as_of = arguments.get("as_of")
+            return self.backend.search(user_id=uid, query=query, top_k=top_k, as_of=as_of)
+
+        if name == "memory_add":
+            uid = self._resolve_user(arguments)
+            session_id = arguments.get("session_id", "mcp")
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise MrMemValidationError("session_id must be a nonempty string")
+            request_id = arguments.get("request_id")
+            if request_id is not None and (
+                not isinstance(request_id, str) or not request_id.strip()
+            ):
+                raise MrMemValidationError("request_id must be a nonempty string")
+            messages = _normalize_messages(arguments)
+            return self.backend.add(
+                user_id=uid,
+                session_id=session_id,
+                messages=messages,
+                request_id=request_id,
+            )
+
+        if name == "memory_discover":
+            uid = self._resolve_user(arguments)
+            query = arguments.get("query")
+            if not isinstance(query, str) or not query.strip():
+                raise MrMemValidationError("query must be a nonempty string")
+            top_k = arguments.get("top_k", 3)
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+                raise MrMemValidationError("top_k must be an integer >= 1")
+            as_of = arguments.get("as_of")
+            return self.backend.discover(user_id=uid, query=query, top_k=top_k, as_of=as_of)
+
+        if name == "memory_status":
+            return {
+                "mode": self.backend.mode,
+                "user_id": self.user_id,
+                "allow_multi_user": self.allow_multi_user,
+                "purge_enabled": self.enable_purge,
+                "compiler_configured": self.backend.compiler_configured,
+                "health": self.backend.health(),
+            }
+
+        if name == "memory_purge":
+            if not self.enable_purge:
+                raise MrMemValidationError(
+                    "memory_purge is disabled; start mr-mem-mcp with --enable-purge"
+                )
+            uid = self._resolve_user(arguments)
+            session_id = arguments.get("session_id")
+            record_ids = arguments.get("record_ids")
+            confirm_entire_user = arguments.get("confirm_entire_user", False)
+            if session_id is None and not record_ids:
+                if confirm_entire_user is not True:
+                    raise MrMemValidationError(
+                        "purging an entire user requires confirm_entire_user=true"
+                    )
+            return self.backend.purge(
+                user_id=uid,
+                session_id=session_id,
+                record_ids=record_ids,
+            )
+
+        raise KeyError(f"unknown tool: {name}")
+
+    def handle_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(message, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+        req_id = message.get("id")
+        method = message.get("method")
+        params = message.get("params") or {}
+
+        # Notifications have no id and require no reply.
+        if isinstance(method, str) and method.startswith("notifications/"):
+            return None
+        if method == "notifications/initialized":
+            return None
+
+        if not isinstance(method, str):
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
+
+        if method == "initialize":
+            client_version = params.get("protocolVersion") if isinstance(params, dict) else None
+            negotiated = (
+                client_version
+                if client_version in SUPPORTED_PROTOCOL_VERSIONS
+                else DEFAULT_PROTOCOL_VERSION
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mr-mem-mcp", "version": __version__},
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": self._tool_definitions()},
+            }
+
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params"},
+                }
+            tool_name = params.get("name")
+            arguments = params.get("arguments") or {}
+            if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid tool call params"},
+                }
+            try:
+                result = self._call_tool(tool_name, arguments)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(result, ensure_ascii=False),
+                            }
+                        ],
+                        "isError": False,
+                    },
+                }
+            except KeyError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": str(exc)},
+                }
+            except (MrMemError, ValueError) as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps({"error": str(exc)}, ensure_ascii=False),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+            except Exception as exc:  # noqa: BLE001 - MCP tool boundary
+                log.exception("tool %s failed", tool_name)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"error": f"{type(exc).__name__}: {exc}"},
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(self, stdin: TextIO, stdout: TextIO) -> int:
+        try:
+            for raw_line in stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    reply: dict[str, Any] | None = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    }
+                else:
+                    reply = self.handle_message(msg)
+                if reply is not None:
+                    stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                    stdout.flush()
+            return 0
+        finally:
+            self.backend.close()
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Lock stdio to UTF-8 and keep all logs strictly on stderr.
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+    parser = argparse.ArgumentParser(prog="mr-mem-mcp")
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("MR_MEM_URL"),
+        help="Remote mr-mem-aml HTTP URL (env: MR_MEM_URL)",
+    )
+    parser.add_argument(
+        "--token-env",
+        default=os.environ.get("MR_MEM_TOKEN_ENV", "MR_MEM_TOKEN"),
+        help="Env var name holding remote bearer token (default: MR_MEM_TOKEN)",
+    )
+    parser.add_argument(
+        "--admin-token-env",
+        default=os.environ.get("MR_MEM_ADMIN_TOKEN_ENV", "MR_MEM_ADMIN_TOKEN"),
+        help="Env var name holding remote admin token (default: MR_MEM_ADMIN_TOKEN)",
+    )
+    parser.add_argument(
+        "--config",
+        default=os.environ.get("MR_MEM_CONFIG"),
+        help="Embedded mode: path to RuntimeConfig JSON (env: MR_MEM_CONFIG)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=os.environ.get("MR_MEM_DATA_DIR"),
+        help="Embedded mode: data directory (default: ~/.mr-mem, env: MR_MEM_DATA_DIR)",
+    )
+    parser.add_argument(
+        "--user-id",
+        default=os.environ.get("MR_MEM_USER_ID", "default"),
+        help="Locked tenant user_id (default: default, env: MR_MEM_USER_ID)",
+    )
+    parser.add_argument(
+        "--allow-multi-user",
+        action="store_true",
+        help="Expose user_id parameter on MCP tools for multi-tenant operation",
+    )
+    parser.add_argument(
+        "--enable-purge",
+        action="store_true",
+        default=_env_truthy("MR_MEM_MCP_ENABLE_PURGE"),
+        help="Expose destructive memory_purge tool (env: MR_MEM_MCP_ENABLE_PURGE=1)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.url:
+        backend: _RemoteBackend | _EmbeddedBackend = _RemoteBackend(
+            url=args.url,
+            user_id=args.user_id,
+            token_env=args.token_env,
+            admin_token_env=args.admin_token_env,
+        )
+    else:
+        backend = _EmbeddedBackend(config_path=args.config, data_dir=args.data_dir)
+
+    server = MrMemMcpServer(
+        backend,
+        user_id=args.user_id,
+        allow_multi_user=args.allow_multi_user,
+        enable_purge=args.enable_purge,
+    )
+    return server.serve_stdio(sys.stdin, sys.stdout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
