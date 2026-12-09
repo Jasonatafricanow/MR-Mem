@@ -17,9 +17,7 @@ vector = [
     "qdrant-client==1.19.0",
     "fastembed==0.8.0",
 ]
-lce = [
-    "lce-core @ git+https://github.com/Jasonatafricanow/LCE-Longitudinal-Cognition-Engine@5228475d4cce7403078963695e2a98776f4fec24",
-]
+lce = []
 dev = [
     "pytest>=8.3",
     "ruff>=0.11",
@@ -27,6 +25,7 @@ dev = [
 
 [project.scripts]
 mr-mem-aml = "mr_mem_aml.__main__:main"
+mr-mem-mcp = "mr_mem.mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -44,3 +43,6 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/mr_mem/_vendor/**/*.py" = ["E501"]

@@ -35,6 +35,30 @@ THREAD_REGION_PREFIX = "mr-thread:"
 MAX_HANDOFF_SUPPORT = 100
 
 
+def _import_lce_symbols():
+    """Import required LCE symbols from external ``lce`` if installed, else vendored slice."""
+    try:
+        from lce.cognition.external import PrecomputedDraftInput, PrecomputedDraftIntake
+        from lce.cognition.worktree import DraftRevisionStore
+        from lce.contracts.external_memory import MemoryItemView
+        from lce.store.sqlite_store import SqliteBaselineStore
+    except ImportError:
+        from mr_mem._vendor.lce.cognition.external import (
+            PrecomputedDraftInput,
+            PrecomputedDraftIntake,
+        )
+        from mr_mem._vendor.lce.cognition.worktree import DraftRevisionStore
+        from mr_mem._vendor.lce.contracts.external_memory import MemoryItemView
+        from mr_mem._vendor.lce.store.sqlite_store import SqliteBaselineStore
+    return (
+        MemoryItemView,
+        DraftRevisionStore,
+        SqliteBaselineStore,
+        PrecomputedDraftInput,
+        PrecomputedDraftIntake,
+    )
+
+
 class LceIntegrationUnavailable(RuntimeError):
     """The optional ``lce-core`` package is not installed."""
 
@@ -93,11 +117,11 @@ class CanonicalSubstrate:
 
     def get_by_ids(self, memory_ids: tuple[str, ...]):
         try:
-            from lce.contracts.external_memory import MemoryItemView
+            memory_item_view, *_ = _import_lce_symbols()
         except ImportError as exc:
             raise LceIntegrationUnavailable("install mr-mem[lce]") from exc
         return tuple(
-            MemoryItemView(
+            memory_item_view(
                 memory.memory_id,
                 memory.content,
                 tuple(ref.source_key for ref in memory.provenance.source_refs)
@@ -139,16 +163,15 @@ class LcePathA:
         self, *, canonical_path: Path | str, lce_root: Path | str, scope: Scope
     ) -> None:
         try:
-            from lce.cognition.worktree import DraftRevisionStore
-            from lce.store.sqlite_store import SqliteBaselineStore
+            _, draft_revision_store, sqlite_baseline_store, *_ = _import_lce_symbols()
         except ImportError as exc:
             raise LceIntegrationUnavailable("install mr-mem[lce]") from exc
         self.scope = scope
         self.substrate = CanonicalSubstrate(canonical_path, scope)
         root = scope_lce_root(lce_root, scope)
-        self._baselines = SqliteBaselineStore(root / "baselines")
+        self._baselines = sqlite_baseline_store(root / "baselines")
         try:
-            self._drafts = DraftRevisionStore(root / "worktrees")
+            self._drafts = draft_revision_store(root / "worktrees")
         except BaseException:
             self._baselines.close()
             raise
@@ -174,18 +197,18 @@ class LcePathA:
         processing_input_id: str,
         context: dict[str, Any],
     ) -> str:
-        from lce.cognition.external import PrecomputedDraftInput, PrecomputedDraftIntake
+        _, _, _, precomputed_draft_input, precomputed_draft_intake = _import_lce_symbols()
 
         # Revalidate every support point before LCE sees the draft.
         self.substrate.memories(support)
-        draft = PrecomputedDraftInput(
+        draft = precomputed_draft_input(
             region_id=region_id,
             content=content,
             supporting_memory_ids=support,
             processing_input_id=processing_input_id,
             context=context,
         )
-        intake = PrecomputedDraftIntake(
+        intake = precomputed_draft_intake(
             memory_substrate=self.substrate,
             baseline_store=self._baselines,
             draft_store=self._drafts,

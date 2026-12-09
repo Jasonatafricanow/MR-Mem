@@ -25,10 +25,15 @@ def _check(config: RuntimeConfig, *, check_decision: bool = False) -> int:
     try:
         import lce  # noqa: F401
 
-        report["lce"] = "importable"
+        report["lce"] = "external"
     except ImportError:
-        report["lce"] = "MISSING (pip install -e .[lce])" if config.lce_enabled else "disabled"
-        ok = ok and not config.lce_enabled
+        try:
+            from mr_mem._vendor.lce import VENDORED_LCE_COMMIT
+
+            report["lce"] = f"vendored ({VENDORED_LCE_COMMIT[:7]})"
+        except ImportError:
+            report["lce"] = "MISSING"
+            ok = False
     from mr_mem_aml.runtime import build_backend, build_embedding
 
     try:
