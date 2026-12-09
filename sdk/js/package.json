@@ -1,0 +1,22 @@
+{
+  "name": "@mr-mem/client",
+  "version": "0.2.0",
+  "description": "Zero-dependency official JavaScript/TypeScript client SDK for MR-Mem",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {}
+}
