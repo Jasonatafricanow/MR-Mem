@@ -201,6 +201,27 @@ class RuntimeHost:
             tdir = tenant_data_dir(self.config.data_dir, user_id)
             return self._open_tenant_dir(user_id, tdir)
 
+    def _tenant_host_if_exists(self, user_id: str) -> RuntimeHost | None:
+        if self._tenant_isolation != "per_user":
+            return self
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        with self._guard:
+            if self._closing:
+                raise RuntimeError("RuntimeHost is closing")
+            child = self._tenants.get(user_id)
+            if child is not None:
+                return child
+            tdir = tenant_data_dir(self.config.data_dir, user_id)
+            if not tdir.is_dir():
+                return None
+            if not (
+                (tdir / "aml_source.sqlite").is_file()
+                or (tdir / "memory.sqlite").is_file()
+            ):
+                return None
+            return self._open_tenant_dir(user_id, tdir)
+
     def _discover_existing_tenants(self) -> list[RuntimeHost]:
         if self._tenant_isolation != "per_user":
             return [self]
@@ -619,6 +640,85 @@ class RuntimeHost:
         self._warm(payload)
         return self.call(runtime.discover_logic, payload)
 
+    def export_memories(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        if self._tenant_isolation == "per_user":
+            from mr_mem_aml.export_api import validate_export_memories
+
+            req = validate_export_memories(
+                payload,
+                default_policy_profile=self.config.policy_profile,
+                policy_profile=policy_profile,
+            )
+            child = self._tenant_host_if_exists(req["user_id"])
+            if child is None:
+                return {
+                    "user_id": req["user_id"],
+                    "as_of": req["cutoff"].isoformat(),
+                    "policy_profile": req["policy_profile"],
+                    "total": 0,
+                    "offset": req["offset"],
+                    "limit": req["limit"],
+                    "data": [],
+                }
+            return child.export_memories(payload, policy_profile=policy_profile)
+        return self.call(
+            self.runtime.export_memories, payload, policy_profile=policy_profile
+        )
+
+    def export_segments(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        if self._tenant_isolation == "per_user":
+            from mr_mem_aml.export_api import validate_export_segments
+
+            req = validate_export_segments(
+                payload,
+                default_policy_profile=self.config.policy_profile,
+                policy_profile=policy_profile,
+            )
+            child = self._tenant_host_if_exists(req["user_id"])
+            if child is None:
+                return {
+                    "user_id": req["user_id"],
+                    "as_of": req["cutoff"].isoformat(),
+                    "policy_profile": req["policy_profile"],
+                    "total": 0,
+                    "offset": req["offset"],
+                    "limit": req["limit"],
+                    "data": [],
+                }
+            return child.export_segments(payload, policy_profile=policy_profile)
+        return self.call(
+            self.runtime.export_segments, payload, policy_profile=policy_profile
+        )
+
+    def export_evidence(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        if self._tenant_isolation == "per_user":
+            from mr_mem_aml.export_api import validate_export_evidence
+
+            req = validate_export_evidence(
+                payload,
+                default_policy_profile=self.config.policy_profile,
+                policy_profile=policy_profile,
+            )
+            child = self._tenant_host_if_exists(req["user_id"])
+            if child is None:
+                return {
+                    "user_id": req["user_id"],
+                    "as_of": req["cutoff"].isoformat(),
+                    "policy_profile": req["policy_profile"],
+                    "total": 0,
+                    "data": [],
+                }
+            return child.export_evidence(payload, policy_profile=policy_profile)
+        return self.call(
+            self.runtime.export_evidence, payload, policy_profile=policy_profile
+        )
+
     def purge(self, payload: object) -> dict:
         """Six-layer physical cascade purge for a user, session, or specific record_ids."""
         if not isinstance(payload, dict):
@@ -1015,7 +1115,14 @@ def make_handler(
                         {"route": route},
                     )
                     return self._send(403, {"error": "forbidden: purge capability or scope denied"})
-            elif route in ("/add", "/search", "/discover") and principal["kind"] == "scoped":
+            elif route in (
+                "/add",
+                "/search",
+                "/discover",
+                "/v1/export/memories",
+                "/v1/export/segments",
+                "/v1/export/evidence",
+            ) and principal["kind"] == "scoped":
                 req_cap = "memory.write" if route == "/add" else "memory.read"
                 allowed_users = principal["user_ids"]
                 user_ok = (
@@ -1095,6 +1202,27 @@ def make_handler(
                             "ms": elapsed_ms,
                         },
                     )
+                elif route in (
+                    "/v1/export/memories",
+                    "/v1/export/segments",
+                    "/v1/export/evidence",
+                ):
+                    event_name = {
+                        "/v1/export/memories": "export_memories",
+                        "/v1/export/segments": "export_segments",
+                        "/v1/export/evidence": "export_evidence",
+                    }[route]
+                    self._audit(
+                        event_name,
+                        principal["principal_id"],
+                        user_str,
+                        200,
+                        {
+                            "result_count": len(body.get("data", [])),
+                            "total": int(body.get("total", 0)),
+                            "ms": elapsed_ms,
+                        },
+                    )
                 self._send(200, body)
 
             try:
@@ -1115,6 +1243,15 @@ def make_handler(
                     )
                 if route == "/discover":
                     return done(host.discover(payload))
+                if route == "/v1/export/memories":
+                    policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
+                    return done(host.export_memories(payload, policy_profile=policy_hdr))
+                if route == "/v1/export/segments":
+                    policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
+                    return done(host.export_segments(payload, policy_profile=policy_hdr))
+                if route == "/v1/export/evidence":
+                    policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
+                    return done(host.export_evidence(payload, policy_profile=policy_hdr))
                 if route == "/admin/flush":
                     target_uid = user if isinstance(user, str) and user.strip() else None
                     res = host.flush(target_uid)

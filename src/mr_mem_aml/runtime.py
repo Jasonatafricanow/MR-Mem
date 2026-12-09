@@ -3900,6 +3900,27 @@ class MemoryRuntime:
             "forgotten_ids": forgotten_ids,
         }
 
+    def export_memories(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        from mr_mem_aml.export_api import export_memories as _export_memories
+
+        return _export_memories(self, payload, policy_profile=policy_profile)
+
+    def export_segments(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        from mr_mem_aml.export_api import export_segments as _export_segments
+
+        return _export_segments(self, payload, policy_profile=policy_profile)
+
+    def export_evidence(
+        self, payload: object, *, policy_profile: str | None = None
+    ) -> dict:
+        from mr_mem_aml.export_api import export_evidence as _export_evidence
+
+        return _export_evidence(self, payload, policy_profile=policy_profile)
+
     def _raw_records(
         self,
         user_id: str,

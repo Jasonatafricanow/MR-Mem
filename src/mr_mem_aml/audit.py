@@ -19,7 +19,19 @@ from typing import Any
 
 from mr_mem_aml.redaction import sanitize_log_text
 
-VALID_EVENT_TYPES = frozenset({"add", "search", "discover", "flush", "purge", "auth_denied"})
+VALID_EVENT_TYPES = frozenset(
+    {
+        "add",
+        "search",
+        "discover",
+        "flush",
+        "purge",
+        "auth_denied",
+        "export_memories",
+        "export_segments",
+        "export_evidence",
+    }
+)
 GENESIS_HASH = "0" * 64
 
 
