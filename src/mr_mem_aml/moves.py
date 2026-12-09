@@ -412,24 +412,6 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
 
-_STEP1_QUOTE_NOTE = {
-    "zh": (
-        "；行末若附「原话参考」仅供核对指代、数值更新 updates、"
-        "事实冲突 contradicts、承接 after 与落定 settles，新产出的 SB 句干严禁违反规则"
-        "抄写具体数值、日期或代码"
-    ),
-    "en": (
-        '; any trailing "own-words ref" is read-only for verifying coreference, '
-        "numeric updates, factual contradicts, after, and settles — never violate "
-        "SB rules by copying raw numbers, dates, or code into new SB text"
-    ),
-}
-
-
-def _has_step_quotes(steps: Sequence[str] | None) -> bool:
-    return bool(steps) and any(" | 原话参考: " in s or " | own-words ref: " in s for s in steps)
-
-
 def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequence[str] = ()) -> str:
     """new / context: {"role", "text", "time"?, "session"?}; NEW messages are M1, M2 ... in order.
     Sessions are marked A, B ... (order of first appearance) only when more than one is present."""
@@ -439,21 +421,7 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequenc
         if len(order) > 1
         else (lambda m: "")
     )
-    template = STEP1[lang]
-    if _has_step_quotes(steps):
-        if lang == "zh":
-            template = template.replace(
-                "STEPS（更早的步骤）：\n",
-                f"STEPS（更早的步骤{_STEP1_QUOTE_NOTE['zh']}）：\n",
-                1,
-            )
-        else:
-            template = template.replace(
-                "STEPS (earlier steps):\n",
-                f"STEPS (earlier steps{_STEP1_QUOTE_NOTE['en']}):\n",
-                1,
-            )
-    return template.format(
+    return STEP1[lang].format(
         steps="\n".join(steps) or "-",
         settlement_rule=SETTLEMENT_RULE[lang],
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
@@ -1136,22 +1104,6 @@ def step1_prompt_topic(
     if interleaved:
         marker = "\nSTEPS"
         template = template.replace(marker, _INTERLEAVED_NOTE[lang] + marker, 1)
-    if _has_step_quotes(steps):
-        if lang == "zh":
-            template = template.replace(
-                "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent）：\n",
-                "STEPS（更早的步骤，供连线，不编译；可能来自别的会话或别的 agent"
-                f"{_STEP1_QUOTE_NOTE['zh']}）：\n",
-                1,
-            )
-        else:
-            template = template.replace(
-                "STEPS (earlier steps to link to, not compiled; they may come from other sessions "
-                "or other agents):\n",
-                "STEPS (earlier steps to link to, not compiled; they may come from other sessions "
-                f"or other agents{_STEP1_QUOTE_NOTE['en']}):\n",
-                1,
-            )
     return template.format(
         settlement_rule=SETTLEMENT_RULE[lang],
         cap=ANSWER_SBS,
@@ -2037,7 +1989,7 @@ STRETCH = {
 def stretch_prompt(
     lang: str, sbs: list[dict], open_sbs: list[dict], earlier: list[str], progress: list[str],
     *, breaks: list[bool] | None = None, session_starts: set[int] | None = None,
-    flush_closed: bool = False, max_open: int = 0,
+    flush_closed: bool = False,
 ) -> str:
     """sbs: {"text", "time"} of the window (s1 ...); open_sbs: the same of the stretch left open
     before (o1 ..., cut with the window's SBs as one sequence); earlier: summaries of earlier
@@ -2069,19 +2021,6 @@ def stretch_prompt(
         notes.append("ARCHIVE_END 历史结束。各段全部收口并写摘要，独立单块可以省略。"
                      if lang == "zh" else "ARCHIVE_END closes every stretch. Supply its summary; "
                      "an independent singleton may be omitted.")
-    if max_open > 0 and (len(open_sbs) + len(sbs)) > max_open:
-        notes.append(
-            f"子阶段容量限制：同一连续话题累计超过 {max_open} 步时，须在阶段性进展边界处将"
-            f"前一段收口（closed=true 并写出完整阶段摘要），后续步骤另起新段承接，"
-            f"单段最多包含 {max_open} 步；同窗口后一子阶段承接同窗口前一子阶段时，"
-            'from 可填 "prev"（或留空）。'
-            if lang == "zh"
-            else f"Substage capacity limit: when a continuous topic exceeds {max_open} steps, "
-            "close the earlier substage at a natural milestone (closed=true with a complete stage "
-            f"summary) and start a new continuing stretch, keeping each stretch at most {max_open} "
-            "steps; when a later substage in this window continues the preceding substage in this "
-            'window, set from to "prev" (or leave it null).'
-        )
     new_lines = lines("s", sbs)
     for i, line in enumerate(new_lines):
         if i in (session_starts or ()) or (breaks and breaks[i]):
@@ -2102,7 +2041,7 @@ _SRANGE = re.compile(r"([os])(\d+)(?:\s*[-–~～至]\s*([os])?(\d+))?")
 def parse_stretches(
     data: object, n_sbs: int, n_earlier: int, n_progress: int, n_open: int = 0, *,
     breaks: list[bool] | None = None, session_starts: set[int] | None = None,
-    flush_closed: bool = False, max_open: int = 0, enforce_max_open: bool = True,
+    flush_closed: bool = False,
 ) -> dict:
     """{"stretches": [{"sbs": [i ...], "joins_open", "from": k | None, "closed", "summary"}],
     "open_summary": str, "settles": {i: [k ...]}} (0-based over the window's SBs). A stretch is
@@ -2116,7 +2055,6 @@ def parse_stretches(
     if not isinstance(data, dict) or not isinstance(data.get("stretches"), list):
         raise ValueError("'stretches' must be a list")
     total = n_open + n_sbs
-    over_max_open = max_open > 0 and total > max_open
     topic = {n_open + i for i, flag in enumerate(breaks or ()) if flag}
     sessions = {n_open + i for i in session_starts or ()}
 
@@ -2168,12 +2106,6 @@ def parse_stretches(
             raise ValueError(f"close {name(first)}-{name(last)} and supply its summary")
         if len(idx) == 1 and first < n_open and n_open > 1 and not x.get("from"):
             continue  # isolated single open SB without from: treat as standalone
-        if over_max_open and enforce_max_open and len(idx) > max_open * 1.5:
-            raise ValueError(
-                f"stretch {name(first)}-{name(last)} has {len(idx)} SBs (> {max_open}); "
-                f"split into substages of at most {max_open} SBs with closed=true and summary "
-                "for earlier substages"
-            )
         rows.append((sorted(idx), x))
     if n_open:
         holders = [idx for idx, _ in rows if any(i < n_open for i in idx)]
@@ -2194,7 +2126,6 @@ def parse_stretches(
     out, open_summary, open_from = [], "", None
     for idx, x in sorted(rows, key=lambda r: r[0][-1]):
         frm = str(x.get("from") or "").strip()
-        from_prev = frm.lower() == "prev"
         k = int(frm[1:]) - 1 if frm[:1] == "T" and frm[1:].isdigit() else None
         closed = idx is not stays
         summary = str(x.get("summary") or "").strip()[:2000]
@@ -2217,7 +2148,6 @@ def parse_stretches(
                 "open_sbs": open_idx,
                 "joins_open": bool(open_idx),
                 "from": k if k is not None and 0 <= k < n_earlier else None,
-                "from_prev_substage": from_prev,
                 "closed": closed,
                 "summary": summary if closed else "",
             }
