@@ -17,7 +17,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,lce,aml]"
       - run: ruff check src tests
-      - run: python -c "import lce; print('lce', lce.__file__)"
+      - run: python -c "from mr_mem.integrations.lce_path_a import LcePathA; print('LcePathA ok', LcePathA)"
       - run: pytest -rs tests/test_lce_path_a.py tests/test_path_a_read.py tests/test_path_a_ingest.py tests/test_aml_runtime.py
       - run: pytest
       - run: python scripts/smoke_offline.py
