@@ -2,7 +2,7 @@
 
 这份说明讲 `mr_mem_aml` 的每个配置项：建不建议开、实测效果、成本，以及数字的出处。
 
-**开发基线**是 `deploy/runtime.server.json`，内容和 `examples/runtime.aml-lce.json` 相同。代码里的默认值和这份基线不完全一样，下文的"基线"一栏指配置文件里的取值。
+**开发基线**是 `deploy/runtime.server.json`，内容与 `examples/runtime.aml-lce.json`、`examples/runtime.personal-local.json` 的 `line_read` 预设一致（12-09 第一代封板起统一默认启用 `"profile": "elastic"`，并显式保留 `"told_finds": false` 与 `"readout_tokens": 110000`，开箱即对应 `Arm 10b = 63.02 / 70.47`）。代码里的默认值和这份基线不完全一样，下文的"基线"一栏指配置文件（含 `elastic` 预设展开后）的取值。
 
 **怎么看这些数字：**
 - 同一份读出答两遍，分数可以差 3 分，几十道题的小集合上差 5–10 分也常见。所以每组都答两遍取平均；平均差在 3 分以内，算没有差别。
@@ -63,11 +63,12 @@
 
 | 配置项 | 基线 | 建议 | 实测效果 | 成本（答题输入） |
 |---|---|---|---|---|
-| `raw_k` / `sb_k` | 10 / 10（`PROFILES["aml"]` 为 30 / 30） | 照基线 | 从原文检索、SB 检索各取多少条；配合 `by_stretch=true` 与 `thread_locate=10` 时取 10/10 即可保持满召回并把读出体积压降 30–43%（12-06） | 读出变短 |
+| `profile` | `elastic`（三份默认配置统一启用，另保留 `told_finds: false` 与 `readout_tokens: 110000`） | 照基线 | 展开 `PROFILES["elastic"]`：`raw_k=12 / sb_k=12 / sbs=12`、`by_stretch=true`、`thread_locate=10`、`elastic_anchors=true`（`0.72 / 0.55` 断崖与有向无倒灌 `after` 闭包、`cond_c` 强边门控）、`omit_singleton_stretch_summary=true`、`hard_forget_isolation=true`（按需单条 `FORGET` 墓碑 + 独立 `CONFLICT` 对账容器）、`pathb_skeleton_chars=0`；122 题全集 `Hydrogen-Low 63.02` / `Carbon-Medium 70.47`（见 [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md) 与 [CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md](CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md)） | BEAM 均 31.4k / PM2 均 18.0k 字 |
+| `raw_k` / `sb_k` | 12 / 12（由 `profile: "elastic"` 提供；`PROFILES["aml"]` 为 30 / 30） | 照基线 | 从原文检索、SB 检索各取多少条；配合 `elastic` 弹性断崖与 `by_stretch=true`、`thread_locate=10` 时取 12/12 即可兼顾满召回与读出信噪比（12-07） | 读出适中 |
 | `raw_near` | 0（关，取 `raw_k` 条） | 待定 | 原文命中不再固定取条数：向量分不低于第一名这个比例的全留，没有上限（只用向量，不走 BM25）。11-08 开发集 0.7：PM2 读出 50.5k → 34.0k、答案消息 26/30（固定 30 条 25/30）；BEAM 整段同一话题，分数平，每题留 6 到 200+ 条，读出翻倍；分数在噪声内（待办 5.36、5.37） | 问题宽时读出变长 |
 | `anchors` | `ranked` | 待定 | `hits`：锚点只用原文命中所属的 SB，不再从融合排序里固定取 `sbs` 个。和 `raw_near` 一起试，单独没测（待办 5.37） | 读出变短 |
 | `fuse_near` | 0（关） | 试验中 | 按设计 §5.5 两路在 SB 上合并：每个 SB 的原文分（它的消息里最高的向量分）和 SB 分（第一行和问题的相似度）各除以本题最高、取平均，不低于最高合并分这个比例的 SB 作锚点，不设条数；原文命中只挂在它们下面。`told` 下 SB 带人的原话，助手消息只挂被问题命中的块。11-09 开发集：0.75 读出 34.1k、0.7 53.4k（基线 52.7k），只带人的原话 0.7 时 43.2k；分数都在噪声内；BEAM 同话题里助手每块都过线，局部挂块还要改成每条消息只挂它自己最高的一块（待办 5.44-5.47） | 每题多算 SB 第一行的向量（有缓存） |
-| `sbs` | 10（`PROFILES["aml"]` 为 16） | 照基线 | 锚点 SB 的个数。旧非分段模式 16 个最优；配合 `by_stretch=true`、`thread_locate=10` 与加性垄断缓解 MMR（`mmr_lambda=0.72`）时取 10，单段占 `>=3` 席时自动尾部追加至多 2 个跨段锚点而不驱逐任何前 10 锚点（12-06） | 锚点越多读出越长 |
+| `sbs` | 12（由 `profile: "elastic"` 提供；`PROFILES["aml"]` 为 16） | 照基线 | 锚点 SB 候选上限。`elastic` 模式下与 `raw_k=12 / sb_k=12` 对齐构成初始候选池，再由相关性断崖（`0.72`）、稀有实体覆盖与强语义边闭包弹性定界；非弹性模式下配 `mmr_lambda=0.72` 使用 | 锚点越多读出越长 |
 | `by_stretch` / `thread_locate` | 开 / 10（代码默认关 / 0） | 开（10） | 按段组织读出并通过最相近的 10 个已收口段摘要提升 RRF 排序，不再沿 Line 盲目扩展或单列 60 条无关段摘要；配合 1-gap 收紧桥接（仅显式 `settled_by` 或 `_rel >= 0.65 * max_found_rel`），12-06 开发 4 集 `det33` 从旧配置 `32/33`（44.5k 字）升至 `33/33`（25.4k 字） | 读出压缩 ~43% |
 | `chronology` | `auto`（代码默认 `auto`） | 开（`auto`） | 读出段排序策略：`auto` 仅对显式时间顺序问句全局按时间排核心段，普通问句在因果/承接/归段连通块内按时间排而保持独立段相关性序；相关性优先分配 `words()` 预算且 `_within` 保护 `standing`/`rank #0`/`settled_tails`。另可选 `scoped`/`global`/`rank`（12-06） | 无 |
 | `mmr_lambda` / `mmr_dup_sim` | 0.72 / 0.88 | 照基线（1.0 关） | 加性垄断缓解 MMR：当某段占 `top-sbs` 达 `>=3` 席时尾部追加至多 2 个跨段多样性锚点（绝不驱逐任何前 `sbs` RRF 锚点），且传入 Path B 的始终是未改写的纯 RRF 排序（12-06） | 极小 |
@@ -79,7 +80,7 @@
 | `hit_anchors` / `hit_anchor_k` | 开 / 0（`compact` 档设 6） | 开 | 每条用户原文命中都带出它的 SB（`hit_anchor_k > 0` 时仅限制额外提升为带原话锚点的条数，其余命中仍参与 RRF）。10-31：58.5 → 60.1；12-04 BEAM 500K 离线 SB 交付 60.8% → 70.9%（SPEC 92.9%）、原文 51.9% → 59.5% | 读出略长 |
 | `told_finds` / `ai_rare_finds` / `adopted_ai_max_chars` | 关 / 关 / 360（`compact` 档开 `ai_rare_finds`） | 照基线 | `told_finds=false` 在检索池截断前预过滤助手文本，仅对人类主导共同步骤（自述 `<=4000` 字）作降权/强命中排队及紧邻无主回复兜底；`adopted_ai_max_chars=360` 允许已被人类采纳的决定/计划/事实/批驳 SB 带至多一段不超过 360 字的助手结论；`ai_rare_finds` 在 `compact` 档下放开含人类命中里 0 次出现的数字/专名/稀有词的助手块向上穿透（12-06，见 [FIELD_POSTMORTEM_1206.md](FIELD_POSTMORTEM_1206.md)） | 极小 |
 | `user_full_under` | 0（默认关，守住精准切块） | 旧库兜底开 1500；`v3` 新编译默认关 | 不超过该字数的用户消息在读出时保留整条原话（仍剔除 `pasted` 转贴块）。对旧 `06420a6` 过切库救回 +7 项原文；`v3` 编译器已从源头减少 38.5% 误切，不靠它也能直接拿到 71/99 原文交付 | 极小 |
-| `pathb_skeleton_chars` / `pathb_mode` / `pathb_min_history_chars` / `pathb_raw_chars` / `pathb_max_promoted` / `pathb_raw_max_chars` | 3500 / `forest` / 200000 / 2400 / 4 / 0（代码默认 `pathb_skeleton_chars=0`；`compact` 档为 `1200 / legacy / 0 / 0 / 0 / 240`） | 部署基线开（配 200K 视界门控） | **12-06 升级版视界门控证据森林（`pathb_mode="forest"`）**：在 `V_matter` 上用 CSLS 去 hubness + 2-hop 特异性 PPR + 1-swap Kruskal 构树（百万字符无上限探针 `0` 毛球，最大单树 21 SB），并按 `pathb_raw_chars=2400` / `pathb_max_promoted=4` 提升至多 4 个跨段关键人类 SB 带短原话。`pathb_min_history_chars=200000` 保证 `<200K` 字符短历史（如 PM2-32K）零稀释、仅在长历史 / 时间顺序问句 / 锚点 `<5` 时激活；BEAM 100K 端到端 2-pass `57.63`（摘要 `50.49`、指令 `56.25`、偏好 `100%` 全场最高），与 `ba931e4` 合流后 BEAM `support_100k` 达 `85/99`（`SPEC 43/43`）。`compact` 档保持 `pathb_mode="legacy", pathb_min_history_chars=0, pathb_raw_max_chars=240` 以支持中小型本地库跨周数字救援（详见 [SELECTIVE_READOUT_AND_FOREST_1206.md](SELECTIVE_READOUT_AND_FOREST_1206.md)） | 长历史约 +2.5k–3.5k 字/题；短历史 0 |
+| `pathb_skeleton_chars` / `pathb_mode` / `pathb_min_history_chars` / `pathb_raw_chars` / `pathb_max_promoted` / `pathb_raw_max_chars` | 0 / `forest` / 200000 / 0 / 0 / 0（`profile: "elastic"` 默认关；`compact` 档为 `1200 / legacy / 0 / 0 / 0 / 240`） | 默认关；超长历史（`>200K`）按需显式开启 | **12-06 视界门控证据森林（`pathb_mode="forest"`）**：在 `V_matter` 上用 CSLS 去 hubness + 2-hop 特异性 PPR + 1-swap Kruskal 构树（百万字符无上限探针 `0` 毛球，最大单树 21 SB），按需开启 `pathb_skeleton_chars=3500 / pathb_raw_chars=2400 / pathb_max_promoted=4` 可在 `>200K` 长历史下提升至多 4 个跨段人类 SB 带短原话。12-09 第一代封板将默认配置升至 `profile: "elastic"`（默认 `pathb_skeleton_chars=0`）以保持与 `Arm 10b`（`63.02 / 70.47`）逐字节一致；`compact` 档仍保持 `pathb_mode="legacy", pathb_min_history_chars=0, pathb_raw_max_chars=240` 支持中小型本地库跨周数字救援（详见 [SELECTIVE_READOUT_AND_FOREST_1206.md](SELECTIVE_READOUT_AND_FOREST_1206.md)） | 默认关为 0；按需开启长历史约 +2.5k–3.5k 字/题 |
 | `logic_k` / `logic_min_sim` | 0 / 0.45（默认关） | 跨领域结构检索按需开 | 启用稀疏底层结构向量库 `memory_logic`（`V_logic`）作为独立稠密检索臂参与 RRF：仅保留相似度不低于 `logic_min_sim` 的跨领域关系共鸣 SB，并沿双向索引带回对应原话；常规事实检索默认关，探索跨段底层同构时也可直接调 `POST /discover` | 多一次查询向量检索（复用同查询向量） |
 | `thread_k` / `thread_sbs` | 0 / 0（非 `by_stretch` 时 60 / 0） | 照基线 | 仅在 `by_stretch=false` 时给出锚点所在段摘要；开启 `by_stretch=true` 后段摘要已内联在各段标题头里，不再单列（12-06） | 读出变短 |
 | `thread_span` | 开 | 开 | 段摘要带上首尾位置和消息时间。事件顺序 53.9/53.9 → 63.3/71.7（10-31） | 很小 |
@@ -118,6 +119,8 @@
 还留着、可以再议的：`assistant` 的另外两个取值 `step` / `told_raw`（10-30：47.8 低于 `told`），`raw_of_sb` = `all`，`marks` = `true`（冻结 §4.1 规定不给答题模型看），`rrf_k`（没调过）。
 
 12-07 实测证伪未采用的读出尝试（详见 [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md)）：① 扩宽入口池 `K=30/36`（`Arm 10 = 59.79`，`+60%` 体积膨胀稀释信噪比）；② 读出侧按跳数截断同段 `after` 链（`Arm 11 = 61.03`，击穿 `knowledge_update` 满分）；③ 常规事实/偏好问答开启 `V_logic`（`B3` 漏检项命中 `0/25`）。
+
+12-08 – 12-09 实测证伪并已彻底删除的 4 个实验开关（详见 [CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md](CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md)）：① `compile_input.step1_step_quote_chars / step1_step_quote_top_k`（Step 1 `STEPS` 注入只读原话参考）；② `compile_input.split_oversize_stretches`（Step 2 子阶段容量强切与机械切块兜底，保留 `max_open_stretch = 12` 自然断点门控）；③ `line_read.origin_after_rel_ratio`（跨 `origin` 承接段放宽 `after` 阈值）；④ `line_read.stretch_drill_k`（段内成员下钻作为额外弹性锚点）。`T1-1` 重编实测 `58.78 / 57.60`，均显著低于 `Arm 10b (63.02)`，已在第一代封板收口中移除死代码分支。
 
 ## 6. 决策旁路 `decision`
 
