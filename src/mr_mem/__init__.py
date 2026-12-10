@@ -52,7 +52,7 @@ from mr_mem.memory import (
     validate_vector,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "AdmissionDisposition",

@@ -1,22 +1,105 @@
 """Validate deployment settings without sending any provider requests, then serve."""
 
+from __future__ import annotations
+
 import os
 import signal
+from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.server import serve
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
-def main() -> None:
-    config = RuntimeConfig.load(os.environ.get("MRMEM_CONFIG", "/app/deploy/runtime.server.json"))
-    config = replace(config, compile_concurrency=int(os.environ.get(
-        "MRMEM_COMPILE_CONCURRENCY", config.compile_concurrency)))
+
+def _parse_bool(raw: str, name: str) -> bool:
+    lowered = raw.strip().lower()
+    if lowered in _TRUE_VALUES:
+        return True
+    if lowered in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean ('true'/'false'/'1'/'0'/'on'/'off'), got {raw!r}")
+
+
+def _env_value(env: Mapping[str, str], name: str) -> str | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def load_effective_config(
+    env: Mapping[str, str] | None = None,
+    config_path: Path | str | None = None,
+) -> RuntimeConfig:
+    """Load RuntimeConfig and apply container environment overrides before API-key checks."""
+    source_env = os.environ if env is None else env
+    path = (
+        config_path
+        or _env_value(source_env, "MRMEM_CONFIG")
+        or "/app/deploy/runtime.server.json"
+    )
+    config = RuntimeConfig.load(path)
+    updates: dict[str, Any] = {}
+
+    if (raw := _env_value(source_env, "MR_MEM_TZ_MINUTES")) is not None:
+        updates["tz_minutes"] = int(raw)
+
+    if (raw := _env_value(source_env, "MR_MEM_SCOPE_MODE")) is not None:
+        updates["tenant_isolation"] = raw
+
+    if (raw := _env_value(source_env, "MR_MEM_POLICY_PROFILE")) is not None:
+        updates["policy_profile"] = raw
+
+    if (raw := _env_value(source_env, "MR_MEM_LINE_PROFILE")) is not None:
+        line_read = dict(config.line_read or {})
+        line_read["profile"] = raw
+        updates["line_read"] = line_read
+
+    if (raw := _env_value(source_env, "MR_MEM_DECISION")) is not None:
+        lowered = raw.lower()
+        if lowered in ("off", "none", "false", "0"):
+            updates["decision"] = None
+        elif lowered in ("on", "true", "1"):
+            pass
+        else:
+            raise ValueError(f"MR_MEM_DECISION must be 'off' or 'on', got {raw!r}")
+
+    if (raw := _env_value(source_env, "MR_MEM_COMPILE_BEFORE_SEARCH")) is not None:
+        updates["compile_before_search"] = _parse_bool(raw, "MR_MEM_COMPILE_BEFORE_SEARCH")
+
+    if (raw := _env_value(source_env, "MR_MEM_SEARCH_CLOSES_TAIL")) is not None:
+        bg = dict(config.background_compile or {})
+        bg["search_closes_tail"] = _parse_bool(raw, "MR_MEM_SEARCH_CLOSES_TAIL")
+        updates["background_compile"] = bg
+
+    if (raw := _env_value(source_env, "MRMEM_COMPILE_CONCURRENCY")) is not None:
+        updates["compile_concurrency"] = int(raw)
+
+    return replace(config, **updates) if updates else config
+
+
+def missing_required_env(
+    config: RuntimeConfig,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return sorted required auth/provider env var names missing from ``env``."""
+    source_env = os.environ if env is None else env
     required = {config.auth_token_env}
     for spec in (config.compiler, config.embedding, config.decision):
         if spec and spec.get("api_key_env"):
             required.add(spec["api_key_env"])
-    missing = sorted(name for name in required if name and not os.environ.get(name, "").strip())
+    return sorted(name for name in required if name and not source_env.get(name, "").strip())
+
+
+def main() -> None:
+    config = load_effective_config(os.environ)
+    missing = missing_required_env(config, os.environ)
     if missing:
         raise SystemExit("Missing environment variables: " + ", ".join(missing))
 
