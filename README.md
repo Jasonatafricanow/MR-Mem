@@ -63,6 +63,75 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 Scores are development measurements on public data and one official run, not independent
 validation.
 
+## Product Quickstart (v0.2.1)
+
+### Installation & optional extras
+
+MR-Mem v0.2.1 installs cleanly with zero git dependencies on Python 3.12+:
+
+```bash
+pip install .                # core package + MrMemClient + mr-mem-mcp
+pip install ".[aml]"         # HTTP memory server (numpy + qdrant-client)
+pip install ".[vector]"      # optional local vector adapters (qdrant-client + fastembed)
+pip install ".[dev,aml]"     # development & test tooling (pytest + ruff)
+```
+
+### CLI entrypoints (`pyproject.toml`)
+
+- **`mr-mem-aml`**: standalone HTTP memory server (container listens on `:8765`). Exposes `GET /health`, `POST /add`, `POST /search`, `POST /discover`, `POST /admin/flush`, `POST /admin/purge`, and read-only export endpoints (`POST /v1/export/memories`, `POST /v1/export/segments`, `POST /v1/export/evidence`) consumed by [Atlas](https://github.com/Jasonatafricanow/Atlas) and [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp).
+- **`mr-mem-mcp`**: standard stdio MCP server (`mr_mem.mcp_server:main`) for direct mounting into external agent hosts.
+
+### Python & JavaScript SDKs (`MrMemClient`)
+
+Zero-dependency official clients ship in `src/mr_mem/client.py` (Python) and `sdk/js/index.mjs` (`@mr-mem/client`, Node.js 20+):
+
+```python
+from mr_mem.client import MrMemClient
+
+client = MrMemClient("http://127.0.0.1:8880", user_id="default", token="<token>")
+client.add_turn("We moved the release window to Friday.", "Noted.", session_id="s-1")
+hits = client.search("When is the release window?", top_k=5)
+```
+
+```js
+import { MrMemClient } from "./sdk/js/index.mjs";
+
+const client = new MrMemClient({ baseUrl: "http://127.0.0.1:8880", userId: "default", token: "<token>" });
+await client.addTurn("We moved the release window to Friday.", "Noted.", { sessionId: "s-1" });
+const hits = await client.search("When is the release window?", { topK: 5 });
+```
+
+### Docker deployment
+
+Build and run the standalone HTTP memory service with the root `Dockerfile` (entrypoint `scripts/container_entrypoint.py`, persistent data volume `/var/lib/mrmem`, port `8765`, built-in `GET /health` healthcheck):
+
+```bash
+docker build -t mr-mem:0.2.1 .
+docker run -d --name mr-mem \
+  -p 127.0.0.1:8880:8765 \
+  -v mrmem-data:/var/lib/mrmem \
+  -e MRMEM_AML_TOKEN="<token>" \
+  -e QWEN_PLAN_API_KEY="<compiler-api-key>" \
+  -e DASHSCOPE_API_KEY="<embedding-api-key>" \
+  -e MR_MEM_SCOPE_MODE="per_user" \
+  -e MR_MEM_POLICY_PROFILE="production_assistant" \
+  -e MR_MEM_LINE_PROFILE="elastic" \
+  -e MR_MEM_DECISION="off" \
+  -e MR_MEM_TZ_MINUTES="480" \
+  mr-mem:0.2.1
+```
+
+| Environment variable | Default / Example | Purpose |
+|---|---|---|
+| `MRMEM_AML_TOKEN` | *(required)* | Bearer token for HTTP API authentication |
+| `QWEN_PLAN_API_KEY` | *(required)* | Compiler model provider API key |
+| `DASHSCOPE_API_KEY` | *(required)* | Embedding provider API key |
+| `MR_MEM_SCOPE_MODE` | `per_user` | Tenant isolation mode applied at startup before key checks |
+| `MR_MEM_POLICY_PROFILE` | `production_assistant` | Retrieval & readout policy profile |
+| `MR_MEM_LINE_PROFILE` | `elastic` | Line readout profile (`elastic` default) |
+| `MR_MEM_DECISION` | `off` | Optional decision reranker switch (`off` / `on`) |
+| `MR_MEM_TZ_MINUTES` | `480` | Local timezone offset in minutes (e.g. `480` for UTC+8) |
+
 ## AML 2026: results and cost
 
 AML compares memory systems only: the platform writes conversations through Add, calls
@@ -208,13 +277,21 @@ how sources are admitted, how Thread and LCE consume the same semantic substrate
 [docs/PATH_A.md](docs/PATH_A.md), the AML adapter in [docs/AML.md](docs/AML.md), server
 deployment in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-## WorkBench multi-agent integration (draft)
+## WorkBench multi-agent integration
 
 - [设计推导与整体框架：为什么 Sidecar 不拥有任务或 Agent Run](docs/WORKBENCH_DESIGN_RATIONALE.md)
 - [Host 用户与 SourceRef 接入契约](docs/WORKBENCH_HOST_CONTRACT.md)
 - [WorkBench 总体业务蓝图](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/PROJECT_BLUEPRINT.md)
 
-上述文件是集成设计草案，尚未接通生产 Host；对 Agent 只有 `write`/`search` 两个工具；MemoryCore 的冻结架构未更改。
+In v0.2.1, [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) integrates directly with MR-Mem's `POST /add` and `POST /search` contract via its grant-checked `MemoryBridge`, and ships a unified Docker Compose stack (`deploy/compose.stack.yaml`) wiring MR-Mem alongside Mind-Runtime, WorkBench, Atlas, and Facetide. MemoryCore's frozen architecture remains unchanged.
+
+## Companion Suite (Full-Stack Deployment)
+
+This repository is part of a modular 7-repository personal agent suite. Each component runs standalone, or together via the public Docker Compose stack in [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (`deploy/compose.stack.yaml`):
+
+- **Core stack**: [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (task SQL authority, dashboard, outbox dispatcher, companion daemon) · [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) (wake intent & proactive ledger) · **[MR-Mem](https://github.com/Jasonatafricanow/MR-Mem)** (semantic memory & MCP)
+- **Insights profile (`--profile insights`)**: [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · [Atlas](https://github.com/Jasonatafricanow/Atlas)
+- **Health profile (`--profile health`)**: [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
 
 ## Status
 
