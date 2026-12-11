@@ -29,6 +29,7 @@ from mr_mem.client import (
     MrMemValidationError,
     normalize_timestamp_ms,
 )
+from mr_mem.contracts.compile_profile import parse_compile_profile
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
@@ -95,6 +96,7 @@ class _RemoteBackend:
         user_id: str,
         token_env: str | None = None,
         admin_token_env: str | None = None,
+        compile_profile: str | None = None,
     ) -> None:
         self.client = MrMemClient(
             url,
@@ -106,6 +108,9 @@ class _RemoteBackend:
             read_profile="elastic",
         )
         self.compiler_configured: bool | None = None
+        self.compile_profile: str | None = (
+            parse_compile_profile(compile_profile).value if compile_profile is not None else None
+        )
 
     def add(
         self,
@@ -114,12 +119,15 @@ class _RemoteBackend:
         session_id: str,
         messages: list[dict[str, Any]],
         request_id: str | None = None,
+        compile_profile: str | None = None,
     ) -> dict[str, Any]:
+        eff_profile = compile_profile if compile_profile is not None else self.compile_profile
         return self.client.add(
             messages=messages,
             session_id=session_id,
             request_id=request_id,
             user_id=user_id,
+            compile_profile=eff_profile,
         )
 
     def search(
@@ -179,13 +187,23 @@ class _EmbeddedBackend:
         *,
         config_path: str | None = None,
         data_dir: str | None = None,
+        compile_profile: str | None = None,
     ) -> None:
+        from dataclasses import replace as _replace
+
         from mr_mem_aml.config import RuntimeConfig
         from mr_mem_aml.runtime import MemoryRuntime
         from mr_mem_aml.server import RuntimeHost
 
+        resolved_profile = (
+            parse_compile_profile(compile_profile).value if compile_profile is not None else None
+        )
+        self.compile_profile: str | None = resolved_profile
+
         if config_path:
             cfg = RuntimeConfig.load(config_path)
+            if resolved_profile is not None:
+                cfg = _replace(cfg, compile_profile=resolved_profile)
             self.compiler_configured = True
         else:
             root = Path(data_dir).expanduser().resolve() if data_dir else (Path.home() / ".mr-mem")
@@ -228,6 +246,7 @@ class _EmbeddedBackend:
                 keep_raw_on_compile_failure=True,
                 defer_failed_windows=True,
                 compile_before_search=False,
+                compile_profile=resolved_profile,
             )
         self.host = RuntimeHost(MemoryRuntime, config=cfg)
 
@@ -238,6 +257,7 @@ class _EmbeddedBackend:
         session_id: str,
         messages: list[dict[str, Any]],
         request_id: str | None = None,
+        compile_profile: str | None = None,
     ) -> dict[str, Any]:
         req_id = request_id
         if req_id is None:
@@ -248,14 +268,15 @@ class _EmbeddedBackend:
                 separators=(",", ":"),
             )
             req_id = "req-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
-        return self.host.add(
-            {
-                "request_id": req_id,
-                "user_id": user_id,
-                "session_id": session_id,
-                "messages": messages,
-            }
-        )
+        payload: dict[str, Any] = {
+            "request_id": req_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "messages": messages,
+        }
+        if compile_profile is not None:
+            payload["compile_profile"] = compile_profile
+        return self.host.add(payload)
 
     def search(
         self,
@@ -427,6 +448,14 @@ class MrMemMcpServer:
                                 "type": "string",
                                 "description": "Optional idempotency request_id.",
                             },
+                            "compile_profile": {
+                                "type": "string",
+                                "enum": ["work", "companion", "legacy"],
+                                "description": (
+                                    "Optional per-request compile profile override "
+                                    "(work, companion, legacy)."
+                                ),
+                            },
                         }
                     ),
                     "additionalProperties": False,
@@ -524,13 +553,24 @@ class MrMemMcpServer:
                 not isinstance(request_id, str) or not request_id.strip()
             ):
                 raise MrMemValidationError("request_id must be a nonempty string")
+            compile_profile = arguments.get("compile_profile")
+            if compile_profile is not None:
+                if not isinstance(compile_profile, str) or not compile_profile.strip():
+                    raise MrMemValidationError("compile_profile must be a nonempty string")
+                try:
+                    compile_profile = parse_compile_profile(compile_profile).value
+                except ValueError as exc:
+                    raise MrMemValidationError(str(exc)) from exc
             messages = _normalize_messages(arguments)
-            return self.backend.add(
-                user_id=uid,
-                session_id=session_id,
-                messages=messages,
-                request_id=request_id,
-            )
+            add_kwargs: dict[str, Any] = {
+                "user_id": uid,
+                "session_id": session_id,
+                "messages": messages,
+                "request_id": request_id,
+            }
+            if compile_profile is not None:
+                add_kwargs["compile_profile"] = compile_profile
+            return self.backend.add(**add_kwargs)
 
         if name == "memory_discover":
             uid = self._resolve_user(arguments)
@@ -782,6 +822,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Expose user_id parameter on MCP tools for multi-tenant operation",
     )
     parser.add_argument(
+        "--compile-profile",
+        choices=("work", "companion", "legacy"),
+        default=(os.environ.get("MR_MEM_COMPILE_PROFILE") or "").strip().lower() or None,
+        help="Compile profile override: work, companion, or legacy (env: MR_MEM_COMPILE_PROFILE)",
+    )
+    parser.add_argument(
         "--enable-purge",
         action="store_true",
         default=_env_truthy("MR_MEM_MCP_ENABLE_PURGE"),
@@ -795,9 +841,14 @@ def main(argv: list[str] | None = None) -> int:
             user_id=args.user_id,
             token_env=args.token_env,
             admin_token_env=args.admin_token_env,
+            compile_profile=args.compile_profile,
         )
     else:
-        backend = _EmbeddedBackend(config_path=args.config, data_dir=args.data_dir)
+        backend = _EmbeddedBackend(
+            config_path=args.config,
+            data_dir=args.data_dir,
+            compile_profile=args.compile_profile,
+        )
 
     server = MrMemMcpServer(
         backend,
