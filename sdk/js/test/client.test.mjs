@@ -22,6 +22,7 @@ async function withMockServer(fn) {
       auth: req.headers.authorization || null,
       mode: req.headers["x-mrmem-search-mode"] || null,
       policy: req.headers["x-mrmem-policy-profile"] || null,
+      compileProfile: req.headers["x-mrmem-compile-profile"] || null,
       body,
     });
 
@@ -122,12 +123,25 @@ test("add and addTurn normalize ISO-8601 to Unix ms and omit absent timestamps",
     const turnRec = await client.addTurn("question", "answer", {
       sessionId: "s2",
       occurredAt: "2026-12-09T11:04:11Z",
+      compileProfile: "coding",
     });
     assert.equal(turnRec.success, true);
     const turnReq = captured.at(-1);
     assert.equal(turnReq.body.messages.length, 2);
     assert.equal(turnReq.body.messages[0].timestamp, Date.parse("2026-12-09T11:04:11Z"));
     assert.equal(turnReq.body.messages[1].timestamp, Date.parse("2026-12-09T11:04:11Z"));
+    assert.equal(turnReq.body.compile_profile, "work");
+    assert.equal(turnReq.compileProfile, "work");
+
+    await assert.rejects(
+      () =>
+        client.add({
+          sessionId: "s3",
+          messages: [{ role: "user", content: "hi" }],
+          compileProfile: "invalid-profile",
+        }),
+      MrMemValidationError,
+    );
   });
 });
 

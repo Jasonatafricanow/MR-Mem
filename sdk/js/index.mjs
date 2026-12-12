@@ -2,6 +2,35 @@ import crypto from "node:crypto";
 
 const EMPTY_META_ID = "meta:no_recorded_evidence";
 const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const COMPILE_PROFILE_ALIASES = Object.freeze({
+  legacy: "legacy",
+  aml: "legacy",
+  companion: "companion",
+  chat: "companion",
+  life: "companion",
+  personal: "companion",
+  work: "work",
+  build: "work",
+  coding: "work",
+  writing: "work",
+});
+
+function normalizeCompileProfile(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value !== "string" || !value.trim()) {
+    throw new MrMemValidationError("compileProfile must be a nonempty string");
+  }
+  const key = value.trim().toLowerCase();
+  const canon = COMPILE_PROFILE_ALIASES[key];
+  if (!canon) {
+    throw new MrMemValidationError(
+      `Unsupported compileProfile ${JSON.stringify(value)}; valid values: ${Object.keys(COMPILE_PROFILE_ALIASES).sort().join(", ")}`,
+    );
+  }
+  return canon;
+}
 
 export class MrMemError extends Error {
   constructor(message, { statusCode = null } = {}) {
@@ -245,7 +274,13 @@ export class MrMemClient {
     return this._request("GET", "/health");
   }
 
-  async add({ messages, sessionId, requestId = null, userId = null } = {}) {
+  async add({
+    messages,
+    sessionId,
+    requestId = null,
+    userId = null,
+    compileProfile = null,
+  } = {}) {
     const uid = this._resolveUserId(userId);
     if (typeof sessionId !== "string" || !sessionId.trim()) {
       throw new MrMemValidationError("sessionId must be a nonempty string");
@@ -288,7 +323,13 @@ export class MrMemClient {
       session_id: sessionId,
       messages: normalized,
     };
-    const receipt = await this._request("POST", "/add", { payload: body });
+    let extraHeaders = null;
+    if (compileProfile !== null && compileProfile !== undefined) {
+      const prof = normalizeCompileProfile(compileProfile);
+      body.compile_profile = prof;
+      extraHeaders = { "X-MRMem-Compile-Profile": prof };
+    }
+    const receipt = await this._request("POST", "/add", { payload: body, extraHeaders });
     if (
       receipt.success !== true ||
       receipt.request_id !== reqId ||
@@ -303,7 +344,13 @@ export class MrMemClient {
   async addTurn(
     userMessage,
     assistantMessage,
-    { sessionId = "default", turnId = null, occurredAt = undefined, userId = null } = {},
+    {
+      sessionId = "default",
+      turnId = null,
+      occurredAt = undefined,
+      userId = null,
+      compileProfile = null,
+    } = {},
   ) {
     const tsMs = occurredAt === undefined ? Date.now() : normalizeTimestampMs(occurredAt);
     const mUser = { role: "user", content: userMessage };
@@ -317,6 +364,7 @@ export class MrMemClient {
       sessionId,
       requestId: turnId,
       userId,
+      compileProfile,
     });
   }
 

@@ -1227,6 +1227,13 @@ def make_handler(
 
             try:
                 if route == "/add":
+                    cp_hdr = self.headers.get("X-MRMem-Compile-Profile")
+                    if (
+                        cp_hdr is not None
+                        and isinstance(payload, dict)
+                        and not payload.get("compile_profile")
+                    ):
+                        payload = {**payload, "compile_profile": cp_hdr}
                     return done(host.add(payload))
                 if route == "/search":
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")

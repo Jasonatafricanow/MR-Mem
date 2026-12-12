@@ -1,6 +1,17 @@
 export type TimestampInput = number | Date | string | null | undefined;
 export type PolicyProfile = "production_assistant" | "aml_benchmark";
 export type SearchMode = "path_a" | "baseline";
+export type CompileProfile =
+  | "legacy"
+  | "aml"
+  | "companion"
+  | "chat"
+  | "life"
+  | "personal"
+  | "work"
+  | "build"
+  | "coding"
+  | "writing";
 
 export interface MrMemMessage {
   role: string;
@@ -50,6 +61,7 @@ export class MrMemClient {
     sessionId: string;
     requestId?: string | null;
     userId?: string | null;
+    compileProfile?: CompileProfile | null;
   }): Promise<Record<string, unknown>>;
 
   addTurn(
@@ -60,6 +72,7 @@ export class MrMemClient {
       turnId?: string | null;
       occurredAt?: TimestampInput;
       userId?: string | null;
+      compileProfile?: CompileProfile | null;
     },
   ): Promise<Record<string, unknown>>;
 

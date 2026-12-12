@@ -56,6 +56,9 @@ def load_effective_config(
     if (raw := _env_value(source_env, "MR_MEM_POLICY_PROFILE")) is not None:
         updates["policy_profile"] = raw
 
+    if (raw := _env_value(source_env, "MR_MEM_COMPILE_PROFILE")) is not None:
+        updates["compile_profile"] = raw
+
     if (raw := _env_value(source_env, "MR_MEM_LINE_PROFILE")) is not None:
         line_read = dict(config.line_read or {})
         line_read["profile"] = raw
@@ -66,7 +69,25 @@ def load_effective_config(
         if lowered in ("off", "none", "false", "0"):
             updates["decision"] = None
         elif lowered in ("on", "true", "1"):
-            pass
+            if config.decision is None:
+                base_url = _env_value(source_env, "MR_MEM_DECISION_BASE_URL")
+                base_url_env = _env_value(source_env, "MR_MEM_DECISION_BASE_URL_ENV")
+                if not base_url and not base_url_env:
+                    raise ValueError(
+                        "MR_MEM_DECISION='on' requires a 'decision' block in RuntimeConfig "
+                        "or MR_MEM_DECISION_BASE_URL / MR_MEM_DECISION_BASE_URL_ENV"
+                    )
+                dec_cfg: dict[str, Any] = {}
+                if base_url:
+                    dec_cfg["base_url"] = base_url
+                if base_url_env:
+                    dec_cfg["base_url_env"] = base_url_env
+                api_key_env = _env_value(source_env, "MR_MEM_DECISION_API_KEY_ENV")
+                if api_key_env is not None:
+                    dec_cfg["api_key_env"] = api_key_env
+                if (model := _env_value(source_env, "MR_MEM_DECISION_MODEL")) is not None:
+                    dec_cfg["model"] = model
+                updates["decision"] = dec_cfg
         else:
             raise ValueError(f"MR_MEM_DECISION must be 'off' or 'on', got {raw!r}")
 
