@@ -965,11 +965,12 @@ def _parse_scoped_tokens(raw: str) -> dict[str, dict]:
 
 
 def make_handler(
-    host: RuntimeHost,
+    host: RuntimeHost | None,
     token: str | None,
     *,
     admin_token: str | None = None,
     scoped_tokens: dict[str, dict] | None = None,
+    truespan_service: object | None = None,
 ):
     auth_enabled = token is not None or admin_token is not None or bool(scoped_tokens)
 
@@ -1048,6 +1049,8 @@ def make_handler(
         def do_GET(self):  # noqa: N802
             if self.path.rstrip("/") != "/health":
                 return self._send(404, {"error": "not found"})
+            if host is None and truespan_service is not None:
+                return self._send(200, truespan_service.health())
             self._send(200, host.health())
 
         def _audit(
@@ -1058,7 +1061,7 @@ def make_handler(
             status_code: int,
             meta: dict | None = None,
         ) -> None:
-            if host.audit is not None:
+            if host is not None and host.audit is not None:
                 host.audit.record(
                     event_type=event_type,
                     principal_id=principal_id,
@@ -1081,7 +1084,7 @@ def make_handler(
                 self._audit("auth_denied", "anonymous", "", 401, {"route": route})
                 return self._send(401, {"error": "unauthorized"})
             length = int(self.headers.get("Content-Length") or 0)
-            if length == 0 and route == "/admin/flush":
+            if length == 0 and route in ("/admin/flush", "/v1/memory/sleep"):
                 payload = {}
             elif length <= 0 or length > MAX_BODY:
                 return self._send(400, {"error": "missing or oversized body"})
@@ -1143,13 +1146,23 @@ def make_handler(
                 "/discover",
                 "/consolidate_sleep",
                 "/admin/consolidate_sleep",
+                "/v1/memory/add",
+                "/v1/memory/search",
+                "/v1/memory/sleep",
                 "/v1/export/memories",
                 "/v1/export/segments",
                 "/v1/export/evidence",
             ) and principal["kind"] == "scoped":
                 req_cap = (
                     "memory.write"
-                    if route in ("/add", "/consolidate_sleep", "/admin/consolidate_sleep")
+                    if route
+                    in (
+                        "/add",
+                        "/consolidate_sleep",
+                        "/admin/consolidate_sleep",
+                        "/v1/memory/add",
+                        "/v1/memory/sleep",
+                    )
                     else "memory.read"
                 )
                 allowed_users = principal["user_ids"]
@@ -1254,6 +1267,26 @@ def make_handler(
                 self._send(200, body)
 
             try:
+                if route in ("/v1/memory/add", "/v1/memory/search", "/v1/memory/sleep"):
+                    if truespan_service is None:
+                        return self._send(
+                            404,
+                            {"error": "truespan_v41 engine mode is not enabled on this server"},
+                        )
+                    if route == "/v1/memory/add":
+                        cp_hdr = self.headers.get("X-MRMem-Compile-Profile")
+                        if (
+                            cp_hdr is not None
+                            and isinstance(payload, dict)
+                            and not payload.get("compile_profile")
+                        ):
+                            payload = {**payload, "compile_profile": cp_hdr}
+                        return self._send(200, truespan_service.add(payload))
+                    if route == "/v1/memory/search":
+                        return self._send(200, truespan_service.search(payload))
+                    return self._send(200, truespan_service.sleep(payload))
+                if host is None:
+                    return self._send(404, {"error": "not found"})
                 if route == "/add":
                     cp_hdr = self.headers.get("X-MRMem-Compile-Profile")
                     if (
@@ -1334,7 +1367,7 @@ def make_handler(
             except ConflictingReplay as exc:
                 # 409 is retried by AML; a payload conflict is permanent.
                 return self._send(422, {"error": sanitize_log_text(exc, limit=300)})
-            except InvalidRequest as exc:
+            except (InvalidRequest, ValueError) as exc:
                 return self._send(400, {"error": sanitize_log_text(exc, limit=300)})
             except RetryableError as exc:
                 safe = sanitize_log_text(exc, limit=300)
@@ -1363,7 +1396,12 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = 256
 
 
-def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
+def build_server(
+    config: RuntimeConfig,
+    host: RuntimeHost | None,
+    *,
+    truespan_service: object | None = None,
+) -> _Server:
     token = os.environ.get(config.auth_token_env) if config.auth_token_env else None
     if config.auth_token_env and not (token and token.strip()):
         raise ValueError("configured authentication environment variable is missing or empty")
@@ -1394,11 +1432,58 @@ def build_server(config: RuntimeConfig, host: RuntimeHost) -> _Server:
         raise ValueError("non-loopback listeners require authentication")
     return _Server(
         (config.host, config.port),
-        make_handler(host, token, admin_token=admin_token, scoped_tokens=scoped_tokens),
+        make_handler(
+            host,
+            token,
+            admin_token=admin_token,
+            scoped_tokens=scoped_tokens,
+            truespan_service=truespan_service,
+        ),
     )
 
 
+def build_truespan_v41_server(
+    config: RuntimeConfig,
+    *,
+    service: object | None = None,
+) -> tuple[_Server, object]:
+    """Build an HTTP server backed by TrueSpanV41Service (`/v1/memory/{add,search,sleep}`)."""
+    if service is None:
+        from mr_mem_aml.truespan.service import TrueSpanV41Service
+
+        db_path = (
+            Path(config.sqlite_path)
+            if config.sqlite_path
+            else (Path(config.data_dir) / "truespan_v41.sqlite")
+        )
+        service = TrueSpanV41Service(
+            sqlite_path=db_path,
+            compile_profile=config.compile_profile or "legacy",
+            scope_compile_profiles=config.scope_compile_profiles,
+        )
+    server = build_server(config, None, truespan_service=service)
+    return server, service
+
+
 def serve(config: RuntimeConfig) -> None:
+    if getattr(config, "engine_mode", "legacy") == "truespan_v41":
+        server, svc = build_truespan_v41_server(config)
+        log.info(
+            "MR-Mem TrueSpan v4.1.1 listening on http://%s:%s (sqlite=%s, profile=%s)",
+            config.host,
+            config.port,
+            getattr(svc, "sqlite_path", ""),
+            getattr(svc, "default_compile_profile", "legacy"),
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            svc.close()
+        return
+
     host = RuntimeHost(MemoryRuntime, config=config)
     server = build_server(config, host)
     log.info(
