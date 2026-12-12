@@ -715,7 +715,7 @@ class TrueSpanReadout:
             if b.facets
         )
         if rebuild_surface3 or cur_facet_sig != getattr(self, "_synced_facet_sig", None):
-            self.surface3_groups = self._build_surface3_groups()
+            self._surface3_groups = None
             self._synced_facet_sig = cur_facet_sig
 
         self._synced_span_count = len(store.spans)
@@ -757,8 +757,18 @@ class TrueSpanReadout:
         self.sat_bm_sbs = SaturatedBM25(self.sb_index_texts, k_sat=6.0)
 
         self._recompute_isotropic_projections()
-        self.surface3_groups: list[dict[str, Any]] = []
+        self._surface3_groups: list[dict[str, Any]] | None = None
         self._refresh_masks_and_bindings(rebuild_surface3=True)
+
+    @property
+    def surface3_groups(self) -> list[dict[str, Any]]:
+        if self._surface3_groups is None:
+            self._surface3_groups = self._build_surface3_groups()
+        return self._surface3_groups
+
+    @surface3_groups.setter
+    def surface3_groups(self, value: list[dict[str, Any]]) -> None:
+        self._surface3_groups = value
 
     def sync_incremental(self) -> dict[str, Any]:
         """

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace as dc_replace
@@ -20,8 +21,11 @@ from mr_mem.contracts.compile_profile import (
     resolve_scope_compile_profile,
     scrub_forbidden_numbers_lossless,
 )
+from mr_mem_aml.redaction import scrub_egress_text
 from mr_mem_aml.truespan.contract import (
+    STATIC_SYSTEM_PREFIX_END,
     CompiledSB,
+    ContractViolation,
     close_orphan_assistant_evidence,
     extract_noop_span_ids,
     lint_sb_text,
@@ -80,6 +84,122 @@ def _normalize_timestamp_str(val: Any) -> str:
     return str(val).strip()
 
 
+def _make_bge_onnx_encoder(
+    model_dir: str | Path,
+    *,
+    max_length: int = 512,
+    stride: int = 256,
+) -> Callable[[list[str]], np.ndarray]:
+    """Offline CPU ONNX encoder for `BAAI/bge-small-zh-v1.5` (sliding window + CLS + L2 norm)."""
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    root = Path(model_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"BGE ONNX model directory not found: {root}")
+    onnx_path = root / "model_optimized.onnx"
+    if not onnx_path.is_file():
+        onnx_path = root / "model.onnx"
+    if not onnx_path.is_file():
+        raise FileNotFoundError(f"ONNX model file not found in {root}")
+    tok_path = root / "tokenizer.json"
+    if not tok_path.is_file():
+        raise FileNotFoundError(f"tokenizer.json not found in {root}")
+
+    tokenizer = Tokenizer.from_file(str(tok_path))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    cls_id = tokenizer.token_to_id("[CLS]")
+    sep_id = tokenizer.token_to_id("[SEP]")
+    pad_id = tokenizer.token_to_id("[PAD]")
+    if cls_id is None:
+        cls_id = 101
+    if sep_id is None:
+        sep_id = 102
+    if pad_id is None:
+        pad_id = 0
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    session = ort.InferenceSession(
+        str(onnx_path),
+        sess_options=sess_opts,
+        providers=["CPUExecutionProvider"],
+    )
+    input_names = {inp.name for inp in session.get_inputs()}
+    infer_lock = threading.Lock()
+    max_body = max(1, int(max_length) - 2)
+    step = max(1, max_body - int(stride))
+
+    def _run_batch(chunks: list[list[int]]) -> np.ndarray:
+        max_len = max(len(c) for c in chunks)
+        n = len(chunks)
+        input_ids = np.full((n, max_len), pad_id, dtype=np.int64)
+        attn_mask = np.zeros((n, max_len), dtype=np.int64)
+        for i, seq in enumerate(chunks):
+            L = len(seq)
+            input_ids[i, :L] = seq
+            attn_mask[i, :L] = 1
+        feeds: dict[str, np.ndarray] = {
+            "input_ids": input_ids,
+            "attention_mask": attn_mask,
+        }
+        if "token_type_ids" in input_names:
+            feeds["token_type_ids"] = np.zeros((n, max_len), dtype=np.int64)
+        with infer_lock:
+            out = session.run(None, feeds)[0]
+        return out[:, 0, :].astype(np.float32, copy=False)
+
+    def _encode(texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, 512), dtype=np.float32)
+        with infer_lock:
+            encs = tokenizer.encode_batch(list(texts), add_special_tokens=False)
+
+        chunk_seqs: list[list[int]] = []
+        chunk_weights: list[float] = []
+        text_spans: list[tuple[int, int]] = []
+
+        for enc in encs:
+            raw_ids = list(enc.ids)
+            start_idx = len(chunk_seqs)
+            if len(raw_ids) <= max_body:
+                seq = [cls_id, *raw_ids, sep_id]
+                chunk_seqs.append(seq)
+                chunk_weights.append(float(len(seq)))
+            else:
+                pos = 0
+                while pos < len(raw_ids):
+                    sub = raw_ids[pos : pos + max_body]
+                    seq = [cls_id, *sub, sep_id]
+                    chunk_seqs.append(seq)
+                    chunk_weights.append(float(len(seq)))
+                    if pos + max_body >= len(raw_ids):
+                        break
+                    pos += step
+            text_spans.append((start_idx, len(chunk_seqs)))
+
+        batch_size = 32
+        chunk_vecs_list: list[np.ndarray] = []
+        for i in range(0, len(chunk_seqs), batch_size):
+            chunk_vecs_list.append(_run_batch(chunk_seqs[i : i + batch_size]))
+        chunk_vecs = np.vstack(chunk_vecs_list)
+
+        dim = int(chunk_vecs.shape[1])
+        result = np.zeros((len(texts), dim), dtype=np.float32)
+        for ti, (lo, hi) in enumerate(text_spans):
+            if hi - lo == 1:
+                vec = chunk_vecs[lo]
+            else:
+                w = np.asarray(chunk_weights[lo:hi], dtype=np.float32)[:, None]
+                vec = np.sum(chunk_vecs[lo:hi] * w, axis=0) / max(float(np.sum(w)), 1e-8)
+            norm = max(float(np.linalg.norm(vec)), 1e-8)
+            result[ti] = (vec / norm).astype(np.float32)
+        return result
+
+    return _encode
+
+
 def _make_fastembed_encoder(model_name: str = "BAAI/bge-small-zh-v1.5") -> Callable[[list[str]], np.ndarray]:
     from fastembed import TextEmbedding
 
@@ -95,13 +215,206 @@ def _make_fastembed_encoder(model_name: str = "BAAI/bge-small-zh-v1.5") -> Calla
     return _encode
 
 
-def _default_encoder(env: Mapping[str, str] | None = None) -> Callable[[list[str]], np.ndarray]:
+def _resolve_encoder(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Callable[[list[str]], np.ndarray], str, int]:
     src = os.environ if env is None else env
     kind = (src.get("MR_MEM_TRUESPAN_ENCODER") or "ngram").strip().lower()
+    if kind in ("bge-small-zh-v1.5", "baai/bge-small-zh-v1.5", "bge_onnx", "onnx"):
+        model_dir = (src.get("MR_MEM_TRUESPAN_MODEL_PATH") or "/models/bge-small-zh-v1.5").strip()
+        return _make_bge_onnx_encoder(model_dir), "BAAI/bge-small-zh-v1.5", 512
     if kind == "fastembed":
         model_name = (src.get("MR_MEM_TRUESPAN_EMBED_MODEL") or "BAAI/bge-small-zh-v1.5").strip()
-        return _make_fastembed_encoder(model_name)
-    return lambda texts: local_ngram_encode(texts, dim=512)
+        return _make_fastembed_encoder(model_name), model_name, 512
+    return (lambda texts: local_ngram_encode(texts, dim=512)), "local-ngram-512", 512
+
+
+def _default_encoder(env: Mapping[str, str] | None = None) -> Callable[[list[str]], np.ndarray]:
+    fn, _, _ = _resolve_encoder(env)
+    return fn
+
+
+def _split_prompt_for_egress(
+    prompt: str,
+    *,
+    scrub_egress: bool = True,
+    redact_pii: bool = False,
+) -> tuple[str, str]:
+    """Preserve byte-identical static prefix above `STATIC_SYSTEM_PREFIX_END`; scrub only dynamic footer."""
+    if STATIC_SYSTEM_PREFIX_END in prompt:
+        head, tail = prompt.split(STATIC_SYSTEM_PREFIX_END, 1)
+        static_prefix = head + STATIC_SYSTEM_PREFIX_END
+        dynamic_footer = tail.lstrip("\n")
+    else:
+        static_prefix = ""
+        dynamic_footer = prompt
+    if scrub_egress:
+        dynamic_footer = scrub_egress_text(
+            dynamic_footer,
+            trust_zone="cloud",
+            redact_credentials=True,
+            redact_pii=redact_pii,
+        )
+    return static_prefix, dynamic_footer
+
+
+def _parse_gemini_model_and_thinking(model_name: str) -> tuple[str, str | None]:
+    raw = model_name.strip()
+    for suffix, level in (
+        ("-minimal", "MINIMAL"),
+        ("-low", "LOW"),
+        ("-medium", "MEDIUM"),
+        ("-high", "HIGH"),
+    ):
+        if raw.lower().endswith(suffix):
+            return raw[: -len(suffix)], level
+    return raw, None
+
+
+def _make_online_compiler(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Callable[[str], str] | None, str | None]:
+    """Build an online micro-window LLM compiler callable when configured via env."""
+    src = os.environ if env is None else env
+    model_spec = (src.get("MR_MEM_TRUESPAN_COMPILER_MODEL") or "").strip()
+    if not model_spec:
+        return None, None
+
+    key_env_name = (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV") or "").strip()
+    api_key = (
+        (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY") or "").strip()
+        or (src.get(key_env_name, "").strip() if key_env_name else "")
+    )
+    if not api_key:
+        raise ValueError(
+            "MR_MEM_TRUESPAN_COMPILER_MODEL is set, but compiler API key is missing "
+            "(set MR_MEM_TRUESPAN_COMPILER_API_KEY or MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV)"
+        )
+
+    provider = (src.get("MR_MEM_TRUESPAN_COMPILER_PROVIDER") or "").strip().lower()
+    if not provider:
+        provider = "gemini" if model_spec.lower().startswith("gemini") else "openai"
+
+    scrub_flag = (src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    redact_pii = (src.get("MR_MEM_TRUESPAN_REDACT_PII") or "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    timeout = float((src.get("MR_MEM_TRUESPAN_COMPILER_TIMEOUT") or "120").strip())
+    proxy_url = (
+        (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
+        or (src.get("HTTPS_PROXY") or "").strip()
+        or (src.get("https_proxy") or "").strip()
+        or None
+    )
+
+    if provider == "gemini":
+        base_url = (
+            (src.get("MR_MEM_TRUESPAN_COMPILER_URL") or "").strip()
+            or "https://generativelanguage.googleapis.com/v1beta"
+        ).rstrip("/")
+        api_model, thinking_level = _parse_gemini_model_and_thinking(model_spec)
+        explicit_thinking = (src.get("MR_MEM_TRUESPAN_THINKING_LEVEL") or "").strip().upper()
+        if explicit_thinking:
+            thinking_level = explicit_thinking
+
+        def _compile_gemini(prompt: str) -> str:
+            import httpx
+
+            static_prefix, dynamic_footer = _split_prompt_for_egress(
+                prompt, scrub_egress=scrub_flag, redact_pii=redact_pii
+            )
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.0,
+                "maxOutputTokens": 8192,
+            }
+            if thinking_level:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+            body: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": [{"text": dynamic_footer}]}],
+                "generationConfig": gen_cfg,
+            }
+            if static_prefix:
+                body["systemInstruction"] = {"parts": [{"text": static_prefix}]}
+            url = f"{base_url}/models/{api_model}:generateContent"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
+            client_kwargs: dict[str, Any] = {"timeout": timeout}
+            if proxy_url and not base_url.startswith(("http://127.0.0.1", "http://172.", "http://localhost")):
+                client_kwargs["proxy"] = proxy_url
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.post(url, headers=headers, json=body)
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"Gemini compiler HTTP {resp.status_code}: {resp.text[:300]}"
+                    )
+                data = resp.json()
+            parts = (
+                (data.get("candidates") or [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            )
+            out_chunks = [
+                str(p["text"])
+                for p in parts
+                if isinstance(p, dict) and "text" in p and not p.get("thought")
+            ]
+            if not out_chunks:
+                raise RuntimeError("Gemini compiler returned empty text")
+            return "".join(out_chunks)
+
+        return _compile_gemini, model_spec
+
+    base_url = (src.get("MR_MEM_TRUESPAN_COMPILER_URL") or "").strip().rstrip("/")
+    if not base_url:
+        raise ValueError("MR_MEM_TRUESPAN_COMPILER_URL is required for non-gemini compiler provider")
+
+    def _compile_openai(prompt: str) -> str:
+        import httpx
+
+        static_prefix, dynamic_footer = _split_prompt_for_egress(
+            prompt, scrub_egress=scrub_flag, redact_pii=redact_pii
+        )
+        msgs: list[dict[str, str]] = []
+        if static_prefix:
+            msgs.append({"role": "system", "content": static_prefix})
+        msgs.append({"role": "user", "content": dynamic_footer})
+        url = (
+            base_url
+            if base_url.endswith("/chat/completions")
+            else f"{base_url}/chat/completions"
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if proxy_url and not base_url.startswith(("http://127.0.0.1", "http://172.", "http://localhost")):
+            client_kwargs["proxy"] = proxy_url
+        with httpx.Client(**client_kwargs) as client:
+            resp = client.post(
+                url,
+                headers=headers,
+                json={"model": model_spec, "messages": msgs, "temperature": 0.0},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"OpenAI compiler HTTP {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if not str(content).strip():
+            raise RuntimeError("OpenAI compiler returned empty content")
+        return str(content)
+
+    return _compile_openai, model_spec
 
 
 def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> str:
@@ -137,7 +450,10 @@ class TrueSpanV41Service:
         compile_profile: str | CompileProfile | None = None,
         scope_compile_profiles: Mapping[str, str] | None = None,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
+        encoder_id: str | None = None,
+        vector_dim: int = 512,
         compile_fn: Callable[[str], str] | None = None,
+        compiler_model: str | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
         max_spans_per_sb: int = 16,
@@ -152,13 +468,35 @@ class TrueSpanV41Service:
             str(k): parse_compile_profile(v).value
             for k, v in (scope_compile_profiles or {}).items()
         }
-        self.encode_fn = encode_fn or _default_encoder()
-        self.compile_fn = compile_fn
+        if encode_fn is None:
+            raw_encode_fn, resolved_enc_id, resolved_dim = _resolve_encoder()
+        else:
+            raw_encode_fn = encode_fn
+            resolved_enc_id = encoder_id or "custom-encoder"
+            resolved_dim = int(vector_dim)
+        self.encoder_id: str = encoder_id or resolved_enc_id
+        self.vector_dim: int = int(resolved_dim)
+        self._encode_calls: int = 0
+
+        def _counted_encode(texts: list[str]) -> np.ndarray:
+            if texts:
+                self._encode_calls += 1
+            return raw_encode_fn(texts)
+
+        self.encode_fn = _counted_encode
+        if compile_fn is None:
+            env_compile_fn, env_compiler_model = _make_online_compiler()
+            self.compile_fn = env_compile_fn
+            self.compiler_model = compiler_model or env_compiler_model
+        else:
+            self.compile_fn = compile_fn
+            self.compiler_model = compiler_model or "custom-compiler"
         self.max_open_frontier_spans = int(max_open_frontier_spans)
         self.max_spans_per_sb = int(max_spans_per_sb)
 
-        self.repo = SQLiteTrueSpanRepository(self.sqlite_path)
+        self.repo = SQLiteTrueSpanRepository(self.sqlite_path, encoder_id=self.encoder_id)
         self.runtime = self.repo.restore_runtime(self.encode_fn)
+        self.startup_encode_calls: int = self._encode_calls
         self.runtime.max_open_frontier_spans = self.max_open_frontier_spans
         self.runtime.max_spans_per_sb = self.max_spans_per_sb
         if canonical_facets:
@@ -203,12 +541,28 @@ class TrueSpanV41Service:
                 raise ValueError("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
             scopes = {str(k): str(v) for k, v in parsed.items()}
 
+        if encode_fn is None:
+            resolved_encode, resolved_enc_id, resolved_dim = _resolve_encoder(src)
+        else:
+            resolved_encode = encode_fn
+            resolved_enc_id = None
+            resolved_dim = 512
+
+        if compile_fn is None:
+            resolved_compile, resolved_compiler_model = _make_online_compiler(src)
+        else:
+            resolved_compile = compile_fn
+            resolved_compiler_model = None
+
         return cls(
             sqlite_path=db_path,
             compile_profile=prof,
             scope_compile_profiles=scopes,
-            encode_fn=encode_fn or _default_encoder(src),
-            compile_fn=compile_fn,
+            encode_fn=resolved_encode,
+            encoder_id=resolved_enc_id,
+            vector_dim=resolved_dim,
+            compile_fn=resolved_compile,
+            compiler_model=resolved_compiler_model,
         )
 
     def _resolve_profile(self, *, user_id: str, request_override: str | None) -> CompileProfile:
@@ -433,7 +787,9 @@ class TrueSpanV41Service:
             _, open_ids = self.runtime._open_frontier_blocks(session_id)
             frontier_ids = sorted(open_ids)
 
+            compiler_used = "deterministic"
             if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
+                compiler_used = "override"
                 raw_out = raw_compiler_override
                 compiled_sbs, _ = parse_and_lock_window(
                     raw_out,
@@ -456,6 +812,7 @@ class TrueSpanV41Service:
                     max_spans_per_sb=self.max_spans_per_sb,
                 )
             elif self.compile_fn is not None:
+                compiler_used = "online_llm"
                 self.runtime.compile_profile = engine_profile
                 self.runtime.domain = eff_domain
                 prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
@@ -467,25 +824,64 @@ class TrueSpanV41Service:
                         else sp
                         for sp in spans
                     ]
-                raw_out = self.compile_fn(prep["prompt"])
-                compiled_sbs, _ = parse_and_lock_window(
-                    raw_out,
-                    spans,
-                    prior_step_ids=prep["all_visible_prior_ids"],
-                    open_frontier_ids=prep["frontier_ids"],
-                    pending_frontier_spans=prep.get("pending_spans", ()),
-                    domain=eff_domain,
-                    compile_profile=engine_profile,
-                    allow_final_retry_numeric_scrub=True,
-                    max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
-                    max_spans_per_sb=self.max_spans_per_sb,
-                    auto_close_orphan_evidence=False,
-                )
+                prompt_text = prep["prompt"]
+                last_err: Exception | None = None
+                raw_out = ""
+                compiled_sbs = []
+                for attempt in range(3):
+                    call_prompt = (
+                        prompt_text
+                        if attempt == 0
+                        else (
+                            prompt_text
+                            + "\n\n[VALIDATION_ERROR_RETRY — FIX STRICTLY AND OUTPUT COMPLETE ANALYSIS + JSON]\n"
+                            + str(last_err)
+                        )
+                    )
+                    raw_out = self.compile_fn(call_prompt)
+                    try:
+                        compiled_sbs, _ = parse_and_lock_window(
+                            raw_out,
+                            spans,
+                            prior_step_ids=prep["all_visible_prior_ids"],
+                            open_frontier_ids=prep["frontier_ids"],
+                            pending_frontier_spans=prep.get("pending_spans", ()),
+                            domain=eff_domain,
+                            compile_profile=engine_profile,
+                            allow_final_retry_numeric_scrub=(attempt >= 1),
+                            max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
+                            max_spans_per_sb=self.max_spans_per_sb,
+                            auto_close_orphan_evidence=False,
+                        )
+                        last_err = None
+                        break
+                    except (ValueError, ContractViolation) as exc:
+                        last_err = exc
+                if last_err is not None:
+                    raise last_err
                 noop_sids = extract_noop_span_ids(raw_out, spans)
+                explicit_skip_sids: set[str] = set()
+                for m_sk in re.finditer(
+                    r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
+                    raw_out,
+                    re.MULTILINE,
+                ):
+                    for tok_s in m_sk.group(1).split(","):
+                        explicit_skip_sids.add(tok_s.strip())
+                max_msg_by_sess: dict[str, int] = {}
+                for sp_w in spans:
+                    max_msg_by_sess[sp_w.session_id] = max(
+                        max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
+                    )
+                trailing_unconfirmed = {
+                    sp_w.span_id
+                    for sp_w in spans
+                    if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
+                }
                 compiled_sbs = close_orphan_assistant_evidence(
                     list(prep.get("pending_spans", ())) + list(spans),
                     compiled_sbs,
-                    noop_sids,
+                    set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
                     domain=eff_domain,
                     max_spans_per_sb=self.max_spans_per_sb,
                 )
@@ -535,6 +931,7 @@ class TrueSpanV41Service:
                 "status": "committed",
                 "idempotent_hit": bool(commit_res["idempotent_hit"]),
                 "engine_mode": "truespan_v41",
+                "compiler_used": compiler_used,
                 "user_id": user_id,
                 "session_id": session_id,
                 "compile_profile": resolved.value,
@@ -642,9 +1039,64 @@ class TrueSpanV41Service:
             z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
             conflict_notes = res.get("conflict_notes", {})
             raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
+            visible_sb_indices = list(res["visible_note_sb_indices"])
+            selected_span_indices = list(res["span_indices"])
+
+            # Small-sample cold-start guard (< 24 active visible blocks where Median/MAD null saturates):
+            # Evaluate raw L2-normalized semantic cosine on active, non-sealed, as_of-visible blocks only.
+            eff_sb_mask = ro.active_sb_mask if active_sb_mask is None else active_sb_mask
+            eff_sp_mask = (
+                ro.unsealed_span_mask
+                if visible_span_mask is None
+                else (ro.unsealed_span_mask * visible_span_mask)
+            )
+            n_active_vis = int(np.sum(eff_sb_mask > 0))
+            if (
+                not visible_sb_indices
+                and not selected_span_indices
+                and 0 < n_active_vis < 24
+                and len(ro.v_sbs) == len(store.blocks)
+            ):
+                min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
+                q_vec = self.encode_fn([query.strip()])[0]
+                sb_cos = (ro.v_sbs @ q_vec).astype(np.float32)
+                sp_cos = (
+                    (ro.v_spans @ q_vec).astype(np.float32)
+                    if len(ro.v_spans) == len(store.spans)
+                    else np.zeros(len(store.spans), dtype=np.float32)
+                )
+                scored_small: list[tuple[float, int]] = []
+                for bi, b in enumerate(store.blocks):
+                    if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
+                        continue
+                    # Forward-fold superseded blocks if successor is visible
+                    if b.updated_by and any(
+                        succ in store.block_by_id
+                        and store.block_by_id[succ].lifecycle == "active"
+                        and eff_sb_mask[ro.sb_id_to_idx[succ]] > 0
+                        for succ in b.updated_by
+                    ):
+                        continue
+                    best_c = float(sb_cos[bi])
+                    for sid in b.spans:
+                        si = ro.span_id_to_idx.get(sid)
+                        if si is not None and eff_sp_mask[si] > 0:
+                            best_c = max(best_c, float(sp_cos[si]))
+                    if best_c >= min_cos:
+                        scored_small.append((best_c, bi))
+                scored_small.sort(key=lambda x: -x[0])
+                visible_sb_indices = [bi for _, bi in scored_small]
+                seen_sp: set[int] = set()
+                for bi in visible_sb_indices:
+                    for sid in store.blocks[bi].spans:
+                        si = ro.span_id_to_idx.get(sid)
+                        if si is not None and eff_sp_mask[si] > 0 and si not in seen_sp:
+                            seen_sp.add(si)
+                            selected_span_indices.append(si)
+                selected_span_indices.sort()
 
             summaries: list[dict[str, Any]] = []
-            for bi in res["visible_note_sb_indices"]:
+            for bi in visible_sb_indices:
                 b = store.blocks[bi]
                 summaries.append(
                     {
@@ -662,7 +1114,7 @@ class TrueSpanV41Service:
                 )
 
             spans_out: list[dict[str, Any]] = []
-            for si in res["span_indices"]:
+            for si in selected_span_indices:
                 sp = store.spans[si]
                 spans_out.append(
                     {
@@ -782,6 +1234,12 @@ class TrueSpanV41Service:
                 "engine_mode": "truespan_v41",
                 "schema_version": SCHEMA_VERSION,
                 "sqlite_path": str(self.sqlite_path),
+                "encoder_id": self.encoder_id,
+                "vector_dim": self.vector_dim,
+                "compiler_configured": self.compile_fn is not None,
+                "compiler_model": self.compiler_model,
+                "startup_encode_calls": self.startup_encode_calls,
+                "encode_calls_since_start": self._encode_calls,
                 "compile_profile": self.default_compile_profile,
                 "scope_compile_profiles": dict(self.scope_compile_profiles),
                 "spans": len(store.spans),

@@ -351,3 +351,150 @@ def test_mcp_embedded_truespan_v41_roundtrip(tmp_path: Path) -> None:
     sleep_res = json.loads(replies[3]["result"]["content"][0]["text"])
     assert sleep_res["healthy"] is True
     assert all(v == 0 for v in sleep_res["integrity"].values())
+
+
+def test_truespan_egress_prefix_split_and_gemini_thinking_parser() -> None:
+    from mr_mem_aml.truespan.contract import STATIC_SYSTEM_PREFIX_END
+    from mr_mem_aml.truespan.service import (
+        _parse_gemini_model_and_thinking,
+        _split_prompt_for_egress,
+    )
+
+    assert _parse_gemini_model_and_thinking("gemini-4-hydrogen-low") == (
+        "gemini-4-hydrogen",
+        "LOW",
+    )
+    assert _parse_gemini_model_and_thinking("gemini-4-hydrogen") == ("gemini-4-hydrogen", None)
+
+    static_head = "STATIC RULES DO NOT MUTATE sk-example-static-rule-text\n"
+    dyn_tail = (
+        "\n## WINDOW_SPANS\n"
+        "M1.1: API token is sk-1234567890abcdef1234567890abcdef "
+        "and module watchdog_probe.py failed."
+    )
+    prompt = static_head + STATIC_SYSTEM_PREFIX_END + dyn_tail
+    head, tail = _split_prompt_for_egress(prompt, scrub_egress=True)
+    assert head == static_head + STATIC_SYSTEM_PREFIX_END
+    assert "sk-1234567890abcdef1234567890abcdef" not in tail
+    assert "watchdog_probe.py" in tail
+
+
+def test_truespan_online_compiler_retry_forgets_and_zero_reencode_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "online_retry.sqlite"
+    calls: list[str] = []
+
+    def fake_compiler(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) == 1:
+            # First call deliberately malformed to verify validation retry preserves static prefix
+            return "ANALYSIS:\nINVALID\n\nJSON:\n[]"
+        if len(calls) == 2:
+            return (
+                "ANALYSIS:\n"
+                "M1.1, M2.1 -> B1 | gateway timeout investigation\n\n"
+                "JSON:\n"
+                '[{"id": "B1", "text": "排查网关配置触发的超时回退机制并确认重试上限", '
+                '"standing": false, "facets": ["网关排障"], "after": [], '
+                '"updates": [], "forgets": [], "contradicts": []}]'
+            )
+        return (
+            "ANALYSIS:\n"
+            "M3.1, M4.1 -> B1 | user retracts earlier gateway note\n\n"
+            "JSON:\n"
+            '[{"id": "B1", "text": "用户明确要求作废并撤回先前的网关超时排查记录", '
+            '"standing": false, "facets": [], "after": [], '
+            '"updates": [], "forgets": ["N1"], "contradicts": []}]'
+        )
+
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="legacy",
+        scope_compile_profiles={"workbench:*": "work"},
+        encoder_id="BAAI/bge-small-zh-v1.5",
+        compile_fn=fake_compiler,
+        compiler_model="gemini-4-hydrogen-low",
+    )
+    add1 = svc.add(
+        {
+            "user_id": "workbench:live",
+            "session_id": "s_live",
+            "messages": [
+                {"role": "user", "content": "排查 gateway_retry.py 配置超时回退问题。"},
+                {"role": "assistant", "content": "已定位 gateway_retry.py 超时后自动回退。"},
+            ],
+        }
+    )
+    assert add1["compiler_used"] == "online_llm"
+    assert add1["compile_profile"] == "work"
+    assert len(calls) == 2
+
+    h1 = svc.health()
+    assert h1["encoder_id"] == "BAAI/bge-small-zh-v1.5"
+    assert h1["vector_dim"] == 512
+    assert h1["compiler_configured"] is True
+    assert h1["compiler_model"] == "gemini-4-hydrogen-low"
+
+    # Restart from SQLite WAL: must restore precomputed vectors with 0 re-encode calls
+    svc2 = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="legacy",
+        scope_compile_profiles={"workbench:*": "work"},
+        encoder_id="BAAI/bge-small-zh-v1.5",
+        compile_fn=fake_compiler,
+        compiler_model="gemini-4-hydrogen-low",
+    )
+    h2 = svc2.health()
+    assert h2["startup_encode_calls"] == 0
+    assert h2["blocks"] == 1
+
+    # Retract N1 via forgets -> 0 leaked spans on search + 5 SQL invariants all 0
+    add2 = svc2.add(
+        {
+            "user_id": "workbench:live",
+            "session_id": "s_live",
+            "messages": [
+                {"role": "user", "content": "请把刚才那条网关超时排查记录全部作废撤回。"},
+                {"role": "assistant", "content": "好的，已撤回该条网关超时排查记录。"},
+            ],
+        }
+    )
+    assert add2["compiler_used"] == "online_llm"
+    s_after = svc2.search({"query": "gateway_retry.py 超时回退", "small_corpus_min_cos": 0.1})
+    assert s_after["summaries"] == []
+    assert s_after["spans"] == []
+
+    sl = svc2.sleep({})
+    assert sl["healthy"] is True
+    assert all(v == 0 for v in sl["integrity"].values())
+
+
+def test_truespan_bge_onnx_encoder_local_parity_if_cached() -> None:
+    import os
+
+    import numpy as np
+
+    from mr_mem_aml.truespan.service import _make_bge_onnx_encoder
+
+    cache_root = Path(
+        os.environ.get("LOCALAPPDATA", "")
+    ) / "Temp" / "fastembed_cache" / "models--Qdrant--bge-small-zh-v1.5" / "snapshots"
+    if not cache_root.is_dir():
+        return
+    snaps = [p for p in cache_root.iterdir() if p.is_dir()]
+    if not snaps:
+        return
+    enc = _make_bge_onnx_encoder(snaps[0], max_length=512, stride=256)
+    long_text = "排查网关超时回退机制并验证SQLite持久层。" * 80
+    vecs = enc(
+        ["排查配置超时回退", "参数等待时间过短触发降级", "周末去超市买西红柿炒鸡蛋食材", long_text]
+    )
+    assert vecs.shape == (4, 512)
+    assert vecs.dtype == np.float32
+    norms = np.linalg.norm(vecs, axis=1)
+    assert np.allclose(norms, 1.0, atol=1e-4)
+    # Semantic paraphrase with zero shared keywords should substantially beat unrelated text
+    sim_related = float(vecs[0] @ vecs[1])
+    sim_unrelated = float(vecs[0] @ vecs[2])
+    assert sim_related > 0.55
+    assert sim_related > sim_unrelated + 0.15
+
