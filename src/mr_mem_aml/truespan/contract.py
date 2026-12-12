@@ -271,6 +271,14 @@ def _tokenize_for_envelope(text: str) -> list[str]:
     return out
 
 
+_STRUCTURED_EMPIRICAL_RE = re.compile(
+    r"(?:\|[^|\n]+\||\b[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\S|"
+    r"[:：=]\s*-?\d+(?:\.\d+)?|"
+    r"\d+(?:\.\d+)?\s*(?:条|笔|个|次|项|行|页|轮|场|块|片|天|小时|分钟|%|ms|MB|GB|KB))",
+    re.IGNORECASE,
+)
+
+
 def _has_empirical_or_path_payload(sp: Span, domain: str) -> bool:
     if sp.kind == "code":
         return True
@@ -279,6 +287,13 @@ def _has_empirical_or_path_payload(sp: Span, domain: str) -> bool:
         return True
     pats = _COMMON_FORBIDDEN + (_RD_EXTRA_FORBIDDEN if domain == "rd" else [])
     return any(p.search(txt) for p, _ in pats)
+
+
+def _has_structured_empirical_payload(sp: Span, domain: str) -> bool:
+    """Domain-agnostic check for paths, identifiers, key-value pairs, tables, or numeric counts."""
+    if _has_empirical_or_path_payload(sp, domain):
+        return True
+    return bool(_STRUCTURED_EMPIRICAL_RE.search(sp.full_text))
 
 
 def close_orphan_assistant_evidence(
@@ -291,6 +306,9 @@ def close_orphan_assistant_evidence(
     min_idf_gain: float = 9.0,
     min_cov_ratio: float = 0.10,
     max_span_chars: int = 620,
+    enable_topo_claim: bool = False,
+    explicit_skip_span_ids: set[str] | Sequence[str] = (),
+    topo_max_spans_per_sb: int = 16,
 ) -> list[CompiledSB]:
     """Deterministic compile-layer episode evidence closure (v4.1).
 
@@ -303,7 +321,7 @@ def close_orphan_assistant_evidence(
     """
     if not window_spans or not compiled_sbs:
         return list(compiled_sbs)
-    noop_set = set(noop_span_ids)
+    noop_set = set(noop_span_ids) | set(explicit_skip_span_ids)
     sp_by_id = {sp.span_id: sp for sp in window_spans}
     bound_all = {sid for cb in compiled_sbs for sid in cb.spans}
     sealed_bids = {cb.id for cb in compiled_sbs if cb.forgets} | {
@@ -382,6 +400,20 @@ def close_orphan_assistant_evidence(
         sb_sum_idf_tot[cb.id] = max(1.0, sum(tok_idf(t) for t in sum_toks))
         sb_bound_toks[cb.id] = set(full_toks)
 
+    specific_msg_owners: dict[tuple[str, int], set[str]] = {}
+    for cb in compiled_sbs:
+        for sid in cb.spans:
+            if sid not in sp_by_id:
+                continue
+            sp_o = sp_by_id[sid]
+            is_shared_root = (
+                sp_o.role == "user"
+                and len(msg_sb_owners.get((sp_o.session_id, sp_o.msg_idx), ())) >= 2
+            )
+            if not is_shared_root:
+                specific_msg_owners.setdefault((sp_o.session_id, sp_o.msg_idx), set()).add(cb.id)
+
+    cb_base_span_cnt = {cb.id: len(cb.spans) for cb in compiled_sbs}
     additions: dict[str, set[str]] = {}
     for sp in window_spans:
         if sp.role != "assistant" or sp.span_id in bound_all or sp.span_id in noop_set:
@@ -403,42 +435,77 @@ def close_orphan_assistant_evidence(
             additions.setdefault(only_bid, set()).add(sp.span_id)
             continue
 
-        if not _has_empirical_or_path_payload(sp, domain):
-            continue
+        matched_by_idf = False
+        if _has_empirical_or_path_payload(sp, domain):
+            sp_tok_set = {
+                t for t in _tokenize_for_envelope(txt) if len(t) >= 2 and tok_idf(t) > 0.8
+            }
+            best_bid: str | None = None
+            best_sc = -1e9
+            for cb in active_cbs:
+                sm = sb_spec_midxs[cb.id].get(sess)
+                if not sm:
+                    continue
+                lo, hi = min(sm), max(sm)
+                in_b = (lo <= midx <= hi) and (hi - lo <= 10)
+                dist = 0 if in_b else min(abs(midx - m) for m in sm)
+                if dist > max_msg_dist:
+                    continue
 
-        sp_tok_set = {t for t in _tokenize_for_envelope(txt) if len(t) >= 2 and tok_idf(t) > 0.8}
-        best_bid: str | None = None
-        best_sc = -1e9
-        for cb in active_cbs:
-            sm = sb_spec_midxs[cb.id].get(sess)
-            if not sm:
-                continue
-            lo, hi = min(sm), max(sm)
-            in_b = (lo <= midx <= hi) and (hi - lo <= 10)
-            dist = 0 if in_b else min(abs(midx - m) for m in sm)
-            if dist > max_msg_dist:
-                continue
+                ov_full = sp_tok_set & sb_full_toks[cb.id]
+                ov_sum = sp_tok_set & sb_summary_toks[cb.id]
+                idf_full = sum(tok_idf(t) for t in ov_full)
+                idf_sum = sum(tok_idf(t) for t in ov_sum)
+                cov_ratio = idf_sum / sb_sum_idf_tot[cb.id]
+                novel = sp_tok_set - sb_bound_toks[cb.id]
+                if len(novel) < 2:
+                    continue
 
-            ov_full = sp_tok_set & sb_full_toks[cb.id]
-            ov_sum = sp_tok_set & sb_summary_toks[cb.id]
-            idf_full = sum(tok_idf(t) for t in ov_full)
-            idf_sum = sum(tok_idf(t) for t in ov_sum)
-            cov_ratio = idf_sum / sb_sum_idf_tot[cb.id]
-            novel = sp_tok_set - sb_bound_toks[cb.id]
-            if len(novel) < 2:
-                continue
+                eff_idf_req = min_idf_gain * (0.72 if (in_b or dist <= 1) else 1.15)
+                if idf_full >= eff_idf_req and (
+                    cov_ratio >= min_cov_ratio or (in_b and idf_full >= min_idf_gain)
+                ):
+                    sc = idf_full + 4.0 * cov_ratio + (1.5 if in_b else 0.0) - 0.40 * dist
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_bid = cb.id
+            if best_bid is not None:
+                additions.setdefault(best_bid, set()).add(sp.span_id)
+                sb_bound_toks[best_bid].update(sp_tok_set)
+                matched_by_idf = True
 
-            eff_idf_req = min_idf_gain * (0.72 if (in_b or dist <= 1) else 1.15)
-            if idf_full >= eff_idf_req and (
-                cov_ratio >= min_cov_ratio or (in_b and idf_full >= min_idf_gain)
-            ):
-                sc = idf_full + 4.0 * cov_ratio + (1.5 if in_b else 0.0) - 0.40 * dist
-                if sc > best_sc:
-                    best_sc = sc
-                    best_bid = cb.id
-        if best_bid is not None:
-            additions.setdefault(best_bid, set()).add(sp.span_id)
-            sb_bound_toks[best_bid].update(sp_tok_set)
+        # H-TopoClaim: Exclusive single-owner turn-bracket topological claim
+        if (
+            enable_topo_claim
+            and not matched_by_idf
+            and len(txt) >= 12
+            and not _GREETING_RE.match(txt)
+            and _has_structured_empirical_payload(sp, domain)
+        ):
+            topo_candidates: list[str] = []
+            for cb in active_cbs:
+                sm = sb_spec_midxs[cb.id].get(sess)
+                if not sm:
+                    continue
+                non_shared_sm = [m for m in sm if cb.id in specific_msg_owners.get((sess, m), ())]
+                if not non_shared_sm:
+                    continue
+                b_lo, b_hi = min(non_shared_sm) - 2, max(non_shared_sm)
+                if not (b_lo <= midx <= b_hi):
+                    continue
+                exclusive_single_owner = True
+                for m_chk in range(b_lo, b_hi + 1):
+                    owners_m = specific_msg_owners.get((sess, m_chk))
+                    if owners_m and any(o != cb.id for o in owners_m):
+                        exclusive_single_owner = False
+                        break
+                if exclusive_single_owner:
+                    topo_candidates.append(cb.id)
+            if len(topo_candidates) == 1:
+                owner_bid = topo_candidates[0]
+                cur_cnt = cb_base_span_cnt[owner_bid] + len(additions.get(owner_bid, ()))
+                if cur_cnt < topo_max_spans_per_sb:
+                    additions.setdefault(owner_bid, set()).add(sp.span_id)
 
     return [
         cb

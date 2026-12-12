@@ -438,6 +438,7 @@ class TrueSpanReadout:
         domain: str | None = None,
         compile_profile: str | None = None,
         raw_fallback: bool | None = None,
+        enable_process_nav: bool = False,
     ) -> None:
         self.store = store
         self.encode_fn = encode_fn
@@ -542,6 +543,42 @@ class TrueSpanReadout:
                     self.parent_sbs_per_span[si].append(bi)
 
         self.surface3_groups: list[dict[str, Any]] = self._build_surface3_groups()
+        self.sb_process_sigs: list[str] = []
+        self.proc_mean_vec: np.ndarray | None = None
+        self.v_sbs_proc_iso: np.ndarray | None = None
+        self.sat_bm_proc: SaturatedBM25 | None = None
+        self.surface2_proc_siblings: dict[int, set[int]] = {}
+        if enable_process_nav:
+            self.build_process_nav_index()
+
+    def build_process_nav_index(
+        self,
+        *,
+        b_blocks: Sequence[Any] = (),
+        mature_lines: Sequence[Any] = (),
+        max_matter_cos: float = 0.35,
+        min_proc_cos: float = 0.72,
+    ) -> None:
+        """Offline / consolidate_sleep slow-path builder for V_process navigation & Surface-2."""
+        from mr_mem_aml.truespan.dual_subspace import build_process_nav_index_artifacts
+
+        sigs, p_mean, v_p_iso, s2_sibs = build_process_nav_index_artifacts(
+            [b.text for b in self.store.blocks],
+            [b.session_id for b in self.store.blocks],
+            self.active_sb_mask,
+            self.v_sbs_iso,
+            self.encode_fn,
+            block_ids=[b.global_id for b in self.store.blocks],
+            b_blocks=b_blocks,
+            mature_lines=mature_lines,
+            max_matter_cos=max_matter_cos,
+            min_proc_cos=min_proc_cos,
+        )
+        self.sb_process_sigs = sigs
+        self.proc_mean_vec = p_mean
+        self.v_sbs_proc_iso = v_p_iso
+        self.sat_bm_proc = SaturatedBM25(sigs, k_sat=6.0)
+        self.surface2_proc_siblings = s2_sibs
 
     def _build_surface3_groups(self) -> list[dict[str, Any]]:
         raw_facet_to_bis: dict[str, list[int]] = {}
@@ -643,6 +680,9 @@ class TrueSpanReadout:
         active_sb_mask: np.ndarray | None = None,
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
+        z_proc_or: float | None = None,
+        s2_proc_sib_z: float = 2.5,
+        proc_nav_max_matter_seeds: int | None = 3,
     ) -> dict[str, Any]:
         """v4.1 Pure-Mechanism Unbounded Bidirectional Star-Union TrueSpan Readout.
 
@@ -724,12 +764,59 @@ class TrueSpanReadout:
             for bi in range(len(self.store.blocks)):
                 if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
                     base_set.add(bi)
+
+        # H-ProcessNav (Exp 3): V_process first-hop auxiliary navigation & Surface-2 sibling wakeup
+        # process_sig is NEVER returned as fact text; woken SBs dereference their exact 1:1 SB.spans
+        proc_nav_s2_added: set[int] = set()
+        matter_seed_count = len(base_set)
+        proc_gate_open = (
+            proc_nav_max_matter_seeds is None or matter_seed_count <= proc_nav_max_matter_seeds
+        )
+        if (
+            proc_gate_open
+            and z_proc_or is not None
+            and self.v_sbs_proc_iso is not None
+            and self.proc_mean_vec is not None
+            and self.sat_bm_proc is not None
+            and len(self.v_sbs_proc_iso) == len(self.store.blocks)
+        ):
+            from mr_mem_aml.truespan.dual_subspace import delexicalize_to_process_skeleton
+
+            q_proc_txt = delexicalize_to_process_skeleton(core_q)
+            q_p_raw = self.encode_fn([q_proc_txt])[0]
+            if q_p_raw.shape[0] == self.proc_mean_vec.shape[1]:
+                q_pc = q_p_raw - self.proc_mean_vec[0]
+                q_p_iso = (q_pc / (float(np.linalg.norm(q_pc)) + 1e-12)).astype(np.float32)
+            else:
+                q_p_iso = q_p_raw
+            c_proc = (self.v_sbs_proc_iso @ q_p_iso).astype(np.float32)
+            b_proc = self.sat_bm_proc.raw_score(q_proc_txt)
+            z_sb_process = compute_whitened_null_z(c_proc, b_proc, eff_sb_mask)
+
+            proc_seeds: list[int] = []
+            for bi in range(len(self.store.blocks)):
+                if (
+                    eff_sb_mask[bi] > 0
+                    and full_sb_vis[bi] > 0
+                    and float(z_sb_process[bi]) >= z_proc_or
+                ):
+                    base_set.add(bi)
+                    proc_seeds.append(bi)
+            for bi in proc_seeds:
+                for sbi in self.surface2_proc_siblings.get(bi, ()):
+                    if (
+                        eff_sb_mask[sbi] > 0
+                        and full_sb_vis[sbi] > 0
+                        and float(z_sb_process[sbi]) >= s2_proc_sib_z
+                    ):
+                        proc_nav_s2_added.add(sbi)
+
         if not base_set:
             base_set = {int(np.argmax(z_scores))}
         base_sbs = sorted(base_set)
 
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
-        admitted_sbs = set(base_sbs)
+        admitted_sbs = set(base_sbs) | proc_nav_s2_added
 
         # First-pass forward updated_by folding on base_set to construct core_seed_sbs
         core_seed_sbs = set(base_set)
