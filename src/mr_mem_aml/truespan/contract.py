@@ -1,42 +1,53 @@
-"""Single-pass ANALYSIS -> JSON bijection contract & v4.1 orphan assistant evidence closure."""
+"""Single-Pass `ANALYSIS -> JSON` Bijection Contract, KV-Prefix-Cache Frozen Prompt, Bitemporal `occurred_at_hint` & Dual-Alive `contradicts` (v4.1.1)."""
 
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from mr_mem.contracts.compile_profile import scrub_forbidden_numbers_lossless
-from mr_mem_aml.truespan.segmenter import Span, render_spans_for_prompt
+from .segmenter import Span, render_spans_for_prompt
+
+STATIC_SYSTEM_PREFIX_END = "<!-- STATIC_SYSTEM_PREFIX_END -->"
 
 
 class ContractViolation(ValueError):
     """Raised when compiler output violates structural bijection or Truck-vs-Sports-Car lint."""
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str]):
         self.errors = errors
         super().__init__("TrueSpan Contract Violations:\n- " + "\n- ".join(errors))
 
 
 @dataclass
 class CompiledSB:
-    id: str  # "B1".."Bm" for new blocks, or "N<x>" when op == "extend" on an OPEN_FRONTIER block
+    id: str  # "B1".."Bm" for new blocks, or "N<x>" when `op == "extend"` on an OPEN_FRONTIER block
     session_id: str
     spans: list[str]
     text: str
     op: str = "new"  # "new" | "extend"
     standing: bool = False
-    facets: list[str] = field(default_factory=list)
+    facets: list[str] = field(
+        default_factory=list
+    )  # Non-exclusive Surface-3 recurring event classes (0-2 short labels)
     after: list[str] = field(default_factory=list)
     updates: list[str] = field(default_factory=list)
     forgets: list[str] = field(default_factory=list)
+    occurred_at_hint: str | None = (
+        None  # Optional ISO-8601 date/datetime when real-world event predates known_at
+    )
+    contradicts: list[str] = field(default_factory=list)  # Unresolved dual-alive conflict edges
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+
+_ISO_DATE_OR_DT_RE = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
 
 _COMMON_FORBIDDEN: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[$€£¥]\s*\d"), "currency amount"),
@@ -76,35 +87,30 @@ _RD_EXTRA_FORBIDDEN: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _GREETING_RE = re.compile(
-    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|warmly|"
-    r"warm regards|best|好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
+    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|warmly|warm regards|best|好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
     re.IGNORECASE,
 )
 
 _FIRST_PERSON_OR_ACTION_RE = re.compile(
-    r"\b(?:i|i'm|i've|i'd|my|me|mine|we|we're|we've|our|us|let's|lets|switch|switched|change|"
-    r"changed|update|updated|replace|replaced|roll\s*back|rolled\s*back|bump|bumped|lower|"
-    r"lowered|set|lock|consolidate|consolidated|move|moved|drop|dropped|stop|stopped|quit|"
-    r"no\s+longer|instead\s+of|tested)\b|"
+    r"\b(?:i|i'm|i've|i'd|my|me|mine|we|we're|we've|our|us|let's|lets|switch|switched|change|changed|update|updated|"
+    r"replace|replaced|roll\s*back|rolled\s*back|bump|bumped|lower|lowered|set|lock|consolidate|consolidated|move|moved|"
+    r"drop|dropped|stop|stopped|quit|no\s+longer|instead\s+of|tested)\b|"
     r"(?:我|我们|改成|换成|回滚|调高|调低|合并|弃用|不再|改用|定为|恢复|暂停|锁死|按你说的|按上面|订正)",
     re.IGNORECASE,
 )
 _GENERAL_CURIOSITY_Q_RE = re.compile(
-    r"^\s*(?:why\s+do(?:es)?|how\s+do(?:es)?|what\s+makes\s+people|in\s+general|"
-    r"if\s+a\s+person|when\s+people)\b",
+    r"^\s*(?:why\s+do(?:es)?|how\s+do(?:es)?|what\s+makes\s+people|in\s+general|if\s+a\s+person|when\s+people)\b",
     re.IGNORECASE,
 )
 
 _NOOP_FORBIDDEN_COMMIT_RE = re.compile(
     r"(?:改成|换成|改用|升级成|升级为|回滚|毙掉|废除|重构更名|定死|立条.*规矩|严禁|特批|"
     r"彻底删掉|删除遗忘|作废删掉|正式订正|临时冻结|解除.*冻结|单独记|顺便记|另外记|"
-    r"\b(?:switched\s+to|changed\s+to|rolled\s+back|upgraded\s+to|deprecated|"
-    r"forget\s+that|delete\s+from\s+memory)\b)",
+    r"\b(?:switched\s+to|changed\s+to|rolled\s+back|upgraded\s+to|deprecated|forget\s+that|delete\s+from\s+memory)\b)",
     re.IGNORECASE,
 )
 _EXPLICIT_NO_CHANGE_RE = re.compile(
-    r"(?:不改(?:动)?任何|一个字不动|一字不动|只做例行|未被新提交误触|"
-    r"no\s+config\s+change|read-only\s+check)",
+    r"(?:不改(?:动)?任何|一个字不动|一字不动|只做例行|未被新提交误触|no\s+config\s+change|read-only\s+check)",
     re.IGNORECASE,
 )
 
@@ -115,19 +121,22 @@ _ANALYSIS_LINE_RE = re.compile(
 )
 _VALID_EDGE_ID_RE = re.compile(r"^(?:B\d+|N\d+|SELF)$")
 
+
 COMPILE_PROFILES: tuple[str, ...] = ("companion", "work")
 
 _WORK_CONTINUATION_ACK_RE = re.compile(
-    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|"
-    r"好[，, ]*继续|行[，, ]*继续|可以[，, ]*继续|"
-    r"按这个(?:来|改|推进)|go ahead|continue|proceed|keep going|looks good,? continue|"
-    r"lgtm,? continue|run (?:it|tests)|next)[,!.，。！？\s]*$",
+    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|好[，, ]*继续|行[，, ]*继续|可以[，, ]*继续|按这个(?:来|改|推进)|"
+    r"go ahead|continue|proceed|keep going|looks good,? continue|lgtm,? continue|run (?:it|tests)|next)[,!.，。！？\s]*$",
     re.IGNORECASE,
 )
 
-_TOOL_PROTOCOL_PREFIXES: tuple[str, ...] = ("<｜", "<|", "```tool", "tool_call")
 
-_COMPILE_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[\u4e00-\u9fff]+", re.IGNORECASE)
+def split_static_dynamic_prompt(prompt: str) -> tuple[str, str]:
+    """Split a compiled window prompt into `(frozen_static_system_prefix, dynamic_window_footer)` for KV prefix caching."""
+    if STATIC_SYSTEM_PREFIX_END in prompt:
+        head, tail = prompt.split(STATIC_SYSTEM_PREFIX_END, 1)
+        return head.rstrip(), tail.lstrip()
+    return prompt, ""
 
 
 def resolve_compile_profile(
@@ -136,12 +145,12 @@ def resolve_compile_profile(
     domain: str = "chat",
     scene: str = "human_assistant",
 ) -> str:
-    """Resolve effective TrueSpan compile profile ('companion' vs 'work')."""
+    """Resolve effective compile profile ('companion' vs 'work'). Defaults to 'companion' for full v3.2 compatibility."""
     if compile_profile is not None:
         cp = compile_profile.strip().lower()
         if cp in ("work", "build", "coding", "writing"):
             return "work"
-        if cp in ("companion", "chat", "life", "personal", "legacy", "aml"):
+        if cp in ("companion", "chat", "life", "personal"):
             return "companion"
         raise ValueError(
             f"Unsupported compile_profile {compile_profile!r}; expected one of {COMPILE_PROFILES}"
@@ -152,12 +161,64 @@ def resolve_compile_profile(
 
 
 def sanitize_sb_text_numbers(text: str, *, domain: str = "chat") -> str:
-    """Lossless final-retry sanitizer preserving identifiers and topology edges."""
-    return scrub_forbidden_numbers_lossless(text, technical=(domain in ("rd", "work")))
+    """
+    Lossless final-retry sanitizer: deterministically scrub forbidden measurement/date/line literals from SB.text
+    while keeping surrounding identifiers, module names, and topology edges intact.
+    """
+    t = (text or "").strip()
+    if not t:
+        return t
+    replacements: list[tuple[re.Pattern[str], str]] = [
+        (re.compile(r"[$€£¥]\s*\d+(?:,\d{3})*(?:\.\d+)?"), "若干金额"),
+        (re.compile(r"(?<!\d)\d{1,2}:\d{2}(?!\d)"), "特定时刻"),
+        (re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%"), "一定比例"),
+        (
+            re.compile(r"(?:(?:19|20)\d{2}\s*年\s*)?(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]"),
+            "此前日期",
+        ),
+        (
+            re.compile(
+                r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?(?!\d)",
+                re.IGNORECASE,
+            ),
+            "earlier date",
+        ),
+        (re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}\s*年?"), ""),
+        (re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])"), "多位数"),
+    ]
+    if domain in ("rd", "work"):
+        replacements.extend(
+            [
+                (
+                    re.compile(
+                        r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
+                        re.IGNORECASE,
+                    ),
+                    "实测开销",
+                ),
+                (
+                    re.compile(
+                        r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE
+                    ),
+                    "对应代码处",
+                ),
+                (
+                    re.compile(
+                        r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
+                    ),
+                    "目标提交",
+                ),
+                (re.compile(r"(?<!\d)\d+\.\d+(?!\d)"), "实测指标"),
+            ]
+        )
+    for pat, rep in replacements:
+        t = pat.sub(rep, t)
+    t = re.sub(r"\s{2,}", " ", t).strip(" ，,、;；")
+    return t
 
 
 def strip_reasoning_think_tags(raw_output: str) -> str:
-    """Strip <think>...</think> blocks emitted by local reasoning models."""
+    """Strip `<think>...</think>` blocks emitted by local reasoning models."""
     return re.sub(
         r"<think>.*?(?:</think>|(?=\bANALYSIS\s*:))",
         "",
@@ -167,7 +228,7 @@ def strip_reasoning_think_tags(raw_output: str) -> str:
 
 
 def extract_noop_span_ids(raw_output: str, window_spans: Sequence[Span]) -> set[str]:
-    """Extract span IDs explicitly classified as -> NOOP in ANALYSIS."""
+    """Extract span IDs explicitly classified as `-> NOOP` (ephemeral read-only all-green status checks) in `ANALYSIS`."""
     cleaned = strip_reasoning_think_tags(raw_output)
     stop_match = re.findall(r"STOP:\s*M(\d+)", cleaned)
     stop_msg_idx: int | None = int(stop_match[-1]) if stop_match else None
@@ -196,7 +257,7 @@ def extract_noop_span_ids(raw_output: str, window_spans: Sequence[Span]) -> set[
 
 
 def allows_state_mutation(user_texts: Sequence[str]) -> bool:
-    """Return False when bound user words are purely a 3rd-person general curiosity question."""
+    """Return False when bound user words are purely a 3rd-person/general curiosity question with zero state-change commitment."""
     joined = " ".join(t.strip() for t in user_texts if t and t.strip())
     if not joined:
         return False
@@ -207,8 +268,7 @@ def allows_state_mutation(user_texts: Sequence[str]) -> bool:
         is_question
         and _GENERAL_CURIOSITY_Q_RE.search(joined)
         and not re.search(
-            r"\b(?:i\s+(?:switched|stopped|quit|dropped|changed|no\s+longer)|"
-            r"we\s+(?:switched|changed|rolled\s+back))\b",
+            r"\b(?:i\s+(?:switched|stopped|quit|dropped|changed|no\s+longer)|we\s+(?:switched|changed|rolled\s+back))\b",
             joined,
             re.IGNORECASE,
         )
@@ -219,20 +279,15 @@ def allows_state_mutation(user_texts: Sequence[str]) -> bool:
 
 
 def lint_sb_text(
-    text: str,
-    *,
-    domain: str = "chat",
-    expect_cjk: bool = False,
-    is_tombstone: bool = False,
+    text: str, *, domain: str = "chat", expect_cjk: bool = False, is_tombstone: bool = False
 ) -> list[str]:
-    """Enforce the 'Truck vs. Sports Car' discriminative rule and source-language consistency."""
+    """Enforce the 'Truck vs. Sports Car' discriminative rule and source-language consistency on SB summary text."""
     violations: list[str] = []
     t = (text or "").strip()
     cjk_cnt = sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff")
     if expect_cjk and cjk_cnt < 4:
         violations.append(
-            "CJK source spans must compile to Chinese-primary SB text "
-            "(preserving exact English/code identifiers); English drift rejected"
+            "CJK source spans must compile to Chinese-primary SB text (preserving exact English/code identifiers); English drift rejected"
         )
     min_sb_len = 8 if is_tombstone else (14 if cjk_cnt >= 8 else 18)
     if len(t) < min_sb_len or len(t) > 340:
@@ -252,11 +307,14 @@ def _span_sort_key(span_id: str) -> tuple[int, int]:
     return int(m_part), int(p_part)
 
 
+_COMPILE_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[一-鿿]+", re.IGNORECASE)
+
+
 def _tokenize_for_envelope(text: str) -> list[str]:
     out: list[str] = []
     for m in _COMPILE_TOK_RE.finditer((text or "").lower()):
         tok = m.group(0)
-        if "\u4e00" <= tok[0] <= "\u9fff":
+        if "一" <= tok[0] <= "鿿":
             out.extend(list(tok))
             if len(tok) >= 2:
                 out.extend(tok[i : i + 2] for i in range(len(tok) - 1))
@@ -291,15 +349,16 @@ def close_orphan_assistant_evidence(
     min_idf_gain: float = 9.0,
     min_cov_ratio: float = 0.10,
     max_span_chars: int = 620,
+    max_spans_per_sb: int = 16,
 ) -> list[CompiledSB]:
-    """Deterministic compile-layer episode evidence closure (v4.1).
-
-    Rescues unbound empirical assistant spans (<= max_span_chars) while:
-    - Excluding shared root user prompts (bound to >= 2 SBs) from local episode turn brackets.
-    - Requiring rare-token IDF specificity (>= min_idf_gain), summary coverage (>= min_cov_ratio),
-      and >= 2 incrementally tracked novel specific tokens.
-    - Strictly skipping forgets/tombstoned blocks & their paired messages, NOOP/SKIP spans,
-      tool-call protocol headers, and any caller-masked trailing unconfirmed assistant replies.
+    """
+    Deterministic Compile-Layer Episode Evidence Closure (v4.1.1):
+    - Excludes shared root user prompts (bound to `>= 2` SBs) when computing an SB's local episode turn bracket.
+    - Attaches unowned direct replies (`dist == 1`, `<= 320` chars) to a uniquely bound user trigger turn.
+    - Attaches unbound non-NOOP empirical assistant spans (`<= max_span_chars`, carrying stripped numbers/code/paths)
+      within `max_msg_dist` turns to the SINGLE highest-affinity active SB when rare-token IDF specificity and
+      novel information gain (`>= 2` novel specific tokens, incrementally updated) both hold, respecting `max_spans_per_sb`.
+    - Never touches `forgets` / tombstoned blocks or `noop_span_ids`.
     """
     if not window_spans or not compiled_sbs:
         return list(compiled_sbs)
@@ -311,25 +370,13 @@ def close_orphan_assistant_evidence(
     }
 
     msg_sb_owners: dict[tuple[str, int], set[str]] = {}
-    sealed_msg_keys: set[tuple[str, int]] = set()
     for cb in compiled_sbs:
         if cb.id in sealed_bids:
-            for sid in cb.spans:
-                if sid in sp_by_id:
-                    sp_s = sp_by_id[sid]
-                    sealed_msg_keys.add((sp_s.session_id, sp_s.msg_idx))
             continue
         for sid in cb.spans:
             if sid in sp_by_id:
                 sp = sp_by_id[sid]
                 msg_sb_owners.setdefault((sp.session_id, sp.msg_idx), set()).add(cb.id)
-
-    # Also seal the immediate assistant acknowledgement turn after a tombstoned message
-    # unless explicitly owned by an active SB.
-    for sess, midx in list(sealed_msg_keys):
-        nxt_key = (sess, midx + 1)
-        if nxt_key not in msg_sb_owners:
-            sealed_msg_keys.add(nxt_key)
 
     doc_df: dict[str, int] = {}
     n_docs = max(1, len(window_spans))
@@ -338,11 +385,13 @@ def close_orphan_assistant_evidence(
             if len(t) >= 2:
                 doc_df[t] = doc_df.get(t, 0) + 1
 
+    import math as _math
+
     def tok_idf(t: str) -> float:
         df = doc_df.get(t, 0)
         if n_docs >= 30 and df > int(0.18 * n_docs):
             return 0.0
-        return math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+        return _math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
 
     active_cbs = [cb for cb in compiled_sbs if cb.id not in sealed_bids]
     sb_spec_midxs: dict[str, dict[str, list[int]]] = {}
@@ -386,10 +435,8 @@ def close_orphan_assistant_evidence(
     for sp in window_spans:
         if sp.role != "assistant" or sp.span_id in bound_all or sp.span_id in noop_set:
             continue
-        if (sp.session_id, sp.msg_idx) in sealed_msg_keys:
-            continue
         txt = sp.full_text.strip()
-        if len(txt) < 4 or len(txt) > max_span_chars or txt.startswith(_TOOL_PROTOCOL_PREFIXES):
+        if len(txt) < 4 or len(txt) > max_span_chars or txt.startswith(("<｜", "```tool")):
             continue
         sess, midx = sp.session_id, sp.msg_idx
         prev_owners = msg_sb_owners.get((sess, midx - 1), set())
@@ -400,8 +447,13 @@ def close_orphan_assistant_evidence(
 
         if not cur_owners and len(prev_owners) == 1 and prev_is_user and len(txt) <= 320:
             only_bid = next(iter(prev_owners))
-            additions.setdefault(only_bid, set()).add(sp.span_id)
-            continue
+            cb_obj = next((c for c in active_cbs if c.id == only_bid), None)
+            if (
+                cb_obj is not None
+                and len(cb_obj.spans) + len(additions.get(only_bid, ())) < max_spans_per_sb
+            ):
+                additions.setdefault(only_bid, set()).add(sp.span_id)
+                continue
 
         if not _has_empirical_or_path_payload(sp, domain):
             continue
@@ -410,6 +462,8 @@ def close_orphan_assistant_evidence(
         best_bid: str | None = None
         best_sc = -1e9
         for cb in active_cbs:
+            if len(cb.spans) + len(additions.get(cb.id, ())) >= max_spans_per_sb:
+                continue
             sm = sb_spec_midxs[cb.id].get(sess)
             if not sm:
                 continue
@@ -454,6 +508,8 @@ def close_orphan_assistant_evidence(
             updates=list(cb.updates),
             forgets=list(cb.forgets),
             op=cb.op,
+            occurred_at_hint=cb.occurred_at_hint,
+            contradicts=list(cb.contradicts),
         )
         for cb in compiled_sbs
     ]
@@ -476,7 +532,7 @@ def parse_and_lock_window(
     max_spans_per_sb: int | None = None,
     auto_close_orphan_evidence: bool | None = None,
 ) -> tuple[list[CompiledSB], int | None]:
-    """Deterministically lock ANALYSIS (M_k.p -> B_j | N_open | NOOP | SKIP) onto JSON."""
+    """Deterministically lock `ANALYSIS (M_k.p -> B_j | N_open | NOOP | SKIP)` onto `JSON` with 1-to-1 ID bijection."""
     raw_output = strip_reasoning_think_tags(raw_output)
     profile = resolve_compile_profile(compile_profile, domain=domain, scene=scene)
     effective_domain = "rd" if (profile == "work" and domain == "chat") else domain
@@ -495,7 +551,7 @@ def parse_and_lock_window(
     if max_spans_per_sb is None and atomic_truespan:
         max_spans_per_sb = 16
     prior_ids = prior_step_ids or set()
-    frontier_ids = open_frontier_ids or prior_ids
+    frontier_ids = open_frontier_ids if open_frontier_ids is not None else prior_ids
     pending_map = {sp.span_id: sp for sp in pending_frontier_spans}
     span_map = {**pending_map, **{sp.span_id: sp for sp in window_spans}}
     errors: list[str] = []
@@ -525,8 +581,7 @@ def parse_and_lock_window(
             rm = _RANGE_SWEEP_RE.search(line)
             if rm:
                 errors.append(
-                    f"Forbidden range shorthand '{rm.group(0)}' in ANALYSIS line "
-                    f"'{line.strip()}'; enumerate explicit M<k>.<p> IDs only."
+                    f"Forbidden range shorthand '{rm.group(0)}' in ANALYSIS line '{line.strip()}'; enumerate explicit M<k>.<p> IDs only."
                 )
 
     analysis_groups: dict[str, list[str]] = {}
@@ -548,26 +603,35 @@ def parse_and_lock_window(
                 skipped_spans.add(sid)
             elif rhs == "NOOP":
                 sp_obj = active_span_map[sid]
-                if sp_obj.role == "user":
+                sk_sp = getattr(sp_obj, "source_kind", "user_authored")
+                if sp_obj.role == "user" and sk_sp == "user_authored":
                     cm = _NOOP_FORBIDDEN_COMMIT_RE.search(sp_obj.full_text)
                     if cm and not _EXPLICIT_NO_CHANGE_RE.search(sp_obj.full_text):
                         errors.append(
-                            f"User span {sid} contains explicit durable commitment/mutation "
-                            f"({cm.group(0)!r}) and cannot be marked NOOP; compile a durable "
-                            "B<j> or N<x>."
+                            f"User span {sid} contains explicit durable commitment/mutation ({cm.group(0)!r}) and cannot be marked NOOP; compile a durable B<j> or N<x>."
                         )
                         continue
                 noop_spans.add(sid)
             elif rhs.startswith("N"):
                 if rhs not in frontier_ids and rhs not in prior_ids:
                     errors.append(f"ANALYSIS extends unknown prior step '{rhs}'.")
+                elif open_frontier_ids is not None and rhs not in frontier_ids:
+                    errors.append(
+                        f"ANALYSIS attempts in-place extend on rolled-over/closed prior step '{rhs}' not in OPEN_FRONTIER; "
+                        f'create a new B<j> block and link via `"after": ["{rhs}"]` or `"updates": ["{rhs}"]`.'
+                    )
                 elif sid not in analysis_groups.setdefault(rhs, []):
                     analysis_groups[rhs].append(sid)
             else:
                 if sid not in analysis_groups.setdefault(rhs, []):
                     analysis_groups[rhs].append(sid)
 
-    if not analysis_groups and window_has_user and not noop_spans:
+    has_authored_user = any(
+        sp.role == "user"
+        and getattr(sp, "source_kind", "user_authored") not in ("pasted_external", "tool_log")
+        for sp in active_spans
+    )
+    if not analysis_groups and has_authored_user and not noop_spans:
         if not (profile == "work" and skipped_spans):
             errors.append("No valid `M<k>.<p> -> B<j> | N<x> | NOOP` mappings found in ANALYSIS.")
 
@@ -599,9 +663,7 @@ def parse_and_lock_window(
         only_a = sorted(a_ids - j_ids)
         only_j = sorted(j_ids - a_ids)
         errors.append(
-            f"ANALYSIS <-> JSON bijection mismatch! In ANALYSIS only: {only_a}; "
-            f"in JSON only: {only_j}. Every B<j> or extended N<x> in ANALYSIS must appear "
-            "exactly once in JSON (and NOOP/SKIP must NOT appear in JSON)."
+            f"ANALYSIS <-> JSON bijection mismatch! In ANALYSIS only: {only_a}; in JSON only: {only_j}. Every B<j> or extended N<x> in ANALYSIS must appear exactly once in JSON (and NOOP/SKIP must NOT appear in JSON)."
         )
 
     if errors:
@@ -627,20 +689,17 @@ def parse_and_lock_window(
             if not has_user:
                 if window_has_user:
                     errors.append(
-                        f"{bid} binds ONLY assistant spans {sids} (0 user spans). "
-                        "Pure-assistant SBs are forbidden: attach to the user's matter block "
-                        "(B<j> or N<x>) or mark boilerplate SKIP."
+                        f"{bid} binds ONLY assistant spans {sids} (0 user spans). Pure-assistant SBs are forbidden: attach to the user's matter block (B<j> or N<x>) or mark boilerplate SKIP."
                     )
                 else:
                     linked_prior = any(
                         str(r).strip().upper() in prior_ids
-                        for ef in ("after", "updates")
+                        for ef in ("after", "updates", "contradicts")
                         for r in (item.get(ef) or [])
                     )
                     if not linked_prior:
                         errors.append(
-                            f"Zero-user tool-burst window block {bid} must extend N<x> directly "
-                            "or link via `after`/`updates`."
+                            f"Zero-user tool-burst window block {bid} must extend N<x> directly or link via `after`/`updates`."
                         )
 
         blk_cjk_chars = sum(
@@ -666,6 +725,18 @@ def parse_and_lock_window(
         for v in lint_errs:
             errors.append(f"{bid} ({txt!r}): {v}")
 
+        # Optional Bitemporal `occurred_at_hint` validation (strict ISO-8601 date or datetime)
+        raw_occ = item.get("occurred_at_hint")
+        occ_hint: str | None = None
+        if raw_occ is not None and str(raw_occ).strip():
+            occ_s = str(raw_occ).strip()
+            if not _ISO_DATE_OR_DT_RE.match(occ_s):
+                errors.append(
+                    f"{bid}.occurred_at_hint '{occ_s}' must be ISO-8601 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SSZ' (or null)."
+                )
+            else:
+                occ_hint = occ_s.replace(" ", "T")
+
         raw_facets = item.get("facets") or []
         clean_facets: list[str] = []
         if not isinstance(raw_facets, list):
@@ -676,18 +747,37 @@ def parse_and_lock_window(
                 if fc_s and len(fc_s) <= 32 and fc_s not in clean_facets:
                     clean_facets.append(fc_s)
 
-        user_texts_in_block = [
-            active_span_map[sid].full_text for sid in sids if active_span_map[sid].role == "user"
+        authored_user_texts_in_block = [
+            active_span_map[sid].full_text
+            for sid in sids
+            if active_span_map[sid].role == "user"
+            and getattr(active_span_map[sid], "source_kind", "user_authored")
+            not in ("pasted_external", "tool_log")
         ]
-        can_mutate = (
-            profile == "work"
-            or is_extend
-            or not window_has_user
-            or allows_state_mutation(user_texts_in_block)
+        has_pasted_or_log_user = any(
+            active_span_map[sid].role == "user"
+            and getattr(active_span_map[sid], "source_kind", "user_authored")
+            in ("pasted_external", "tool_log")
+            for sid in sids
         )
+        has_asst_outcome = any(active_span_map[sid].role == "assistant" for sid in sids)
+
+        if (
+            has_pasted_or_log_user
+            and not authored_user_texts_in_block
+            and not (profile == "work" and has_asst_outcome)
+        ):
+            can_mutate = False
+        else:
+            can_mutate = (
+                profile == "work"
+                or is_extend
+                or not window_has_user
+                or allows_state_mutation(authored_user_texts_in_block)
+            )
 
         edges: dict[str, list[str]] = {}
-        for ef in ("after", "updates", "forgets"):
+        for ef in ("after", "updates", "forgets", "contradicts"):
             raw_e = item.get(ef) or []
             if not isinstance(raw_e, list):
                 errors.append(f"{bid}.{ef} must be a list.")
@@ -713,8 +803,7 @@ def parse_and_lock_window(
                         errors.append(f"{bid}.{ef} cannot self-reference '{bid}'.")
                 elif r_str.startswith("B") and r_str not in valid_local_so_far:
                     errors.append(
-                        f"{bid}.{ef} references '{r_str}' which is not an earlier block "
-                        f"in this window ({sorted(valid_local_so_far)})."
+                        f"{bid}.{ef} references '{r_str}' which is not an earlier block in this window ({sorted(valid_local_so_far)})."
                     )
                 elif r_str.startswith("N") and r_str not in prior_ids:
                     errors.append(f"{bid}.{ef} references unknown prior step '{r_str}'.")
@@ -726,6 +815,12 @@ def parse_and_lock_window(
                         edges.setdefault("after", []).append(downgraded)
                 clean_e = []
             edges[ef] = clean_e
+
+        overlap_upd_con = set(edges["updates"]) & set(edges["contradicts"])
+        if overlap_upd_con:
+            errors.append(
+                f"{bid} cannot simultaneously `updates` (supersede) and `contradicts` (keep dual-alive) the same target {sorted(overlap_upd_con)}."
+            )
 
         win_sids_in_blk = [s for s in sids if s in {sp.span_id for sp in active_spans}]
         first_sp = active_span_map[(win_sids_in_blk or sids)[0]]
@@ -741,6 +836,8 @@ def parse_and_lock_window(
                 after=edges["after"],
                 updates=edges["updates"],
                 forgets=edges["forgets"],
+                occurred_at_hint=occ_hint,
+                contradicts=edges["contradicts"],
             )
         )
         if not is_extend:
@@ -750,6 +847,7 @@ def parse_and_lock_window(
         sp.span_id
         for sp in active_spans
         if sp.role == "user"
+        and getattr(sp, "source_kind", "user_authored") not in ("pasted_external", "tool_log")
         and (
             len(sp.full_text.strip()) > 25
             or sum(1 for ch in sp.full_text if "\u4e00" <= ch <= "\u9fff") >= 8
@@ -763,9 +861,7 @@ def parse_and_lock_window(
         if u_cov < min_user_coverage:
             missing = sorted((substantive_user - (bound_all | noop_spans)), key=_span_sort_key)[:10]
             errors.append(
-                f"Substantive user span coverage {u_cov:.1%} < {min_user_coverage:.0%}; "
-                f"unbound user spans: {missing} (map durable matters to B<j>/N<x>, or pure "
-                "read-only all-green status checks to NOOP)."
+                f"Substantive user span coverage {u_cov:.1%} < {min_user_coverage:.0%}; unbound user spans: {missing} (map durable matters to B<j>/N<x>, or pure read-only all-green status checks to NOOP)."
             )
 
     asst_spans = {sp.span_id for sp in active_spans if sp.role == "assistant"}
@@ -773,18 +869,16 @@ def parse_and_lock_window(
         a_ratio = len(asst_spans & bound_all) / len(asst_spans)
         if a_ratio > max_asst_bound_ratio:
             errors.append(
-                f"Assistant span binding ratio {a_ratio:.1%} > {max_asst_bound_ratio:.0%}; "
-                "prune generic coaching/greetings/green-telemetry to SKIP."
+                f"Assistant span binding ratio {a_ratio:.1%} > {max_asst_bound_ratio:.0%}; prune generic coaching/greetings/green-telemetry to SKIP."
             )
 
     if max_spans_per_sb is not None:
         for cb in compiled_sbs:
             if len(cb.spans) > max_spans_per_sb:
                 errors.append(
-                    f"{cb.id}: bound {len(cb.spans)} spans > atomic ceiling {max_spans_per_sb} "
-                    f"({cb.spans[:6]}...); split multi-stage debugging/events into separate "
-                    "atomic B<j> blocks linked by `after`/`updates`, and route verbose "
-                    "boilerplate/chatter spans to NOOP."
+                    f"{cb.id}: bound {len(cb.spans)} spans > atomic ceiling {max_spans_per_sb} ({cb.spans[:6]}...); "
+                    "split multi-stage debugging/events into separate atomic B<j> blocks linked by `after`/`updates`, "
+                    "and route verbose boilerplate/chatter spans to NOOP."
                 )
 
     if atomic_truespan:
@@ -801,7 +895,8 @@ def parse_and_lock_window(
             cb_sp_objs = [active_span_map[sid] for sid in cb.spans if sid in active_span_map]
             if not cb_sp_objs:
                 continue
-            if any(sp_o.role == "assistant" for sp_o in cb_sp_objs):
+            has_asst = any(sp_o.role == "assistant" for sp_o in cb_sp_objs)
+            if has_asst:
                 continue
             u_txt = " ".join(sp_o.full_text.strip() for sp_o in cb_sp_objs if sp_o.role == "user")
             if len(u_txt) <= 120 and trigger_cue_re.search(u_txt):
@@ -811,7 +906,7 @@ def parse_and_lock_window(
                         for x in by_sess_msg.get((sp_o.session_id, sp_o.msg_idx + 1), ())
                         if x.role == "assistant"
                         and len(x.full_text.strip()) > 60
-                        and not x.full_text.lstrip().startswith(_TOOL_PROTOCOL_PREFIXES)
+                        and not x.full_text.lstrip().startswith(("<｜", "```tool"))
                         and x.span_id not in bound_all
                     ]
                     if nxt_asst:
@@ -821,8 +916,9 @@ def parse_and_lock_window(
                         break
         if len(orphan_outcome_sbs) >= 3:
             errors.append(
-                f"Atomic TrueSpan Incomplete Pointer on {orphan_outcome_sbs[:5]}: bound user "
-                "question/trigger without binding its decisive assistant outcome sub-span(s)."
+                f"Atomic TrueSpan Incomplete Pointer on {orphan_outcome_sbs[:5]}: bound user question/trigger without binding "
+                "its decisive assistant outcome sub-span(s). Because readout dereferences `SB.spans` 1:1 without ±1 turn expansion, "
+                "every SB must bind the decisive empirical outcome/answer sub-span(s) alongside the trigger!"
             )
 
     if errors:
@@ -835,11 +931,64 @@ def parse_and_lock_window(
         compiled_sbs = close_orphan_assistant_evidence(
             active_spans,
             compiled_sbs,
-            noop_spans | skipped_spans,
+            noop_spans,
             domain=effective_domain,
+            max_spans_per_sb=max_spans_per_sb or 16,
         )
 
     return compiled_sbs, stop_msg_idx
+
+
+def _render_dynamic_context_footer(
+    window_spans: Sequence[Span],
+    *,
+    mode: str,
+    active_steps: Sequence[str] = (),
+    open_frontier: Sequence[str] = (),
+    pending_frontier_spans: Sequence[Span] = (),
+    existing_facets: Sequence[str] = (),
+    reference_timestamp: str = "",
+) -> str:
+    """
+    Render ALL dynamic per-call state strictly BELOW `STATIC_SYSTEM_PREFIX_END` so the entire system instruction
+    prefix remains 100% byte-identical across windows/sessions (guaranteeing 100% KV Prefix Cache hit rate).
+    """
+    parts: list[str] = [STATIC_SYSTEM_PREFIX_END]
+    ref_ts = (reference_timestamp or "").strip() or "(unspecified)"
+    parts.append(f"## REFERENCE_KNOWN_AT:\n{ref_ts}")
+
+    facets_list = list(existing_facets) if existing_facets else []
+    facets_txt = json.dumps(facets_list, ensure_ascii=False) if facets_list else "(none)"
+    parts.append(
+        f"## EXISTING_CANONICAL_FACETS (Reuse exact label when same recurring category):\n{facets_txt}"
+    )
+
+    if mode == "dynamic":
+        f_txt = "\n".join(open_frontier) if open_frontier else "(none)"
+        pend_txt = ""
+        if pending_frontier_spans:
+            pend_rendered = render_spans_for_prompt(pending_frontier_spans)
+            pend_txt = (
+                "\n### PENDING_FRONTIER_ASSISTANT_SPANS (Unbound assistant options/diagnostics/scores from the immediately preceding turn — "
+                "if adopted, falsified, or continued in WINDOW_SPANS, map decisive `M<k>.<p> -> N<x> | B<j>` in ANALYSIS):\n"
+                f"{pend_rendered}"
+            )
+        parts.append(
+            "## OPEN_FRONTIER (Open SBs with `< 12` spans — extend ongoing investigation/task in-place via `M<k>.<p> -> N<x>` up to `<= 16` cumulative spans):\n"
+            f"{f_txt}{pend_txt}"
+        )
+
+    steps_label = (
+        "RETRIEVED_HISTORY_CANDIDATES (Active historical & rolled-over SBs woken up from store, for `after` / `updates` / `forgets` / `contradicts` linking)"
+        if mode == "dynamic"
+        else "ACTIVE_STEPS (Earlier blocks, for `after` / `updates` / `forgets` / `contradicts` linking)"
+    )
+    steps_block = "\n".join(active_steps) if active_steps else "(none)"
+    parts.append(f"## {steps_label}:\n{steps_block}")
+
+    spans_block = render_spans_for_prompt(window_spans)
+    parts.append(f"## WINDOW_SPANS (Compile these spans):\n{spans_block}\n")
+    return "\n\n".join(parts)
 
 
 def build_window_prompt(
@@ -849,13 +998,17 @@ def build_window_prompt(
     open_frontier: Sequence[str] = (),
     pending_frontier_spans: Sequence[Span] = (),
     existing_facets: Sequence[str] = (),
+    reference_timestamp: str = "",
     domain: str = "chat",
     scene: str = "human_assistant",
     compile_profile: str | None = None,
     mode: str = "batch",
     atomic_truespan: bool = False,
 ) -> str:
-    """Build compilation prompt tailored to compile_profile and mode ('batch' vs 'dynamic')."""
+    """
+    Build unified v4.1.1 compilation prompt tailored to `compile_profile` ('companion' vs 'work') and `mode` ('batch' vs 'dynamic').
+    Guarantees 100% byte-identical static prefix above `STATIC_SYSTEM_PREFIX_END` for KV prefix caching.
+    """
     profile = resolve_compile_profile(compile_profile, domain=domain, scene=scene)
     if atomic_truespan:
         return _build_atomic_truespan_prompt(
@@ -863,6 +1016,7 @@ def build_window_prompt(
             profile=profile,
             active_steps=active_steps,
             existing_facets=existing_facets,
+            reference_timestamp=reference_timestamp,
         )
     if profile == "work":
         return _build_work_profile_prompt(
@@ -871,99 +1025,83 @@ def build_window_prompt(
             open_frontier=open_frontier,
             pending_frontier_spans=pending_frontier_spans,
             existing_facets=existing_facets,
+            reference_timestamp=reference_timestamp,
             mode=mode,
         )
     if domain == "rd":
         domain_rule = (
-            "- **R&D / Technical Mode ('Truck vs. Sports Car')**: KEEP module names, filenames, "
-            "SQLite table/field names, socket/bucket names, incident/experiment codes, algorithm "
-            "names, and qualitative outcomes. STRICTLY FORBID raw decimal scores/thresholds, git "
-            "commit hex SHAs, source line numbers, latencies/byte/duration units, currency, "
-            "percentages, and calendar dates/4-digit years in `text`!"
+            "- **R&D / Technical Mode ('Truck vs. Sports Car')**: KEEP module names, filenames, SQLite table/field names, "
+            "socket/bucket names, incident/experiment codes, algorithm/operator names, and qualitative outcomes "
+            "(e.g. `lines.sqlite`, `Ed25519`, `CSLS vs RRF`, `INC-01`, `degree_cap`). "
+            "STRICTLY FORBID raw decimal scores/thresholds (`63.02`, `0.62`), git commit hex SHAs (`0aa42b7`), source line numbers (`L746`, `line 120`), "
+            "latencies/byte/duration units (`450ms`, `42秒`, `32KB`), currency, percentages (`70%`), and calendar dates/4-digit years (`2026`, `11月12日`) in `text`."
         )
         asst_rule = (
-            "   - **R&D Empirical Evidence Span Binding**: Bind assistant spans carrying "
-            "empirical measurements, benchmark score tables, stack-trace diagnostics, or config "
-            "parameters onto their corresponding investigation/decision block (`B<j>` or `N<x>`). "
-            "Mark generic explanations, greetings, and all-green monitoring outputs `-> SKIP`."
+            "   - **Self-Contained Trigger + Empirical Outcome Binding (`1:1` Dereferencing, HARD CEILING `<= 16` spans/SB)**: Because readout dereferences `SB.spans` 1:1 without ±1 turn expansion and `text` forbids numbers/scores/latencies, you MUST bind assistant spans "
+            "that carry **decisive outcomes, empirical measurements, benchmark score tables, coredump/stack-trace diagnostics, or candidate config parameters** "
+            "onto their corresponding investigation/decision block (`B<j>` or `N<x>`). "
+            "Mark generic textbook explanations, greetings, routine all-green monitoring outputs, and repetitive summaries `-> SKIP`."
         )
     else:
         domain_rule = (
-            "- **Chat / Persona Mode ('Truck vs. Sports Car')**: KEEP identity/intent nouns, "
-            "entities, models, places, personal habits/symptoms, and qualitative change "
-            "directions. STRICTLY FORBID currency amounts, clock times, percentages, 4-digit "
-            "years or calendar dates, and 5+ digit counts in `text`!"
+            "- **Chat / Persona Mode ('Truck vs. Sports Car')**: KEEP identity/intent-distinguishing nouns, entities, models, places, "
+            "personal habits/symptoms, and qualitative change directions (e.g. driving truck vs sports car, charity 5K PB improved). "
+            "STRICTLY FORBID currency amounts (`$350,000`), clock/stopwatch times (`25:50`), percentages (`30%`), 4-digit years or calendar dates (`2023`, `May 7`), "
+            "and 5+ digit zip codes/counts in `text`."
         )
-        asst_rule = (
-            "   - For `assistant` spans, map ONLY decisive outcome conclusions OR assistant spans "
-            "that echo/state a specific personal fact about the user; leave boilerplate `-> SKIP`."
-        )
+        asst_rule = "   - **Self-Contained Trigger + Decisive Outcome Closure (`1:1` Dereferencing, HARD CEILING `<= 16` spans/SB)**: Whenever a block binds a user question/check, ALSO bind the decisive `assistant` outcome sub-span(s) stating the concrete answer/numbers/facts; leave generic assistant coaching, greetings, how-to lists, and boilerplate `-> SKIP`."
 
-    frontier_block = ""
-    extend_rule = ""
-    if mode == "dynamic" and (open_frontier or pending_frontier_spans):
-        f_txt = "\n".join(open_frontier) if open_frontier else "(none)"
-        pend_txt = ""
-        if pending_frontier_spans:
-            pend_rendered = render_spans_for_prompt(pending_frontier_spans)
-            pend_txt = f"\n### PENDING_FRONTIER_ASSISTANT_SPANS:\n{pend_rendered}\n"
-        frontier_block = f"\n## OPEN_FRONTIER:\n{f_txt}\n{pend_txt}"
-        extend_rule = (
-            "   - **ONLINE ANTI-FRAGMENTATION (`M<k>.<p> -> N<x>`)**: Extend ongoing tasks in "
-            "`OPEN_FRONTIER` in-place via `M<k>.<p> -> N<x>`.\n"
-        )
-
-    facet_hint = (
-        f" Existing facets in store: {list(existing_facets)} "
-        "(reuse exact label when same recurring category!)."
-        if existing_facets
+    extend_rule = (
+        '   - **ONLINE ANTI-FRAGMENTATION (`M<k>.<p> -> N<x>`, Rollover at `12` Spans)**: When `OPEN_FRONTIER` below lists an active block `N<x>` and new spans continue that exact ongoing investigation/trial (staying `<= 16` cumulative spans), map `M<k>.<p> -> N<x>` (plus relevant `PENDING_FRONTIER_ASSISTANT_SPANS`) in `ANALYSIS` and emit `{"id": "N<x>", "text": "<refreshed summary>", ...}` in `JSON`. If an earlier frontier block was rolled over into `RETRIEVED_HISTORY_CANDIDATES`, emit a new `B<j>` with `"after": ["N<x>"]`.\n'
+        if mode == "dynamic"
         else ""
     )
-    steps_label = (
-        "RETRIEVED_HISTORY_CANDIDATES"
-        if mode == "dynamic"
-        else "ACTIVE_STEPS (Earlier steps, for `after` / `updates` / `forgets` linking)"
-    )
-    steps_block = "\n".join(active_steps) if active_steps else "(none)"
-    spans_block = render_spans_for_prompt(window_spans)
 
-    return (
-        f"You are the Single-Layer TrueSpan Semantic Compiler "
-        f"(mode={mode}, domain={domain}, scene={scene}).\n\n"
-        "## Five Orthogonal Compilation Rules\n"
-        "1. **One Matter = One Single-Layer SB + Split Side-Facts**:\n"
-        "   - Merge turns discussing the same concrete matter into ONE block.\n"
-        f"{extend_rule}"
-        "   - Split distinct side-facts into their own `B<j>`.\n"
-        "2. **Surgical Sub-Message Span Mapping in `ANALYSIS` "
-        "(`M<k>.<p> -> B<j>` | `N<x>` | `NOOP` | `SKIP`)**:\n"
-        "   - Explicitly account for `>= 92%` of substantive `user` spans. "
-        "NEVER use range shorthands like `M1-M3`.\n"
-        "   - Map routine read-only all-green health checks with zero state change `-> NOOP`.\n"
-        f"{asst_rule}\n"
-        "3. **Discriminative Summary (`text`, 14-35 words, Same Primary Language, "
-        "ZERO Measurement Stuffing)**:\n"
-        f"   {domain_rule}\n"
-        "4. **Longitudinal Governance Edges (`after`, `updates`, `forgets`)**:\n"
-        "   - `updates` for superseded/rolled-back states; `forgets` for explicit deletion "
-        '(`["SELF"]` for same-turn); `after` for causal progression.\n'
-        f"5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short tags)**:"
-        f"{facet_hint}\n\n"
-        "## Required Output Format (Exact 1-to-1 Bijection)\n"
-        "ANALYSIS:\n"
-        "M1.1, M2.2 -> B1 | brief reason\n"
-        "M5.1 -> NOOP | routine all-green health check\n\n"
-        "JSON:\n"
-        "[\n"
-        '  {"id": "B1", "text": "...", "standing": false, "facets": [], '
-        '"after": [], "updates": [], "forgets": []}\n'
-        "]\n"
-        f"{frontier_block}\n"
-        f"## {steps_label}:\n"
-        f"{steps_block}\n\n"
-        "## WINDOW_SPANS:\n"
-        f"{spans_block}\n"
+    footer = _render_dynamic_context_footer(
+        window_spans,
+        mode=mode,
+        active_steps=active_steps,
+        open_frontier=open_frontier,
+        pending_frontier_spans=pending_frontier_spans,
+        existing_facets=existing_facets,
+        reference_timestamp=reference_timestamp,
     )
+
+    return f"""You are the Single-Layer TrueSpan Semantic Compiler (mode={mode}, domain={domain}, scene={scene}).
+
+## Five Orthogonal Compilation Rules
+1. **One Atomic Matter = One Self-Contained Single-Layer SB (`<= 16` Spans) + Split Side-Facts**:
+   - At query time, readout outputs ONLY the exact `M<k>.<p>` sub-spans bound to each retrieved SB (`1:1` dereferencing, zero ±1 turn expansion). Merge turns of the **same atomic episode (`trigger -> diagnosis -> outcome`)** into ONE block (`2..12` spans, hard ceiling `<= 16` spans; split multi-phase investigations into sequential `B1`, `B2` linked by `after`/`updates`).
+{extend_rule}   - **SIDE-FACT & PROVENANCE SPLIT**: Split distinct side-facts into their own `B<j>`. Spans tagged `SRC=PASTED_EXTERNAL` or `SRC=TOOL_LOG` are external reference material (not user commitments: exclude noise to `SKIP`, and NEVER let external quotes alone trigger `updates`). For `SRC=LONGFORM_ESSAY`, compile section-by-section thesis blocks `B1 -> B2` linked by `after`.
+2. **Surgical Sub-Message Span Mapping in `ANALYSIS` (`M<k>.<p> -> B<j>` | `N<x>` | `NOOP` | `SKIP`)**:
+   - Explicitly account for `>= 90%` of substantive `user_authored` spans in `ANALYSIS`. NEVER use cross-message ranges like `M1-M3`.
+   - **Ephemeral All-Green Ops/Status Checks (`M<k>.<p> -> NOOP`)**: Pure read-only health/status checks with all-green output and zero state/fact changes map to `-> NOOP` (emit `JSON:\n[]` if the entire window is `NOOP`/`SKIP`).
+{asst_rule}
+3. **Discriminative Summary (`text`, 14-35 words, Same Primary Language, ZERO Measurement Payload Stuffing) & Bitemporal `occurred_at_hint`**:
+   - Write `text` in the **same primary natural language** as the user's messages (never translate Chinese turns into pure-English summaries).
+   {domain_rule}
+   - **Retroactive Event Date (`occurred_at_hint`)**: Keep `text` free of dates; if a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (omit or set `null` otherwise).
+4. **Longitudinal Governance Edges (`after`, `updates`, `forgets`, `contradicts`)**:
+   - `updates`: earlier `N<x>`/`B<y>` whose mutable state, parameter, diagnosis, or rule is **superseded, patched, or rolled back** by an explicit commitment.
+   - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive (do NOT use `updates` when conflict is unresolved).
+   - `forgets`: earlier `N<x>`/`B<y>` (or `["SELF"]` for same-turn mention+retraction) explicitly ordered deleted/forgotten.
+   - `after`: earlier `N<x>`/`B<y>` continued, tested against, or serving as causal predecessor step.
+5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short category tags)**:
+   - ONLY when a block records a countable **recurring independent episode** of a repeated event class, tag `"facets": ["<类别名>"]` (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching). Leave `"facets": []` for one-off discussions.
+
+## Required Output Format (Exact 1-to-1 Bijection Between ANALYSIS Target B<j>/N<x> IDs and JSON IDs)
+ANALYSIS:
+M1.1, M2.2 -> B1 | user trigger + decisive assistant outcome span
+M3.2 -> B2 | recurring independent incident split
+M5.1 -> NOOP | routine read-only all-green health check with zero state change
+
+JSON:
+[
+  {{"id": "B1", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B2", "text": "...", "standing": false, "facets": ["实盘事故"], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": "2026-08-15"}}
+]
+
+{footer}"""
 
 
 def build_repair_prompt(errors: Sequence[str]) -> str:
@@ -971,8 +1109,7 @@ def build_repair_prompt(errors: Sequence[str]) -> str:
     return (
         "Your previous output failed deterministic TrueSpan contract validation:\n"
         f"{joined}\n\n"
-        "Fix ALL violations above and re-emit the complete `ANALYSIS:` and `JSON:` sections "
-        "with exact 1-to-1 ID bijection."
+        "Fix ALL violations above and re-emit the complete `ANALYSIS:` and `JSON:` sections with exact 1-to-1 ID bijection."
     )
 
 
@@ -983,71 +1120,61 @@ def _build_work_profile_prompt(
     open_frontier: Sequence[str] = (),
     pending_frontier_spans: Sequence[Span] = (),
     existing_facets: Sequence[str] = (),
+    reference_timestamp: str = "",
     mode: str = "batch",
 ) -> str:
-    """Lean 2-axis work compile profile unifying Coding (Build) and Writing."""
-    frontier_block = ""
-    extend_rule = ""
-    if mode == "dynamic" and (open_frontier or pending_frontier_spans):
-        f_txt = "\n".join(open_frontier) if open_frontier else "(none)"
-        pend_txt = ""
-        if pending_frontier_spans:
-            pend_rendered = render_spans_for_prompt(pending_frontier_spans)
-            pend_txt = f"\n### PENDING_FRONTIER_ASSISTANT_SPANS:\n{pend_rendered}\n"
-        frontier_block = (
-            f"\n## OPEN_FRONTIER (Extend ongoing task via `M<k>.<p> -> N<x>`):\n{f_txt}\n{pend_txt}"
-        )
-        extend_rule = (
-            "   - **In-Place Work Continuation (`M<k>.<p> -> N<x>`)**: Extend ongoing open tasks "
-            "in-place rather than fragmenting into new blocks.\n"
-        )
-
-    facet_hint = f" Existing facets: {list(existing_facets)}." if existing_facets else ""
-    steps_label = (
-        "RETRIEVED_HISTORY_CANDIDATES"
+    """
+    Unified v4.1.1 Lean 2-Axis `work` Compile Profile (Coding `Build` + Writing `文字类工作` + PR #19 Long-Form Essay):
+    - Enforces `<= 16` atomic self-contained span ceiling & 100% static frozen KV prefix above `STATIC_SYSTEM_PREFIX_END`.
+    """
+    extend_rule = (
+        '   - **In-Place Work Continuation (`M<k>.<p> -> N<x>`, Rollover at `12` Spans)**: When `OPEN_FRONTIER` below lists an active task `N<x>` and the user says \'继续\' or assistant advances that task (staying `<= 16` cumulative spans), extend `N<x>` in-place. Once a frontier task rolls over into `RETRIEVED_HISTORY_CANDIDATES`, open a new atomic `B<j>` linked via `"after": ["N<x>"]`.\n'
         if mode == "dynamic"
-        else "ACTIVE_STEPS (Earlier blocks for `after` / `updates` / `forgets`)"
+        else ""
     )
-    steps_block = "\n".join(active_steps) if active_steps else "(none)"
-    spans_block = render_spans_for_prompt(window_spans)
+    footer = _render_dynamic_context_footer(
+        window_spans,
+        mode=mode,
+        active_steps=active_steps,
+        open_frontier=open_frontier,
+        pending_frontier_spans=pending_frontier_spans,
+        existing_facets=existing_facets,
+        reference_timestamp=reference_timestamp,
+    )
 
-    return (
-        f"You are the Single-Layer TrueSpan Semantic Compiler "
-        f"(`compile_profile=work`, mode={mode}) for Coding (`Build`) & Writing.\n"
-        "Raw sub-spans (`M<k>.<p>`) remain searchable in the `raw_base` safety-net index.\n\n"
-        "## Two Orthogonal Work Axes & Rules\n"
-        "1. **Axis A - Objective Work Progression**:\n"
-        "   - Capture completed artifacts, genuine blockers/falsifications, resolutions, "
-        "and current parking point.\n"
-        '   - When the user says `"继续"` / `"go ahead"`, bind the decisive assistant '
-        "outcome span(s) (0 user spans allowed).\n"
-        f"{extend_rule}"
-        "2. **Axis B - Human Decisions, Architecture/Editorial Design & Original Thinking**:\n"
-        "   - Capture explicit human trade-offs, architectural constraints, rejected routes, "
-        "and standing redlines.\n"
-        "   - Collapse continuation acks, wording churn, and routine all-green checks "
-        "to `-> NOOP` / `-> SKIP`.\n"
-        "3. **Discriminative Summary (`text`, Keep Identifiers, Strip Raw Numbers)**:\n"
-        "   - Keep module/file/table/operator names; forbid raw decimal metrics, commit SHAs, "
-        "line numbers, latencies/sizes, currency, percentages, and dates.\n"
-        "4. **Strict Separation of `updates` vs `after` vs `forgets`**.\n"
-        f"5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short tags)**."
-        f"{facet_hint}\n\n"
-        "## Required Output Format (Exact 1-to-1 Bijection; NO M1-M3 Ranges!)\n"
-        "ANALYSIS:\n"
-        "M1.1 -> NOOP | user '继续' ack\n"
-        "M2.2, M3.1 -> B1 | completed refactor and locked decision\n\n"
-        "JSON:\n"
-        "[\n"
-        '  {"id": "B1", "text": "...", "standing": false, "facets": [], '
-        '"after": [], "updates": [], "forgets": []}\n'
-        "]\n"
-        f"{frontier_block}\n"
-        f"## {steps_label}:\n"
-        f"{steps_block}\n\n"
-        "## WINDOW_SPANS:\n"
-        f"{spans_block}\n"
-    )
+    return f"""You are the Single-Layer TrueSpan Semantic Compiler (`compile_profile=work`, mode={mode}) for Coding (`Build`) & Writing (`文字类工作`).
+At query time, readout dereferences `SB.spans` 1:1 without ±1 adjacent-turn expansion, while raw sub-spans (`M<k>.<p>`) remain searchable in `raw_base`. Crystallize the self-contained structural skeleton (`2..12` spans/SB, HARD CEILING `<= 16` spans/SB) along TWO orthogonal axes:
+
+## Two Orthogonal Work Axes & Unified Atomic Rules
+1. **Axis A - Objective Work Progression (`完成了什么 -> 遇到了什么真问题/如何解决或证伪 -> 当前停在哪`, `<= 16` Spans/SB)**:
+   - Capture concrete completed artifacts/modules/sections, genuine blockers or empirical falsifications, the actual resolution or rollback, and the current parking point; split multi-phase sessions into sequential atomic blocks `B1 -> B2` (`<= 16` spans each) rather than one giant mega-block.
+   - **Self-Contained Trigger + Empirical Outcome Closure**: Whenever a block binds a user question/command or `"继续"` / `"go ahead"`, ALSO bind the exact decisive assistant outcome/measurement/path sub-span(s) (even if 0 user spans carry content). For `SRC=LONGFORM_ESSAY` manuscripts, compile section-level thesis progression blocks `B1 -> B2` linked by `after`.
+{extend_rule}2. **Axis B - Human Decisions, Architecture/Editorial Design & Provenance Hygiene**:
+   - Capture every explicit human trade-off, architectural constraint, structural framing decision, rejected route, standing redline (`"standing": true`), or first-principles thesis.
+   - Spans marked `SRC=PASTED_EXTERNAL` or `SRC=TOOL_LOG` are external quotes/logs: bind only decisive diagnostic lines and NEVER allow external pasted quotes alone to trigger `updates`. Collapse `"继续"` pings, intermediate retries, and routine all-green checks into `-> NOOP` (user) or `-> SKIP` (assistant).
+3. **Discriminative Summary (`text`, 14-35 words, Same Primary Language, Keep Identifiers, Strip Raw Numbers) & `occurred_at_hint`**:
+   - Keep module/file/table/operator names, thesis concepts, and qualitative direction (`lines.sqlite`, `CSLS`, `A4-R`, `当抽象开始跑在现实前面`).
+   - STRICTLY FORBID raw decimal metrics (`63.02`, `0.62`), commit SHAs, line numbers (`L746`), latencies/sizes (`450ms`, `32KB`), currency, percentages (`70%`), and calendar dates/4-digit years (`2026`, `11月12日`) in `text` (bind the empirical span so raw numbers stay attached via `spans`).
+   - If a turn explicitly reports a past real-world event date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
+4. **Strict Separation of `updates` vs `after` vs `contradicts` vs `forgets`**:
+   - `updates`: earlier `N<x>`/`B<y>` whose decision, draft thesis, parameter, or diagnosis is **superseded, rolled back, or replaced**.
+   - `after`: earlier `N<x>`/`B<y>` serving as the **causal predecessor step** (`hypothesis -> falsification -> architectural pivot`).
+   - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive.
+   - `forgets`: earlier `N<x>`/`B<y>` (or `["SELF"]`) explicitly ordered deleted/forgotten from memory.
+5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short tags)**:
+   - Tag countable recurring independent episodes (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching), leaving `"facets": []` for normal build/writing steps.
+
+## Required Output Format (Exact 1-to-1 Bijection Between ANALYSIS B<j>/N<x> Targets and JSON IDs; NO M1-M3 Ranges)
+ANALYSIS:
+M1.1 -> NOOP | user '继续' ack; actual progression captured in M2.2
+M2.2, M3.1 -> B1 | completed module refactor, hit SQLite lock falsification, human decided WAL + single-writer queue
+
+JSON:
+[
+  {{"id": "B1", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}}
+]
+
+{footer}"""
 
 
 def _build_atomic_truespan_prompt(
@@ -1056,45 +1183,62 @@ def _build_atomic_truespan_prompt(
     profile: str,
     active_steps: Sequence[str] = (),
     existing_facets: Sequence[str] = (),
+    reference_timestamp: str = "",
 ) -> str:
-    """v4.1 Atomic TrueSpan prompt enforcing <= 16 spans/SB and 1:1 SB.spans indexing."""
-    steps_block = "\n".join(active_steps) if active_steps else "(none)"
-    spans_block = render_spans_for_prompt(window_spans)
-    facet_hint = f" Existing facets: {list(existing_facets)}." if existing_facets else ""
+    """
+    v4.1.1 Exact Atomic TrueSpan Batch Compilation Prompt (with 100% Frozen Static KV Prefix above `STATIC_SYSTEM_PREFIX_END`).
+    """
     num_rule = (
-        "STRICTLY FORBID raw decimal metrics, commit SHAs, line numbers, latencies/sizes, "
-        "currency, percentages, 5+ digit counts, and calendar dates/4-digit years in `text`!"
+        "STRICTLY FORBID raw decimal metrics (`63.02`, `0.62`), git commit hex SHAs (`0aa42b7`), source line numbers (`L746`), "
+        "latencies/sizes (`450ms`, `32KB`), currency (`¥300`), percentages (`70%`), 5+ digit counts (`15033`), and calendar dates/4-digit years (`2026`, `9月2日`) in `text`."
         if profile == "work"
-        else "STRICTLY FORBID currency amounts, clock times, percentages, 4-digit years or "
-        "calendar dates, and 5+ digit numbers in `text`!"
+        else "STRICTLY FORBID currency amounts (`$350`, `¥50`), clock times (`08:30`), percentages (`30%`), 4-digit years or calendar dates (`2026`, `9月2日`), and 5+ digit numbers in `text`."
     )
-    return (
-        f"You are the v4.1 Exact Atomic TrueSpan Semantic Compiler "
-        f"(`compile_profile={profile}`).\n\n"
-        "## CRITICAL FIRST PRINCIPLE: `SB.spans` IS A 1:1 EXACT TRUESPAN POINTER!\n"
-        "1. **Self-Contained Atomic Evidence (`2..12` spans per SB, "
-        "HARD CEILING `<= 16` spans per SB)**:\n"
-        "   - Split multi-phase investigations into sequential atomic `B<j>` blocks "
-        "linked via `after`/`updates`.\n"
-        "   - Bind decisive assistant empirical outcome sub-spans alongside user triggers.\n"
-        "2. **Abolish the Unaccounted Black Hole (`>= 90%` Substantive User Accounting "
-        "via `B<j>` or `NOOP`)**.\n"
-        "3. **Discriminative Summary (`text`, Preserve Exact Identifiers, "
-        "ZERO Forbidden Numbers)**:\n"
-        f"   - {num_rule}\n"
-        "4. **Governance Edges (`updates`, `after`, `forgets`) & Grounded Cohort "
-        f"Facets (`facets`)**.{facet_hint}\n\n"
-        "## Required Output Format (Exact 1-to-1 ID Bijection)\n"
-        "ANALYSIS:\n"
-        "M1.1, M2.2 -> B1 | user trigger + decisive assistant outcome span\n"
-        "M3.1 -> NOOP | bare ack with zero new state\n\n"
-        "JSON:\n"
-        "[\n"
-        '  {"id": "B1", "text": "...", "standing": false, "facets": [], '
-        '"after": [], "updates": [], "forgets": []}\n'
-        "]\n\n"
-        "## ACTIVE_STEPS:\n"
-        f"{steps_block}\n\n"
-        "## WINDOW_SPANS:\n"
-        f"{spans_block}\n"
+    footer = _render_dynamic_context_footer(
+        window_spans,
+        mode="batch",
+        active_steps=active_steps,
+        existing_facets=existing_facets,
+        reference_timestamp=reference_timestamp,
     )
+    return f"""You are the v4.1 Exact Atomic TrueSpan Semantic Compiler (`compile_profile={profile}`).
+
+## CRITICAL FIRST PRINCIPLE: `SB.spans` IS A 1:1 EXACT TRUESPAN POINTER
+At query time, when an SB is retrieved, the readout engine outputs **ONLY the exact `M<k>.<p>` sub-spans bound to that SB (`1:1` direct dereferencing — ZERO `±1` adjacent-turn blind expansion, ZERO sub-sampling)**.
+Therefore, your `ANALYSIS` mapping MUST obey four hard deterministic invariants enforced by the validator:
+
+1. **Self-Contained Atomic Evidence (`2..12` spans per SB, HARD CEILING `<= 16` spans per SB — ZERO Mega-Blocks)**:
+   - **Never dump an entire multi-phase session into one giant block.** If an investigation goes through `Initial Symptom/Hypothesis -> Falsified Trial -> Root Cause Identified -> Final Fix/Rule Locked`, split it into sequential atomic blocks `B1`, `B2`, `B3` (`2–6` exact sub-spans each) linked via `"after": ["B1"]` (trajectory progression) or `"updates": ["B1"]` (when a parameter, diagnosis, draft, or rule supersedes/rolls back an earlier state).
+   - **Self-Contained Trigger + Decisive Outcome Closure**: Whenever a `B<j>` binds a user question, troubleshooting command, backtest check, or diet/life query, you **MUST ALSO bind the exact decisive `assistant` sub-span(s) `M<k+1>.<p>`** that state the concrete root cause, exact numbers/calories/counts, exact config/field/file/port names, or final verdict.
+   - **Multi-Step Autonomous Chain & Long-Form Manuscript Completeness**: Bind ALL sub-spans introducing distinct empirical findings, file/directory paths, database names, or config metrics (`<= 16` sub-spans). For `SRC=LONGFORM_ESSAY` manuscripts, compile section-level thesis progression `B1 -> B2` via `after`. Spans tagged `SRC=PASTED_EXTERNAL` cannot trigger `updates` without an explicit `user_authored` commitment.
+
+2. **Abolish the Unaccounted Black Hole (`>= 90%` Substantive User Accounting via `B<j>` or `NOOP`)**:
+   - Account for `>= 90%` of substantive `user_authored` spans explicitly in `ANALYSIS` (NEVER use range shorthands like `M1-M5`).
+   - Map every turn carrying a fact, personal detail/background, side-note, config exclusion, architectural rule, anomaly, experiment, todo state, or correction to an atomic `B<j>` (split side-facts mentioned in passing into their own atomic `B<j>`).
+   - Map PURE routine read-only all-green health pings, bare `"继续/好的/收到"` acknowledgments, and zero-information filler to `-> NOOP`.
+
+3. **Discriminative Chinese Summary (`text`, 16–45 Chinese chars + Exact Identifiers, ZERO Forbidden Numbers) & `occurred_at_hint`**:
+   - Write `text` in concise Chinese preserving ALL exact entity names, person/company names, module/table/field/config names, port/service roles, and qualitative change direction.
+   - {num_rule} (All exact numbers remain losslessly preserved inside the bound `M<k>.<p>` spans.)
+   - If a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
+
+4. **Governance Edges (`updates`, `after`, `forgets`, `contradicts`) & Grounded Cohort Facets (`facets`: 0–2 Concrete Subsystem/Entity Tags)**:
+   - `updates`: earlier `B<y>`/`N<x>` whose mutable state, parameter, todo, diagnosis, or rule is superseded, corrected, or rolled back.
+   - `after`: earlier `B<y>`/`N<x>` that is the direct causal predecessor step in the same multi-step build/investigation chain.
+   - `contradicts`: earlier `B<y>`/`N<x>` that factually conflicts with new evidence while BOTH claims remain unresolved/dual-alive.
+   - `forgets`: earlier `B<y>`/`N<x>` (or `["SELF"]`) explicitly ordered forgotten/deleted from memory.
+   - `facets`: tag `0–2` **concrete recurring subject/subsystem slot names** ONLY for countable recurring episodes (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching). NEVER use vague meta-labels like `"助手失误"` or `"日常对话"`.
+
+## Required Output Format (Exact 1-to-1 ID Bijection Between `ANALYSIS` `B<j>` Targets and `JSON` Array)
+ANALYSIS:
+M1.1, M2.2 -> B1 | user trigger + decisive assistant root-cause & metric span
+M3.1 -> NOOP | bare ack with zero new state
+M4.1, M5.1, M5.3 -> B2 | follow-up fix superseding B1 diagnosis
+
+JSON:
+[
+  {{"id": "B1", "text": "...", "standing": false, "facets": ["量化数据管线"], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B2", "text": "...", "standing": false, "facets": [], "after": [], "updates": ["B1"], "forgets": [], "contradicts": [], "occurred_at_hint": null}}
+]
+
+{footer}"""

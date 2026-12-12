@@ -1,4 +1,4 @@
-"""Rolling TrueSpan store & v4.1 pure-mechanism whitened null-Z Star-Union readout engine."""
+"""Rolling Multi-Window TrueSpan Store (`updates` / `forgets` / `contradicts` / `NOOP` / `Surface-3` Facets) & Incremental Hybrid Readout Engine (v4.1.1)."""
 
 from __future__ import annotations
 
@@ -12,19 +12,14 @@ from typing import Any
 
 import numpy as np
 
-from mr_mem_aml.truespan.contract import (
-    _COMMON_FORBIDDEN,
-    _RD_EXTRA_FORBIDDEN,
-    CompiledSB,
-    resolve_compile_profile,
-)
-from mr_mem_aml.truespan.segmenter import Span
+from .contract import _COMMON_FORBIDDEN, _RD_EXTRA_FORBIDDEN, CompiledSB, resolve_compile_profile
+from .segmenter import Span
 
 _COMPOUND_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[\u4e00-\u9fff]+", re.IGNORECASE)
 
 
 def tokenize_mixed(text: str) -> list[str]:
-    """Tokenize prose, code identifiers (lines.sqlite -> full + parts), and CJK 1/2-grams."""
+    """Tokenize prose, code identifiers (`lines.sqlite` -> `lines.sqlite`, `lines`, `sqlite`), and CJK unigrams+bigrams."""
     out: list[str] = []
     for m in _COMPOUND_TOK_RE.finditer((text or "").lower()):
         tok = m.group(0)
@@ -44,7 +39,7 @@ def tokenize_mixed(text: str) -> list[str]:
 
 
 def _span_has_stripped_quantitative_payload(sp: Span, domain: str) -> bool:
-    """True when an assistant span carries code or measurements stripped from SB.text."""
+    """True when an assistant span carries code or quantitative measurements contractually stripped from `SB.text`."""
     if sp.kind == "code":
         return True
     pats = _COMMON_FORBIDDEN + (_RD_EXTRA_FORBIDDEN if domain == "rd" else [])
@@ -52,26 +47,60 @@ def _span_has_stripped_quantitative_payload(sp: Span, domain: str) -> bool:
 
 
 class SimpleBM25:
-    """Zero-dependency Okapi BM25 over prose, technical identifiers, and CJK tokens."""
+    """Zero-dependency Okapi BM25 over prose, technical identifiers, and CJK tokens with O(Delta) incremental update support."""
 
-    def __init__(self, docs: Sequence[str], k1: float = 1.5, b: float = 0.75) -> None:
+    def __init__(self, docs: Sequence[str], k1: float = 1.5, b: float = 0.75):
         self.k1 = k1
         self.b = b
-        self.n = len(docs)
+        self.n = 0
         self.doc_tfs: list[Counter[str]] = []
         self.doc_lens: list[int] = []
-        df: Counter[str] = Counter()
-        for d in docs:
+        self.df: Counter[str] = Counter()
+        self._total_len = 0
+        self.avgdl = 0.0
+        self.idf: dict[str, float] = {}
+        if docs:
+            self.append_docs(docs)
+
+    def _recompute_idf(self) -> None:
+        self.avgdl = self._total_len / max(self.n, 1)
+        self.idf = {
+            w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
+            for w, freq in self.df.items()
+            if freq > 0
+        }
+
+    def append_docs(self, new_docs: Sequence[str]) -> None:
+        if not new_docs:
+            return
+        for d in new_docs:
             toks = tokenize_mixed(d)
             tf = Counter(toks)
             self.doc_tfs.append(tf)
-            self.doc_lens.append(len(toks))
+            dl = len(toks)
+            self.doc_lens.append(dl)
+            self._total_len += dl
+            self.n += 1
             for w in tf:
-                df[w] += 1
-        self.avgdl = sum(self.doc_lens) / max(self.n, 1)
-        self.idf = {
-            w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5)) for w, freq in df.items()
-        }
+                self.df[w] += 1
+        self._recompute_idf()
+
+    def replace_doc(self, idx: int, new_doc: str) -> None:
+        old_tf = self.doc_tfs[idx]
+        old_dl = self.doc_lens[idx]
+        for w in old_tf:
+            self.df[w] -= 1
+            if self.df[w] <= 0:
+                del self.df[w]
+        toks = tokenize_mixed(new_doc)
+        new_tf = Counter(toks)
+        new_dl = len(toks)
+        self.doc_tfs[idx] = new_tf
+        self.doc_lens[idx] = new_dl
+        self._total_len += new_dl - old_dl
+        for w in new_tf:
+            self.df[w] += 1
+        self._recompute_idf()
 
     def score(self, query: str) -> np.ndarray:
         scores = np.zeros(self.n, dtype=np.float32)
@@ -93,10 +122,10 @@ class SimpleBM25:
 
 
 class SaturatedBM25:
-    """Specificity-filtered Okapi BM25 (df <= max_df_ratio * N when N >= 50).
-
-    Exposes uncompressed linear raw_score(query) for whitened two-channel Stouffer null Z-score
-    standardization as well as saturated score(query).
+    """
+    Specificity-filtered Okapi BM25 with O(Delta) incremental append/replace support:
+    - Eliminates conversational stop-word bigrams (`df > max_df_ratio * N` when `N >= 50` contributes 0.0).
+    - Exposes uncompressed `raw_score(query)` for Stouffer whitened two-channel null Z-score standardization.
     """
 
     def __init__(
@@ -106,28 +135,61 @@ class SaturatedBM25:
         b: float = 0.75,
         k_sat: float = 7.0,
         max_df_ratio: float = 0.08,
-    ) -> None:
+    ):
         self.k1 = k1
         self.b = b
         self.k_sat = k_sat
-        self.n = len(docs)
+        self.max_df_ratio = max_df_ratio
+        self.n = 0
         self.doc_tfs: list[Counter[str]] = []
         self.doc_lens: list[int] = []
-        df: Counter[str] = Counter()
-        for d in docs:
+        self.df: Counter[str] = Counter()
+        self._total_len = 0
+        self.avgdl = 0.0
+        self.idf: dict[str, float] = {}
+        if docs:
+            self.append_docs(docs)
+
+    def _recompute_idf(self) -> None:
+        self.avgdl = self._total_len / max(self.n, 1)
+        max_df = max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
+        self.idf = {
+            w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
+            for w, freq in self.df.items()
+            if 0 < freq <= max_df
+        }
+
+    def append_docs(self, new_docs: Sequence[str]) -> None:
+        if not new_docs:
+            return
+        for d in new_docs:
             toks = [t for t in tokenize_mixed(d) if len(t) >= 2]
             tf = Counter(toks)
             self.doc_tfs.append(tf)
-            self.doc_lens.append(len(toks))
+            dl = len(toks)
+            self.doc_lens.append(dl)
+            self._total_len += dl
+            self.n += 1
             for w in tf:
-                df[w] += 1
-        self.avgdl = sum(self.doc_lens) / max(self.n, 1)
-        max_df = max(3, int(max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
-        self.idf = {
-            w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
-            for w, freq in df.items()
-            if freq <= max_df
-        }
+                self.df[w] += 1
+        self._recompute_idf()
+
+    def replace_doc(self, idx: int, new_doc: str) -> None:
+        old_tf = self.doc_tfs[idx]
+        old_dl = self.doc_lens[idx]
+        for w in old_tf:
+            self.df[w] -= 1
+            if self.df[w] <= 0:
+                del self.df[w]
+        toks = [t for t in tokenize_mixed(new_doc) if len(t) >= 2]
+        new_tf = Counter(toks)
+        new_dl = len(toks)
+        self.doc_tfs[idx] = new_tf
+        self.doc_lens[idx] = new_dl
+        self._total_len += new_dl - old_dl
+        for w in new_tf:
+            self.df[w] += 1
+        self._recompute_idf()
 
     def raw_score(self, query: str) -> np.ndarray:
         raw = np.zeros(self.n, dtype=np.float32)
@@ -162,12 +224,11 @@ def compute_whitened_null_z(
     w_b: float = 0.40,
     b_floor: float = 4.0,
 ) -> np.ndarray:
-    """Stouffer's whitened two-channel corpus-null Z-score.
-
-    - Standardizes continuous centered cosine c_iso (NO ReLU) via Median / (1.4826 * MAD).
-    - Standardizes zero-inflated linear Okapi BM25 b_raw via Mean / max(SD, b_floor).
-    - Whitens cross-channel empirical correlation rho = max(0, corrcoef) so the joint null
-      retains unit scale N(0, 1).
+    """
+    Stouffer's Whitened Two-Channel Corpus-Null Z-Score:
+    - Standardizes continuous centered cosine `c_iso` via robust Gaussian `Median / (1.4826 * MAD)`.
+    - Standardizes zero-inflated Okapi BM25 `b_raw` via `Mean / max(SD, b_floor)` (preventing zero-point-mass MAD collapse).
+    - Combines channels accounting for empirical cross-channel correlation `rho` so the joint null has unit scale `N(0, 1)`.
     """
     valid = valid_mask > 0
     if not np.any(valid):
@@ -217,7 +278,7 @@ def hybrid_norm_score(dense_sim: np.ndarray, bm25_raw: np.ndarray) -> np.ndarray
 
 
 def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
-    """Strip outer dict/JSON wrappers and separate multiple-choice Options blocks."""
+    """Strip outer dict/JSON wrappers and separate multiple-choice `Options:` blocks into `(core_query, option_probes)`."""
     q = (raw_query or "").strip()
     opt_lines: list[str] = []
     if "\nOptions:\n" in q:
@@ -258,10 +319,14 @@ class StoredSB:
     forgets: list[str] = field(default_factory=list)
     updated_by: list[str] = field(default_factory=list)
     continued_by: list[str] = field(default_factory=list)
+    occurred_at_hint: str | None = None
+    compile_profile: str = "companion"
+    contradicts: list[str] = field(default_factory=list)
+    contradicted_by: list[str] = field(default_factory=list)
 
 
 class TrueSpanStore:
-    """Causal multi-window TrueSpan store with forgets tombstoning, NOOP masking & facets."""
+    """Causal multi-window single-layer TrueSpan memory store with `forgets` tombstoning, `contradicts` dual-alive edges, `NOOP` masking & `Surface-3` facets."""
 
     def __init__(self) -> None:
         self.spans: list[Span] = []
@@ -285,11 +350,31 @@ class TrueSpanStore:
                         seen.append(fc)
         return seen
 
+    def wire_contradiction(self, src_id: str, dst_id: str) -> bool:
+        """Symmetrically wire an unresolved dual-alive contradiction edge without folding either block into `updated_by`."""
+        if src_id == dst_id or src_id not in self.block_by_id or dst_id not in self.block_by_id:
+            return False
+        b_src = self.block_by_id[src_id]
+        b_dst = self.block_by_id[dst_id]
+        if dst_id in b_src.updates or src_id in b_dst.updates:
+            return False
+        added = False
+        if dst_id not in b_src.contradicts:
+            b_src.contradicts.append(dst_id)
+            added = True
+        if src_id not in b_dst.contradicted_by:
+            b_dst.contradicted_by.append(src_id)
+            added = True
+        return added
+
     def ingest_window(
         self,
         window_spans: Sequence[Span],
         compiled_blocks: Sequence[CompiledSB],
         noop_span_ids: Sequence[str] = (),
+        *,
+        compile_profile: str = "companion",
+        max_cumulative_spans: int | None = None,
     ) -> list[str]:
         for sp in window_spans:
             if sp.span_id not in self.span_by_id:
@@ -310,11 +395,72 @@ class TrueSpanStore:
             return None
 
         for cb in compiled_blocks:
+            cb_occ = getattr(cb, "occurred_at_hint", None)
+            cb_contra = list(getattr(cb, "contradicts", ()) or ())
             if cb.op == "extend" and cb.id in self.block_by_id:
                 existing = self.block_by_id[cb.id]
                 merged_spans = sorted(set(existing.spans) | set(cb.spans), key=self._span_key)
+                # Cumulative atomic rollover guard: if in-place extend would exceed `max_cumulative_spans` (e.g. 16),
+                # automatically fork the new increment into a fresh block `N_new` chained via `after = [existing.global_id]`.
+                if (
+                    max_cumulative_spans is not None
+                    and len(merged_spans) > max_cumulative_spans
+                    and not cb.forgets
+                ):
+                    delta_spans = sorted(
+                        set(cb.spans) - set(existing.spans), key=self._span_key
+                    ) or list(cb.spans)
+                    gid = f"N{len(self.blocks) + 1}"
+                    local_to_global[cb.id] = gid
+                    first_sp = self.span_by_id.get(delta_spans[0]) if delta_spans else None
+                    ts = first_sp.timestamp if first_sp else existing.timestamp
+                    g_after = [existing.global_id] + [
+                        x
+                        for r in cb.after
+                        if (x := resolve_ref(r)) is not None
+                        and x != existing.global_id
+                        and x != gid
+                    ]
+                    g_updates = [
+                        x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
+                    ]
+                    g_contra = [
+                        x for r in cb_contra if (x := resolve_ref(r)) is not None and x != gid
+                    ]
+                    sb_fork = StoredSB(
+                        global_id=gid,
+                        session_id=existing.session_id,
+                        spans=delta_spans,
+                        text=cb.text,
+                        timestamp=ts,
+                        standing=cb.standing or existing.standing,
+                        facets=list(dict.fromkeys(list(existing.facets) + list(cb.facets)))[:2],
+                        lifecycle="active",
+                        after=g_after,
+                        updates=g_updates,
+                        forgets=[],
+                        occurred_at_hint=cb_occ or existing.occurred_at_hint,
+                        compile_profile=compile_profile or existing.compile_profile,
+                        contradicts=g_contra,
+                    )
+                    self.blocks.append(sb_fork)
+                    self.block_by_id[gid] = sb_fork
+                    touched_ids.append(gid)
+                    for aid in g_after:
+                        if gid not in self.block_by_id[aid].continued_by:
+                            self.block_by_id[aid].continued_by.append(gid)
+                    for uid in g_updates:
+                        if gid not in self.block_by_id[uid].updated_by:
+                            self.block_by_id[uid].updated_by.append(gid)
+                    for cid in g_contra:
+                        if gid not in self.block_by_id[cid].contradicted_by:
+                            self.block_by_id[cid].contradicted_by.append(gid)
+                    continue
+
                 existing.spans = merged_spans
                 existing.text = cb.text
+                if cb_occ:
+                    existing.occurred_at_hint = cb_occ
                 if cb.standing:
                     existing.standing = True
                 for fc in cb.facets:
@@ -332,6 +478,10 @@ class TrueSpanStore:
                         existing.updates.append(gr)
                         if existing.global_id not in self.block_by_id[gr].updated_by:
                             self.block_by_id[gr].updated_by.append(existing.global_id)
+                for r in cb_contra:
+                    gr = resolve_ref(r)
+                    if gr and gr != existing.global_id:
+                        self.wire_contradiction(existing.global_id, gr)
                 if cb.forgets:
                     for r in cb.forgets:
                         if r.strip().upper() == "SELF":
@@ -352,8 +502,13 @@ class TrueSpanStore:
             first_sp = self.span_by_id.get(cb.spans[0]) if cb.spans else None
             ts = first_sp.timestamp if first_sp else ""
 
-            g_after = [x for r in cb.after if (x := resolve_ref(r)) is not None]
-            g_updates = [x for r in cb.updates if (x := resolve_ref(r)) is not None]
+            g_after = [x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid]
+            g_updates = [x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid]
+            g_contra = [
+                x
+                for r in cb_contra
+                if (x := resolve_ref(r)) is not None and x != gid and x not in g_updates
+            ]
             self_forget = any(r.strip().upper() == "SELF" for r in cb.forgets)
             g_forgets = [
                 x
@@ -374,6 +529,9 @@ class TrueSpanStore:
                 after=g_after,
                 updates=g_updates,
                 forgets=g_forgets + ([gid] if self_forget else []),
+                occurred_at_hint=cb_occ,
+                compile_profile=compile_profile,
+                contradicts=g_contra,
             )
             self.blocks.append(sb)
             self.block_by_id[gid] = sb
@@ -385,6 +543,9 @@ class TrueSpanStore:
             for uid in g_updates:
                 if gid not in self.block_by_id[uid].updated_by:
                     self.block_by_id[uid].updated_by.append(gid)
+            for cid in g_contra:
+                if gid not in self.block_by_id[cid].contradicted_by:
+                    self.block_by_id[cid].contradicted_by.append(gid)
             for fid in g_forgets:
                 self.block_by_id[fid].lifecycle = "archived"
 
@@ -399,7 +560,7 @@ class TrueSpanStore:
         archived_bound = {
             sid for blk in self.blocks if blk.lifecycle == "archived" for sid in blk.spans
         }
-        archived_msgs = {
+        archived_sess_msgs = {
             (self.span_by_id[sid].session_id, self.span_by_id[sid].msg_idx)
             for sid in archived_bound
             if sid in self.span_by_id
@@ -408,9 +569,11 @@ class TrueSpanStore:
             sp.span_id
             for sp in self.spans
             if (
-                (sp.session_id, sp.msg_idx) in archived_msgs
-                or (sp.role == "assistant" and (sp.session_id, sp.msg_idx - 1) in archived_msgs)
-                or (sp.role == "user" and (sp.session_id, sp.msg_idx + 1) in archived_msgs)
+                (sp.session_id, sp.msg_idx) in archived_sess_msgs
+                or (
+                    sp.role == "assistant" and (sp.session_id, sp.msg_idx - 1) in archived_sess_msgs
+                )
+                or (sp.role == "user" and (sp.session_id, sp.msg_idx + 1) in archived_sess_msgs)
             )
             and sp.span_id not in active_bound
         }
@@ -421,14 +584,21 @@ class TrueSpanStore:
         out: list[str] = []
         for b in candidates:
             state = " [superseded]" if b.updated_by else (" [standing]" if b.standing else "")
+            conflicts = sorted(set(b.contradicts) | set(b.contradicted_by))
+            cf_str = f" [conflicts_with={','.join(conflicts)}]" if conflicts else ""
             fc_str = f" [facets={','.join(b.facets)}]" if b.facets else ""
             ts = f" | {b.timestamp}" if b.timestamp else ""
-            out.append(f"{b.global_id} [{b.session_id}{ts}]{state}{fc_str}: {b.text}")
+            out.append(f"{b.global_id} [{b.session_id}{ts}]{state}{cf_str}{fc_str}: {b.text}")
         return out
 
 
 class TrueSpanReadout:
-    """Bidirectional Span <-> SB readout engine with v4.1 whitened Star-Union retrieval."""
+    """
+    Bidirectional `Span <-> SB` Hybrid Readout Engine (v4.1.1):
+    - Tombstone sealing (`0%` forgotten-fact leakage) + Ephemeral `NOOP` span masking
+    - Connected `updates` forward folding + symmetric dual-alive `contradicts` conflict cross-pull
+    - O(Delta) `sync_incremental()` hot-start vector & BM25 incremental append/update without re-encoding old corpus.
+    """
 
     def __init__(
         self,
@@ -438,7 +608,9 @@ class TrueSpanReadout:
         domain: str | None = None,
         compile_profile: str | None = None,
         raw_fallback: bool | None = None,
-    ) -> None:
+        precomputed_v_spans: np.ndarray | None = None,
+        precomputed_v_sbs: np.ndarray | None = None,
+    ):
         self.store = store
         self.encode_fn = encode_fn
         self.compile_profile = resolve_compile_profile(compile_profile, domain=(domain or "chat"))
@@ -446,31 +618,23 @@ class TrueSpanReadout:
         self.raw_fallback = (
             (self.compile_profile == "work") if raw_fallback is None else bool(raw_fallback)
         )
-        self.span_id_to_idx = {sp.span_id: i for i, sp in enumerate(store.spans)}
-        self.span_texts = [
-            (f"[{sp.timestamp}] " if sp.timestamp else "") + f"{sp.speaker}: {sp.full_text}"
-            for sp in store.spans
-        ]
-        self.span_lens = np.array([len(t) for t in self.span_texts], dtype=np.int32)
+        self._full_build(
+            precomputed_v_spans=precomputed_v_spans, precomputed_v_sbs=precomputed_v_sbs
+        )
 
-        self.sb_texts = [
-            (f"[{b.timestamp}] " if b.timestamp else "") + b.text for b in store.blocks
-        ]
-        self.sb_index_texts = [
-            b.text + (f" [{' '.join(b.facets)}]" if b.facets else "") for b in store.blocks
-        ]
-        self.v_spans = (
-            encode_fn(self.span_texts) if self.span_texts else np.zeros((0, 1), dtype=np.float32)
-        )
-        self.bm_spans = SimpleBM25(self.span_texts)
-        self.v_sbs = (
-            encode_fn(self.sb_index_texts)
-            if self.sb_index_texts
-            else np.zeros((0, 1), dtype=np.float32)
-        )
-        self.bm_sbs = SimpleBM25(self.sb_index_texts)
-        self.sat_bm_spans = SaturatedBM25(self.span_texts, k_sat=7.5)
-        self.sat_bm_sbs = SaturatedBM25(self.sb_index_texts, k_sat=6.0)
+    @staticmethod
+    def _format_span_text(sp: Span) -> str:
+        return (f"[{sp.timestamp}] " if sp.timestamp else "") + f"{sp.speaker}: {sp.full_text}"
+
+    @staticmethod
+    def _format_sb_display_text(b: StoredSB) -> str:
+        return (f"[{b.timestamp}] " if b.timestamp else "") + b.text
+
+    @staticmethod
+    def _format_sb_index_text(b: StoredSB) -> str:
+        return b.text + (f" [{' '.join(b.facets)}]" if b.facets else "")
+
+    def _recompute_isotropic_projections(self) -> None:
         if len(self.v_spans) > 0:
             self.corpus_mean_vec = np.mean(self.v_spans, axis=0, keepdims=True).astype(np.float32)
             sp_c = self.v_spans - self.corpus_mean_vec
@@ -488,6 +652,10 @@ class TrueSpanReadout:
         else:
             self.v_sbs_iso = self.v_sbs
 
+    def _refresh_masks_and_bindings(self, *, rebuild_surface3: bool = True) -> None:
+        store = self.store
+        self.span_id_to_idx = {sp.span_id: i for i, sp in enumerate(store.spans)}
+        self.span_lens = np.array([len(t) for t in self.span_texts], dtype=np.int32)
         self.active_sb_mask = np.array(
             [1.0 if b.lifecycle == "active" else 0.0 for b in store.blocks], dtype=np.float32
         )
@@ -541,7 +709,129 @@ class TrueSpanReadout:
                 for si in self.bound_sidxs_per_sb[bi]:
                     self.parent_sbs_per_span[si].append(bi)
 
-        self.surface3_groups: list[dict[str, Any]] = self._build_surface3_groups()
+        cur_facet_sig = tuple(
+            (b.global_id, tuple(b.facets), b.lifecycle, tuple(b.updated_by))
+            for b in store.blocks
+            if b.facets
+        )
+        if rebuild_surface3 or cur_facet_sig != getattr(self, "_synced_facet_sig", None):
+            self.surface3_groups = self._build_surface3_groups()
+            self._synced_facet_sig = cur_facet_sig
+
+        self._synced_span_count = len(store.spans)
+        self._synced_sb_count = len(store.blocks)
+        self._synced_sb_index_texts = list(self.sb_index_texts)
+        self._synced_sealed_ids = set(store.sealed_span_ids)
+
+    def _full_build(
+        self,
+        *,
+        precomputed_v_spans: np.ndarray | None = None,
+        precomputed_v_sbs: np.ndarray | None = None,
+    ) -> None:
+        store = self.store
+        self.span_texts = [self._format_span_text(sp) for sp in store.spans]
+        self.sb_texts = [self._format_sb_display_text(b) for b in store.blocks]
+        self.sb_index_texts = [self._format_sb_index_text(b) for b in store.blocks]
+
+        if precomputed_v_spans is not None and len(precomputed_v_spans) == len(self.span_texts):
+            self.v_spans = precomputed_v_spans.astype(np.float32, copy=False)
+        else:
+            self.v_spans = (
+                self.encode_fn(self.span_texts)
+                if self.span_texts
+                else np.zeros((0, 1), dtype=np.float32)
+            )
+        self.bm_spans = SimpleBM25(self.span_texts)
+        self.sat_bm_spans = SaturatedBM25(self.span_texts, k_sat=7.5)
+
+        if precomputed_v_sbs is not None and len(precomputed_v_sbs) == len(self.sb_index_texts):
+            self.v_sbs = precomputed_v_sbs.astype(np.float32, copy=False)
+        else:
+            self.v_sbs = (
+                self.encode_fn(self.sb_index_texts)
+                if self.sb_index_texts
+                else np.zeros((0, 1), dtype=np.float32)
+            )
+        self.bm_sbs = SimpleBM25(self.sb_index_texts)
+        self.sat_bm_sbs = SaturatedBM25(self.sb_index_texts, k_sat=6.0)
+
+        self._recompute_isotropic_projections()
+        self.surface3_groups: list[dict[str, Any]] = []
+        self._refresh_masks_and_bindings(rebuild_surface3=True)
+
+    def sync_incremental(self) -> dict[str, Any]:
+        """
+        O(Delta) Hot-Start Incremental Vector & BM25 Synchronization:
+        - Encodes ONLY newly appended spans and newly appended / in-place-extended SBs (`text` or `facets` mutated).
+        - Falls back cleanly to `_full_build()` if `sealed_span_ids` changed (e.g. a `forgets` tombstone fired) or store shrank.
+        """
+        store = self.store
+        old_n_sp = getattr(self, "_synced_span_count", 0)
+        old_n_sb = getattr(self, "_synced_sb_count", 0)
+        if (
+            len(store.spans) < old_n_sp
+            or len(store.blocks) < old_n_sb
+            or store.sealed_span_ids != getattr(self, "_synced_sealed_ids", set())
+        ):
+            self._full_build()
+            return {
+                "mode": "full_rebuild",
+                "encoded_spans": len(store.spans),
+                "encoded_sbs": len(store.blocks),
+            }
+
+        delta_sp = len(store.spans) - old_n_sp
+        if delta_sp > 0:
+            new_sp_texts = [self._format_span_text(sp) for sp in store.spans[old_n_sp:]]
+            self.span_texts.extend(new_sp_texts)
+            new_v_sp = self.encode_fn(new_sp_texts).astype(np.float32, copy=False)
+            self.v_spans = new_v_sp if old_n_sp == 0 else np.vstack([self.v_spans, new_v_sp])
+            self.bm_spans.append_docs(new_sp_texts)
+            self.sat_bm_spans.append_docs(new_sp_texts)
+
+        # Check modified existing SBs (via `op == "extend"` or facet snap) + newly appended SBs
+        dirty_existing_bis: list[int] = []
+        for bi in range(old_n_sb):
+            b = store.blocks[bi]
+            new_disp = self._format_sb_display_text(b)
+            new_idx_txt = self._format_sb_index_text(b)
+            self.sb_texts[bi] = new_disp
+            if new_idx_txt != self._synced_sb_index_texts[bi]:
+                self.sb_index_texts[bi] = new_idx_txt
+                dirty_existing_bis.append(bi)
+                self.bm_sbs.replace_doc(bi, new_idx_txt)
+                self.sat_bm_sbs.replace_doc(bi, new_idx_txt)
+
+        delta_sb = len(store.blocks) - old_n_sb
+        new_sb_idx_texts: list[str] = []
+        if delta_sb > 0:
+            for b in store.blocks[old_n_sb:]:
+                self.sb_texts.append(self._format_sb_display_text(b))
+                new_sb_idx_texts.append(self._format_sb_index_text(b))
+            self.sb_index_texts.extend(new_sb_idx_texts)
+            self.bm_sbs.append_docs(new_sb_idx_texts)
+            self.sat_bm_sbs.append_docs(new_sb_idx_texts)
+
+        to_encode_sb_texts = [
+            self.sb_index_texts[bi] for bi in dirty_existing_bis
+        ] + new_sb_idx_texts
+        if to_encode_sb_texts:
+            enc_sb_vecs = self.encode_fn(to_encode_sb_texts).astype(np.float32, copy=False)
+            for offset, bi in enumerate(dirty_existing_bis):
+                self.v_sbs[bi] = enc_sb_vecs[offset]
+            if delta_sb > 0:
+                tail_vecs = enc_sb_vecs[len(dirty_existing_bis) :]
+                self.v_sbs = tail_vecs if old_n_sb == 0 else np.vstack([self.v_sbs, tail_vecs])
+
+        if delta_sp > 0 or to_encode_sb_texts:
+            self._recompute_isotropic_projections()
+        self._refresh_masks_and_bindings(rebuild_surface3=False)
+        return {
+            "mode": "incremental",
+            "encoded_spans": delta_sp,
+            "encoded_sbs": len(to_encode_sb_texts),
+        }
 
     def _build_surface3_groups(self) -> list[dict[str, Any]]:
         raw_facet_to_bis: dict[str, list[int]] = {}
@@ -627,6 +917,456 @@ class TrueSpanReadout:
                 )
         return groups
 
+    def _score_query_internal(
+        self,
+        raw_query: str,
+        *,
+        use_option_probes: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None]:
+        core_q, opt_probes = dewrap_query(raw_query)
+
+        if use_option_probes and opt_probes:
+            full_clean = core_q + "\n" + "\n".join(opt_probes)
+            texts_to_encode = [core_q, full_clean] + opt_probes
+            q_vecs = self.encode_fn(texts_to_encode)
+            s_core = hybrid_norm_score(self.v_spans @ q_vecs[0], self.bm_spans.score(core_q))
+            sb_core = hybrid_norm_score(self.v_sbs @ q_vecs[0], self.bm_sbs.score(core_q))
+            s_full = hybrid_norm_score(self.v_spans @ q_vecs[1], self.bm_spans.score(full_clean))
+            sb_full = hybrid_norm_score(self.v_sbs @ q_vecs[1], self.bm_sbs.score(full_clean))
+            opt_s = np.max(
+                np.stack(
+                    [
+                        hybrid_norm_score(
+                            self.v_spans @ q_vecs[k], self.bm_spans.score(opt_probes[k - 2])
+                        )
+                        for k in range(2, len(q_vecs))
+                    ],
+                    axis=0,
+                ),
+                axis=0,
+            )
+            opt_sb = np.max(
+                np.stack(
+                    [
+                        hybrid_norm_score(
+                            self.v_sbs @ q_vecs[k], self.bm_sbs.score(opt_probes[k - 2])
+                        )
+                        for k in range(2, len(q_vecs))
+                    ],
+                    axis=0,
+                ),
+                axis=0,
+            )
+            s_rel = 0.30 * s_core + 0.40 * s_full + 0.30 * opt_s
+            sb_rel = 0.30 * sb_core + 0.40 * sb_full + 0.30 * opt_sb
+        else:
+            q_vec = self.encode_fn([core_q])[0]
+            s_rel = hybrid_norm_score(self.v_spans @ q_vec, self.bm_spans.score(core_q))
+            sb_rel = hybrid_norm_score(self.v_sbs @ q_vec, self.bm_sbs.score(core_q))
+
+        s_rel = s_rel * self.unsealed_span_mask
+        self._last_s_rel = s_rel
+        s_adm = s_rel * self.admitted_span_mask
+
+        sb_up = np.array(
+            [
+                max((float(s_adm[si]) for si in sidxs), default=0.0)
+                for sidxs in self.bound_sidxs_per_sb
+            ],
+            dtype=np.float32,
+        )
+        sb_fused_raw = (0.50 * sb_rel + 0.50 * sb_up) * self.active_sb_mask
+        s3_hit = self._match_surface3(core_q, sb_fused_raw)
+        sb_fused = sb_fused_raw.copy()
+
+        if s3_hit is not None:
+            max_active = float(np.max(sb_fused_raw))
+            cohort_floor = 0.87 * max_active
+            for bi in s3_hit["member_bis"]:
+                if self.active_sb_mask[bi] > 0 and float(sb_fused[bi]) < cohort_floor:
+                    sb_fused[bi] = cohort_floor
+
+        s_eff = s_adm.copy()
+        for si, p_bis in enumerate(self.parent_sbs_per_span):
+            if p_bis and self.unsealed_span_mask[si] > 0:
+                p_max = max(float(sb_fused[bi]) for bi in p_bis)
+                lifted = 0.52 * p_max + 0.35 * float(s_adm[si])
+                if lifted > s_eff[si]:
+                    s_eff[si] = lifted
+        return sb_fused, s_eff, s3_hit
+
+    def score_query(
+        self, raw_query: str, *, use_option_probes: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute tombstone-masked `(sb_fused_scores, s_eff_scores)`."""
+        sb_fused, s_eff, _ = self._score_query_internal(
+            raw_query, use_option_probes=use_option_probes
+        )
+        return sb_fused, s_eff
+
+    def _match_surface3(self, core_q: str, sb_fused_raw: np.ndarray) -> dict[str, Any] | None:
+        """Detect when a query targets a `Surface-3` recurring event cohort rather than a single dominant episode/module."""
+        if not self.surface3_groups:
+            return None
+        term_vals = sorted(
+            [
+                float(v)
+                for bi, v in enumerate(sb_fused_raw)
+                if v > 0 and not self.store.blocks[bi].updated_by
+            ],
+            reverse=True,
+        )
+        if len(term_vals) < 2 or term_vals[0] <= 1e-8:
+            return None
+        if (term_vals[0] - term_vals[1]) / term_vals[0] >= 0.18:
+            return None
+
+        q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2}
+        q_has_cjk = any("\u4e00" <= c <= "\u9fff" for c in core_q)
+        q_vec = self.encode_fn([core_q])[0]
+        top6 = set(int(x) for x in np.argsort(-sb_fused_raw)[:6] if sb_fused_raw[x] > 0)
+
+        best_g = None
+        best_sc = 0.0
+        for g in self.surface3_groups:
+            m_vals = sorted(
+                [float(sb_fused_raw[bi]) for bi in g["member_bis"] if self.active_sb_mask[bi] > 0],
+                reverse=True,
+            )
+            if len(m_vals) < 2 or m_vals[0] <= 1e-8:
+                continue
+            if (m_vals[0] - m_vals[1]) / m_vals[0] >= 0.18:
+                continue
+
+            g_toks = {t for t in tokenize_mixed(g["desc"]) if len(t) >= 2}
+            g_has_cjk = any("\u4e00" <= c <= "\u9fff" for c in g["desc"])
+            lex_overlap = len(q_toks & g_toks) / max(min(len(g_toks), 3), 1)
+            cos_sim = float(g["vec"] @ q_vec)
+            member_hits = len(top6 & set(g["member_bis"]))
+            same_cjk = q_has_cjk and g_has_cjk
+            matched = (
+                (lex_overlap >= 0.33) if same_cjk else (lex_overlap >= 0.33 or cos_sim >= 0.82)
+            )
+            if matched and member_hits >= 2:
+                sc = (
+                    0.55 * lex_overlap
+                    + 0.30 * cos_sim
+                    + 0.15 * (member_hits / max(len(g["member_bis"]), 1))
+                )
+                if sc > best_sc:
+                    best_sc = sc
+                    best_g = g
+        return best_g
+
+    def retrieve_at_tau(
+        self,
+        sb_fused: np.ndarray,
+        s_adm: np.ndarray,
+        tau: float,
+    ) -> tuple[list[int], list[int], int]:
+        """Continuous-tau retrieval with connected `updates` closure, symmetric `contradicts` dual-alive pull & standing-policy exception alert."""
+        if len(sb_fused) == 0 or float(np.max(sb_fused)) <= 1e-8:
+            return [], [], 0
+
+        max_sb = float(np.max(sb_fused))
+        base_sbs = [i for i, v in enumerate(sb_fused) if float(v) >= tau * max_sb and v > 0]
+        if not base_sbs:
+            base_sbs = [int(np.argmax(sb_fused))]
+
+        id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
+        expanded_sbs = set(base_sbs)
+
+        for bi in list(base_sbs):
+            cur = [bi]
+            seen_f = {bi}
+            while cur:
+                nxt: list[int] = []
+                for ni in cur:
+                    for sid in self.store.blocks[ni].updated_by:
+                        s_bi = id_to_bi.get(sid)
+                        if (
+                            s_bi is not None
+                            and self.store.blocks[s_bi].lifecycle == "active"
+                            and s_bi not in seen_f
+                        ):
+                            seen_f.add(s_bi)
+                            expanded_sbs.add(s_bi)
+                            nxt.append(s_bi)
+                cur = nxt
+
+            # Symmetric dual-alive conflict pull (`contradicts` / `contradicted_by`)
+            for cid in self.store.blocks[bi].contradicts + self.store.blocks[bi].contradicted_by:
+                c_bi = id_to_bi.get(cid)
+                if c_bi is not None and self.store.blocks[c_bi].lifecycle == "active":
+                    expanded_sbs.add(c_bi)
+
+            if tau <= 0.94:
+                anc = [bi]
+                seen_b = {bi}
+                while anc:
+                    nxt_b: list[int] = []
+                    for ni in anc:
+                        for uid in self.store.blocks[ni].updates:
+                            u_bi = id_to_bi.get(uid)
+                            if (
+                                u_bi is not None
+                                and self.store.blocks[u_bi].lifecycle == "active"
+                                and u_bi not in seen_b
+                            ):
+                                seen_b.add(u_bi)
+                                expanded_sbs.add(u_bi)
+                                nxt_b.append(u_bi)
+                    anc = nxt_b
+
+            if self.store.blocks[bi].standing:
+                for cid in self.store.blocks[bi].continued_by:
+                    c_bi = id_to_bi.get(cid)
+                    if c_bi is not None and self.store.blocks[c_bi].lifecycle == "active":
+                        expanded_sbs.add(c_bi)
+                if tau <= 0.94:
+                    for aid in self.store.blocks[bi].after:
+                        a_bi = id_to_bi.get(aid)
+                        if a_bi is not None and self.store.blocks[a_bi].lifecycle == "active":
+                            expanded_sbs.add(a_bi)
+            elif tau <= 0.92:
+                gate = 0.80 * tau * max_sb
+                for cid in self.store.blocks[bi].continued_by:
+                    c_bi = id_to_bi.get(cid)
+                    if (
+                        c_bi is not None
+                        and self.store.blocks[c_bi].lifecycle == "active"
+                        and float(sb_fused[c_bi]) >= gate
+                    ):
+                        expanded_sbs.add(c_bi)
+
+        final_sbs = sorted(expanded_sbs)
+        mounted_spans: set[int] = set()
+        for bi in final_sbs:
+            b_sidxs = self.bound_sidxs_per_sb[bi]
+            if not b_sidxs:
+                continue
+            user_sidxs = [si for si in b_sidxs if self.store.spans[si].role == "user"]
+            user_chars = sum(int(self.span_lens[si]) for si in user_sidxs)
+            loc_max = max((float(s_adm[si]) for si in b_sidxs), default=0.0)
+
+            if len(b_sidxs) <= 2 or tau < 0.58:
+                mounted_spans.update(b_sidxs)
+            elif user_chars <= 380 and tau <= 0.88:
+                mounted_spans.update(user_sidxs)
+                for si in b_sidxs:
+                    if si not in mounted_spans and float(s_adm[si]) >= tau * 0.78 * max(
+                        loc_max, 1e-6
+                    ):
+                        mounted_spans.add(si)
+            else:
+                kept = [si for si in b_sidxs if float(s_adm[si]) >= tau * 0.78 * max(loc_max, 1e-6)]
+                if not kept:
+                    kept = [max(b_sidxs, key=lambda si: float(s_adm[si]))]
+                mounted_spans.update(kept)
+
+        max_s_adm = float(np.max(s_adm)) if len(s_adm) else 0.0
+        if max_s_adm > 1e-8:
+            for si, val in enumerate(s_adm):
+                if val > 0 and float(val) >= tau * max_s_adm:
+                    mounted_spans.add(si)
+
+        ordered_spans = sorted(mounted_spans)
+        raw_chars = int(sum(int(self.span_lens[si]) for si in ordered_spans))
+        sb_chars = sum(len(self.sb_texts[bi]) + 4 for bi in final_sbs)
+        return final_sbs, ordered_spans, raw_chars + sb_chars
+
+    def format_readout_at_budget(
+        self,
+        raw_query: str,
+        char_budget: int = 3000,
+        *,
+        taus: Sequence[float] | None = None,
+        use_option_probes: bool = True,
+    ) -> dict[str, Any]:
+        """Cliff-Aware & 2-Tier Fair Budget Packer with `[CONFLICT_WITH: N<k>]` dual-alive conflict annotations."""
+        tau_grid = taus or [
+            0.99,
+            0.96,
+            0.93,
+            0.89,
+            0.85,
+            0.80,
+            0.75,
+            0.70,
+            0.64,
+            0.58,
+            0.52,
+            0.45,
+            0.38,
+            0.30,
+            0.20,
+        ]
+        sb_fused, s_eff, s3_hit = self._score_query_internal(
+            raw_query, use_option_probes=use_option_probes
+        )
+        if len(sb_fused) == 0 or float(np.max(sb_fused)) <= 1e-8:
+            return {"tau": 1.0, "sb_ids": [], "span_ids": [], "chars": 0, "text": ""}
+
+        ranked_active = sorted([float(v) for v in sb_fused if v > 0], reverse=True)
+        max_sb = ranked_active[0]
+        cliff_tau = 0.70
+        for idx in range(min(len(ranked_active) - 1, 5)):
+            hi_v, lo_v = ranked_active[idx], ranked_active[idx + 1]
+            if (hi_v - lo_v) >= 0.14 * max_sb and (lo_v / max_sb) < 0.86:
+                cliff_tau = max(0.75, ((hi_v + lo_v) * 0.5) / max_sb)
+                break
+
+        header_cap = int(char_budget * (0.68 if s3_hit else 0.58))
+
+        chosen = self.retrieve_at_tau(sb_fused, s_eff, tau_grid[0])
+        chosen_tau = tau_grid[0]
+        for tau in tau_grid:
+            cand = self.retrieve_at_tau(sb_fused, s_eff, tau)
+            hdr_cost = 20 + sum(len(self.sb_texts[bi]) + 22 for bi in cand[0])
+            if cand[2] <= char_budget or (tau >= cliff_tau and hdr_cost <= header_cap):
+                chosen = cand
+                chosen_tau = tau
+            else:
+                break
+
+        sbs_set = set(chosen[0])
+        cand_spans_set = set(chosen[1])
+
+        lines: list[str] = ["[Semantic Index]"]
+        if s3_hit:
+            s3_bis = s3_hit["member_bis"]
+            core_s3_cost = sum(len(self.sb_texts[bi]) + 22 for bi in s3_bis)
+            union_cost = sum(len(self.sb_texts[bi]) + 22 for bi in (sbs_set | set(s3_bis)))
+            if union_cost <= int(char_budget * 0.72):
+                lines.append(
+                    f"# Surface-3 [{s3_hit['label']}]: {len(s3_bis)} active recurring episodes"
+                )
+                sbs_set.update(s3_bis)
+                for bi in s3_bis:
+                    cand_spans_set.update(self.bound_sidxs_per_sb[bi])
+            elif core_s3_cost <= int(char_budget * 0.72):
+                lines.append(
+                    f"# Surface-3 [{s3_hit['label']}]: {len(s3_bis)} active recurring episodes"
+                )
+                anchors = [
+                    bi
+                    for bi in sorted(sbs_set, key=lambda b: -float(sb_fused[b]))
+                    if bi not in s3_bis
+                ]
+                kept_sbs = set(s3_bis)
+                cur_cost = core_s3_cost
+                for bi in anchors:
+                    c_bi = len(self.sb_texts[bi]) + 22
+                    if cur_cost + c_bi <= int(char_budget * 0.72):
+                        kept_sbs.add(bi)
+                        cur_cost += c_bi
+                sbs_set = kept_sbs
+                cand_spans_set = {si for bi in sbs_set for si in self.bound_sidxs_per_sb[bi]}
+
+        sbs_i = sorted(sbs_set)
+        admitted_gids = {self.store.blocks[bi].global_id for bi in sbs_i}
+        for bi in sbs_i:
+            blk = self.store.blocks[bi]
+            upd_note = f" (updated by {', '.join(blk.updated_by)})" if blk.updated_by else ""
+            cf_peers = [
+                cid
+                for cid in dict.fromkeys(blk.contradicts + blk.contradicted_by)
+                if cid in admitted_gids
+                or (
+                    cid in self.store.block_by_id
+                    and self.store.block_by_id[cid].lifecycle == "active"
+                )
+            ]
+            cf_note = f" [CONFLICT_WITH: {', '.join(cf_peers)}]" if cf_peers else ""
+            fc_note = f" [{','.join(blk.facets)}]" if blk.facets else ""
+            lines.append(f"- {blk.global_id}{upd_note}{cf_note}{fc_note}: {self.sb_texts[bi]}")
+
+        lines.append("\n[Source Spans]")
+        used_c = sum(len(x) + 1 for x in lines)
+
+        terminal_bis = sorted(
+            [bi for bi in sbs_i if not self.store.blocks[bi].updated_by],
+            key=lambda b: -float(sb_fused[b]),
+        )
+        ancestor_bis = sorted(
+            [
+                bi
+                for bi in sbs_i
+                if self.store.blocks[bi].updated_by and float(sb_fused[bi]) >= 0.74 * max_sb
+            ],
+            key=lambda b: -float(sb_fused[b]),
+        )
+        terminal_span_set = {si for bi in terminal_bis for si in self.bound_sidxs_per_sb[bi]}
+        admitted_bound_span_set = {si for bi in sbs_i for si in self.bound_sidxs_per_sb[bi]}
+
+        def pack_score(si: int) -> float:
+            comp_bonus = (
+                0.08
+                if (
+                    s3_hit is None
+                    and si in admitted_bound_span_set
+                    and self.asst_payload_mask[si] > 0
+                )
+                else 0.0
+            )
+            return float(s_eff[si]) + comp_bonus
+
+        ordered_queue: list[int] = []
+        queued_set: set[int] = set()
+        for bi in terminal_bis + ancestor_bis:
+            b_sidxs = [
+                si for si in self.bound_sidxs_per_sb[bi] if si in cand_spans_set
+            ] or self.bound_sidxs_per_sb[bi]
+            if b_sidxs:
+                top_si = max(b_sidxs, key=pack_score)
+                if top_si not in queued_set:
+                    ordered_queue.append(top_si)
+                    queued_set.add(top_si)
+
+        rest_spans = sorted(
+            [si for si in cand_spans_set if si not in queued_set],
+            key=lambda si: -(pack_score(si) + (0.08 if si in terminal_span_set else 0.0)),
+        )
+        ordered_queue.extend(rest_spans)
+
+        if self.raw_fallback and hasattr(self, "_last_s_rel") and len(self._last_s_rel) > 0:
+            s_raw = self._last_s_rel
+            max_raw = float(np.max(s_raw))
+            if max_raw > 1e-8:
+                raw_floor = max(0.58, 0.86 * max_raw)
+                fallback_cands = sorted(
+                    [
+                        si
+                        for si in range(len(s_raw))
+                        if si not in queued_set
+                        and si not in cand_spans_set
+                        and self.unsealed_span_mask[si] > 0
+                        and float(s_raw[si]) >= raw_floor
+                    ],
+                    key=lambda si: -float(s_raw[si]),
+                )[:3]
+                ordered_queue.extend(fallback_cands)
+
+        kept_spans: list[int] = []
+        for si in ordered_queue:
+            ln_len = len(f"- [{self.store.spans[si].span_id}] {self.span_texts[si]}") + 1
+            if used_c + ln_len <= char_budget or not kept_spans:
+                kept_spans.append(si)
+                used_c += ln_len
+
+        spans_i = sorted(kept_spans)
+        for si in spans_i:
+            sp = self.store.spans[si]
+            lines.append(f"- [{sp.span_id}] {self.span_texts[si]}")
+        text = "\n".join(lines)
+        return {
+            "tau": chosen_tau,
+            "sb_ids": [self.store.blocks[bi].global_id for bi in sbs_i],
+            "span_ids": [self.store.spans[si].span_id for si in spans_i],
+            "chars": len(text),
+            "text": text,
+        }
+
     def retrieve_pure_mechanism(
         self,
         raw_query: str,
@@ -644,19 +1384,10 @@ class TrueSpanReadout:
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """v4.1 Pure-Mechanism Unbounded Bidirectional Star-Union TrueSpan Readout.
-
-        - Preserves the 0.50 * z_sb_direct + 0.50 * z_sb_bound global null distribution untouched
-          (never replaces global z_scores with MaxPool).
-        - Admits core_seed_sbs via undistorted bidirectional OR-gate:
-          z_scores >= z_sig OR z_sb_bound >= z_span_or OR z_sb_direct >= z_dir_or.
-        - Expands strictly from core_seed_sbs via non-cascading Star-Union across:
-          (A) 2-hop decayed causal DAG (hop1 z >= 1.6, hop2 z >= dag_hop2_z),
-          (B) as_of-gated Stage D trajectory siblings (z >= stage_d_z),
-          (C) spike-guarded Surface-3 recurrence cohorts (<= 28 heads).
-        - Performs forward updated_by folding, historical ancestor deref (z >= sup_deref_z),
-          exact 1:1 SB -> SB.spans dereferencing, and zero-tombstone unbound raw fallback
-          (z_sp >= raw_fallback_z) with ZERO Top-K caps, regex splitting, or ±1 turn expansion.
+        """
+        v4.1.1 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout:
+        - Preserves exact 60-question `Synthetic-Life-Quant v1.1.1` v4.1 behavior when zero `contradicts` edges exist,
+          and symmetrically pulls dual-alive conflict peers (`[CONFLICT_WITH: Note #k]`) when `contradicts` edges are present.
         """
         core_q, _ = dewrap_query(raw_query)
         eff_sb_mask = self.active_sb_mask if active_sb_mask is None else active_sb_mask
@@ -675,6 +1406,8 @@ class TrueSpanReadout:
                 "visible_note_sb_indices": [],
                 "span_indices": [],
                 "raw_fallback_span_indices": [],
+                "conflict_pairs": [],
+                "conflict_notes": {},
                 "z_scores": np.zeros(0, dtype=np.float32),
                 "span_affinities": np.zeros(0, dtype=np.float32),
             }
@@ -714,7 +1447,6 @@ class TrueSpanReadout:
         )
         z_scores = np.where(eff_sb_mask > 0, (z_raw - med) / mad, -999.0).astype(np.float32)
 
-        # Undistorted Bidirectional OR-Gate Admission (preserves global z_scores null distribution)
         base_set: set[int] = {int(i) for i, zv in enumerate(z_scores) if float(zv) >= z_sig}
         if z_span_or is not None:
             for bi in range(len(self.store.blocks)):
@@ -731,19 +1463,6 @@ class TrueSpanReadout:
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
         admitted_sbs = set(base_sbs)
 
-        # First-pass forward updated_by folding on base_set to construct core_seed_sbs
-        core_seed_sbs = set(base_set)
-        q_seed = list(core_seed_sbs)
-        while q_seed:
-            cur_bi = q_seed.pop()
-            for ub_id in self.store.blocks[cur_bi].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in core_seed_sbs:
-                    core_seed_sbs.add(ubi)
-                    q_seed.append(ubi)
-        admitted_sbs.update(core_seed_sbs)
-
-        # Non-Cascading Star-Union Branch C: Spike-Guarded Surface-3 Recurrence Cohort Closure
         term_z = sorted(
             [
                 float(z_scores[bi])
@@ -783,7 +1502,17 @@ class TrueSpanReadout:
                 ):
                     admitted_sbs.update(act_members)
 
-        # Non-Cascading Star-Union Branch A: 2-hop Decayed Causal DAG from core_seed_sbs ONLY
+        core_seed_sbs = set(base_set)
+        q_seed = list(core_seed_sbs)
+        while q_seed:
+            cur_bi = q_seed.pop()
+            for ub_id in self.store.blocks[cur_bi].updated_by:
+                ubi = id_to_bi.get(ub_id)
+                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in core_seed_sbs:
+                    core_seed_sbs.add(ubi)
+                    q_seed.append(ubi)
+        admitted_sbs.update(core_seed_sbs)
+
         hop1_added: set[int] = set()
         for bi in list(core_seed_sbs):
             blk_b = self.store.blocks[bi]
@@ -805,7 +1534,6 @@ class TrueSpanReadout:
                     ):
                         admitted_sbs.add(rbi)
 
-        # Non-Cascading Star-Union Branch B: as_of-Gated Stage D Siblings from core_seed_sbs ONLY
         if stage_d_siblings is not None and stage_d_z is not None:
             for bi in list(core_seed_sbs):
                 for sbi in stage_d_siblings.get(bi, ()):
@@ -816,7 +1544,23 @@ class TrueSpanReadout:
                     ):
                         admitted_sbs.add(sbi)
 
-        # Final Forward updated_by State Folding Closure
+        # Dual-alive `contradicts` / `contradicted_by` symmetric conflict peer closure
+        conflict_pulled_bis: set[int] = set()
+        conflict_pairs_set: set[tuple[str, str]] = set()
+        conflict_notes: dict[int, list[str]] = {}
+        for bi in list(admitted_sbs):
+            blk_c = self.store.blocks[bi]
+            for peer_id in blk_c.contradicts + blk_c.contradicted_by:
+                pbi = id_to_bi.get(peer_id)
+                if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
+                    admitted_sbs.add(pbi)
+                    conflict_pulled_bis.add(pbi)
+                    conflict_pulled_bis.add(bi)
+                    pair = tuple(
+                        sorted((blk_c.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
+                    )
+                    conflict_pairs_set.add((pair[0], pair[1]))
+
         queue_f = list(admitted_sbs)
         while queue_f:
             cur_bi = queue_f.pop()
@@ -827,23 +1571,33 @@ class TrueSpanReadout:
                     queue_f.append(ubi)
 
         ordered_sbs = sorted(admitted_sbs)
+        admitted_set_final = set(ordered_sbs)
+        for bi in ordered_sbs:
+            blk = self.store.blocks[bi]
+            peers = [
+                pid
+                for pid in dict.fromkeys(blk.contradicts + blk.contradicted_by)
+                if pid in id_to_bi and id_to_bi[pid] in admitted_set_final
+            ]
+            if peers:
+                conflict_notes[bi] = peers
 
-        # Exact 1:1 SB -> SB.spans Dereferencing (ZERO Top-K, ZERO ±1 blind turn expansion)
         deref_spans: set[int] = set()
         for bi in ordered_sbs:
             blk = self.store.blocks[bi]
             has_active_updater = any(
                 (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
             )
-            sup_ok = (bi in base_set) or (
-                sup_deref_z is not None and float(z_scores[bi]) >= sup_deref_z
+            sup_ok = (
+                (bi in base_set)
+                or (bi in conflict_pulled_bis)
+                or (sup_deref_z is not None and float(z_scores[bi]) >= sup_deref_z)
             )
             if (not has_active_updater) or sup_ok:
                 for si in self.bound_sidxs_per_sb[bi]:
                     if eff_sp_mask[si] > 0:
                         deref_spans.add(si)
 
-        # Zero-Tombstone Unbound High-Significance Raw-Base Fallback
         raw_fallback_spans: list[int] = []
         if self.raw_fallback and raw_fallback_z is not None:
             all_active_bound = {
@@ -867,6 +1621,8 @@ class TrueSpanReadout:
             "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
             "span_indices": sorted(deref_spans),
             "raw_fallback_span_indices": sorted(raw_fallback_spans),
+            "conflict_pairs": sorted(conflict_pairs_set),
+            "conflict_notes": conflict_notes,
             "z_scores": z_scores,
             "span_affinities": z_sp,
         }

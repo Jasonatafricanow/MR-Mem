@@ -643,9 +643,9 @@ def test_coldstart_session_isolation_seams_and_hotstart_concurrent_runtime() -> 
         raw = f"ANALYSIS:\n{u_sid} -> B1 | log\n\nJSON:\n{json.dumps(payload, ensure_ascii=False)}"
         rt.commit_micro_window(prep, raw)
 
-    # Trailing unconfirmed assistant spans stay isolated in per-session pending map
-    assert "S_GATE_0" in rt._open_frontier_by_session
-    assert "S_QUANT" in rt._open_frontier_by_session
+    # Trailing unconfirmed assistant spans stay isolated per session_id
+    assert len(rt._open_frontier_blocks("S_GATE_0")[1]) >= 1
+    assert len(rt._open_frontier_blocks("S_QUANT")[1]) >= 1
     assert len(rt._pending_frontier_spans("S_GATE_0")) >= 1
     assert all(sp.session_id == "S_GATE_0" for sp in rt._pending_frontier_spans("S_GATE_0"))
 
