@@ -1,0 +1,720 @@
+"""Physical per-user SQLite sharding & lease-safe LRU tenant pool for TrueSpan v4.3.
+
+Guarantees:
+1. Path-safe deterministic tenant directory ``<data_dir>/tenants/<slug>_<sha256_16>/truespan_v41.sqlite``
+   blocking path traversal (``../../etc/passwd``) and case collisions (``Alice`` vs ``alice``).
+2. Independent SQLite WAL store, ``TrueSpanStore``, ``DynamicSessionRuntime``, and ``TrueSpanReadout``
+   (isolated ``corpus_mean_f32``, ``token_df``, ``embed_vectors``) per tenant in ``per_user`` mode.
+3. Single shared read-only embedding encoder instance, shared compile concurrency semaphore,
+   and single top-level tamper-evident ``audit.sqlite`` ledger across all tenants.
+4. Thread-safe ``max_loaded_tenants`` LRU pool with per-slot ``active_leases`` reference counting
+   (evicts ONLY idle ``active_leases == 0`` tenants; allows temporary soft overflow when all
+   slots are leased and reclaims on release; synchronizes eviction closes against concurrent reopens).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .security import (
+    AuditLedger,
+    InvalidRequest,
+    PrivacyPolicy,
+    project_search_abstract_only,
+    scrub_ingest_payload,
+    set_secure_permissions,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from .service import TrueSpanV41Service
+
+VALID_TENANT_ISOLATION_MODES = ("shared", "per_user")
+DEFAULT_MAX_LOADED_TENANTS = 16
+
+
+def tenant_dir(data_dir: Path | str, user_id: str) -> Path:
+    """Deterministic, traversal-safe per-user directory under ``data_dir / 'tenants'``."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise InvalidRequest("user_id must be a nonempty string")
+    uid = user_id.strip()
+    cleaned = "".join(
+        ch for ch in uid if ch.isascii() and (ch.isalnum() or ch in ("_", "-"))
+    )[:24]
+    slug = cleaned or "u"
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:16]
+    tenants_root = Path(data_dir).expanduser() / "tenants"
+    target = tenants_root / f"{slug}_{digest}"
+    if target.resolve().parent != tenants_root.resolve():
+        raise ValueError("invalid tenant path")
+    return target
+
+
+def tenant_sqlite_path(data_dir: Path | str, user_id: str) -> Path:
+    """Return the physical SQLite database path for a tenant in ``per_user`` mode."""
+    return tenant_dir(data_dir, user_id) / "truespan_v41.sqlite"
+
+
+def extract_tenant_id(
+    payload: Mapping[str, Any],
+    *,
+    tenant_isolation: str = "shared",
+) -> str:
+    """Extract target tenant identifier with strict ``per_user`` fail-closed validation.
+
+    Priority:
+    1. Explicit ``user_id`` or ``tenant_id`` (conflicting values raise ``InvalidRequest``).
+    2. If omitted in ``per_user`` mode (even when ``scope`` is supplied), raise ``InvalidRequest``
+       (HTTP 400) so requests never silently fall into a shared default store.
+    3. In ``shared`` mode, default to ``"default"`` for backward compatibility.
+    """
+    if not isinstance(payload, Mapping):
+        raise InvalidRequest("JSON object required")
+    raw_uid = payload.get("user_id")
+    raw_tid = payload.get("tenant_id")
+    if raw_uid is not None and not isinstance(raw_uid, str):
+        raise InvalidRequest("user_id must be a string")
+    if raw_tid is not None and not isinstance(raw_tid, str):
+        raise InvalidRequest("tenant_id must be a string")
+
+    uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+    tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+    if uid and tid and uid != tid:
+        raise InvalidRequest("conflicting user_id and tenant_id in request")
+
+    resolved = uid or tid
+    if resolved:
+        return resolved
+
+    if tenant_isolation == "per_user":
+        raise InvalidRequest("user_id (or tenant_id) is required in per_user tenant isolation mode")
+    return "default"
+
+
+@dataclass
+class _TenantSlot:
+    user_id: str
+    db_path: Path
+    service: TrueSpanV41Service
+    active_leases: int = 0
+    last_used: float = 0.0
+
+
+class TenantTrueSpanPool:
+    """Unified multi-tenant TrueSpan v4.3 router with lease-safe LRU pool."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: str | Path,
+        tenant_isolation: str = "shared",
+        sqlite_path: str | Path | None = None,
+        max_loaded_tenants: int = DEFAULT_MAX_LOADED_TENANTS,
+        compile_concurrency: int = 4,
+        compile_profile: str | None = None,
+        scope_compile_profiles: Mapping[str, str] | None = None,
+        encode_fn: Callable[[list[str]], np.ndarray] | None = None,
+        encoder_id: str | None = None,
+        vector_dim: int = 512,
+        compile_fn: Callable[[str], str] | None = None,
+        compiler_model: str | None = None,
+        canonical_facets: Sequence[str] = (),
+        max_open_frontier_spans: int = 12,
+        max_spans_per_sb: int = 16,
+        privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
+        audit_ledger: AuditLedger | None = None,
+        enable_audit: bool = True,
+    ) -> None:
+        from .service import TrueSpanV41Service, _make_online_compiler, _resolve_encoder
+
+        if tenant_isolation not in VALID_TENANT_ISOLATION_MODES:
+            raise ValueError(
+                f"tenant_isolation must be one of {VALID_TENANT_ISOLATION_MODES}, "
+                f"got {tenant_isolation!r}"
+            )
+        if type(max_loaded_tenants) is not int or max_loaded_tenants < 1:
+            raise ValueError("max_loaded_tenants must be an integer >= 1")
+        if type(compile_concurrency) is not int or compile_concurrency < 1:
+            raise ValueError("compile_concurrency must be an integer >= 1")
+
+        self.data_dir = Path(data_dir).expanduser().resolve()
+        root_existed = self.data_dir.exists()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if not root_existed:
+            set_secure_permissions(self.data_dir, is_dir=True)
+
+        self.tenant_isolation = tenant_isolation
+        self.max_loaded_tenants = max_loaded_tenants
+        self.compile_concurrency = compile_concurrency
+        self.compile_semaphore = threading.Semaphore(compile_concurrency)
+        self.default_compile_profile = compile_profile or "legacy"
+        self.scope_compile_profiles = dict(scope_compile_profiles or {})
+        self.canonical_facets = tuple(canonical_facets)
+        self.max_open_frontier_spans = int(max_open_frontier_spans)
+        self.max_spans_per_sb = int(max_spans_per_sb)
+
+        if isinstance(privacy, PrivacyPolicy):
+            self.privacy = privacy
+        elif isinstance(privacy, Mapping):
+            self.privacy = PrivacyPolicy.from_env(env={}, privacy=privacy)
+        else:
+            self.privacy = PrivacyPolicy()
+
+        # Single shared read-only encoder instance across all tenants
+        if encode_fn is None:
+            resolved_encode, resolved_enc_id, resolved_dim = _resolve_encoder()
+        else:
+            resolved_encode = encode_fn
+            resolved_enc_id = encoder_id or "custom-encoder"
+            resolved_dim = int(vector_dim)
+        self.encode_fn = resolved_encode
+        self.encoder_id = encoder_id or resolved_enc_id
+        self.vector_dim = int(resolved_dim)
+
+        # Shared compile concurrency gate around the online compiler
+        if compile_fn is None:
+            raw_compile_fn, resolved_compiler_model = _make_online_compiler()
+            self.compiler_model = compiler_model or resolved_compiler_model
+        else:
+            raw_compile_fn = compile_fn
+            self.compiler_model = compiler_model or "custom-compiler"
+
+        if raw_compile_fn is not None:
+            sem = self.compile_semaphore
+
+            def _slotted_compile(prompt: str) -> str:
+                with sem:
+                    return raw_compile_fn(prompt)
+
+            self.compile_fn: Callable[[str], str] | None = _slotted_compile
+        else:
+            self.compile_fn = None
+
+        # Top-level shared audit ledger
+        self._owns_audit = False
+        if audit_ledger is not None:
+            self.audit: AuditLedger | None = audit_ledger
+        elif enable_audit:
+            self.audit = AuditLedger(self.data_dir / "audit.sqlite")
+            self._owns_audit = True
+        else:
+            self.audit = None
+
+        self._guard = threading.Lock()
+        self._closed = False
+        self._slots: OrderedDict[str, _TenantSlot] = OrderedDict()
+        self._init_locks: dict[str, threading.Lock] = {}
+        self._closing_users: dict[str, threading.Event] = {}
+        self._eviction_count = 0
+
+        self._shared_service: TrueSpanV41Service | None = None
+        if self.tenant_isolation == "shared":
+            shared_db = (
+                Path(sqlite_path).expanduser().resolve()
+                if sqlite_path is not None
+                else (self.data_dir / "truespan_v41.sqlite")
+            )
+            self.sqlite_path: Path | None = shared_db
+            self._shared_service = TrueSpanV41Service(
+                sqlite_path=shared_db,
+                compile_profile=self.default_compile_profile,
+                scope_compile_profiles=self.scope_compile_profiles,
+                encode_fn=self.encode_fn,
+                encoder_id=self.encoder_id,
+                vector_dim=self.vector_dim,
+                compile_fn=self.compile_fn,
+                compiler_model=self.compiler_model,
+                canonical_facets=self.canonical_facets,
+                max_open_frontier_spans=self.max_open_frontier_spans,
+                max_spans_per_sb=self.max_spans_per_sb,
+                privacy=self.privacy,
+                audit_ledger=self.audit,
+                tenant_isolation="shared",
+            )
+        else:
+            self.sqlite_path = None
+            tenants_root = self.data_dir / "tenants"
+            root_t_existed = tenants_root.exists()
+            tenants_root.mkdir(parents=True, exist_ok=True)
+            if not root_t_existed:
+                set_secure_permissions(tenants_root, is_dir=True)
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        data_dir: str | Path | None = None,
+        tenant_isolation: str | None = None,
+        max_loaded_tenants: int | None = None,
+        compile_profile: str | None = None,
+        scope_compile_profiles: Mapping[str, str] | None = None,
+        encode_fn: Callable[[list[str]], np.ndarray] | None = None,
+        compile_fn: Callable[[str], str] | None = None,
+        privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
+        audit_ledger: AuditLedger | None = None,
+        enable_audit: bool = True,
+    ) -> TenantTrueSpanPool:
+        import json
+
+        from .service import _make_online_compiler, _resolve_encoder
+
+        src = os.environ if env is None else env
+        iso = (
+            tenant_isolation
+            if tenant_isolation is not None
+            else ((src.get("MR_MEM_TENANT_ISOLATION") or "shared").strip().lower() or "shared")
+        )
+        root = (
+            Path(data_dir)
+            if data_dir is not None
+            else Path((src.get("MR_MEM_DATA_DIR") or "").strip() or (Path.home() / ".mr-mem"))
+        )
+        raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
+        sqlite_path = Path(raw_db) if raw_db else None
+
+        if max_loaded_tenants is None:
+            raw_max = (src.get("MR_MEM_MAX_LOADED_TENANTS") or "").strip()
+            eff_max = int(raw_max) if raw_max else DEFAULT_MAX_LOADED_TENANTS
+        else:
+            eff_max = int(max_loaded_tenants)
+
+        raw_conc = (src.get("MRMEM_COMPILE_CONCURRENCY") or "").strip()
+        compile_conc = int(raw_conc) if raw_conc else 4
+
+        prof = compile_profile
+        if prof is None:
+            raw_prof = (src.get("MR_MEM_COMPILE_PROFILE") or "").strip()
+            prof = raw_prof if raw_prof else "legacy"
+
+        scopes: dict[str, str] = dict(scope_compile_profiles or {})
+        raw_scopes = (src.get("MR_MEM_SCOPE_PROFILES_JSON") or "").strip()
+        if raw_scopes and not scope_compile_profiles:
+            parsed = json.loads(raw_scopes)
+            if not isinstance(parsed, dict):
+                raise ValueError("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
+            scopes = {str(k): str(v) for k, v in parsed.items()}
+
+        if encode_fn is None:
+            resolved_encode, resolved_enc_id, resolved_dim = _resolve_encoder(src)
+        else:
+            resolved_encode = encode_fn
+            resolved_enc_id = None
+            resolved_dim = 512
+
+        if compile_fn is None:
+            resolved_compile, resolved_compiler_model = _make_online_compiler(src)
+        else:
+            resolved_compile = compile_fn
+            resolved_compiler_model = None
+
+        eff_privacy = (
+            privacy
+            if isinstance(privacy, PrivacyPolicy)
+            else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
+        )
+
+        return cls(
+            data_dir=root,
+            tenant_isolation=iso,
+            sqlite_path=sqlite_path,
+            max_loaded_tenants=eff_max,
+            compile_concurrency=compile_conc,
+            compile_profile=prof,
+            scope_compile_profiles=scopes,
+            encode_fn=resolved_encode,
+            encoder_id=resolved_enc_id,
+            vector_dim=resolved_dim,
+            compile_fn=resolved_compile,
+            compiler_model=resolved_compiler_model,
+            privacy=eff_privacy,
+            audit_ledger=audit_ledger,
+            enable_audit=enable_audit,
+        )
+
+    def _create_tenant_service(self, user_id: str, db_path: Path) -> TrueSpanV41Service:
+        from .service import TrueSpanV41Service
+
+        tdir = db_path.parent
+        existed = tdir.exists()
+        tdir.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            set_secure_permissions(tdir, is_dir=True)
+        return TrueSpanV41Service(
+            sqlite_path=db_path,
+            compile_profile=self.default_compile_profile,
+            scope_compile_profiles=self.scope_compile_profiles,
+            encode_fn=self.encode_fn,
+            encoder_id=self.encoder_id,
+            vector_dim=self.vector_dim,
+            compile_fn=self.compile_fn,
+            compiler_model=self.compiler_model,
+            canonical_facets=self.canonical_facets,
+            max_open_frontier_spans=self.max_open_frontier_spans,
+            max_spans_per_sb=self.max_spans_per_sb,
+            privacy=self.privacy,
+            audit_ledger=None,
+            tenant_isolation="per_user",
+        )
+
+    def _collect_evictions_locked(self) -> list[tuple[_TenantSlot, threading.Event]]:
+        """Collect LRU idle slots (`active_leases == 0`) exceeding ``max_loaded_tenants``.
+
+        Caller MUST hold ``self._guard``.
+        """
+        to_close: list[tuple[_TenantSlot, threading.Event]] = []
+        if len(self._slots) <= self.max_loaded_tenants:
+            return to_close
+        for uid in list(self._slots.keys()):
+            if len(self._slots) <= self.max_loaded_tenants:
+                break
+            slot = self._slots[uid]
+            if slot.active_leases == 0:
+                self._slots.pop(uid)
+                ev = threading.Event()
+                self._closing_users[uid] = ev
+                self._eviction_count += 1
+                to_close.append((slot, ev))
+        return to_close
+
+    def _finalize_closed_slots(self, to_close: Sequence[tuple[_TenantSlot, threading.Event]]) -> None:
+        for slot, ev in to_close:
+            try:
+                slot.service.close()
+            finally:
+                with self._guard:
+                    self._closing_users.pop(slot.user_id, None)
+                ev.set()
+
+    def _acquire_slot(self, user_id: str) -> _TenantSlot:
+        uid = user_id.strip()
+        if not uid:
+            raise InvalidRequest("user_id must be a nonempty string")
+
+        while True:
+            with self._guard:
+                if self._closed:
+                    raise RuntimeError("TenantTrueSpanPool is closed")
+                closing_ev = self._closing_users.get(uid)
+                if closing_ev is None:
+                    existing = self._slots.get(uid)
+                    if existing is not None:
+                        existing.active_leases += 1
+                        existing.last_used = time.monotonic()
+                        self._slots.move_to_end(uid)
+                        return existing
+                    init_lock = self._init_locks.setdefault(uid, threading.Lock())
+                else:
+                    init_lock = None
+
+            if closing_ev is not None:
+                closing_ev.wait()
+                continue
+
+            assert init_lock is not None
+            with init_lock:
+                with self._guard:
+                    if self._closed:
+                        raise RuntimeError("TenantTrueSpanPool is closed")
+                    closing_ev2 = self._closing_users.get(uid)
+                    if closing_ev2 is None:
+                        existing2 = self._slots.get(uid)
+                        if existing2 is not None:
+                            existing2.active_leases += 1
+                            existing2.last_used = time.monotonic()
+                            self._slots.move_to_end(uid)
+                            return existing2
+                if closing_ev2 is not None:
+                    closing_ev2.wait()
+                    continue
+
+                db_path = tenant_sqlite_path(self.data_dir, uid)
+                svc = self._create_tenant_service(uid, db_path)
+                slot = _TenantSlot(
+                    user_id=uid,
+                    db_path=db_path,
+                    service=svc,
+                    active_leases=1,
+                    last_used=time.monotonic(),
+                )
+                to_close: list[tuple[_TenantSlot, threading.Event]] = []
+                with self._guard:
+                    if self._closed:
+                        abort_close = True
+                    else:
+                        abort_close = False
+                        self._slots[uid] = slot
+                        self._slots.move_to_end(uid)
+                        to_close = self._collect_evictions_locked()
+                if abort_close:
+                    svc.close()
+                    raise RuntimeError("TenantTrueSpanPool is closed")
+                if to_close:
+                    self._finalize_closed_slots(to_close)
+                return slot
+
+    def _release_slot(self, slot: _TenantSlot) -> None:
+        to_close: list[tuple[_TenantSlot, threading.Event]] = []
+        with self._guard:
+            slot.active_leases = max(0, slot.active_leases - 1)
+            slot.last_used = time.monotonic()
+            to_close = self._collect_evictions_locked()
+        if to_close:
+            self._finalize_closed_slots(to_close)
+
+    @contextmanager
+    def lease(self, user_id: str) -> Iterator[TrueSpanV41Service]:
+        """Acquire a lease-protected tenant ``TrueSpanV41Service`` (immune to LRU eviction while held)."""
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            yield self._shared_service
+            return
+        slot = self._acquire_slot(user_id)
+        try:
+            yield slot.service
+        finally:
+            self._release_slot(slot)
+
+    def _tenant_exists(self, user_id: str) -> bool:
+        uid = user_id.strip()
+        with self._guard:
+            if uid in self._slots:
+                return True
+        return tenant_sqlite_path(self.data_dir, uid).is_file()
+
+    def _unload_and_remove_tenant_if_idle(self, user_id: str) -> bool:
+        uid = user_id.strip()
+        ev: threading.Event | None = None
+        slot: _TenantSlot | None = None
+        with self._guard:
+            existing = self._slots.get(uid)
+            if existing is not None:
+                if existing.active_leases > 0:
+                    return False
+                slot = self._slots.pop(uid)
+                ev = threading.Event()
+                self._closing_users[uid] = ev
+        try:
+            if slot is not None:
+                slot.service.close()
+            db_path = tenant_sqlite_path(self.data_dir, uid)
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(str(db_path) + suffix)
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            tdir = db_path.parent
+            if tdir.is_dir():
+                try:
+                    tdir.rmdir()
+                except OSError:
+                    pass
+            return True
+        finally:
+            if ev is not None:
+                with self._guard:
+                    self._closing_users.pop(uid, None)
+                ev.set()
+
+    def loaded_tenant_ids(self) -> list[str]:
+        with self._guard:
+            return list(self._slots.keys())
+
+    def add(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.add(payload)
+
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        # Run pre-persistence ingest gate BEFORE creating any tenant DB directory/file
+        scrubbed = scrub_ingest_payload(
+            payload,
+            ingest_mode=self.privacy.ingest_mode,
+            reject_on_secret=self.privacy.reject_on_secret,
+        )
+        scrubbed["user_id"] = uid
+        with self.lease(uid) as svc:
+            return svc.add(scrubbed, _already_scrubbed=True)
+
+    def search(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.search(payload, enforced_read_tier=enforced_read_tier)
+
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        query = payload.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise InvalidRequest("query must be a nonempty string")
+
+        if not self._tenant_exists(uid):
+            preset = str(payload.get("preset") or "v4.1_interactive").strip()
+            empty = {
+                "engine_mode": "truespan_v41",
+                "preset": preset,
+                "as_of": payload.get("as_of"),
+                "summaries": [],
+                "spans": [],
+                "conflict_pairs": [],
+                "data": [],
+            }
+            if enforced_read_tier == "abstract_only" or bool(
+                payload.get("disallow_raw_spans", False)
+            ):
+                return project_search_abstract_only(empty)
+            return empty
+
+        with self.lease(uid) as svc:
+            return svc.search(payload, enforced_read_tier=enforced_read_tier)
+
+    def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.sleep(payload)
+
+        req = payload if isinstance(payload, Mapping) else {}
+        uid = extract_tenant_id(req, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            return {
+                "status": "ok",
+                "healthy": True,
+                "engine_mode": "truespan_v41",
+                "user_id": uid,
+                "integrity": {
+                    "leaked_active_bindings": 0,
+                    "oversized_atomic_sbs": 0,
+                    "illegal_self_loops": 0,
+                    "updates_contradicts_collision": 0,
+                    "corrupted_vector_blobs": 0,
+                },
+                "consolidation": {
+                    "consolidated_from_sb_idx": 0,
+                    "consolidated_to_sb_idx": 0,
+                    "facets_snapped": 0,
+                    "off_diagonal_bitemporal_blocks": 0,
+                    "mature_lines": 0,
+                    "uncovered_cross_session_drift_pairs": [],
+                },
+                "store_stats": {
+                    "spans": 0,
+                    "blocks": 0,
+                    "active_blocks": 0,
+                    "sealed_spans": 0,
+                    "noop_spans": 0,
+                },
+            }
+        with self.lease(uid) as svc:
+            return svc.sleep(req)
+
+    def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.purge(payload)
+
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            return {
+                "status": "ok",
+                "user_id": uid,
+                "purged_spans": 0,
+                "purged_sbs": 0,
+                "trimmed_sbs": 0,
+            }
+
+        is_whole_tenant = (
+            payload.get("scope") is None
+            and payload.get("session_id") is None
+            and payload.get("msg_ids") is None
+            and payload.get("span_ids") is None
+        )
+        with self.lease(uid) as svc:
+            res = svc.purge({**dict(payload), "user_id": uid})
+            is_empty = len(svc.runtime.store.spans) == 0 and len(svc.runtime.store.blocks) == 0
+
+        if is_whole_tenant and is_empty:
+            self._unload_and_remove_tenant_if_idle(uid)
+        return res
+
+    def _count_disk_tenants(self) -> int:
+        tenants_root = self.data_dir / "tenants"
+        if not tenants_root.is_dir():
+            return 0
+        count = 0
+        for entry in tenants_root.iterdir():
+            if entry.is_dir() and (entry / "truespan_v41.sqlite").is_file():
+                count += 1
+        return count
+
+    def health(self) -> dict[str, Any]:
+        from .storage_sqlite import SCHEMA_VERSION
+
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            body = self._shared_service.health()
+            body["tenant_isolation"] = "shared"
+            if self.audit is not None:
+                body["audit"] = self.audit.health_summary()
+            return body
+
+        with self._guard:
+            loaded = len(self._slots)
+            evictions = self._eviction_count
+        body = {
+            "status": "ok",
+            "healthy": True,
+            "engine_mode": "truespan_v41",
+            "schema_version": SCHEMA_VERSION,
+            "tenant_isolation": "per_user",
+            "max_loaded_tenants": self.max_loaded_tenants,
+            "loaded_tenants": loaded,
+            "tenants": self._count_disk_tenants(),
+            "evictions": evictions,
+            "encoder_id": self.encoder_id,
+            "vector_dim": self.vector_dim,
+            "compiler_configured": self.compile_fn is not None,
+            "compiler_model": self.compiler_model,
+            "compile_profile": self.default_compile_profile,
+            "scope_compile_profiles": dict(self.scope_compile_profiles),
+        }
+        if self.audit is not None:
+            body["audit"] = self.audit.health_summary()
+        return body
+
+    def close(self) -> None:
+        if self.tenant_isolation == "shared":
+            if self._shared_service is not None:
+                self._shared_service.close()
+            if self._owns_audit and self.audit is not None:
+                self.audit.close()
+            return
+
+        with self._guard:
+            self._closed = True
+            slots = list(self._slots.values())
+            self._slots.clear()
+        for slot in slots:
+            slot.service.close()
+        if self._owns_audit and self.audit is not None:
+            self.audit.close()

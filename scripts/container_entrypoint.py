@@ -54,6 +54,9 @@ def load_effective_config(
     if (raw := _env_value(source_env, "MR_MEM_SCOPE_MODE")) is not None:
         updates["tenant_isolation"] = raw
 
+    if (raw := _env_value(source_env, "MR_MEM_TENANT_ISOLATION")) is not None:
+        updates["tenant_isolation"] = raw
+
     if (raw := _env_value(source_env, "MR_MEM_POLICY_PROFILE")) is not None:
         updates["policy_profile"] = raw
 

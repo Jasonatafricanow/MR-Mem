@@ -67,6 +67,7 @@ from mr_mem_aml.moves import allows_settlement, is_noise
 from mr_mem_aml.raw_arm import lexical_tokens
 from mr_mem_aml.redaction import sanitize_log_text, scrub_ingest_text
 from mr_mem_aml.source_store import AmlSourceStore, RequestConflict, user_scope
+from mr_mem_aml.truespan.security import InvalidRequest
 
 log = logging.getLogger("mr_mem_aml")
 # earlier steps shown to step 1 as candidates for its links (design 4.6): this session's
@@ -103,10 +104,6 @@ def _rank_entity_lexical(
 
 class RetryableError(RuntimeError):
     """The request is persisted but not yet searchable; retry the same request."""
-
-
-class InvalidRequest(ValueError):
-    pass
 
 
 class ConflictingReplay(InvalidRequest):
