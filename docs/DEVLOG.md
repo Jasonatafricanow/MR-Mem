@@ -163,6 +163,18 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 2. **Batch 2（`engine.py`、`runtime_modes.py`）**：热启动 `OPEN_FRONTIER` 累计满 `12` 片自动封口滚入历史候选区（配入库超 `16` 片自动分叉续接 `after` 守卫），对齐冷热原子上限；落地 `contradicts / contradicted_by` 双活对称拉起与 `[CONFLICT_WITH]` 读出标注，`consolidate_sleep()` 接通非对角线 `occurred_at_hint`；补齐 `FastLibraryBuilder.run_coldstart_pipeline` 与无墓碑变更下的 $O(\Delta)$ `TrueSpanReadout.sync_incremental()` 增量向量及 BM25 热追加。
 3. **Batch 3（`storage_sqlite.py`、`__init__.py`）**：落地 9 表 `SQLiteTrueSpanRepository`（连接级 WAL 与外键强约束、`window_sha256` 崩溃重放幂等拦截、`embed_vectors` 二进制 float32 向量页零重编码加载、多会话前沿状态持久化、`VACUUM INTO` 热备份、`v0.1.0-gen1` 影子迁移及 5 项 SQL 不变量自检）；全库 `18,898` 切片 + `1,061` 块经 SQLite WAL 落盘重载后，60 题 `Synthetic-Life-Quant v1.1.1` 检索结果与内存态 `60/60` 逐题完全一致（均值 `31,216` tok，中位数 `21,650` tok，原始召回 `74.94%`，整题全找齐 `48.33%`）。
 
+### 12-12 续二：`exp/v42.1-sym-owner-and-sb-vprocess` 两项反例修正消融与门禁 4/5 止损
+
+基于合入 `v4.1.1` 的生产基线（`feat/truespan-v41-unified @ 9749cc4`，`close_orphan_assistant_evidence` 引入 `max_spans_per_sb = 16` 守卫后基线更紧凑：`MeanTok = 30,061`、`Med = 21,146`、`SpRec = 74.80%`、`FullQ = 30/60 (50.00%)`、`Reg41 = 0`），切出独立实验分支验证两处反例修正，继续严格执行事前五道门禁与零硬编码纪律：
+
+1. **机制 A（`H-SymOwner-Transitive`：广播多主消息对称剔除 + `dist <= 1` 高 IDF 传递吸附，按门禁 5 剪枝）**：
+   - 真机核实 `W_64` 共享结构后确认：`msg 5898` 为 `10` 块共享开场 `user` 总任务，`msg 5946` 为 `4` 块共享收尾 `assistant` 总结，而 `msg 5916` 为 `2` 块局部过渡轮（`B5` 占 `M5916.1..4`，`B8` 占 `M5916.5`）。按 `user >= 2` / `assistant >= 3` 对称剔除广播多主消息后，配合 `dist <= 1` 高 IDF（`1.5x..2.5x`）传递吸附确实将 `M5915.1` 精准归入 `N950`（`W_64:B5`）。
+   - 但全集 60 题消融暴露两处硬伤：① `SLQ-HARD-07` 上 `N950` 仍因查询侧 `V_matter` 稀疏（`max_zs = 3.08 < 4.05`，`z_sp = 4.34 < 5.45`）未被召回，单题仍为 `0.00`；② 全库放宽 `dist <= 1` 传递吸附在 `1.5x / 2.0x / 2.5x` 下多挂 `+488 ~ +599` 片，造成 `MeanTok +1,829 ~ +2,091`、`Contam` 由 `50.00%` 升至 `53.57%`、在 `<= 16` 卡槽下挤掉 `SLQ-HARD-17`（`1.00 → 0.75`），净增益仅 `+0.69 pp` 且 `FullQ +0`；叠加 `H-TopoClaim` 时 `SpRec` 反而降为 `74.38% (-0.42 pp, FullQ -1)`；单独对称剔除 `SymOwnerOnly` 仅 `+0.00 pp`。按门禁 5 减法纪律已将 `contract.py` 全部回退至纯净 `v4.1.1`。
+2. **机制 B（`H-ProcessNav-IntraSB`：覆盖成熟 `Line` 与 `m = 1` 独立张力块的自然语言 `V_process` 导航，保留）**：
+   - 修复 `_SYNTAX_ENTITY_STRIP_PATS` 在 Python 3 中 `\b` 无法匹配紧贴汉字的 ASCII 标识符（如 `health端点`、`cron误标`）的通用 Unicode 边界缺陷，摒弃易触发 108 块塌缩的 `[step1] -> [step2]` 固定模板，保留各块去实体后的自然语言机制词干，并新增统一覆盖 `Line`（`m >= 3`）与独立块（`m = 1..2`）的慢路径单批 LLM 提示词 `build_llm_delexicalize_unified_prompt`。
+   - 在稀疏 `V_matter` 门控（`matter_seed_count <= 3`，全集仅命中 6 题，精准囊括全部 3 道零分题）与 `z_proc_or = 4.6 / 4.8` 下，单臂取得 **`MeanTok = 31,259 (+1,198)`、`Med = 22,777 (<= 23,500)`、`SpRec = 76.47% (+1.67 pp)`、`FullQ = 30/60 (50.00%)`、`Contam = 50.00%`、`TombLeak = 0`、`NoopLeak = 0`、`Reg41 = 0`**，首次打穿 **`SLQ-HARD-49`（`0.00 → 0.33`，独立 `m = 1` 块 `N570` 以 `z_proc = 8.42` 唤醒）**并同步保持 **`SLQ-HARD-21`（`0.00 → 0.67`）**，通过门禁 1/2/3/5。
+3. **门禁 4 终审止损（NO-GO，不启动 120 包盲评）**：保留臂 `+ProcNavIntraSB`（`76.47%`、`FullQ = 30/60`）距门禁 4（`>= 77.94%`、`FullQ >= 31/60`）仍差 `1.47 pp` 与 `1` 题（即使超预算叠加机制 A 也仅 `77.16% / 30/60` 且触发门禁 1 体积红线）。证实纯零 LLM 规则去实体已达自然语言表达上限，剩余两处长尾（`SLQ-HARD-49` 其余 2 块深层同构改写与 `SLQ-HARD-07` 稀疏 `V_matter` 入口）需留待后续单批慢路径 LLM 统一去实体投影（`build_llm_delexicalize_unified_prompt`）真机实验再验，本次按事前协议止损并独立归档于 `exp/v42.1-sym-owner-and-sb-vprocess`。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。

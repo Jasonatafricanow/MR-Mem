@@ -610,6 +610,7 @@ class TrueSpanReadout:
         raw_fallback: bool | None = None,
         precomputed_v_spans: np.ndarray | None = None,
         precomputed_v_sbs: np.ndarray | None = None,
+        enable_process_nav: bool = False,
     ):
         self.store = store
         self.encode_fn = encode_fn
@@ -618,9 +619,75 @@ class TrueSpanReadout:
         self.raw_fallback = (
             (self.compile_profile == "work") if raw_fallback is None else bool(raw_fallback)
         )
+        self.enable_process_nav = bool(enable_process_nav)
+        self.sb_process_sigs: list[str] = []
+        self.proc_mean_vec: np.ndarray | None = None
+        self.v_sbs_proc_iso: np.ndarray | None = None
+        self.sat_bm_sbs_proc: SaturatedBM25 | None = None
+        self.surface2_proc_siblings: dict[int, set[int]] = {}
+        self.nontrivial_proc_mask: np.ndarray | None = None
         self._full_build(
             precomputed_v_spans=precomputed_v_spans, precomputed_v_sbs=precomputed_v_sbs
         )
+        if self.enable_process_nav:
+            self.build_process_nav_index()
+
+    def build_process_nav_index(
+        self,
+        *,
+        b_blocks: Sequence[Any] = (),
+        mature_lines: Sequence[Any] = (),
+        max_matter_cos: float = 0.35,
+        min_proc_cos: float = 0.72,
+    ) -> dict[str, Any]:
+        """Slow-path natural-language V_process navigation index covering BOTH mature Lines
+        (m >= 3) AND standalone intra-SB tension blocks (m = 1..2)."""
+        from .dual_subspace import build_process_nav_index_artifacts
+
+        if not self.store.blocks:
+            self.sb_process_sigs = []
+            self.proc_mean_vec = None
+            self.v_sbs_proc_iso = None
+            self.sat_bm_sbs_proc = None
+            self.surface2_proc_siblings = {}
+            self.nontrivial_proc_mask = None
+            return {"process_sigs": 0, "nontrivial_sbs": 0, "surface2_nodes": 0}
+
+        blk_by_id = self.store.block_by_id
+        neighbor_contexts: list[str] = []
+        for b in self.store.blocks:
+            nb_ids = list(dict.fromkeys(b.after + b.continued_by))
+            nb_txts = [
+                blk_by_id[nid].text
+                for nid in nb_ids
+                if nid in blk_by_id and blk_by_id[nid].lifecycle == "active"
+            ]
+            neighbor_contexts.append(" ".join(nb_txts[:4]))
+
+        sigs, p_mean, v_p_iso, s2_sibs, nt_mask = build_process_nav_index_artifacts(
+            [b.text for b in self.store.blocks],
+            [b.session_id for b in self.store.blocks],
+            self.active_sb_mask,
+            self.v_sbs_iso,
+            self.encode_fn,
+            block_ids=[b.global_id for b in self.store.blocks],
+            neighbor_contexts=neighbor_contexts,
+            b_blocks=b_blocks,
+            mature_lines=mature_lines,
+            max_matter_cos=max_matter_cos,
+            min_proc_cos=min_proc_cos,
+        )
+        self.sb_process_sigs = sigs
+        self.proc_mean_vec = p_mean
+        self.v_sbs_proc_iso = v_p_iso
+        self.sat_bm_sbs_proc = SaturatedBM25(sigs)
+        self.surface2_proc_siblings = s2_sibs
+        self.nontrivial_proc_mask = nt_mask
+        return {
+            "process_sigs": len(sigs),
+            "nontrivial_sbs": int(np.sum(nt_mask)),
+            "surface2_nodes": len(s2_sibs),
+        }
 
     @staticmethod
     def _format_span_text(sp: Span) -> str:
@@ -1380,6 +1447,9 @@ class TrueSpanReadout:
         s3_struct_min_seeds: int | None = 3,
         stage_d_siblings: dict[int, set[int]] | None = None,
         stage_d_z: float | None = 2.3,
+        z_proc_or: float | None = None,
+        s2_proc_sib_z: float = 2.5,
+        proc_nav_max_matter_seeds: int | None = 3,
         active_sb_mask: np.ndarray | None = None,
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
@@ -1456,6 +1526,41 @@ class TrueSpanReadout:
             for bi in range(len(self.store.blocks)):
                 if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
                     base_set.add(bi)
+
+        matter_seed_count = len(base_set)
+        proc_seed_bis: set[int] = set()
+        z_sb_process: np.ndarray | None = None
+        if (
+            self.enable_process_nav
+            and z_proc_or is not None
+            and self.v_sbs_proc_iso is not None
+            and self.proc_mean_vec is not None
+            and self.sat_bm_sbs_proc is not None
+            and self.nontrivial_proc_mask is not None
+            and (proc_nav_max_matter_seeds is None or matter_seed_count <= proc_nav_max_matter_seeds)
+        ):
+            from .dual_subspace import delexicalize_to_process_natural
+
+            q_proc_txt, q_is_nt = delexicalize_to_process_natural(core_q)
+            q_for_proc = q_proc_txt if q_is_nt else core_q
+            qp_raw = self.encode_fn([q_for_proc])[0]
+            if qp_raw.shape[0] == self.proc_mean_vec.shape[1]:
+                qp_c = qp_raw - self.proc_mean_vec[0]
+                qp_iso = (qp_c / (float(np.linalg.norm(qp_c)) + 1e-12)).astype(np.float32)
+            else:
+                qp_iso = qp_raw
+            c_proc = (self.v_sbs_proc_iso @ qp_iso).astype(np.float32)
+            b_proc = self.sat_bm_sbs_proc.raw_score(q_for_proc)
+            z_sb_process = compute_whitened_null_z(c_proc, b_proc, eff_sb_mask)
+            for bi in range(len(self.store.blocks)):
+                if (
+                    eff_sb_mask[bi] > 0
+                    and full_sb_vis[bi] > 0
+                    and float(z_sb_process[bi]) >= z_proc_or
+                ):
+                    base_set.add(bi)
+                    proc_seed_bis.add(bi)
+
         if not base_set:
             base_set = {int(np.argmax(z_scores))}
         base_sbs = sorted(base_set)
@@ -1541,6 +1646,16 @@ class TrueSpanReadout:
                         eff_sb_mask[sbi] > 0
                         and full_sb_vis[sbi] > 0
                         and float(z_scores[sbi]) >= stage_d_z
+                    ):
+                        admitted_sbs.add(sbi)
+
+        if proc_seed_bis and z_sb_process is not None and self.surface2_proc_siblings:
+            for bi in list(proc_seed_bis):
+                for sbi in self.surface2_proc_siblings.get(bi, ()):
+                    if (
+                        eff_sb_mask[sbi] > 0
+                        and full_sb_vis[sbi] > 0
+                        and float(z_sb_process[sbi]) >= s2_proc_sib_z
                     ):
                         admitted_sbs.add(sbi)
 

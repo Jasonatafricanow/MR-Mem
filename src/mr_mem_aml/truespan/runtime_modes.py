@@ -1104,6 +1104,7 @@ class DynamicSessionRuntime:
         *,
         known_cutoff: str = "2099-12-31T23:59:59Z",
         auto_wire_high_conf_after: bool = False,
+        enable_process_nav: bool = False,
     ) -> dict[str, Any]:
         """
         v4.1.1 Background Idle / Nightly Sleep Consolidation Slow-Path (Zero LLM Calls):
@@ -1217,6 +1218,14 @@ class DynamicSessionRuntime:
         self._last_consolidated_sb_idx = len(self.store.blocks)
         if self._readout_cache is not None:
             self._last_sync_telemetry = self._readout_cache.sync_incremental()
+        proc_nav_stats: dict[str, Any] = {}
+        if enable_process_nav and self.store.blocks:
+            ro = self.readout()
+            ro.enable_process_nav = True
+            proc_nav_stats = ro.build_process_nav_index(
+                b_blocks=b_blocks,
+                mature_lines=snap.mature_lines if b_blocks else (),
+            )
         return {
             "consolidated_from_sb_idx": prev_idx,
             "consolidated_to_sb_idx": self._last_consolidated_sb_idx,
@@ -1224,6 +1233,7 @@ class DynamicSessionRuntime:
             "off_diagonal_bitemporal_blocks": off_diagonal_count,
             "mature_lines": mature_line_count,
             "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
+            "process_nav": proc_nav_stats,
         }
 
     def query_pure_mechanism(
@@ -1233,6 +1243,9 @@ class DynamicSessionRuntime:
         z_sig: float = 3.8,
         z_span_or: float | None = 5.15,
         z_dir_or: float | None = 4.55,
+        z_proc_or: float | None = None,
+        s2_proc_sib_z: float = 2.5,
+        proc_nav_max_matter_seeds: int | None = 3,
     ) -> dict[str, Any]:
         """Unbounded v4.1.1 pure-mechanism readout directly leveraging `consolidate_sleep()` Stage D trajectories."""
         if not self.store.blocks:
@@ -1248,6 +1261,9 @@ class DynamicSessionRuntime:
             z_sig=z_sig,
             z_span_or=z_span_or,
             z_dir_or=z_dir_or,
+            z_proc_or=z_proc_or,
+            s2_proc_sib_z=s2_proc_sib_z,
+            proc_nav_max_matter_seeds=proc_nav_max_matter_seeds,
             stage_d_siblings=self._cached_stage_d_siblings or None,
         )
 
