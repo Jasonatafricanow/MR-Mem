@@ -1393,11 +1393,28 @@ class TrueSpanReadout:
         active_sb_mask: np.ndarray | None = None,
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
+        stretch_index: Any | None = None,
+        as_of: str | None = None,
+        as_of_epoch: float | None = None,
+        layered_readout: bool = False,
+        layered_span_z: float = 3.2,
+        enable_stretch_links: bool = False,
+        sparse_matter_max_seeds: int = 3,
+        slot_z_sig: float = 3.2,
+        max_slot_seeds: int = 3,
     ) -> dict[str, Any]:
         """
-        v4.1.1 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout:
-        - Preserves exact 60-question `Synthetic-Life-Quant v1.1.1` v4.1 behavior when zero `contradicts` edges exist,
-          and symmetrically pulls dual-alive conflict peers (`[CONFLICT_WITH: Note #k]`) when `contradicts` edges are present.
+        v4.1.1 + exp/v43 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout (0 query-time LLM calls):
+        - Preserves bit-exact v4.1.1 behavior when `layered_readout=False` and `enable_stretch_links=False`.
+        - When `layered_readout=True` (Gen-1 `11-08` layered readout): focal SBs (`base_set`,
+          `updated_by` terminals, `contradicts` pairs, `Surface-3` hits, `Open Tail`, and
+          `stretch_links` hits) expand 1:1 bound spans; non-focal DAG/Stage-D context steps
+          render via closed visible Stretch summaries + single-line `SB.text`, locally expanding
+          only high-salience sub-spans (`z_sp >= layered_span_z`) or ancestor deref hits.
+        - When `enable_stretch_links=True` and `stretch_index` is supplied: traverses `as_of`-gated
+          `CROSS_SESSION_BRIDGE` from `core_seed_sbs` and 1-hop `SURFACE2_ANALOGY` on sparse
+          `V_matter` cold-start (`matter_seed_count <= sparse_matter_max_seeds`) or cross-experience
+          comparison queries.
         """
         core_q, _ = dewrap_query(raw_query)
         eff_sb_mask = self.active_sb_mask if active_sb_mask is None else active_sb_mask
@@ -1420,7 +1437,20 @@ class TrueSpanReadout:
                 "conflict_notes": {},
                 "z_scores": np.zeros(0, dtype=np.float32),
                 "span_affinities": np.zeros(0, dtype=np.float32),
+                "focal_sb_indices": [],
+                "context_only_sb_indices": [],
+                "matter_seed_count": 0,
+                "visible_stretches": [],
+                "stretch_link_hits": [],
             }
+
+        eff_as_of_ep = as_of_epoch
+        if eff_as_of_ep is None and as_of:
+            from .bitemporal_a4r import parse_iso_utc
+
+            dt_a = parse_iso_utc(as_of)
+            if dt_a is not None:
+                eff_as_of_ep = dt_a.timestamp()
 
         q_raw = self.encode_fn([core_q])[0]
         if q_raw.shape[0] == self.corpus_mean_vec.shape[1]:
@@ -1466,12 +1496,14 @@ class TrueSpanReadout:
             for bi in range(len(self.store.blocks)):
                 if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
                     base_set.add(bi)
+        matter_seed_count = len(base_set)
         if not base_set:
             base_set = {int(np.argmax(z_scores))}
         base_sbs = sorted(base_set)
 
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
         admitted_sbs = set(base_sbs)
+        s3_admitted_bis: set[int] = set()
 
         term_z = sorted(
             [
@@ -1511,8 +1543,10 @@ class TrueSpanReadout:
                     s3_struct_min_seeds is not None and struct_seeds >= s3_struct_min_seeds
                 ):
                     admitted_sbs.update(act_members)
+                    s3_admitted_bis.update(act_members)
 
         core_seed_sbs = set(base_set)
+        updated_by_terminals: set[int] = set()
         q_seed = list(core_seed_sbs)
         while q_seed:
             cur_bi = q_seed.pop()
@@ -1554,6 +1588,103 @@ class TrueSpanReadout:
                     ):
                         admitted_sbs.add(sbi)
 
+        # Phase 3: Zero-LLM `stretch_links` traversal (`CROSS_SESSION_BRIDGE` + `SURFACE2_ANALOGY`)
+        link_woken_bis: set[int] = set()
+        stretch_link_hits: list[dict[str, Any]] = []
+        seen_hit_links: set[str] = set()
+
+        if enable_stretch_links and stretch_index is not None:
+            from .stretch import has_cross_experience_intent
+
+            def _admit_stretch_members(target_sid: str) -> list[int]:
+                added_loc: list[int] = []
+                for mbi in stretch_index.stretch_member_bis.get(target_sid, ()):
+                    if eff_sb_mask[mbi] > 0 and full_sb_vis[mbi] > 0:
+                        admitted_sbs.add(mbi)
+                        link_woken_bis.add(mbi)
+                        added_loc.append(mbi)
+                return added_loc
+
+            # Path 1: `CROSS_SESSION_BRIDGE` gated by `derived_known_at <= as_of` from `core_seed_sbs`
+            core_sids = {
+                stretch_index.bi_to_stretch_id[bi]
+                for bi in core_seed_sbs
+                if bi in stretch_index.bi_to_stretch_id
+            }
+            for src_sid in sorted(core_sids):
+                for dst_sid, li in stretch_index.bridge_adj.get(src_sid, ()):
+                    if not stretch_index.is_link_visible(
+                        li, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                    ):
+                        continue
+                    lk = stretch_index.links[li]
+                    if lk.link_id in seen_hit_links:
+                        continue
+                    woken = _admit_stretch_members(dst_sid)
+                    if woken:
+                        seen_hit_links.add(lk.link_id)
+                        stretch_link_hits.append(
+                            {
+                                "link_id": lk.link_id,
+                                "link_kind": lk.link_kind,
+                                "src_stretch_id": src_sid,
+                                "dst_stretch_id": dst_sid,
+                                "confidence": lk.confidence,
+                                "rationale": lk.rationale,
+                                "woken_sb_ids": [self.store.blocks[mbi].global_id for mbi in woken],
+                            }
+                        )
+
+            # Path 2: `SURFACE2_ANALOGY` on sparse V_matter cold-start OR cross-experience intent
+            is_sparse_matter = matter_seed_count <= sparse_matter_max_seeds
+            is_cross_intent = has_cross_experience_intent(core_q)
+            if is_sparse_matter or is_cross_intent:
+                analogy_seed_sids: list[str] = []
+                slot_scores = stretch_index.score_query_slots(
+                    core_q, q_raw, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                )
+                for sid_c, z_f, z_r, z_o in slot_scores:
+                    if len(analogy_seed_sids) >= max_slot_seeds:
+                        break
+                    if (z_f >= slot_z_sig and z_r >= 1.5 and z_o >= 1.5) or (
+                        z_f >= slot_z_sig + 0.8
+                    ):
+                        analogy_seed_sids.append(sid_c)
+                for src_sid in sorted(core_sids):
+                    if src_sid not in analogy_seed_sids and stretch_index.analogy_adj.get(src_sid):
+                        analogy_seed_sids.append(src_sid)
+
+                for seed_sid in analogy_seed_sids:
+                    if not stretch_index.is_stretch_summary_visible(
+                        seed_sid, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                    ):
+                        continue
+                    _admit_stretch_members(seed_sid)
+                    for dst_sid, li in stretch_index.analogy_adj.get(seed_sid, ()):
+                        if not stretch_index.is_link_visible(
+                            li, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                        ):
+                            continue
+                        lk = stretch_index.links[li]
+                        if lk.link_id in seen_hit_links:
+                            continue
+                        woken = _admit_stretch_members(dst_sid)
+                        if woken:
+                            seen_hit_links.add(lk.link_id)
+                            stretch_link_hits.append(
+                                {
+                                    "link_id": lk.link_id,
+                                    "link_kind": lk.link_kind,
+                                    "src_stretch_id": seed_sid,
+                                    "dst_stretch_id": dst_sid,
+                                    "confidence": lk.confidence,
+                                    "rationale": lk.rationale,
+                                    "woken_sb_ids": [
+                                        self.store.blocks[mbi].global_id for mbi in woken
+                                    ],
+                                }
+                            )
+
         # Dual-alive `contradicts` / `contradicted_by` symmetric conflict peer closure
         conflict_pulled_bis: set[int] = set()
         conflict_pairs_set: set[tuple[str, str]] = set()
@@ -1576,9 +1707,16 @@ class TrueSpanReadout:
             cur_bi = queue_f.pop()
             for ub_id in self.store.blocks[cur_bi].updated_by:
                 ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in admitted_sbs:
-                    admitted_sbs.add(ubi)
-                    queue_f.append(ubi)
+                if ubi is not None and eff_sb_mask[ubi] > 0:
+                    if ubi not in admitted_sbs:
+                        admitted_sbs.add(ubi)
+                        queue_f.append(ubi)
+                    # Record terminal `updated_by` targets as focal SBs
+                    if not any(
+                        (nid in id_to_bi and eff_sb_mask[id_to_bi[nid]] > 0)
+                        for nid in self.store.blocks[ubi].updated_by
+                    ):
+                        updated_by_terminals.add(ubi)
 
         ordered_sbs = sorted(admitted_sbs)
         admitted_set_final = set(ordered_sbs)
@@ -1592,6 +1730,26 @@ class TrueSpanReadout:
             if peers:
                 conflict_notes[bi] = peers
 
+        # Identify Open-Tail / as_of-unclosed SBs (their stretch summary must remain hidden!)
+        open_tail_bis: set[int] = set()
+        if stretch_index is not None:
+            for bi in ordered_sbs:
+                sid = stretch_index.bi_to_stretch_id.get(bi)
+                if sid is None or not stretch_index.is_stretch_summary_visible(
+                    sid, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                ):
+                    open_tail_bis.add(bi)
+
+        focal_sbs: set[int] = (
+            set(base_set)
+            | updated_by_terminals
+            | conflict_pulled_bis
+            | s3_admitted_bis
+            | link_woken_bis
+            | (open_tail_bis if layered_readout else set())
+        )
+        context_only_sbs = [bi for bi in ordered_sbs if bi not in focal_sbs]
+
         deref_spans: set[int] = set()
         for bi in ordered_sbs:
             blk = self.store.blocks[bi]
@@ -1603,10 +1761,27 @@ class TrueSpanReadout:
                 or (bi in conflict_pulled_bis)
                 or (sup_deref_z is not None and float(z_scores[bi]) >= sup_deref_z)
             )
-            if (not has_active_updater) or sup_ok:
-                for si in self.bound_sidxs_per_sb[bi]:
-                    if eff_sp_mask[si] > 0:
-                        deref_spans.add(si)
+            if not layered_readout or bi in focal_sbs:
+                if (not has_active_updater) or sup_ok:
+                    for si in self.bound_sidxs_per_sb[bi]:
+                        if eff_sp_mask[si] > 0:
+                            deref_spans.add(si)
+            else:
+                # Gen-1 `11-08` layered readout: non-focal DAG/Stage-D context step only expands
+                # specific bound sub-spans with high direct `z_sp` OR historical ancestor deref hits.
+                vis_b_spans = [si for si in self.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0]
+                if not vis_b_spans:
+                    continue
+                if has_active_updater and sup_ok:
+                    hi_anc = [si for si in vis_b_spans if float(z_sp[si]) >= 1.8]
+                    if hi_anc:
+                        deref_spans.update(hi_anc)
+                    else:
+                        deref_spans.add(max(vis_b_spans, key=lambda si: float(z_sp[si])))
+                elif not has_active_updater:
+                    for si in vis_b_spans:
+                        if float(z_sp[si]) >= layered_span_z:
+                            deref_spans.add(si)
 
         raw_fallback_spans: list[int] = []
         if self.raw_fallback and raw_fallback_z is not None:
@@ -1626,13 +1801,51 @@ class TrueSpanReadout:
                     deref_spans.add(si)
                     raw_fallback_spans.append(si)
 
+        visible_note_bis = [bi for bi in ordered_sbs if full_sb_vis[bi] > 0]
+
+        # Collect visible closed multi-SB stretches containing admitted SBs (Gen-1 `11-08` rule:
+        # stretch summaries ONLY for stretches of admitted SBs, omitting singletons & future stretches)
+        visible_stretches: list[dict[str, Any]] = []
+        if stretch_index is not None:
+            seen_sids: set[str] = set()
+            for bi in visible_note_bis:
+                sid = stretch_index.bi_to_stretch_id.get(bi)
+                if not sid or sid in seen_sids:
+                    continue
+                if not stretch_index.is_stretch_summary_visible(
+                    sid, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                ):
+                    continue
+                st = stretch_index.stretch_by_id[sid]
+                if len(st.member_sb_ids) < 2 or not st.stretch_summary.strip():
+                    continue
+                seen_sids.add(sid)
+                visible_stretches.append(
+                    {
+                        "stretch_id": st.stretch_id,
+                        "head_sb_id": st.head_sb_id,
+                        "tail_sb_id": st.tail_sb_id,
+                        "member_sb_ids": list(st.member_sb_ids),
+                        "occurred_start": st.occurred_start,
+                        "occurred_end": st.occurred_end,
+                        "known_at": st.known_at,
+                        "stretch_summary": st.stretch_summary,
+                        "arc_type": st.arc_type,
+                    }
+                )
+
         return {
             "sb_indices": ordered_sbs,
-            "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
+            "visible_note_sb_indices": visible_note_bis,
             "span_indices": sorted(deref_spans),
             "raw_fallback_span_indices": sorted(raw_fallback_spans),
             "conflict_pairs": sorted(conflict_pairs_set),
             "conflict_notes": conflict_notes,
             "z_scores": z_scores,
             "span_affinities": z_sp,
+            "focal_sb_indices": sorted(focal_sbs & admitted_set_final),
+            "context_only_sb_indices": context_only_sbs,
+            "matter_seed_count": matter_seed_count,
+            "visible_stretches": visible_stretches,
+            "stretch_link_hits": stretch_link_hits,
         }

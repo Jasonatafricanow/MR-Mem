@@ -1261,3 +1261,68 @@ class DynamicSessionRuntime:
             char_budget=char_budget,
             use_option_probes=use_option_probes,
         )
+
+    def consolidate_sleep_stretches(
+        self,
+        *,
+        llm_fn: Callable[[str], str] | None = None,
+        stretch_repo: Any | None = None,
+        open_session_ids: set[str] | None = None,
+        stage_d_directed_edges: Sequence[tuple[str, str]] | None = None,
+        max_total_pairs: int = 45,
+        batch_size: int = 8,
+        max_workers: int = 1,
+    ) -> dict[str, Any]:
+        """Build `Line -> Stretch` projections, extract dual artifacts for closed stretches, and run sleep pairwise linking."""
+        from .stretch import (
+            StretchQueryIndex,
+            build_stretches_from_store,
+            extract_stretch_cards,
+        )
+        from .stretch import (
+            consolidate_sleep_stretches as _sleep_link,
+        )
+
+        open_f_ids: set[str] = set()
+        for sid in self._session_last_msg_idx:
+            _, f_ids = self._open_frontier_blocks(sid)
+            open_f_ids.update(f_ids)
+
+        existing_by_sha = (
+            {s.stretch_sha256: s for s in stretch_repo.load_stretches()}
+            if stretch_repo is not None
+            else None
+        )
+        stretches = build_stretches_from_store(
+            self.store,
+            open_frontier_ids=open_f_ids,
+            open_session_ids=open_session_ids,
+            stage_d_directed_edges=stage_d_directed_edges,
+            existing_by_sha=existing_by_sha,
+        )
+        extract_stats = extract_stretch_cards(
+            self.store,
+            stretches,
+            llm_fn=llm_fn,
+            max_workers=max_workers,
+        )
+        if stretch_repo is not None:
+            stretch_repo.upsert_stretches(stretches, replace_all=False)
+        link_res = _sleep_link(
+            self.store,
+            stretches,
+            self.encode_fn,
+            llm_fn=llm_fn,
+            stretch_repo=stretch_repo,
+            batch_size=batch_size,
+            max_workers=max_workers,
+            max_total_pairs=max_total_pairs,
+        )
+        idx = StretchQueryIndex(self.store, stretches, link_res["all_links"], self.encode_fn)
+        self._cached_stretch_index = idx
+        return {
+            "stretches": stretches,
+            "stretch_index": idx,
+            "extract_stats": extract_stats,
+            "link_stats": link_res,
+        }
