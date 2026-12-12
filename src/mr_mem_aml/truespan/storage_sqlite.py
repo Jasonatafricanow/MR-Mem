@@ -11,7 +11,8 @@ import json
 import sqlite3
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ import numpy as np
 from .contract import CompiledSB
 from .engine import StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
 from .runtime_modes import DynamicSessionRuntime
+from .security import set_secure_permissions
 from .segmenter import Span, segment_single_message
 
 SCHEMA_VERSION = "v4.1.1"
@@ -174,20 +176,131 @@ class SQLiteTrueSpanRepository:
 
     def __init__(self, db_path: str | Path, *, encoder_id: str = "BAAI/bge-small-zh-v1.5") -> None:
         self.db_path = Path(db_path)
+        parent_existed = self.db_path.parent.exists()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            set_secure_permissions(self.db_path.parent, is_dir=True)
         self.encoder_id = encoder_id
         self._write_lock = threading.RLock()
         self.init_schema()
+        set_secure_permissions(self.db_path, is_dir=False)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA secure_delete = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Minimal single-writer IMMEDIATE transaction helper for maintenance / purge."""
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                yield conn
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+    def checkpoint_truncate(self, *, vacuum: bool = False) -> None:
+        """Zero/truncate WAL frames and optionally VACUUM after destructive purge."""
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                if vacuum:
+                    conn.execute("VACUUM;")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+        set_secure_permissions(self.db_path, is_dir=False)
+
+    @staticmethod
+    def read_scope_index(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+        """Read span ownership & scope metadata stored in ``schema_meta``."""
+        row = conn.execute(
+            "SELECT meta_value FROM schema_meta WHERE meta_key = 'truespan_scope_index_json';"
+        ).fetchone()
+        if row is None or not row["meta_value"]:
+            return {}
+        try:
+            data = json.loads(str(row["meta_value"]))
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): {str(mk): str(mv) for mk, mv in v.items()}
+            for k, v in data.items()
+            if isinstance(v, dict)
+        }
+
+    @staticmethod
+    def write_scope_index(conn: sqlite3.Connection, index: dict[str, dict[str, str]]) -> None:
+        """Persist span ownership & scope metadata in ``schema_meta`` without altering DDL."""
+        now = _utc_now_iso()
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+            "VALUES ('truespan_scope_index_json', ?, NULL, ?);",
+            (json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")), now),
+        )
+
+    @staticmethod
+    def recompute_corpus_stats(conn: sqlite3.Connection, store: TrueSpanStore) -> None:
+        """Deterministically recompute ``token_df`` and ``schema_meta.corpus_mean_f32``."""
+        now = _utc_now_iso()
+        conn.execute("DELETE FROM token_df;")
+        sp_df: Counter[str] = Counter()
+        for sp in store.spans:
+            txt = TrueSpanReadout._format_span_text(sp)
+            for tok in set(tokenize_mixed(txt)):
+                if len(tok) >= 2:
+                    sp_df[tok] += 1
+        sb_df: Counter[str] = Counter()
+        for b in store.blocks:
+            txt = TrueSpanReadout._format_sb_index_text(b)
+            for tok in set(tokenize_mixed(txt)):
+                if len(tok) >= 2:
+                    sb_df[tok] += 1
+        if sp_df:
+            conn.executemany(
+                "INSERT INTO token_df(corpus_kind, token, df) VALUES ('span', ?, ?);",
+                list(sp_df.items()),
+            )
+        if sb_df:
+            conn.executemany(
+                "INSERT INTO token_df(corpus_kind, token, df) VALUES ('sb', ?, ?);",
+                list(sb_df.items()),
+            )
+
+        sp_rows = conn.execute(
+            "SELECT dim, vec_f32 FROM embed_vectors WHERE entity_kind = 'span' ORDER BY entity_ord ASC;"
+        ).fetchall()
+        if sp_rows:
+            dim0 = int(sp_rows[0]["dim"])
+            mat = np.vstack([np.frombuffer(r["vec_f32"], dtype="<f4") for r in sp_rows])
+            mean_vec = np.mean(mat, axis=0, keepdims=True).astype("<f4")
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                "VALUES ('vector_dim', ?, NULL, ?);",
+                (str(dim0), now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                "VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
+                (mean_vec.tobytes(), now),
+            )
+        else:
+            conn.execute("DELETE FROM schema_meta WHERE meta_key = 'corpus_mean_f32';")
 
     def init_schema(self) -> None:
         now = _utc_now_iso()

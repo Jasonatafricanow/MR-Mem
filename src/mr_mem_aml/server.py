@@ -21,7 +21,6 @@ request, so one compiled dataset can be evaluated in both modes.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import inspect
 import json
 import logging
@@ -44,6 +43,15 @@ from mr_mem_aml.runtime import (
     InvalidRequest,
     MemoryRuntime,
     RetryableError,
+)
+from mr_mem_aml.truespan.security import (
+    VALID_CAPABILITIES as VALID_CAPABILITIES,
+)
+from mr_mem_aml.truespan.security import (
+    Principal,
+    PrincipalAuthPolicy,
+    PrivacyPolicy,
+    parse_scoped_tokens,
 )
 
 log = logging.getLogger("mr_mem_aml.http")
@@ -920,48 +928,7 @@ class RuntimeHost:
                 self.audit.close()
 
 
-VALID_CAPABILITIES = frozenset({"memory.read", "memory.write", "memory.purge", "admin"})
-
-
-def _parse_scoped_tokens(raw: str) -> dict[str, dict]:
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError("scoped_tokens_env must contain valid JSON") from exc
-    if not isinstance(data, dict) or not data:
-        raise ValueError("scoped_tokens_env must be a nonempty JSON object")
-    parsed: dict[str, dict] = {}
-    for tok_key, meta in data.items():
-        if not isinstance(tok_key, str) or not tok_key.strip():
-            raise ValueError("scoped token keys must be nonempty strings")
-        if not isinstance(meta, dict):
-            raise ValueError("scoped token entry must be an object")
-        principal_id = meta.get("principal_id")
-        if not isinstance(principal_id, str) or not principal_id.strip():
-            raise ValueError("scoped token entry requires nonempty string principal_id")
-        user_ids = meta.get("user_ids")
-        if (
-            not isinstance(user_ids, list)
-            or not user_ids
-            or not all(isinstance(u, str) and u.strip() for u in user_ids)
-        ):
-            raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
-        caps = meta.get("capabilities")
-        if (
-            not isinstance(caps, list)
-            or not caps
-            or not all(isinstance(c, str) and c in VALID_CAPABILITIES for c in caps)
-        ):
-            raise ValueError(
-                f"scoped token entry requires nonempty capabilities subset of "
-                f"{sorted(VALID_CAPABILITIES)}"
-            )
-        parsed[tok_key.strip()] = {
-            "principal_id": principal_id.strip(),
-            "user_ids": [u.strip() for u in user_ids],
-            "capabilities": frozenset(caps),
-        }
-    return parsed
+_parse_scoped_tokens = parse_scoped_tokens
 
 
 def make_handler(
@@ -971,8 +938,14 @@ def make_handler(
     admin_token: str | None = None,
     scoped_tokens: dict[str, dict] | None = None,
     truespan_service: object | None = None,
+    auth_policy: PrincipalAuthPolicy | None = None,
 ):
-    auth_enabled = token is not None or admin_token is not None or bool(scoped_tokens)
+    policy = auth_policy or PrincipalAuthPolicy(
+        auth_token=token,
+        admin_token=admin_token,
+        scoped_tokens=scoped_tokens,
+        host="127.0.0.1",
+    )
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -999,49 +972,8 @@ def make_handler(
             api_key = self.headers.get("X-Api-Key", "")
             return api_key if api_key else None
 
-        def _authenticate(self) -> dict | None:
-            if not auth_enabled:
-                return {
-                    "principal_id": "anonymous",
-                    "kind": "none",
-                    "user_ids": ["*"],
-                    "capabilities": VALID_CAPABILITIES,
-                }
-            presented = self._presented_token()
-            if not presented:
-                return None
-            if admin_token is not None and hmac.compare_digest(presented, admin_token):
-                return {
-                    "principal_id": "admin",
-                    "kind": "admin",
-                    "user_ids": ["*"],
-                    "capabilities": VALID_CAPABILITIES,
-                }
-            if token is not None and hmac.compare_digest(presented, token):
-                caps = (
-                    frozenset({"memory.read", "memory.write"})
-                    if admin_token is not None
-                    else VALID_CAPABILITIES
-                )
-                return {
-                    "principal_id": "global",
-                    "kind": "global",
-                    "user_ids": ["*"],
-                    "capabilities": caps,
-                }
-            if scoped_tokens:
-                matched = None
-                for tok_key, entry in scoped_tokens.items():
-                    if hmac.compare_digest(presented, tok_key):
-                        matched = entry
-                if matched is not None:
-                    return {
-                        "principal_id": matched["principal_id"],
-                        "kind": "scoped",
-                        "user_ids": matched["user_ids"],
-                        "capabilities": matched["capabilities"],
-                    }
-            return None
+        def _authenticate(self) -> Principal | None:
+            return policy.authenticate(self._presented_token())
 
         def _authorized(self) -> bool:
             return self._authenticate() is not None
@@ -1061,8 +993,13 @@ def make_handler(
             status_code: int,
             meta: dict | None = None,
         ) -> None:
-            if host is not None and host.audit is not None:
-                host.audit.record(
+            ledger = (
+                host.audit
+                if (host is not None and host.audit is not None)
+                else getattr(truespan_service, "audit", None)
+            )
+            if ledger is not None:
+                ledger.record(
                     event_type=event_type,
                     principal_id=principal_id,
                     target_user_id=target_user_id,
@@ -1094,99 +1031,45 @@ def make_handler(
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     return self._send(400, {"error": "invalid JSON"})
             started = time.monotonic()
-            user = payload.get("user_id") if isinstance(payload, dict) else None
-            user_str = user if isinstance(user, str) else ""
+            raw_uid = payload.get("user_id") if isinstance(payload, dict) else None
+            raw_tid = payload.get("tenant_id") if isinstance(payload, dict) else None
+            uid_s = raw_uid.strip() if isinstance(raw_uid, str) else ""
+            tid_s = raw_tid.strip() if isinstance(raw_tid, str) else ""
+            if uid_s and tid_s and uid_s != tid_s:
+                return self._send(400, {"error": "conflicting user_id and tenant_id in request"})
+            user = raw_uid if (isinstance(raw_uid, str) and raw_uid.strip()) else raw_tid
+            user_str = uid_s or tid_s
+            raw_scope = payload.get("scope") if isinstance(payload, dict) else None
+            scope_str = raw_scope.strip() if isinstance(raw_scope, str) else ""
 
-            if route == "/admin/flush":
-                if "admin" not in principal["capabilities"]:
-                    log.warning(
-                        "auth_denied route=%s principal=%s target_user=%s status=%d",
-                        route,
-                        principal["principal_id"],
-                        sanitize_log_text(user if user is not None else "", limit=64),
-                        403,
-                    )
-                    self._audit(
-                        "auth_denied",
-                        principal["principal_id"],
-                        user_str,
-                        403,
-                        {"route": route},
-                    )
-                    return self._send(403, {"error": "forbidden: admin capability required"})
-            elif route == "/admin/purge":
-                allowed_users = principal["user_ids"]
-                user_ok = (
-                    isinstance(user, str)
-                    and bool(user.strip())
-                    and ("*" in allowed_users or user in allowed_users)
+            allowed, deny_reason = policy.authorize(
+                principal,
+                route=route,
+                target_user_id=user_str or None,
+                target_scope=scope_str or None,
+            )
+            if not allowed:
+                log.warning(
+                    "auth_denied route=%s principal=%s target_user=%s status=%d",
+                    route,
+                    principal.principal_id,
+                    sanitize_log_text(user if user is not None else "", limit=64),
+                    403,
                 )
-                can_purge = "admin" in principal["capabilities"] or (
-                    "memory.purge" in principal["capabilities"] and user_ok
+                deny_meta: dict[str, object] = {"route": route}
+                if scope_str:
+                    deny_meta["scope"] = scope_str
+                self._audit(
+                    "auth_denied",
+                    principal.principal_id,
+                    user_str,
+                    403,
+                    deny_meta,
                 )
-                if not can_purge:
-                    log.warning(
-                        "auth_denied route=%s principal=%s target_user=%s status=%d",
-                        route,
-                        principal["principal_id"],
-                        sanitize_log_text(user if user is not None else "", limit=64),
-                        403,
-                    )
-                    self._audit(
-                        "auth_denied",
-                        principal["principal_id"],
-                        user_str,
-                        403,
-                        {"route": route},
-                    )
-                    return self._send(403, {"error": "forbidden: purge capability or scope denied"})
-            elif route in (
-                "/add",
-                "/search",
-                "/discover",
-                "/consolidate_sleep",
-                "/admin/consolidate_sleep",
-                "/v1/memory/add",
-                "/v1/memory/search",
-                "/v1/memory/sleep",
-                "/v1/export/memories",
-                "/v1/export/segments",
-                "/v1/export/evidence",
-            ) and principal["kind"] == "scoped":
-                req_cap = (
-                    "memory.write"
-                    if route
-                    in (
-                        "/add",
-                        "/consolidate_sleep",
-                        "/admin/consolidate_sleep",
-                        "/v1/memory/add",
-                        "/v1/memory/sleep",
-                    )
-                    else "memory.read"
+                return self._send(
+                    403,
+                    {"error": deny_reason or "forbidden: scope or capability denied"},
                 )
-                allowed_users = principal["user_ids"]
-                user_ok = (
-                    isinstance(user, str)
-                    and bool(user.strip())
-                    and ("*" in allowed_users or user in allowed_users)
-                )
-                if req_cap not in principal["capabilities"] or not user_ok:
-                    log.warning(
-                        "auth_denied route=%s principal=%s target_user=%s status=%d",
-                        route,
-                        principal["principal_id"],
-                        sanitize_log_text(user if user is not None else "", limit=64),
-                        403,
-                    )
-                    self._audit(
-                        "auth_denied",
-                        principal["principal_id"],
-                        user_str,
-                        403,
-                        {"route": route},
-                    )
-                    return self._send(403, {"error": "forbidden: scope or capability denied"})
 
             def done(body: dict) -> None:  # one line per request: who, how long, what came back
                 elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1219,7 +1102,7 @@ def make_handler(
                     msgs = payload.get("messages") if isinstance(payload, dict) else None
                     self._audit(
                         "add",
-                        principal["principal_id"],
+                        principal.principal_id,
                         user_str,
                         200,
                         {
@@ -1234,7 +1117,7 @@ def make_handler(
                     q_hash = hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
                     self._audit(
                         "search" if route == "/search" else "discover",
-                        principal["principal_id"],
+                        principal.principal_id,
                         user_str,
                         200,
                         {
@@ -1255,7 +1138,7 @@ def make_handler(
                     }[route]
                     self._audit(
                         event_name,
-                        principal["principal_id"],
+                        principal.principal_id,
                         user_str,
                         200,
                         {
@@ -1267,7 +1150,13 @@ def make_handler(
                 self._send(200, body)
 
             try:
-                if route in ("/v1/memory/add", "/v1/memory/search", "/v1/memory/sleep"):
+                is_truespan_route = route in (
+                    "/v1/memory/add",
+                    "/v1/memory/search",
+                    "/v1/memory/sleep",
+                    "/v1/memory/purge",
+                ) or (route == "/admin/purge" and host is None and truespan_service is not None)
+                if is_truespan_route:
                     if truespan_service is None:
                         return self._send(
                             404,
@@ -1281,10 +1170,71 @@ def make_handler(
                             and not payload.get("compile_profile")
                         ):
                             payload = {**payload, "compile_profile": cp_hdr}
-                        return self._send(200, truespan_service.add(payload))
+                        res = truespan_service.add(payload)
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        self._audit(
+                            "add",
+                            principal.principal_id,
+                            user_str or str(res.get("user_id") or ""),
+                            200,
+                            {
+                                "window_id": str(res.get("window_id") or ""),
+                                "span_count": int(res.get("span_count", 0)),
+                                "idempotent_hit": bool(res.get("idempotent_hit", False)),
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
                     if route == "/v1/memory/search":
-                        return self._send(200, truespan_service.search(payload))
-                    return self._send(200, truespan_service.sleep(payload))
+                        res = truespan_service.search(
+                            payload, enforced_read_tier=principal.read_tier
+                        )
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        raw_q = payload.get("query", "") if isinstance(payload, dict) else ""
+                        q_hash = hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
+                        self._audit(
+                            "search",
+                            principal.principal_id,
+                            user_str,
+                            200,
+                            {
+                                "summary_count": len(res.get("summaries", [])),
+                                "span_count": len(res.get("spans", [])),
+                                "query_sha256_16": q_hash,
+                                "read_tier": str(res.get("read_tier") or principal.read_tier),
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
+                    if route == "/v1/memory/sleep":
+                        res = truespan_service.sleep(payload)
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        self._audit(
+                            "sleep",
+                            principal.principal_id,
+                            user_str,
+                            200,
+                            {
+                                "healthy": bool(res.get("healthy", True)),
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
+                    res = truespan_service.purge(payload)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    self._audit(
+                        "purge",
+                        principal.principal_id,
+                        user_str or str(res.get("user_id") or ""),
+                        200,
+                        {
+                            "purged_spans": int(res.get("purged_spans", 0)),
+                            "purged_sbs": int(res.get("purged_sbs", 0)),
+                            "trimmed_sbs": int(res.get("trimmed_sbs", 0)),
+                            "ms": elapsed_ms,
+                        },
+                    )
+                    return self._send(200, res)
                 if host is None:
                     return self._send(404, {"error": "not found"})
                 if route == "/add":
@@ -1316,7 +1266,7 @@ def make_handler(
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     self._audit(
                         "consolidate_sleep",
-                        principal["principal_id"],
+                        principal.principal_id,
                         user_str,
                         200,
                         {
@@ -1341,7 +1291,7 @@ def make_handler(
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     self._audit(
                         "flush",
-                        principal["principal_id"],
+                        principal.principal_id,
                         target_uid or "",
                         200,
                         {"windows": int(res.get("windows", 0)), "ms": elapsed_ms},
@@ -1352,7 +1302,7 @@ def make_handler(
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     self._audit(
                         "purge",
-                        principal["principal_id"],
+                        principal.principal_id,
                         user_str,
                         200,
                         {
@@ -1402,42 +1352,22 @@ def build_server(
     *,
     truespan_service: object | None = None,
 ) -> _Server:
-    token = os.environ.get(config.auth_token_env) if config.auth_token_env else None
-    if config.auth_token_env and not (token and token.strip()):
-        raise ValueError("configured authentication environment variable is missing or empty")
-    token = token.strip() if token else None
-
-    admin_token = os.environ.get(config.admin_token_env) if config.admin_token_env else None
-    if config.admin_token_env and not (admin_token and admin_token.strip()):
-        raise ValueError("configured admin_token_env environment variable is missing or empty")
-    admin_token = admin_token.strip() if admin_token else None
-
-    scoped_tokens: dict[str, dict] | None = None
-    if config.scoped_tokens_env:
-        raw_scoped = os.environ.get(config.scoped_tokens_env)
-        if not (raw_scoped and raw_scoped.strip()):
-            raise ValueError(
-                "configured scoped_tokens_env environment variable is missing or empty"
-            )
-        scoped_tokens = _parse_scoped_tokens(raw_scoped)
-
-    # No-auth mode is a local development contract, never a public listener.
-    import ipaddress
-
-    try:
-        loopback = ipaddress.ip_address(config.host).is_loopback
-    except ValueError:
-        loopback = config.host.lower() == "localhost"
-    if not (token or scoped_tokens) and not loopback:
-        raise ValueError("non-loopback listeners require authentication")
+    auth_policy = PrincipalAuthPolicy.from_env(
+        host=config.host,
+        auth_token_env=config.auth_token_env,
+        admin_token_env=config.admin_token_env,
+        scoped_tokens_env=config.scoped_tokens_env,
+        fallback_default_env_names=(truespan_service is not None),
+    )
     return _Server(
         (config.host, config.port),
         make_handler(
             host,
-            token,
-            admin_token=admin_token,
-            scoped_tokens=scoped_tokens,
+            auth_policy.auth_token,
+            admin_token=auth_policy.admin_token,
+            scoped_tokens=auth_policy.scoped_tokens,
             truespan_service=truespan_service,
+            auth_policy=auth_policy,
         ),
     )
 
@@ -1447,19 +1377,37 @@ def build_truespan_v41_server(
     *,
     service: object | None = None,
 ) -> tuple[_Server, object]:
-    """Build an HTTP server backed by TrueSpanV41Service (`/v1/memory/{add,search,sleep}`)."""
+    """Build an HTTP server backed by TrueSpan v4.1/v4.3 (`/v1/memory/{add,search,sleep,purge}`)."""
     if service is None:
-        from mr_mem_aml.truespan.service import TrueSpanV41Service
+        from mr_mem_aml.truespan.tenant_pool import (
+            DEFAULT_MAX_LOADED_TENANTS,
+            TenantTrueSpanPool,
+        )
 
+        env_iso = (os.environ.get("MR_MEM_TENANT_ISOLATION") or "").strip().lower()
+        tenant_iso = (
+            config.tenant_isolation
+            if config.tenant_isolation == "per_user"
+            else (env_iso or config.tenant_isolation)
+        )
+        raw_max_loaded = (os.environ.get("MR_MEM_MAX_LOADED_TENANTS") or "").strip()
+        max_loaded = int(raw_max_loaded) if raw_max_loaded else DEFAULT_MAX_LOADED_TENANTS
         db_path = (
             Path(config.sqlite_path)
             if config.sqlite_path
             else (Path(config.data_dir) / "truespan_v41.sqlite")
         )
-        service = TrueSpanV41Service(
-            sqlite_path=db_path,
+        privacy = PrivacyPolicy.from_env(privacy=config.privacy)
+        service = TenantTrueSpanPool(
+            data_dir=config.data_dir,
+            tenant_isolation=tenant_iso,
+            sqlite_path=db_path if tenant_iso == "shared" else None,
+            max_loaded_tenants=max_loaded,
+            compile_concurrency=config.compile_concurrency,
             compile_profile=config.compile_profile or "legacy",
             scope_compile_profiles=config.scope_compile_profiles,
+            privacy=privacy,
+            enable_audit=True,
         )
     server = build_server(config, None, truespan_service=service)
     return server, service

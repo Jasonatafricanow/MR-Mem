@@ -21,9 +21,7 @@ from mr_mem.contracts.compile_profile import (
     resolve_scope_compile_profile,
     scrub_forbidden_numbers_lossless,
 )
-from mr_mem_aml.redaction import scrub_egress_text
 from mr_mem_aml.truespan.contract import (
-    STATIC_SYSTEM_PREFIX_END,
     CompiledSB,
     ContractViolation,
     close_orphan_assistant_evidence,
@@ -31,9 +29,24 @@ from mr_mem_aml.truespan.contract import (
     lint_sb_text,
     parse_and_lock_window,
 )
+from mr_mem_aml.truespan.purge import purge_truespan_store
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
+from mr_mem_aml.truespan.security import (
+    AuditLedger,
+    InvalidRequest,
+    PrivacyPolicy,
+    match_scope,
+    parse_env_bool,
+    project_search_abstract_only,
+    redact_pii_text,
+    redact_secrets,
+    sanitize_log_text,
+    scrub_ingest_payload,
+    split_and_scrub_compiler_prompt,
+)
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
+from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
 
 READOUT_PRESETS: dict[str, dict[str, Any]] = {
     "v4.1_benchmark": {
@@ -238,24 +251,19 @@ def _split_prompt_for_egress(
     prompt: str,
     *,
     scrub_egress: bool = True,
-    redact_pii: bool = False,
+    redact_pii: bool = True,
+    base_url: str | None = None,
+    trust_zone: str | None = None,
 ) -> tuple[str, str]:
     """Preserve byte-identical static prefix above `STATIC_SYSTEM_PREFIX_END`; scrub only dynamic footer."""
-    if STATIC_SYSTEM_PREFIX_END in prompt:
-        head, tail = prompt.split(STATIC_SYSTEM_PREFIX_END, 1)
-        static_prefix = head + STATIC_SYSTEM_PREFIX_END
-        dynamic_footer = tail.lstrip("\n")
-    else:
-        static_prefix = ""
-        dynamic_footer = prompt
-    if scrub_egress:
-        dynamic_footer = scrub_egress_text(
-            dynamic_footer,
-            trust_zone="cloud",
-            redact_credentials=True,
-            redact_pii=redact_pii,
-        )
-    return static_prefix, dynamic_footer
+    return split_and_scrub_compiler_prompt(
+        prompt,
+        base_url=base_url,
+        scrub_egress=scrub_egress,
+        trust_zone=trust_zone,
+        redact_credentials=True,
+        redact_pii=redact_pii,
+    )
 
 
 def _parse_gemini_model_and_thinking(model_name: str) -> tuple[str, str | None]:
@@ -295,18 +303,17 @@ def _make_online_compiler(
     if not provider:
         provider = "gemini" if model_spec.lower().startswith("gemini") else "openai"
 
-    scrub_flag = (src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS") or "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    scrub_flag = parse_env_bool(
+        src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS"),
+        default=True,
+        name="MR_MEM_TRUESPAN_SCRUB_EGRESS",
     )
-    redact_pii = (src.get("MR_MEM_TRUESPAN_REDACT_PII") or "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    redact_pii = parse_env_bool(
+        src.get("MR_MEM_TRUESPAN_REDACT_PII"),
+        default=True,
+        name="MR_MEM_TRUESPAN_REDACT_PII",
     )
+    compiler_trust_zone = (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower() or None
     timeout = float((src.get("MR_MEM_TRUESPAN_COMPILER_TIMEOUT") or "120").strip())
     proxy_url = (
         (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
@@ -329,7 +336,11 @@ def _make_online_compiler(
             import httpx
 
             static_prefix, dynamic_footer = _split_prompt_for_egress(
-                prompt, scrub_egress=scrub_flag, redact_pii=redact_pii
+                prompt,
+                scrub_egress=scrub_flag,
+                redact_pii=redact_pii,
+                base_url=base_url,
+                trust_zone=compiler_trust_zone,
             )
             gen_cfg: dict[str, Any] = {
                 "temperature": 0.0,
@@ -355,7 +366,7 @@ def _make_online_compiler(
                 resp = client.post(url, headers=headers, json=body)
                 if resp.status_code >= 400:
                     raise RuntimeError(
-                        f"Gemini compiler HTTP {resp.status_code}: {resp.text[:300]}"
+                        f"Gemini compiler HTTP {resp.status_code}: {sanitize_log_text(resp.text, limit=300)}"
                     )
                 data = resp.json()
             parts = (
@@ -382,7 +393,11 @@ def _make_online_compiler(
         import httpx
 
         static_prefix, dynamic_footer = _split_prompt_for_egress(
-            prompt, scrub_egress=scrub_flag, redact_pii=redact_pii
+            prompt,
+            scrub_egress=scrub_flag,
+            redact_pii=redact_pii,
+            base_url=base_url,
+            trust_zone=compiler_trust_zone,
         )
         msgs: list[dict[str, str]] = []
         if static_prefix:
@@ -407,7 +422,9 @@ def _make_online_compiler(
                 json={"model": model_spec, "messages": msgs, "temperature": 0.0},
             )
             if resp.status_code >= 400:
-                raise RuntimeError(f"OpenAI compiler HTTP {resp.status_code}: {resp.text[:300]}")
+                raise RuntimeError(
+                    f"OpenAI compiler HTTP {resp.status_code}: {sanitize_log_text(resp.text, limit=300)}"
+                )
             data = resp.json()
         content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         if not str(content).strip():
@@ -457,10 +474,22 @@ class TrueSpanV41Service:
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
         max_spans_per_sb: int = 16,
+        privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
+        audit_ledger: AuditLedger | None = None,
+        tenant_isolation: str = "shared",
     ) -> None:
         self._lock = threading.RLock()
         self.sqlite_path = Path(sqlite_path).expanduser().resolve()
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        self.tenant_isolation = tenant_isolation
+        self.audit: AuditLedger | None = audit_ledger
+        self._dirty = False
+        if isinstance(privacy, PrivacyPolicy):
+            self.privacy = privacy
+        elif isinstance(privacy, Mapping):
+            self.privacy = PrivacyPolicy.from_env(env={}, privacy=privacy)
+        else:
+            self.privacy = PrivacyPolicy()
         self.default_compile_profile: str = parse_compile_profile(
             compile_profile, default=CompileProfile.LEGACY
         ).value
@@ -517,6 +546,8 @@ class TrueSpanV41Service:
         scope_compile_profiles: Mapping[str, str] | None = None,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         compile_fn: Callable[[str], str] | None = None,
+        privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
+        audit_ledger: AuditLedger | None = None,
     ) -> TrueSpanV41Service:
         src = os.environ if env is None else env
         raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
@@ -554,6 +585,12 @@ class TrueSpanV41Service:
             resolved_compile = compile_fn
             resolved_compiler_model = None
 
+        eff_privacy = (
+            privacy
+            if isinstance(privacy, PrivacyPolicy)
+            else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
+        )
+
         return cls(
             sqlite_path=db_path,
             compile_profile=prof,
@@ -563,9 +600,26 @@ class TrueSpanV41Service:
             vector_dim=resolved_dim,
             compile_fn=resolved_compile,
             compiler_model=resolved_compiler_model,
+            privacy=eff_privacy,
+            audit_ledger=audit_ledger,
         )
 
-    def _resolve_profile(self, *, user_id: str, request_override: str | None) -> CompileProfile:
+    def _resolve_profile(
+        self,
+        *,
+        user_id: str,
+        request_override: str | None,
+        scope: str | None = None,
+    ) -> CompileProfile:
+        if scope and not request_override and self.scope_compile_profiles:
+            scope_pol = resolve_scope_compile_profile(
+                user_id=scope,
+                request_override=None,
+                scope_compile_profiles=self.scope_compile_profiles,
+                store_default=self.default_compile_profile,
+            )
+            if scope_pol.profile.value != self.default_compile_profile:
+                return scope_pol.profile
         policy = resolve_scope_compile_profile(
             user_id=user_id,
             request_override=request_override,
@@ -709,16 +763,28 @@ class TrueSpanV41Service:
         raw_resp = "ANALYSIS:\n" + "\n".join(analysis_lines) + "\n\nJSON:\n" + raw_json
         return compiled, noop_sids, raw_resp
 
-    def add(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """POST /v1/memory/add & MCP memory_add: idempotent WAL commit with scope/profile routing."""
+    def add(self, payload: Mapping[str, Any], *, _already_scrubbed: bool = False) -> dict[str, Any]:
+        """POST /v1/memory/add & MCP memory_add: idempotent WAL commit with ingest gate & scope routing."""
         if not isinstance(payload, Mapping):
-            raise ValueError("JSON object required")
-        user_id = str(payload.get("user_id") or "default").strip() or "default"
+            raise InvalidRequest("JSON object required")
+        if not _already_scrubbed:
+            payload = scrub_ingest_payload(
+                payload,
+                ingest_mode=self.privacy.ingest_mode,
+                reject_on_secret=self.privacy.reject_on_secret,
+            )
+        user_id = extract_tenant_id(payload, tenant_isolation=self.tenant_isolation)
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         session_id = str(payload.get("session_id") or "default").strip() or "default"
         req_profile = payload.get("compile_profile")
         if req_profile is not None and not isinstance(req_profile, str):
             raise ValueError("compile_profile must be a string")
-        resolved = self._resolve_profile(user_id=user_id, request_override=req_profile)
+        resolved = self._resolve_profile(
+            user_id=user_id, request_override=req_profile, scope=scope
+        )
         engine_profile = "work" if resolved is CompileProfile.WORK else "companion"
         eff_domain = "rd" if resolved is CompileProfile.WORK else "chat"
         doc_mode = str(payload.get("doc_mode") or "").strip() or None
@@ -735,15 +801,18 @@ class TrueSpanV41Service:
         if req_sha_override is not None and str(req_sha_override).strip():
             win_sha = str(req_sha_override).strip()
         else:
+            canon_obj: dict[str, Any] = {
+                "user_id": user_id,
+                "session_id": session_id,
+                "compile_profile": resolved.value,
+                "request_id": payload.get("request_id"),
+                "doc_mode": doc_mode,
+                "messages": messages,
+            }
+            if scope is not None:
+                canon_obj["scope"] = scope
             canon = json.dumps(
-                {
-                    "user_id": user_id,
-                    "session_id": session_id,
-                    "compile_profile": resolved.value,
-                    "request_id": payload.get("request_id"),
-                    "doc_mode": doc_mode,
-                    "messages": messages,
-                },
+                canon_obj,
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -905,6 +974,10 @@ class TrueSpanV41Service:
                             normed.append(nf)
                     cb.facets = normed
 
+            safe_raw_out = redact_secrets(raw_out)
+            if self.privacy.ingest_mode == "strict_pii":
+                safe_raw_out = redact_pii_text(safe_raw_out)
+
             commit_res = self.repo.commit_window(
                 self.runtime.store,
                 spans,
@@ -913,11 +986,16 @@ class TrueSpanV41Service:
                 window_sha256=win_sha,
                 mode="dynamic",
                 compile_profile=engine_profile,
-                raw_compiler_response=raw_out,
+                raw_compiler_response=safe_raw_out,
                 max_cumulative_spans=self.max_spans_per_sb,
                 encode_fn=self.encode_fn,
             )
             if spans:
+                with self.repo.write_transaction() as scope_conn:
+                    s_idx = self.repo.read_scope_index(scope_conn)
+                    for sp in spans:
+                        s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
+                    self.repo.write_scope_index(scope_conn, s_idx)
                 self.runtime.next_msg_idx = max(
                     self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
                 )
@@ -945,13 +1023,27 @@ class TrueSpanV41Service:
                 ),
             }
 
-    def search(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def search(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
         """POST /v1/memory/search & MCP memory_search: whitened Null-Z pure-mechanism readout."""
         if not isinstance(payload, Mapping):
-            raise ValueError("JSON object required")
+            raise InvalidRequest("JSON object required")
         query = payload.get("query")
         if not isinstance(query, str) or not query.strip():
-            raise ValueError("query must be a nonempty string")
+            raise InvalidRequest("query must be a nonempty string")
+
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+
+        is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
+            payload.get("disallow_raw_spans", False)
+        )
 
         preset = str(payload.get("preset") or "v4.1_interactive").strip()
         if preset not in READOUT_PRESETS:
@@ -971,7 +1063,7 @@ class TrueSpanV41Service:
         with self._lock:
             store = self.runtime.store
             if not store.blocks and not store.spans:
-                return {
+                empty_res = {
                     "engine_mode": "truespan_v41",
                     "preset": preset,
                     "as_of": as_of_raw,
@@ -980,6 +1072,7 @@ class TrueSpanV41Service:
                     "conflict_pairs": [],
                     "data": [],
                 }
+                return project_search_abstract_only(empty_res) if is_abstract_only else empty_res
 
             ro = self.runtime.readout()
             active_sb_mask: np.ndarray | None = None
@@ -1019,6 +1112,40 @@ class TrueSpanV41Service:
                             sb_full[bi] = 0.0
                 active_sb_mask = sb_any
                 sb_full_visible_mask = sb_full
+
+            if req_scope is not None:
+                conn = self.repo._connect()
+                try:
+                    scope_index = self.repo.read_scope_index(conn)
+                finally:
+                    conn.close()
+                sc_sp_vis = np.ones(len(store.spans), dtype=np.float32)
+                for idx, sp in enumerate(store.spans):
+                    rec_sc = (scope_index.get(sp.span_id) or {}).get("sc", "")
+                    if not match_scope(rec_sc, (req_scope,)):
+                        sc_sp_vis[idx] = 0.0
+                visible_span_mask = (
+                    sc_sp_vis if visible_span_mask is None else (visible_span_mask * sc_sp_vis)
+                )
+
+                sc_sb = ro.active_sb_mask.copy()
+                for bi, b in enumerate(store.blocks):
+                    if b.lifecycle != "active":
+                        sc_sb[bi] = 0.0
+                        continue
+                    if not b.spans:
+                        sc_sb[bi] = 0.0
+                        continue
+                    matched_any = any(
+                        match_scope((scope_index.get(sid) or {}).get("sc", ""), (req_scope,))
+                        for sid in b.spans
+                    )
+                    if not matched_any:
+                        sc_sb[bi] = 0.0
+                active_sb_mask = sc_sb if active_sb_mask is None else (active_sb_mask * sc_sb)
+                sb_full_visible_mask = (
+                    sc_sb if sb_full_visible_mask is None else (sb_full_visible_mask * sc_sb)
+                )
 
             res = ro.retrieve_pure_mechanism(
                 query.strip(),
@@ -1094,6 +1221,34 @@ class TrueSpanV41Service:
                             seen_sp.add(si)
                             selected_span_indices.append(si)
                 selected_span_indices.sort()
+
+            # Small-corpus raw_fallback for unbound surviving spans (e.g. after contaminated SB retraction)
+            if not is_abstract_only and n_active_vis < 24 and len(ro.v_spans) == len(store.spans):
+                all_active_bound = {
+                    si
+                    for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
+                    if eff_sb_mask[bi] > 0
+                    for si in sidxs
+                }
+                unbound_vis = [
+                    si
+                    for si in range(len(store.spans))
+                    if si not in all_active_bound and eff_sp_mask[si] > 0
+                ]
+                if unbound_vis:
+                    min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
+                    q_vec_fb = self.encode_fn([query.strip()])[0]
+                    sp_cos_fb = (ro.v_spans @ q_vec_fb).astype(np.float32)
+                    bm_sp_fb = ro.bm_spans.score(query.strip())
+                    sel_set = set(selected_span_indices)
+                    for si in unbound_vis:
+                        if si not in sel_set and (
+                            float(sp_cos_fb[si]) >= min_cos or float(bm_sp_fb[si]) >= 0.8
+                        ):
+                            selected_span_indices.append(si)
+                            raw_fb_set.add(si)
+                            sel_set.add(si)
+                    selected_span_indices.sort()
 
             summaries: list[dict[str, Any]] = []
             for bi in visible_sb_indices:
@@ -1173,7 +1328,7 @@ class TrueSpanV41Service:
                     }
                 )
 
-            return {
+            result = {
                 "engine_mode": "truespan_v41",
                 "preset": preset,
                 "as_of": as_of_raw,
@@ -1182,6 +1337,27 @@ class TrueSpanV41Service:
                 "conflict_pairs": conflict_pairs,
                 "data": data_items,
             }
+            return project_search_abstract_only(result) if is_abstract_only else result
+
+    def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """POST /v1/memory/purge & /admin/purge: fine-grained physical cascade deletion & zeroing."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        with self._lock:
+            return purge_truespan_store(
+                self.repo,
+                self.runtime,
+                user_id=uid,
+                scope=payload.get("scope"),
+                session_id=payload.get("session_id"),
+                msg_ids=payload.get("msg_ids"),
+                span_ids=payload.get("span_ids"),
+                strict_retract_contaminated_sb=bool(
+                    payload.get("strict_retract_contaminated_sb", True)
+                ),
+                tenant_isolation=self.tenant_isolation,
+            )
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep & MCP memory_sleep: zero-LLM consolidation + WAL state + SQL integrity."""
@@ -1228,11 +1404,12 @@ class TrueSpanV41Service:
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
             store = self.runtime.store
-            return {
+            body: dict[str, Any] = {
                 "status": "ok" if healthy else "degraded",
                 "healthy": healthy,
                 "engine_mode": "truespan_v41",
                 "schema_version": SCHEMA_VERSION,
+                "tenant_isolation": self.tenant_isolation,
                 "sqlite_path": str(self.sqlite_path),
                 "encoder_id": self.encoder_id,
                 "vector_dim": self.vector_dim,
@@ -1247,7 +1424,16 @@ class TrueSpanV41Service:
                 "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
                 "integrity": integrity,
             }
+            if self.audit is not None:
+                body["audit"] = self.audit.health_summary()
+            return body
 
     def close(self) -> None:
         with self._lock:
-            self.repo.save_runtime_state(self.runtime)
+            if (
+                self._dirty
+                and self.sqlite_path.exists()
+                and (self.runtime.store.spans or self.runtime.store.blocks)
+            ):
+                self.repo.save_runtime_state(self.runtime)
+                self._dirty = False
