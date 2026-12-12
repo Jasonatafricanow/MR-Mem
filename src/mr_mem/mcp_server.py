@@ -159,6 +159,14 @@ class _RemoteBackend:
     ) -> dict[str, Any]:
         return self.client.discover(query, top_k=top_k, as_of=as_of, user_id=user_id)
 
+    def consolidate_sleep(
+        self,
+        *,
+        user_id: str,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.consolidate_sleep(user_id=user_id, as_of=as_of)
+
     def purge(
         self,
         *,
@@ -314,6 +322,17 @@ class _EmbeddedBackend:
             payload["as_of"] = as_of
         return self.host.discover(payload)
 
+    def consolidate_sleep(
+        self,
+        *,
+        user_id: str,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"user_id": user_id}
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self.host.consolidate_sleep(payload)
+
     def purge(
         self,
         *,
@@ -345,11 +364,13 @@ class MrMemMcpServer:
         user_id: str = "default",
         allow_multi_user: bool = False,
         enable_purge: bool = False,
+        enable_sleep_consolidation: bool = False,
     ) -> None:
         self.backend = backend
         self.user_id = user_id
         self.allow_multi_user = bool(allow_multi_user)
         self.enable_purge = bool(enable_purge)
+        self.enable_sleep_consolidation = bool(enable_sleep_consolidation)
 
     def _resolve_user(self, arguments: dict[str, Any]) -> str:
         if "user_id" in arguments and arguments["user_id"] is not None:
@@ -499,6 +520,28 @@ class MrMemMcpServer:
             },
         ]
 
+        if self.enable_sleep_consolidation:
+            tools.append(
+                {
+                    "name": "memory_consolidate_sleep",
+                    "description": (
+                        "Run zero-LLM Stage D sleep consolidation (BitemporalA4RRuntime) "
+                        "to refresh cross-session trajectory siblings and surface drift pairs."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "as_of": {
+                                    "type": "string",
+                                    "description": "Optional timezone-aware ISO-8601 cutoff.",
+                                },
+                            }
+                        ),
+                        "additionalProperties": False,
+                    },
+                }
+            )
         if self.enable_purge:
             tools.append(
                 {
@@ -582,6 +625,13 @@ class MrMemMcpServer:
                 raise MrMemValidationError("top_k must be an integer >= 1")
             as_of = arguments.get("as_of")
             return self.backend.discover(user_id=uid, query=query, top_k=top_k, as_of=as_of)
+
+        if name == "memory_consolidate_sleep":
+            uid = self._resolve_user(arguments)
+            as_of = arguments.get("as_of")
+            if as_of is not None and (not isinstance(as_of, str) or not as_of.strip()):
+                raise MrMemValidationError("as_of must be a nonempty ISO-8601 string")
+            return self.backend.consolidate_sleep(user_id=uid, as_of=as_of)
 
         if name == "memory_status":
             return {
@@ -833,6 +883,15 @@ def main(argv: list[str] | None = None) -> int:
         default=_env_truthy("MR_MEM_MCP_ENABLE_PURGE"),
         help="Expose destructive memory_purge tool (env: MR_MEM_MCP_ENABLE_PURGE=1)",
     )
+    parser.add_argument(
+        "--enable-sleep-consolidation",
+        action="store_true",
+        default=_env_truthy("MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION"),
+        help=(
+            "List zero-LLM memory_consolidate_sleep tool in tools/list "
+            "(env: MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.url:
@@ -855,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         user_id=args.user_id,
         allow_multi_user=args.allow_multi_user,
         enable_purge=args.enable_purge,
+        enable_sleep_consolidation=args.enable_sleep_consolidation,
     )
     return server.serve_stdio(sys.stdin, sys.stdout)
 

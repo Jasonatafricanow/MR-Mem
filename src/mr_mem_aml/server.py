@@ -640,6 +640,28 @@ class RuntimeHost:
         self._warm(payload)
         return self.call(runtime.discover_logic, payload)
 
+    def consolidate_sleep(self, payload: object) -> dict:
+        """Zero-LLM background Stage D sleep consolidation for one tenant."""
+        if not isinstance(payload, dict):
+            raise InvalidRequest("JSON object required")
+        user_id = payload.get("user_id")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        if self._tenant_isolation == "per_user":
+            child = self._tenant_host_if_exists(user_id)
+            if child is None:
+                return {
+                    "status": "ok",
+                    "user_id": user_id.strip(),
+                    "as_of": str(payload.get("as_of") or "2099-12-31T23:59:59+00:00"),
+                    "active_blocks": 0,
+                    "mature_lines": 0,
+                    "stage_d_sibling_nodes": 0,
+                    "uncovered_cross_session_drift_pairs": [],
+                }
+            return child.consolidate_sleep(payload)
+        return self.call(self.runtime.consolidate_sleep, payload)
+
     def export_memories(
         self, payload: object, *, policy_profile: str | None = None
     ) -> dict:
@@ -1119,11 +1141,17 @@ def make_handler(
                 "/add",
                 "/search",
                 "/discover",
+                "/consolidate_sleep",
+                "/admin/consolidate_sleep",
                 "/v1/export/memories",
                 "/v1/export/segments",
                 "/v1/export/evidence",
             ) and principal["kind"] == "scoped":
-                req_cap = "memory.write" if route == "/add" else "memory.read"
+                req_cap = (
+                    "memory.write"
+                    if route in ("/add", "/consolidate_sleep", "/admin/consolidate_sleep")
+                    else "memory.read"
+                )
                 allowed_users = principal["user_ids"]
                 user_ok = (
                     isinstance(user, str)
@@ -1250,6 +1278,21 @@ def make_handler(
                     )
                 if route == "/discover":
                     return done(host.discover(payload))
+                if route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
+                    res = host.consolidate_sleep(payload)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    self._audit(
+                        "consolidate_sleep",
+                        principal["principal_id"],
+                        user_str,
+                        200,
+                        {
+                            "active_blocks": int(res.get("active_blocks", 0)),
+                            "mature_lines": int(res.get("mature_lines", 0)),
+                            "ms": elapsed_ms,
+                        },
+                    )
+                    return self._send(200, res)
                 if route == "/v1/export/memories":
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
                     return done(host.export_memories(payload, policy_profile=policy_hdr))

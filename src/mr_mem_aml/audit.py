@@ -26,6 +26,7 @@ VALID_EVENT_TYPES = frozenset(
         "discover",
         "flush",
         "purge",
+        "consolidate_sleep",
         "auth_denied",
         "export_memories",
         "export_segments",

@@ -441,6 +441,19 @@ class MrMemClient:
         # Never inject "profile" into /discover (V_logic orthogonal endpoint).
         return self._request("POST", "/discover", payload=body)
 
+    def consolidate_sleep(
+        self,
+        *,
+        as_of: datetime | str | int | float | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run zero-LLM Stage D background sleep consolidation for the target user."""
+        uid = self._resolve_user_id(user_id)
+        body: dict[str, Any] = {"user_id": uid}
+        if as_of is not None:
+            body["as_of"] = _format_as_of(as_of)
+        return self._request("POST", "/consolidate_sleep", payload=body)
+
     def purge(
         self,
         *,
