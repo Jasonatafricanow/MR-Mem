@@ -29,6 +29,11 @@ from pathlib import Path
 
 from mr_mem import MemoryCore, MemoryLifecycle, SemanticMemoryCandidate
 from mr_mem.contracts import Scope
+from mr_mem.contracts.compile_profile import (
+    CompileProfilePolicy,
+    parse_compile_profile,
+    resolve_scope_compile_profile,
+)
 from mr_mem.integrations.path_a_read import PathAReader, RawHit
 from mr_mem.memory.providers.bm25 import BM25RetrievalProvider
 from mr_mem.memory.providers.bm25 import entity_tokens as _entity_tokens
@@ -285,12 +290,21 @@ def validate_add(payload: object, *, privacy: dict | None = None) -> dict:
             if spk:
                 item["speaker"] = spk
         clean.append(item)
-    return {
+    out = {
         "request_id": payload["request_id"],
         "user_id": payload["user_id"],
         "session_id": payload["session_id"],
         "messages": clean,
     }
+    if payload.get("compile_profile") is not None:
+        raw_cp = payload["compile_profile"]
+        if not isinstance(raw_cp, str) or not raw_cp.strip():
+            raise InvalidRequest("compile_profile must be a nonempty string")
+        try:
+            out["compile_profile"] = parse_compile_profile(raw_cp).value
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
+    return out
 
 
 def _parse_as_of(value: object) -> datetime:
@@ -366,7 +380,9 @@ class MemoryRuntime:
             # on by default in the chat scene, whose step 1 writes them
             blocks=bool((config.compile_input or {}).get("blocks", config.scene == "chat")),
             tz_minutes=config.tz_minutes,
+            compile_profile=config.compile_profile,
         )
+        self._user_compile_override: dict[str, str] = {}
         self._trees: dict[str, object] = {}
         self.tree_failures: list[str] = []
         self.embedding = build_embedding(config.embedding, privacy=config.privacy)
@@ -1296,6 +1312,8 @@ class MemoryRuntime:
     def prepare_add(self, payload: object) -> AddJob | dict:
         """Owner thread: persist raw text once; return a response or a compile job."""
         request = validate_add(payload, privacy=self.config.privacy)
+        if request.get("compile_profile"):
+            self._user_compile_override[request["user_id"]] = request["compile_profile"]
         ingest_mode, _, _, _ = _privacy_flags(self.config.privacy)
         raw_msgs = (
             None
@@ -1320,6 +1338,23 @@ class MemoryRuntime:
         job = self._window_job(request["user_id"], final=False, request=request)
         return job if job is not None else {**_echo(request), "blocks": 0}
 
+    def resolve_compile_profile(
+        self,
+        user_id: str | None = None,
+        *,
+        request_override: str | None = None,
+    ) -> CompileProfilePolicy:
+        eff_override = request_override or (
+            self._user_compile_override.get(user_id) if user_id else None
+        )
+        return resolve_scope_compile_profile(
+            user_id=user_id,
+            request_override=eff_override,
+            scope_compile_profiles=self.config.scope_compile_profiles,
+            store_default=self.config.compile_profile,
+            scene_fallback=self.config.scene,
+        )
+
     def compile_job(self, job: AddJob) -> str:
         """Any thread: the model call. Touches no store."""
         if job.compiled is not None:
@@ -1337,6 +1372,23 @@ class MemoryRuntime:
             except Exception as exc:  # noqa: BLE001 - no candidates: step 1 links within the window
                 log.warning("link candidates not built: %s", sanitize_log_text(exc, limit=200))
         trace: dict = {}  # step 1's output and audit, kept in the journal
+        user_id = job.request.get("user_id") if isinstance(job.request, dict) else None
+        req_override = (
+            job.request.get("compile_profile") if isinstance(job.request, dict) else None
+        ) or (self._user_compile_override.get(user_id) if user_id else None)
+        has_explicit_profile = (
+            req_override is not None
+            or self.config.compile_profile is not None
+            or self.config.scope_compile_profiles is not None
+        )
+        compile_kwargs: dict = {
+            "window": True,
+            "trace": trace,
+            "tail": job.window[2],
+        }
+        if has_explicit_profile:
+            policy = self.resolve_compile_profile(user_id, request_override=req_override)
+            compile_kwargs["compile_profile"] = policy.profile
         try:
             started = time.monotonic()
             # even the last window may stop where its SBs close; the flush goes on
@@ -1344,9 +1396,7 @@ class MemoryRuntime:
                 job.messages,
                 job.context,
                 known_lines,
-                window=True,
-                trace=trace,
-                tail=job.window[2],
+                **compile_kwargs,
             )
             log.info(
                 "compiled %s: %d messages -> %d blocks in %.1fs",

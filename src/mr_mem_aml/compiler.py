@@ -21,6 +21,11 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Protocol
 
+from mr_mem.contracts.compile_profile import (
+    PROFILE_POLICIES,
+    CompileProfile,
+    parse_compile_profile,
+)
 from mr_mem_aml import moves as move_mode
 from mr_mem_aml._http import _ssl_context as _ssl_context
 from mr_mem_aml._http import _urlopen
@@ -492,9 +497,13 @@ class SemanticCompiler:
         tz_minutes: int = 0,
         agent_steps: bool = True,
         allow_interleaved: bool = False,
+        compile_profile: str | CompileProfile | None = None,
     ) -> None:
         if scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
+        self.compile_profile: CompileProfile | None = (
+            parse_compile_profile(compile_profile) if compile_profile is not None else None
+        )
         self.backend = backend
         self._calls_lock = threading.Lock()
         self._backend_calls = {"step1": 0, "stretch": 0}
@@ -532,33 +541,67 @@ class SemanticCompiler:
         window: bool = False,
         trace: dict | None = None,
         tail: bool = True,
+        compile_profile: str | CompileProfile | None = None,
     ):
         """Step 1 on one window. ``known_lines`` carries only the language decided for the
         user. ``tail``: the window may leave its unfinished end to the next one; False for the
         last window, which still may stop where its SBs close (the flush compiles the rest)."""
         if not new:
             return ((), 0) if window else ()
-        return self._compile_moves(new, context, known_lines, window, trace, tail)
+        return self._compile_moves(
+            new, context, known_lines, window, trace, tail, compile_profile=compile_profile
+        )
 
     def backend_calls(self) -> dict[str, int]:
         """Calls to the completion backend in this process, including malformed-answer retries."""
         with self._calls_lock:
             return self._backend_calls.copy()
 
-    def _ask_json(self, prompt: str, check, extract=move_mode.extract_json, *, stage="step1"):
+    def _ask_json(
+        self,
+        prompt: str,
+        check,
+        extract=move_mode.extract_json,
+        *,
+        stage="step1",
+        scrub_on_final_numeric=None,
+    ):
         last = ""
         errors: list[str] = []
         retry = prompt
-        for _ in range(self.attempts):
+        for attempt_idx in range(self.attempts):
             with self._calls_lock:
                 self._backend_calls[stage] += 1
             raw = self.backend.complete(retry)
             if _is_soft_refusal(raw):
                 raise CompileRejectedError(f"compiler refused the request: {raw.strip()[:200]}")
+            data = None
             try:
                 data = extract(raw)
                 check(data)
                 return data
+            except move_mode.NumericOnlyViolation as num_exc:
+                err: Exception = num_exc
+                if (
+                    attempt_idx == self.attempts - 1
+                    and scrub_on_final_numeric is not None
+                    and data is not None
+                ):
+                    if scrub_on_final_numeric(data):
+                        try:
+                            check(data)
+                            return data
+                        except (ValueError, TypeError) as post_exc:
+                            err = post_exc
+                last = str(err)
+                if last not in errors:
+                    errors.append(last)
+                prior = [e for e in errors if e != last]
+                keep = f"; also keep fixing: {' | '.join(prior)}" if prior else ""
+                retry = (
+                    prompt + f"\n\nYour previous output was invalid ({last}{keep}). "
+                    "Return the complete answer again in the requested format."
+                )
             except (ValueError, TypeError) as exc:
                 last = str(exc)
                 if last not in errors:
@@ -615,7 +658,15 @@ class SemanticCompiler:
         return flat[: self.assistant_head - tail] + " … " + flat[-tail:]
 
     def _compile_moves(
-        self, new, context, known_lines, window: bool, trace: dict | None, tail: bool = True
+        self,
+        new,
+        context,
+        known_lines,
+        window: bool,
+        trace: dict | None,
+        tail: bool = True,
+        *,
+        compile_profile: str | CompileProfile | None = None,
     ):
         """Step 1: write the SBs; in the chat scene, link each to earlier steps in the same call
         (user 11-11, moves.py). ``known_lines`` carries the language decided for this user and
@@ -684,9 +735,34 @@ class SemanticCompiler:
         invalid_refs: list[str] = []
         trimmed_sources: list[dict] = []
         raw_ans = ""
+        effective_profile = (
+            parse_compile_profile(compile_profile)
+            if compile_profile is not None
+            else (
+                self.compile_profile
+                if self.compile_profile is not None
+                else CompileProfile.LEGACY
+            )
+        )
+        policy = PROFILE_POLICIES[effective_profile]
+        scrub_fn = (
+            (
+                lambda d: move_mode.scrub_step1_data_numbers_lossless(
+                    d, technical=(effective_profile == CompileProfile.WORK)
+                )
+            )
+            if policy.enable_final_retry_numeric_scrub
+            else None
+        )
         if self.scene == "chat":  # by the thing talked about; links written in the same call
             prompt = move_mode.step1_prompt_topic(
-                lang, material, ctx, self.blocks, steps, interleaved=interleaved
+                lang,
+                material,
+                ctx,
+                self.blocks,
+                steps,
+                interleaved=interleaved,
+                compile_profile=effective_profile,
             )
             answer: list[str] = []
             required_sources: set[int] = set()
@@ -711,13 +787,14 @@ class SemanticCompiler:
                     analysis_same=same_pairs,
                     speakers=used_speakers,
                     interleaved=interleaved,
+                    compile_profile=effective_profile,
                 )
 
             def extract(raw: str):
                 answer[:] = [raw]
                 return move_mode.extract_after_json(raw.split("STOP:")[0])
 
-            data = self._ask_json(prompt, check, extract)
+            data = self._ask_json(prompt, check, extract, scrub_on_final_numeric=scrub_fn)
             raw_ans = answer[0] if answer else ""
             analysis_breaks = move_mode.extract_analysis_break_ms(raw_ans)
             sbs = move_mode.parse_step1_chat(
@@ -755,11 +832,22 @@ class SemanticCompiler:
                     trace["trimmed_sources"] = trimmed_sources
         else:
             data = self._ask_json(
-                move_mode.step1_prompt(lang, material, ctx, steps),
-                lambda d: move_mode.check_step1(d, used_roles, sessions),
+                move_mode.step1_prompt(
+                    lang, material, ctx, steps, compile_profile=effective_profile
+                ),
+                lambda d: move_mode.check_step1(
+                    d, used_roles, sessions, compile_profile=effective_profile, texts=texts
+                ),
+                scrub_on_final_numeric=scrub_fn,
             )
             sbs = move_mode.parse_step1(
-                data, used_roles, sessions, n_steps=len(steps), invalid=invalid_refs, texts=texts,
+                data,
+                used_roles,
+                sessions,
+                n_steps=len(steps),
+                invalid=invalid_refs,
+                texts=texts,
+                compile_profile=effective_profile,
             )
         out = []
         for sb in sbs:

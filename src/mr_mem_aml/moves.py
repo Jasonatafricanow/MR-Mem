@@ -29,6 +29,13 @@ import json
 import re
 from collections.abc import Sequence
 
+from mr_mem.contracts.compile_profile import (
+    PROFILE_POLICIES,
+    CompileProfile,
+    parse_compile_profile,
+    scrub_forbidden_numbers_lossless,
+)
+
 ARROW = {"zh": " → 人：", "en": " -> Person: "}
 NO_MOVE = {"zh": "（无回应）", "en": "(no response)"}
 _CJK = re.compile(r"[一-鿿]")
@@ -412,7 +419,176 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
 
-def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequence[str] = ()) -> str:
+_WORK_CONTINUATION_ACK_RE = re.compile(
+    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|好[，, ]*继续|行[，, ]*继续|"
+    r"可以[，, ]*继续|按这个(?:来|改|推进)|"
+    r"go ahead|continue|proceed|keep going|looks good,? continue|lgtm,? continue|"
+    r"run (?:it|tests)|next)[,!.，。！？\s]*$",
+    re.IGNORECASE,
+)
+_COMPANION_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|"
+    r"好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
+    re.IGNORECASE,
+)
+
+_COMMON_FORBIDDEN_NUM_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"[$€£¥]\s*\d"), "currency amount"),
+    (re.compile(r"(?<!\d)\d{1,2}:\d{2}(?!\d)"), "clock/stopwatch time"),
+    (re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%"), "percentage"),
+    (re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}(?!\d)"), "4-digit year/date"),
+    (re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])"), "5+ digit number"),
+    (
+        re.compile(
+            r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?!\d)",
+            re.IGNORECASE,
+        ),
+        "calendar date",
+    ),
+    (re.compile(r"(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]"), "Chinese calendar date"),
+)
+
+_TECH_EXTRA_FORBIDDEN_NUM_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<!\d)\d+\.\d+(?!\d)"), "decimal metric"),
+    (
+        re.compile(
+            r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
+        ),
+        "git commit SHA",
+    ),
+    (
+        re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE),
+        "line number",
+    ),
+    (
+        re.compile(
+            r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|"
+            r"chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
+            re.IGNORECASE,
+        ),
+        "measurement unit",
+    ),
+)
+
+WORK_PROFILE_NOTE = {
+    "zh": (
+        "\n## 工作编译偏好（compile_profile=work：编程 Build 与文字类工作统一双轴契约）\n"
+        "- 轴 A（客观推进断面）：完成了什么 → 遇到什么真阻碍／证伪及如何解决 → 当前停在哪。\n"
+        "- 轴 B（人侧决策思考）：人的取舍决策、架构／结构设计与原创思考。\n"
+        "- 允许 0 人侧切片产出块（例如人只敲「继续」时，信息量在助手实际落地产出中），"
+        "免除 >=88% 人侧覆盖率限制。\n"
+        "- 过程噪音治理：连敲「继续」、改措辞拉扯、中间工具试错与全绿例行巡检坍缩为 "
+        "NOOP / SKIP，不生成冗余 SB；"
+        "未绑定的细枝末节由 raw_base 原文子切片混合检索兜底。\n"
+        "- 边类型正交隔离：严格区分同节点状态修订覆盖 updates（如参数连改三次折叠为"
+        "单节点修订）与有向推进轨迹步 after。\n"
+        "- SB 文本保留模块名／文件名／核心概念，禁写具体小数指标、提交 SHA、行号、"
+        "耗时／字节单位、金额、百分比与具体日期。\n"
+    ),
+    "en": (
+        "\n## Work Compile Profile (compile_profile=work: unified Coding + Writing 2-axis"
+        " contract)\n"
+        "- Axis A (objective progression): what was completed -> genuine"
+        " blocker/falsification & resolution -> current stopping point.\n"
+        "- Axis B (human decisions): explicit trade-offs, architectural/editorial design"
+        " choices, and original theses.\n"
+        "- Zero-user outcome SBs are allowed (when the user only says 'continue', capture"
+        " the assistant's decisive outcome); >=88% user coverage is waived.\n"
+        "- Collapse 'continue' acks, wording churn, intermediate tool retries, and routine"
+        " all-green checks to NOOP/SKIP; raw_base hybrid search covers details.\n"
+        "- Strictly separate same-node revisions (updates) from directed trajectory steps"
+        " (after).\n"
+        "- Keep module/file/concept identifiers in SB text; forbid raw decimals, commit"
+        " SHAs, line numbers, latency/size units, currency, percentages, and dates.\n"
+    ),
+}
+
+COMPANION_PROFILE_NOTE = {
+    "zh": (
+        "\n## 个人陪伴编译偏好（compile_profile=companion）\n"
+        "- 重点保留具体个人事项、生活偏好、关系事件、定性状态变化与独立复现类别（Surface-3）。\n"
+        "- 严格遵守人侧有效发言覆盖率 >=88%，禁止无用户锚点的纯助手块。\n"
+        "- 例行只读绿灯巡检标 NOOP，通用客套辅导标 SKIP；updates 单向追新，"
+        "forgets 墓碑归档零泄漏。\n"
+        "- SB 文本禁写金额、时刻、百分比、4 位年份与具体日历日期（具体数值留在原文由 "
+        "raw_base 检索兜底）。\n"
+    ),
+    "en": (
+        "\n## Companion Compile Profile (compile_profile=companion)\n"
+        "- Retain concrete personal matters, lifestyle preferences, relationship events,"
+        " qualitative state changes, and independent recurrence categories.\n"
+        "- Enforce >=88% substantive user-turn coverage and forbid orphan 0-user"
+        " pure-assistant SBs.\n"
+        "- Mark routine read-only all-green checks NOOP and generic boilerplate SKIP; use"
+        " monotonic updates and zero-leakage forgets.\n"
+        "- Forbid currency, clock times, percentages, 4-digit years, and calendar dates in"
+        " SB text (raw_base retains exact numbers).\n"
+    ),
+}
+
+
+class NumericOnlyViolation(ValueError):
+    """Raised when SB validation fails solely because SB text embeds forbidden numeric/date
+    literals."""
+
+
+def is_work_continuation_ack(text: str) -> bool:
+    return bool(_WORK_CONTINUATION_ACK_RE.match((text or "").strip()))
+
+
+def find_forbidden_number_violations(texts: Sequence[str], *, technical: bool = True) -> list[str]:
+    pats = list(_COMMON_FORBIDDEN_NUM_PATS)
+    if technical:
+        pats.extend(_TECH_EXTRA_FORBIDDEN_NUM_PATS)
+    violations: list[str] = []
+    for idx, raw in enumerate(texts, 1):
+        t = (raw or "").strip()
+        if not t:
+            continue
+        for pat, label in pats:
+            m = pat.search(t)
+            if m:
+                violations.append(f"SB#{idx} text contains forbidden {label} '{m.group(0)}'")
+    return violations
+
+
+def scrub_step1_data_numbers_lossless(data: object, *, technical: bool = True) -> bool:
+    """In-place final-retry scrubber on parsed step-1 JSON preserving all topology edges."""
+    changed = False
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                cleaned = scrub_forbidden_numbers_lossless(item["text"], technical=technical)
+                if cleaned != item["text"]:
+                    item["text"] = cleaned
+                    changed = True
+    elif isinstance(data, dict) and isinstance(data.get("moves"), list):
+        for item in data["moves"]:
+            if not isinstance(item, dict):
+                continue
+            for field in ("situation", "move"):
+                if isinstance(item.get(field), str) and item[field].strip():
+                    cleaned = scrub_forbidden_numbers_lossless(item[field], technical=technical)
+                    if cleaned != item[field]:
+                        item[field] = cleaned
+                        changed = True
+    return changed
+
+
+def _resolve_profile_enum(compile_profile: str | CompileProfile | None) -> CompileProfile:
+    if compile_profile is None:
+        return CompileProfile.LEGACY
+    return parse_compile_profile(compile_profile)
+
+
+def step1_prompt(
+    lang: str,
+    new: list[dict],
+    context: list[dict],
+    steps: Sequence[str] = (),
+    *,
+    compile_profile: str | CompileProfile | None = None,
+) -> str:
     """new / context: {"role", "text", "time"?, "session"?}; NEW messages are M1, M2 ... in order.
     Sessions are marked A, B ... (order of first appearance) only when more than one is present."""
     order = list(dict.fromkeys(m.get("session") for m in [*context, *new]))
@@ -421,7 +597,13 @@ def step1_prompt(lang: str, new: list[dict], context: list[dict], steps: Sequenc
         if len(order) > 1
         else (lambda m: "")
     )
-    return STEP1[lang].format(
+    prof = _resolve_profile_enum(compile_profile)
+    template = STEP1[lang]
+    if prof == CompileProfile.WORK:
+        template = template.replace("\nSTEPS", WORK_PROFILE_NOTE[lang] + "\nSTEPS", 1)
+    elif prof == CompileProfile.COMPANION:
+        template = template.replace("\nSTEPS", COMPANION_PROFILE_NOTE[lang] + "\nSTEPS", 1)
+    return template.format(
         steps="\n".join(steps) or "-",
         settlement_rule=SETTLEMENT_RULE[lang],
         context="\n".join(_line(lang, "", m, 600, tag(m)).replace("[ ", "[", 1) for m in context)
@@ -517,46 +699,90 @@ def _clean_optional_field(val: object) -> str:
 def parse_step1(
     data: dict, roles: list[str], sessions: list | None = None, *,
     n_steps: int = 0, invalid: list | None = None, texts: list[str] | None = None,
+    compile_profile: str | CompileProfile | None = None,
 ) -> list[dict]:
     """SBs in the order their last message was said: {"sources": [message indexes], "situation",
     "move", "happened", ...}. Unknown ids are dropped; a move whose msg is not the person's is
-    dropped; about keeps only earlier agent messages of the person's own session."""
+    dropped unless work profile allows zero-user outcome SBs; about keeps only earlier agent
+    messages of the person's own session."""
     if not isinstance(data, dict) or not isinstance(data.get("moves"), list):
         raise ValueError("'moves' must be a list")
+    prof = _resolve_profile_enum(compile_profile)
+    policy = PROFILE_POLICIES[prof]
     ids = {f"M{i + 1}": i for i in range(len(roles))}
     out = []
     kept = {}
     for at, m in enumerate(data["moves"]):
-        if not isinstance(m, dict) or ids.get(str(m.get("msg", "")).strip()) is None:
+        if not isinstance(m, dict):
             continue
-        i = ids[str(m["msg"]).strip()]
-        if roles[i] != "user" or not str(m.get("move", "")).strip():
-            continue
-        about = {
-            ids[a]
-            for a in m.get("about") or []
-            if isinstance(a, str)
-            and a.strip() in ids
-            and roles[ids[a.strip()]] != "user"
-            and ids[a.strip()] < i
-            and (sessions is None or sessions[ids[a.strip()]] == sessions[i])
-        }
+        msg_id = str(m.get("msg", "")).strip()
+        i = ids.get(msg_id)
+        sit_txt = str(m.get("situation", "")).strip()
+        move_txt = str(m.get("move", "")).strip()
+        if i is None:
+            if not policy.allow_zero_user_outcome_sb:
+                continue
+            about_only = sorted(
+                {
+                    ids[a.strip()]
+                    for a in m.get("about") or []
+                    if isinstance(a, str) and a.strip() in ids and roles[ids[a.strip()]] != "user"
+                }
+            )
+            if not about_only or not (sit_txt or move_txt):
+                continue
+            sources = about_only
+            is_user_anchor = False
+        else:
+            if roles[i] != "user":
+                if not policy.allow_zero_user_outcome_sb or not (sit_txt or move_txt):
+                    continue
+                about = {
+                    ids[a.strip()]
+                    for a in m.get("about") or []
+                    if isinstance(a, str)
+                    and a.strip() in ids
+                    and roles[ids[a.strip()]] != "user"
+                    and ids[a.strip()] <= i
+                    and (sessions is None or sessions[ids[a.strip()]] == sessions[i])
+                }
+                sources = sorted(about | {i})
+                is_user_anchor = False
+            else:
+                if not move_txt:
+                    continue
+                about = {
+                    ids[a.strip()]
+                    for a in m.get("about") or []
+                    if isinstance(a, str)
+                    and a.strip() in ids
+                    and roles[ids[a.strip()]] != "user"
+                    and ids[a.strip()] < i
+                    and (sessions is None or sessions[ids[a.strip()]] == sessions[i])
+                }
+                sources = sorted(about | {i})
+                is_user_anchor = True
         matter = _clean_optional_field(m.get("matter"))
         logic = _clean_optional_field(m.get("logic"))
         raw_holder = str(m.get("holder") or "").strip().lower()
         raw_stance = str(m.get("stance") or "").strip().lower()
         stance = raw_stance if raw_stance in STANCE_KINDS else ""
-        holder = raw_holder if raw_holder in HOLD_KINDS else "self"
-        move_txt = str(m["move"]).strip()
-        u_raw = [texts[i]] if texts and 0 <= i < len(texts) else ()
-        can_mut = _allows_relation_mutation(raw_holder, raw_stance, move_txt, u_raw)
+        holder = (
+            raw_holder if raw_holder in HOLD_KINDS else ("self" if is_user_anchor else "assistant")
+        )
+        u_raw = (
+            [texts[i]]
+            if (is_user_anchor and i is not None and texts and 0 <= i < len(texts))
+            else ()
+        )
+        can_mut = _allows_relation_mutation(raw_holder, raw_stance, move_txt or sit_txt, u_raw)
         can_fgt = _allows_relation_mutation(
-            raw_holder, raw_stance, move_txt, u_raw, allow_polite_forget=True
+            raw_holder, raw_stance, move_txt or sit_txt, u_raw, allow_polite_forget=True
         )
         out.append(
             {
-                "sources": sorted(about | {i}),
-                "situation": str(m.get("situation", "")).strip(),
+                "sources": sources,
+                "situation": sit_txt,
                 "move": move_txt,
                 "happened": m.get("happened") is not False,
                 "matter": matter,
@@ -570,24 +796,56 @@ def parse_step1(
                 "forgets": m.get("forgets") if can_fgt else (),
             }
         )
-        if texts and (m.get("from") or m.get("to")):
+        if is_user_anchor and i is not None and texts and (m.get("from") or m.get("to")):
             own, missed = _fragments(texts, {i}, {}, m.get("from"), m.get("to"))
             if not missed:
-                out[-1]["pointers"] = {"own": {**dict.fromkeys(about), **own},
+                about_set = {s for s in sources if s != i}
+                out[-1]["pointers"] = {"own": {**dict.fromkeys(about_set), **own},
                                        "parts": [], "chars": True}
         kept[at] = out[-1]
     _order_step_refs(out, kept, n_steps, invalid)
     return out
 
 
-def check_step1(data: dict, roles: list[str], sessions: list | None = None) -> None:
+def check_step1(
+    data: dict,
+    roles: list[str],
+    sessions: list | None = None,
+    *,
+    compile_profile: str | CompileProfile | None = None,
+    texts: list[str] | None = None,
+) -> None:
     """A step-1 answer that leaves most of the person's messages without an SB is a broken answer
     (seen with deepseek-v4-flash: now and then one item and done), not a reading: ask again."""
-    sbs = parse_step1(data, roles, sessions)
-    people = sum(r == "user" for r in roles)
-    covered = {b["sources"][-1] for b in sbs if b["move"]}
-    if people >= 2 and len(covered) * 2 < people:
-        raise ValueError(f"SBs for {len(covered)} of the person's {people} messages")
+    prof = _resolve_profile_enum(compile_profile)
+    policy = PROFILE_POLICIES[prof]
+    sbs = parse_step1(data, roles, sessions, texts=texts, compile_profile=prof)
+    people = [i for i, r in enumerate(roles) if r == "user"]
+    if prof == CompileProfile.LEGACY:
+        covered = {b["sources"][-1] for b in sbs if b["move"]}
+        if len(people) >= 2 and len(covered) * 2 < len(people):
+            raise ValueError(f"SBs for {len(covered)} of the person's {len(people)} messages")
+        return
+    if policy.min_user_span_coverage > 0.0 and people:
+        substantive = [
+            i for i in people
+            if not texts or not _COMPANION_GREETING_RE.match((texts[i] or "").strip())
+        ]
+        covered = {i for b in sbs for i in b["sources"] if roles[i] == "user"}
+        covered_sub = len(covered & set(substantive))
+        if substantive and (covered_sub / len(substantive)) < policy.min_user_span_coverage:
+            min_pct = int(policy.min_user_span_coverage * 100)
+            raise ValueError(
+                f"companion profile requires >= {min_pct}% user coverage "
+                f"(covered {covered_sub}/{len(substantive)})"
+            )
+    if policy.enable_final_retry_numeric_scrub:
+        sb_texts = [f"{b['situation']} {b['move']}".strip() for b in sbs]
+        num_errs = find_forbidden_number_violations(
+            sb_texts, technical=(prof == CompileProfile.WORK)
+        )
+        if num_errs:
+            raise NumericOnlyViolation("; ".join(num_errs))
 
 
 def tail_start(
@@ -1088,6 +1346,7 @@ def step1_prompt_topic(
     steps: list[str] | None = None,
     *,
     interleaved: bool = False,
+    compile_profile: str | CompileProfile | None = None,
 ) -> str:
     """The chat scene's step 1 (STEP1_TOPIC): NEW messages are M1, M2 ... in order. ``blocks``:
     it asks for block numbers. ``steps``: the earlier steps it may link to (STEPS, N1 ... in
@@ -1104,6 +1363,11 @@ def step1_prompt_topic(
     if interleaved:
         marker = "\nSTEPS"
         template = template.replace(marker, _INTERLEAVED_NOTE[lang] + marker, 1)
+    prof = _resolve_profile_enum(compile_profile)
+    if prof == CompileProfile.WORK:
+        template = template.replace("\nSTEPS", WORK_PROFILE_NOTE[lang] + "\nSTEPS", 1)
+    elif prof == CompileProfile.COMPANION:
+        template = template.replace("\nSTEPS", COMPANION_PROFILE_NOTE[lang] + "\nSTEPS", 1)
     return template.format(
         settlement_rule=SETTLEMENT_RULE[lang],
         cap=ANSWER_SBS,
@@ -1734,6 +1998,7 @@ def check_step1_chat(
     analysis_same: Sequence[tuple[int, int]] | None = None,
     speakers: Sequence[str] | None = None,
     interleaved: bool = False,
+    compile_profile: str | CompileProfile | None = None,
 ) -> None:
     """A broken answer (seen: one item and done) leaves most of the person's messages without an SB
     and never reaches the last message before its stop: ask again. Only the messages before the
@@ -1822,14 +2087,53 @@ def check_step1_chat(
             )
     people = [i for i, r in enumerate(roles[:done]) if r == "user"]
     covered = {i for b in sbs for i in b["sources"]}
-    if (
-        len(people) >= 2
-        and sum(i in covered for i in people) * 2 < len(people)
-        and len(roles[:done]) - 1 not in covered
-    ):
-        raise ValueError(
-            f"SBs cover {sum(i in covered for i in people)} of the person's {len(people)} messages"
+    prof = _resolve_profile_enum(compile_profile)
+    policy = PROFILE_POLICIES[prof]
+    if prof == CompileProfile.LEGACY:
+        if (
+            len(people) >= 2
+            and sum(i in covered for i in people) * 2 < len(people)
+            and len(roles[:done]) - 1 not in covered
+        ):
+            covered_people = sum(i in covered for i in people)
+            raise ValueError(
+                f"SBs cover {covered_people} of the person's {len(people)} messages"
+            )
+        return
+    if not policy.allow_zero_user_outcome_sb and people:
+        spks = list(speakers) if speakers is not None else [""] * len(roles)
+        for sb in sbs:
+            if sb["sources"] and all(
+                roles[i] == "assistant" and not spks[i] for i in sb["sources"]
+            ):
+                raise ValueError(
+                    "Orphan 0-user pure-assistant SB is forbidden under companion profile"
+                )
+    if policy.min_user_span_coverage > 0.0 and people:
+        substantive = [
+            i for i in people
+            if not texts or not _COMPANION_GREETING_RE.match((texts[i] or "").strip())
+        ]
+        if substantive:
+            cov_ratio = sum(i in covered for i in substantive) / len(substantive)
+            if cov_ratio < policy.min_user_span_coverage:
+                covered_sub = sum(i in covered for i in substantive)
+                min_pct = int(policy.min_user_span_coverage * 100)
+                raise ValueError(
+                    f"SBs cover {covered_sub} of {len(substantive)} "
+                    f"substantive user messages ({cov_ratio:.0%} < {min_pct}%)"
+                )
+    if policy.enable_final_retry_numeric_scrub:
+        raw_texts = [
+            str(item.get("text", ""))
+            for item in (data if isinstance(data, list) else [])
+            if isinstance(item, dict)
+        ]
+        num_errs = find_forbidden_number_violations(
+            raw_texts, technical=(prof == CompileProfile.WORK)
         )
+        if num_errs:
+            raise NumericOnlyViolation("; ".join(num_errs))
 
 
 # one "key": "value" per line, the value copied from the raw text (code holds quotes the model

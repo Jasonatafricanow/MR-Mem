@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mr_mem.contracts.compile_profile import (
+    PROFILE_POLICIES,
+    parse_compile_profile,
+    resolve_scope_compile_profile,
+)
 from mr_mem.integrations.path_a_read import ReadPolicy
 
 POLICY_PROFILES = ("aml_benchmark", "production_assistant")
@@ -117,12 +122,38 @@ class RuntimeConfig:
     # the person never stated). {"base_url" | "base_url_env", "api_key_env", "model", "timeout",
     # "workers", "hits"}; None: off
     decision: dict[str, Any] | None = None
+    # Compile profile routing ("work" | "companion" | "legacy" | None -> legacy fallback).
+    # When resolved to "work" or "companion", raw_base=True is automatically guaranteed as the
+    # raw sub-span hybrid retrieval safety net.
+    compile_profile: str | None = None
+    # Optional per-scope / per-user_id compile profile map supporting exact keys or "prefix*"
+    # globs (e.g. {"work:*": "work", "coding:*": "work", "companion:*": "companion"}).
+    scope_compile_profiles: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         if type(self.tz_minutes) is not int or not -840 <= self.tz_minutes <= 840:
             raise ValueError("tz_minutes must be an integer in [-840, 840]")
         if self.scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
+        if self.compile_profile is not None:
+            parse_compile_profile(self.compile_profile)
+        if self.scope_compile_profiles is not None:
+            if not isinstance(self.scope_compile_profiles, dict):
+                raise ValueError("scope_compile_profiles must be a JSON object")
+            for scope_key, mapped_prof in self.scope_compile_profiles.items():
+                if not isinstance(scope_key, str) or not scope_key.strip():
+                    raise ValueError("scope_compile_profiles keys must be nonempty strings")
+                parse_compile_profile(mapped_prof)
+        resolved_default = resolve_scope_compile_profile(
+            store_default=self.compile_profile,
+            scene_fallback=self.scene,
+        )
+        needs_raw_base = resolved_default.force_raw_base_fallback or any(
+            PROFILE_POLICIES[parse_compile_profile(v)].force_raw_base_fallback
+            for v in (self.scope_compile_profiles or {}).values()
+        )
+        if needs_raw_base and not self.raw_base:
+            object.__setattr__(self, "raw_base", True)
         if self.line_read is not None:
             from mr_mem_aml.line_read import LineReadPolicy
 

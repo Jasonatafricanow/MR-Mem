@@ -256,6 +256,7 @@ class MrMemClient:
         session_id: str,
         request_id: str | None = None,
         user_id: str | None = None,
+        compile_profile: str | None = None,
     ) -> dict[str, Any]:
         uid = self._resolve_user_id(user_id)
         if not isinstance(session_id, str) or not session_id.strip():
@@ -290,13 +291,23 @@ class MrMemClient:
         elif not isinstance(req_id, str) or not req_id.strip():
             raise MrMemValidationError("request_id must be a nonempty string")
 
-        body = {
+        body: dict[str, Any] = {
             "request_id": req_id,
             "user_id": uid,
             "session_id": session_id,
             "messages": normalized,
         }
-        receipt = self._request("POST", "/add", payload=body)
+        extra_headers: dict[str, str] | None = None
+        if compile_profile is not None:
+            from mr_mem.contracts.compile_profile import parse_compile_profile
+
+            try:
+                prof = parse_compile_profile(compile_profile)
+            except ValueError as exc:
+                raise MrMemValidationError(str(exc)) from exc
+            body["compile_profile"] = prof.value
+            extra_headers = {"X-MRMem-Compile-Profile": prof.value}
+        receipt = self._request("POST", "/add", payload=body, extra_headers=extra_headers)
         if (
             receipt.get("success") is not True
             or receipt.get("request_id") != req_id
@@ -315,6 +326,7 @@ class MrMemClient:
         turn_id: str | None = None,
         occurred_at: int | float | datetime | str | None = None,
         user_id: str | None = None,
+        compile_profile: str | None = None,
     ) -> dict[str, Any]:
         if occurred_at is None:
             ts_ms: int | None = int(datetime.now(UTC).timestamp() * 1000)
@@ -333,6 +345,7 @@ class MrMemClient:
             session_id=session_id,
             request_id=turn_id,
             user_id=user_id,
+            compile_profile=compile_profile,
         )
 
     def search(
