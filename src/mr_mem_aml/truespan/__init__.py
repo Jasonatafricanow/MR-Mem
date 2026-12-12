@@ -23,6 +23,10 @@ from mr_mem_aml.truespan.contract import (
     sanitize_sb_text_numbers,
     strip_reasoning_think_tags,
 )
+from mr_mem_aml.truespan.dual_subspace import (
+    build_process_nav_index_artifacts,
+    delexicalize_to_process_skeleton,
+)
 from mr_mem_aml.truespan.engine import (
     SaturatedBM25,
     SimpleBM25,
@@ -67,11 +71,13 @@ __all__ = [
     "TrueSpanReadout",
     "TrueSpanStore",
     "allows_state_mutation",
+    "build_process_nav_index_artifacts",
     "build_repair_prompt",
     "build_window_prompt",
     "chunk_exchange_windows",
     "close_orphan_assistant_evidence",
     "compute_whitened_null_z",
+    "delexicalize_to_process_skeleton",
     "dewrap_query",
     "extract_noop_span_ids",
     "hybrid_norm_score",

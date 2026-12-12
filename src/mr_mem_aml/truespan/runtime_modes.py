@@ -664,6 +664,7 @@ class DynamicSessionRuntime:
         *,
         known_cutoff: str = "2099-12-31T23:59:59Z",
         auto_wire_high_conf_after: bool = False,
+        enable_process_nav: bool = False,
     ) -> dict[str, Any]:
         """Zero-LLM background idle / sleep consolidation running Stage D BitemporalA4RRuntime."""
         facets_snapped = 0
@@ -706,11 +707,13 @@ class DynamicSessionRuntime:
         sibs: dict[int, set[int]] = defaultdict(set)
         uncovered_drift_pairs: list[dict[str, Any]] = []
         mature_line_count = 0
+        mature_lines_snap: tuple[Any, ...] = ()
 
         if len(b_blocks) >= 2:
             rt = BitemporalA4RRuntime(encode_matter_fn=self.encode_fn)
             rt.add_blocks(b_blocks)
             snap = rt.snapshot_at(known_cutoff)
+            mature_lines_snap = snap.mature_lines
             mature_line_count = len(snap.mature_lines)
 
             existing_edges = {
@@ -761,11 +764,17 @@ class DynamicSessionRuntime:
         prev_idx = self._last_consolidated_sb_idx
         self._last_consolidated_sb_idx = len(self.store.blocks)
         self._readout_cache = None
+        proc_nav_s2_nodes = 0
+        if enable_process_nav and self.store.blocks:
+            ro = self.readout()
+            ro.build_process_nav_index(b_blocks=b_blocks, mature_lines=mature_lines_snap)
+            proc_nav_s2_nodes = len(ro.surface2_proc_siblings)
         return {
             "consolidated_from_sb_idx": prev_idx,
             "consolidated_to_sb_idx": self._last_consolidated_sb_idx,
             "facets_snapped": facets_snapped,
             "mature_lines": mature_line_count,
+            "process_nav_surface2_nodes": proc_nav_s2_nodes,
             "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
         }
 
@@ -776,8 +785,9 @@ class DynamicSessionRuntime:
         z_sig: float = 3.8,
         z_span_or: float | None = 5.15,
         z_dir_or: float | None = 4.55,
+        z_proc_or: float | None = None,
     ) -> dict[str, Any]:
-        """Unbounded v4.1 pure-mechanism readout leveraging consolidate_sleep() trajectories."""
+        """Unbounded pure-mechanism readout leveraging consolidate_sleep() trajectories."""
         if not self.store.blocks:
             return {"sb_indices": [], "span_indices": [], "raw_fallback_span_indices": []}
         return self.readout().retrieve_pure_mechanism(
@@ -785,5 +795,6 @@ class DynamicSessionRuntime:
             z_sig=z_sig,
             z_span_or=z_span_or,
             z_dir_or=z_dir_or,
+            z_proc_or=z_proc_or,
             stage_d_siblings=self._cached_stage_d_siblings or None,
         )
