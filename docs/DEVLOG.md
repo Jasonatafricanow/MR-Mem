@@ -175,6 +175,14 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - 在稀疏 `V_matter` 门控（`matter_seed_count <= 3`，全集仅命中 6 题，精准囊括全部 3 道零分题）与 `z_proc_or = 4.6 / 4.8` 下，单臂取得 **`MeanTok = 31,259 (+1,198)`、`Med = 22,777 (<= 23,500)`、`SpRec = 76.47% (+1.67 pp)`、`FullQ = 30/60 (50.00%)`、`Contam = 50.00%`、`TombLeak = 0`、`NoopLeak = 0`、`Reg41 = 0`**，首次打穿 **`SLQ-HARD-49`（`0.00 → 0.33`，独立 `m = 1` 块 `N570` 以 `z_proc = 8.42` 唤醒）**并同步保持 **`SLQ-HARD-21`（`0.00 → 0.67`）**，通过门禁 1/2/3/5。
 3. **门禁 4 终审止损（NO-GO，不启动 120 包盲评）**：保留臂 `+ProcNavIntraSB`（`76.47%`、`FullQ = 30/60`）距门禁 4（`>= 77.94%`、`FullQ >= 31/60`）仍差 `1.47 pp` 与 `1` 题（即使超预算叠加机制 A 也仅 `77.16% / 30/60` 且触发门禁 1 体积红线）。证实纯零 LLM 规则去实体已达自然语言表达上限，剩余两处长尾（`SLQ-HARD-49` 其余 2 块深层同构改写与 `SLQ-HARD-07` 稀疏 `V_matter` 入口）需留待后续单批慢路径 LLM 统一去实体投影（`build_llm_delexicalize_unified_prompt`）真机实验再验，本次按事前协议止损并独立归档于 `exp/v42.1-sym-owner-and-sb-vprocess`。
 
+### 12-12 续三：`exp/v42.2-oneshot-llm-vprocess` 一枪定音慢路径 LLM 去实体投影门禁归档（NO-GO 封存）
+
+严格遵循“锁死参数、一枪定音（One-Shot Gate）、零调参、零二刷”反过拟合纪律，在独立分支 `exp/v42.2-oneshot-llm-vprocess` 上对全库 `1,059` 个活跃 SB（按 `5` 批经 `scrub_egress_text` 脱敏，总输入约 `118.5k` tok，经 `agy --model gemini-4-hydrogen-low` 单次并发完成，`1,059 / 1,059` 零缺失解析、0 重复模板）执行 `build_llm_delexicalize_unified_prompt` 统一去实体投影，并在锁死参数（`matter_seed_count <= 3`, `z_proc_or = 4.6`, `s2_proc_sib_z = 2.5`）下执行唯一一次 60 题门禁评测：
+
+- **实测结果**：相对 `v4.1.1 Base`（`MeanTok = 30,061`, `Med = 21,146`, `SpRec = 74.80%`, `FullQ = 30/60`），`+LLM-ProcNav-OneShot` 仅取得 **`MeanTok = 30,253 (+192)`、`Med = 21,146 (+0)`、`SpRec = 75.36% (+0.56 pp)`、`FullQ = 30/60 (+0)`、`Contam = 50.00%`、`TombLeak = 0`、`NoopLeak = 0`、`Reg41 = 0`**（仅 `SLQ-HARD-21` 由 `0.00 → 0.33`，`H2` 由 `70.28% → 73.06%`，`SLQ-HARD-07 / 49` 均为 `0.00`）。
+- **机理定性**：抽检输出表明，低思考单批模型（`gemini-4-hydrogen-low`，每批 212 块）在批量去实体时仍高度停留在同域复述层并残余具体业务名词（如“健康检查端点 / 五只在线突破标的 / 运动与维生素”），未能自动抽象为跨领域共用的上位关系不变量，因此在 `BAAI/bge-small-zh-v1.5` 空间内仍呈正交分布。
+- **终审裁决（`NO_GO_ARCHIVE`）**：门禁 1/2/3 通过，**门禁 4 未通过（`75.36% < 77.94%`, `30/60 < 31/60`）**。严格执行一枪定音原则，不做任何提示词或阈值二次微调，就地封存 `exp/v42.2` 实验线，确认 **`82.76%`（`TrueSpan v4.1 / v4.1.1`）即为 `BAAI/bge-small-zh-v1.5` 底座上的第一阶段机制上限**，后续研发全面转入 `feat/truespan-v41-unified → dev` 合流与 `mr-mem-mcp / Agent-WorkBench` 真实生产接线。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。

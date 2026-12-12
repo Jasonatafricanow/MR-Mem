@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -587,9 +587,23 @@ def build_llm_delexicalize_unified_prompt(
         "1. Strip ALL concrete domain nouns, project/product names, filenames, IPs, symbols, and numbers.\n"
         "2. Write plain natural prose matching how a user asks about abstract patterns — DO NOT use "
         "`[...]` brackets or `->` arrows.\n"
-        '3. Output strict JSON: `{"id": "自然语言抽象机制短句", ...}`.\n\n'
+        "3. For routine factual notes without failure or pivot, write a brief natural delexicalized "
+        "activity summary (10-20 chars, varied to match the action — do NOT emit identical boilerplate).\n"
+        '4. Output ONLY a valid JSON object mapping EVERY input id to its string: `{"N1": "...", ...}`.\n\n'
         f"{joined}\n"
     )
+
+
+def strip_syntax_entities(text: str) -> str:
+    """Pure syntactic delexicalizer (zero rules/templates): strips concrete paths, code
+    identifiers, ASCII tech tokens, IPs, dates, and numbers while preserving natural prose."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    for pat in _SYNTAX_ENTITY_STRIP_PATS:
+        cleaned = pat.sub(" ", cleaned)
+    cleaned = re.sub(r"[\"'“”‘’()（）\[\]【】<>《》|\\/:;；,，。！？!?]+", " ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 def delexicalize_to_process_natural(
@@ -666,6 +680,7 @@ def build_process_nav_index_artifacts(
     neighbor_contexts: Sequence[str] = (),
     b_blocks: Sequence[BitemporalBlock] = (),
     mature_lines: Sequence[LineTrajectory] = (),
+    custom_process_sigs: Mapping[str, str] | None = None,
     max_matter_cos: float = 0.35,
     min_proc_cos: float = 0.72,
     max_s2_neighbors_per_sb: int = 8,
@@ -673,8 +688,9 @@ def build_process_nav_index_artifacts(
     """Offline slow-path builder for natural-language V_process embeddings & cross-domain Surface-2.
 
     Covers BOTH mature Lines (`m >= 3`) AND standalone intra-SB tension blocks (`m = 1..2`),
-    while restricting Surface-2 cross-domain sibling edges to non-trivial mechanism blocks
-    satisfying `centered_matter_cos < max_matter_cos` (0.35).
+    accepting optional slow-path single-batch LLM `custom_process_sigs` while restricting
+    Surface-2 cross-domain sibling edges to non-trivial mechanism blocks satisfying
+    `centered_matter_cos < max_matter_cos` (0.35).
     """
     n = len(sb_texts)
     if n == 0:
@@ -696,14 +712,20 @@ def build_process_nav_index_artifacts(
             for bid in ln.block_ids:
                 line_ctx_by_bid.setdefault(bid, joined)
 
+    routine_sentinels = {"", "常规进展记录", "阶段状态观测与常规推进"}
     proc_sigs: list[str] = []
     nontrivial = np.zeros(n, dtype=np.float32)
     for idx, txt in enumerate(sb_texts):
         bid = block_ids[idx] if idx < len(block_ids) else ""
-        nb_ctx = neighbor_contexts[idx] if idx < len(neighbor_contexts) else ""
-        ln_ctx = line_ctx_by_bid.get(bid, "")
-        merged_ctx = f"{nb_ctx} {ln_ctx}".strip()
-        sig, is_nt = delexicalize_to_process_natural(txt, neighbor_context=merged_ctx)
+        if custom_process_sigs is not None and bid in custom_process_sigs:
+            raw_sig = (custom_process_sigs[bid] or "").strip()
+            sig = raw_sig if raw_sig else "常规进展记录"
+            is_nt = sig not in routine_sentinels and len(sig) >= 8
+        else:
+            nb_ctx = neighbor_contexts[idx] if idx < len(neighbor_contexts) else ""
+            ln_ctx = line_ctx_by_bid.get(bid, "")
+            merged_ctx = f"{nb_ctx} {ln_ctx}".strip()
+            sig, is_nt = delexicalize_to_process_natural(txt, neighbor_context=merged_ctx)
         proc_sigs.append(sig)
         if is_nt and active_sb_mask[idx] > 0:
             nontrivial[idx] = 1.0
