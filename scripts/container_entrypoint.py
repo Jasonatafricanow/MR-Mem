@@ -82,7 +82,8 @@ def load_effective_config(
                     dec_cfg["base_url"] = base_url
                 if base_url_env:
                     dec_cfg["base_url_env"] = base_url_env
-                if (api_key_env := _env_value(source_env, "MR_MEM_DECISION_API_KEY_ENV")) is not None:
+                api_key_env = _env_value(source_env, "MR_MEM_DECISION_API_KEY_ENV")
+                if api_key_env is not None:
                     dec_cfg["api_key_env"] = api_key_env
                 if (model := _env_value(source_env, "MR_MEM_DECISION_MODEL")) is not None:
                     dec_cfg["model"] = model

@@ -46,12 +46,13 @@ def _is_ssl_verify_error(exc: BaseException) -> bool:
 
 
 def _urlopen(request: urllib.request.Request, *, timeout: float):
-    ctx = _ssl_context()
+    ctx = _ssl_context() if request.type == "https" else None
     try:
         return urllib.request.urlopen(request, timeout=timeout, context=ctx)
     except (urllib.error.URLError, ssl.SSLError) as exc:
         if (
-            not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))
+            request.type == "https"
+            and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))
             and _is_ssl_verify_error(exc)
         ):
             fallback = _ssl_context(force_certifi=True)

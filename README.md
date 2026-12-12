@@ -128,8 +128,12 @@ docker run -d --name mr-mem \
 | `DASHSCOPE_API_KEY` | *(required)* | Embedding provider API key |
 | `MR_MEM_SCOPE_MODE` | `per_user` | Tenant isolation mode applied at startup before key checks |
 | `MR_MEM_POLICY_PROFILE` | `production_assistant` | Retrieval & readout policy profile |
+| `MR_MEM_COMPILE_PROFILE` | `legacy` (`work` / `companion` / `legacy`) | Default compile profile (`work` and `companion` enforce `raw_base=true`; overridable per scope or via `X-MRMem-Compile-Profile`) |
 | `MR_MEM_LINE_PROFILE` | `elastic` | Line readout profile (`elastic` default) |
-| `MR_MEM_DECISION` | `off` | Optional decision reranker switch (`off` / `on`) |
+| `MR_MEM_DECISION` | `off` | Optional decision reranker switch (`off` / `on`; when `on`, supports `MR_MEM_DECISION_BASE_URL`, `MR_MEM_DECISION_API_KEY_ENV`, `MR_MEM_DECISION_MODEL`) |
+| `MR_MEM_COMPILE_BEFORE_SEARCH` | `true` | Flush pending compile window before serving `/search` (`true` / `false`) |
+| `MR_MEM_SEARCH_CLOSES_TAIL` | `true` | Allow `/search` to close the open background tail window (`true` / `false`) |
+| `MRMEM_COMPILE_CONCURRENCY` | `1` | Max concurrent background compile workers |
 | `MR_MEM_TZ_MINUTES` | `480` | Local timezone offset in minutes (e.g. `480` for UTC+8) |
 
 ## AML 2026: results and cost

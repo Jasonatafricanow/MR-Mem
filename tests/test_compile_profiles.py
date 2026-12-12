@@ -21,9 +21,9 @@ from mr_mem.contracts import (
     resolve_scope_compile_profile,
     scrub_forbidden_numbers_lossless,
 )
-from mr_mem.mcp_server import MrMemMcpServer, _EmbeddedBackend, main as mcp_main
-from mr_mem_aml import moves
-from mr_mem_aml.compiler import SemanticCompiler
+from mr_mem.mcp_server import MrMemMcpServer, _EmbeddedBackend
+from mr_mem.mcp_server import main as mcp_main
+from mr_mem_aml.compiler import CompileError, SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import InvalidRequest, MemoryRuntime, validate_add
 from mr_mem_aml.server import RuntimeHost, build_server
@@ -273,7 +273,7 @@ def test_work_vs_companion_vs_legacy_moves_gating_chat_scene() -> None:
     compiler_comp = SemanticCompiler(
         backend_comp, scene="chat", compile_profile="companion", attempts=1
     )
-    with pytest.raises(Exception):
+    with pytest.raises(CompileError):
         compiler_comp.compile(tuple(records), ())
     assert "compile_profile=companion" in backend_comp.prompts[0]
 
@@ -314,7 +314,8 @@ def test_final_retry_lossless_numeric_scrub_preserves_topology_edges() -> None:
         "STOP: end\n"
     )
 
-    # Two attempts both emit forbidden numbers: attempt 1 retries, attempt 2 (final) scrubs losslessly
+    # Two attempts both emit forbidden numbers: attempt 1 retries,
+    # attempt 2 (final) scrubs losslessly
     backend = _ScriptedBackend([numeric_answer, numeric_answer])
     compiler = SemanticCompiler(backend, scene="chat", compile_profile="work", attempts=2)
     blocks = compiler.compile(
@@ -457,7 +458,8 @@ def test_mcp_server_compile_profile_cli_env_schema_and_passthrough(
     monkeypatch.setattr("sys.stdin", io.StringIO('{"jsonrpc":"2.0","id":10,"method":"ping"}\n'))
     cap_out2 = io.StringIO()
     monkeypatch.setattr("sys.stdout", cap_out2)
-    assert mcp_main(["--data-dir", str(tmp_path / "cli_arg"), "--compile-profile", "companion"]) == 0
+    rc2 = mcp_main(["--data-dir", str(tmp_path / "cli_arg"), "--compile-profile", "companion"])
+    assert rc2 == 0
     assert json.loads(cap_out2.getvalue().strip())["id"] == 10
 
     backend = _EmbeddedBackend(data_dir=str(tmp_path), compile_profile="work")

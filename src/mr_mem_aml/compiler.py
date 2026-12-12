@@ -580,7 +580,8 @@ class SemanticCompiler:
                 data = extract(raw)
                 check(data)
                 return data
-            except move_mode.NumericOnlyViolation as exc:
+            except move_mode.NumericOnlyViolation as num_exc:
+                err: Exception = num_exc
                 if (
                     attempt_idx == self.attempts - 1
                     and scrub_on_final_numeric is not None
@@ -591,8 +592,8 @@ class SemanticCompiler:
                             check(data)
                             return data
                         except (ValueError, TypeError) as post_exc:
-                            exc = post_exc
-                last = str(exc)
+                            err = post_exc
+                last = str(err)
                 if last not in errors:
                     errors.append(last)
                 prior = [e for e in errors if e != last]
@@ -737,7 +738,11 @@ class SemanticCompiler:
         effective_profile = (
             parse_compile_profile(compile_profile)
             if compile_profile is not None
-            else (self.compile_profile if self.compile_profile is not None else CompileProfile.LEGACY)
+            else (
+                self.compile_profile
+                if self.compile_profile is not None
+                else CompileProfile.LEGACY
+            )
         )
         policy = PROFILE_POLICIES[effective_profile]
         scrub_fn = (

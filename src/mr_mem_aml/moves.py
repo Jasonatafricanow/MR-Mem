@@ -420,12 +420,15 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
 
 
 _WORK_CONTINUATION_ACK_RE = re.compile(
-    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|好[，, ]*继续|行[，, ]*继续|可以[，, ]*继续|按这个(?:来|改|推进)|"
-    r"go ahead|continue|proceed|keep going|looks good,? continue|lgtm,? continue|run (?:it|tests)|next)[,!.，。！？\s]*$",
+    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|好[，, ]*继续|行[，, ]*继续|"
+    r"可以[，, ]*继续|按这个(?:来|改|推进)|"
+    r"go ahead|continue|proceed|keep going|looks good,? continue|lgtm,? continue|"
+    r"run (?:it|tests)|next)[,!.，。！？\s]*$",
     re.IGNORECASE,
 )
 _COMPANION_GREETING_RE = re.compile(
-    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
+    r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|"
+    r"好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
     re.IGNORECASE,
 )
 
@@ -453,10 +456,14 @@ _TECH_EXTRA_FORBIDDEN_NUM_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "git commit SHA",
     ),
-    (re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE), "line number"),
+    (
+        re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE),
+        "line number",
+    ),
     (
         re.compile(
-            r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
+            r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|"
+            r"chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
             re.IGNORECASE,
         ),
         "measurement unit",
@@ -468,20 +475,31 @@ WORK_PROFILE_NOTE = {
         "\n## 工作编译偏好（compile_profile=work：编程 Build 与文字类工作统一双轴契约）\n"
         "- 轴 A（客观推进断面）：完成了什么 → 遇到什么真阻碍／证伪及如何解决 → 当前停在哪。\n"
         "- 轴 B（人侧决策思考）：人的取舍决策、架构／结构设计与原创思考。\n"
-        "- 允许 0 人侧切片产出块（例如人只敲「继续」时，信息量在助手实际落地产出中），免除 >=88% 人侧覆盖率限制。\n"
-        "- 过程噪音治理：连敲「继续」、改措辞拉扯、中间工具试错与全绿例行巡检坍缩为 NOOP / SKIP，不生成冗余 SB；"
+        "- 允许 0 人侧切片产出块（例如人只敲「继续」时，信息量在助手实际落地产出中），"
+        "免除 >=88% 人侧覆盖率限制。\n"
+        "- 过程噪音治理：连敲「继续」、改措辞拉扯、中间工具试错与全绿例行巡检坍缩为 "
+        "NOOP / SKIP，不生成冗余 SB；"
         "未绑定的细枝末节由 raw_base 原文子切片混合检索兜底。\n"
-        "- 边类型正交隔离：严格区分同节点状态修订覆盖 updates（如参数连改三次折叠为单节点修订）与有向推进轨迹步 after。\n"
-        "- SB 文本保留模块名／文件名／核心概念，禁写具体小数指标、提交 SHA、行号、耗时／字节单位、金额、百分比与具体日期。\n"
+        "- 边类型正交隔离：严格区分同节点状态修订覆盖 updates（如参数连改三次折叠为"
+        "单节点修订）与有向推进轨迹步 after。\n"
+        "- SB 文本保留模块名／文件名／核心概念，禁写具体小数指标、提交 SHA、行号、"
+        "耗时／字节单位、金额、百分比与具体日期。\n"
     ),
     "en": (
-        "\n## Work Compile Profile (compile_profile=work: unified Coding + Writing 2-axis contract)\n"
-        "- Axis A (objective progression): what was completed -> genuine blocker/falsification & resolution -> current stopping point.\n"
-        "- Axis B (human decisions): explicit trade-offs, architectural/editorial design choices, and original theses.\n"
-        "- Zero-user outcome SBs are allowed (when the user only says 'continue', capture the assistant's decisive outcome); >=88% user coverage is waived.\n"
-        "- Collapse 'continue' acks, wording churn, intermediate tool retries, and routine all-green checks to NOOP/SKIP; raw_base hybrid search covers details.\n"
-        "- Strictly separate same-node revisions (updates) from directed trajectory steps (after).\n"
-        "- Keep module/file/concept identifiers in SB text; forbid raw decimals, commit SHAs, line numbers, latency/size units, currency, percentages, and dates.\n"
+        "\n## Work Compile Profile (compile_profile=work: unified Coding + Writing 2-axis"
+        " contract)\n"
+        "- Axis A (objective progression): what was completed -> genuine"
+        " blocker/falsification & resolution -> current stopping point.\n"
+        "- Axis B (human decisions): explicit trade-offs, architectural/editorial design"
+        " choices, and original theses.\n"
+        "- Zero-user outcome SBs are allowed (when the user only says 'continue', capture"
+        " the assistant's decisive outcome); >=88% user coverage is waived.\n"
+        "- Collapse 'continue' acks, wording churn, intermediate tool retries, and routine"
+        " all-green checks to NOOP/SKIP; raw_base hybrid search covers details.\n"
+        "- Strictly separate same-node revisions (updates) from directed trajectory steps"
+        " (after).\n"
+        "- Keep module/file/concept identifiers in SB text; forbid raw decimals, commit"
+        " SHAs, line numbers, latency/size units, currency, percentages, and dates.\n"
     ),
 }
 
@@ -490,21 +508,28 @@ COMPANION_PROFILE_NOTE = {
         "\n## 个人陪伴编译偏好（compile_profile=companion）\n"
         "- 重点保留具体个人事项、生活偏好、关系事件、定性状态变化与独立复现类别（Surface-3）。\n"
         "- 严格遵守人侧有效发言覆盖率 >=88%，禁止无用户锚点的纯助手块。\n"
-        "- 例行只读绿灯巡检标 NOOP，通用客套辅导标 SKIP；updates 单向追新，forgets 墓碑归档零泄漏。\n"
-        "- SB 文本禁写金额、时刻、百分比、4 位年份与具体日历日期（具体数值留在原文由 raw_base 检索兜底）。\n"
+        "- 例行只读绿灯巡检标 NOOP，通用客套辅导标 SKIP；updates 单向追新，"
+        "forgets 墓碑归档零泄漏。\n"
+        "- SB 文本禁写金额、时刻、百分比、4 位年份与具体日历日期（具体数值留在原文由 "
+        "raw_base 检索兜底）。\n"
     ),
     "en": (
         "\n## Companion Compile Profile (compile_profile=companion)\n"
-        "- Retain concrete personal matters, lifestyle preferences, relationship events, qualitative state changes, and independent recurrence categories.\n"
-        "- Enforce >=88% substantive user-turn coverage and forbid orphan 0-user pure-assistant SBs.\n"
-        "- Mark routine read-only all-green checks NOOP and generic boilerplate SKIP; use monotonic updates and zero-leakage forgets.\n"
-        "- Forbid currency, clock times, percentages, 4-digit years, and calendar dates in SB text (raw_base retains exact numbers).\n"
+        "- Retain concrete personal matters, lifestyle preferences, relationship events,"
+        " qualitative state changes, and independent recurrence categories.\n"
+        "- Enforce >=88% substantive user-turn coverage and forbid orphan 0-user"
+        " pure-assistant SBs.\n"
+        "- Mark routine read-only all-green checks NOOP and generic boilerplate SKIP; use"
+        " monotonic updates and zero-leakage forgets.\n"
+        "- Forbid currency, clock times, percentages, 4-digit years, and calendar dates in"
+        " SB text (raw_base retains exact numbers).\n"
     ),
 }
 
 
 class NumericOnlyViolation(ValueError):
-    """Raised when SB validation fails solely because SB text embeds forbidden numeric/date literals."""
+    """Raised when SB validation fails solely because SB text embeds forbidden numeric/date
+    literals."""
 
 
 def is_work_continuation_ack(text: str) -> bool:
@@ -742,8 +767,14 @@ def parse_step1(
         raw_holder = str(m.get("holder") or "").strip().lower()
         raw_stance = str(m.get("stance") or "").strip().lower()
         stance = raw_stance if raw_stance in STANCE_KINDS else ""
-        holder = raw_holder if raw_holder in HOLD_KINDS else ("self" if is_user_anchor else "assistant")
-        u_raw = [texts[i]] if (is_user_anchor and i is not None and texts and 0 <= i < len(texts)) else ()
+        holder = (
+            raw_holder if raw_holder in HOLD_KINDS else ("self" if is_user_anchor else "assistant")
+        )
+        u_raw = (
+            [texts[i]]
+            if (is_user_anchor and i is not None and texts and 0 <= i < len(texts))
+            else ()
+        )
         can_mut = _allows_relation_mutation(raw_holder, raw_stance, move_txt or sit_txt, u_raw)
         can_fgt = _allows_relation_mutation(
             raw_holder, raw_stance, move_txt or sit_txt, u_raw, allow_polite_forget=True
@@ -801,14 +832,18 @@ def check_step1(
             if not texts or not _COMPANION_GREETING_RE.match((texts[i] or "").strip())
         ]
         covered = {i for b in sbs for i in b["sources"] if roles[i] == "user"}
-        if substantive and (len(covered & set(substantive)) / len(substantive)) < policy.min_user_span_coverage:
+        covered_sub = len(covered & set(substantive))
+        if substantive and (covered_sub / len(substantive)) < policy.min_user_span_coverage:
+            min_pct = int(policy.min_user_span_coverage * 100)
             raise ValueError(
-                f"companion profile requires >= {int(policy.min_user_span_coverage * 100)}% user coverage "
-                f"(covered {len(covered & set(substantive))}/{len(substantive)})"
+                f"companion profile requires >= {min_pct}% user coverage "
+                f"(covered {covered_sub}/{len(substantive)})"
             )
     if policy.enable_final_retry_numeric_scrub:
         sb_texts = [f"{b['situation']} {b['move']}".strip() for b in sbs]
-        num_errs = find_forbidden_number_violations(sb_texts, technical=(prof == CompileProfile.WORK))
+        num_errs = find_forbidden_number_violations(
+            sb_texts, technical=(prof == CompileProfile.WORK)
+        )
         if num_errs:
             raise NumericOnlyViolation("; ".join(num_errs))
 
@@ -2060,8 +2095,9 @@ def check_step1_chat(
             and sum(i in covered for i in people) * 2 < len(people)
             and len(roles[:done]) - 1 not in covered
         ):
+            covered_people = sum(i in covered for i in people)
             raise ValueError(
-                f"SBs cover {sum(i in covered for i in people)} of the person's {len(people)} messages"
+                f"SBs cover {covered_people} of the person's {len(people)} messages"
             )
         return
     if not policy.allow_zero_user_outcome_sb and people:
@@ -2081,9 +2117,11 @@ def check_step1_chat(
         if substantive:
             cov_ratio = sum(i in covered for i in substantive) / len(substantive)
             if cov_ratio < policy.min_user_span_coverage:
+                covered_sub = sum(i in covered for i in substantive)
+                min_pct = int(policy.min_user_span_coverage * 100)
                 raise ValueError(
-                    f"SBs cover {sum(i in covered for i in substantive)} of {len(substantive)} "
-                    f"substantive user messages ({cov_ratio:.0%} < {int(policy.min_user_span_coverage * 100)}%)"
+                    f"SBs cover {covered_sub} of {len(substantive)} "
+                    f"substantive user messages ({cov_ratio:.0%} < {min_pct}%)"
                 )
     if policy.enable_final_retry_numeric_scrub:
         raw_texts = [

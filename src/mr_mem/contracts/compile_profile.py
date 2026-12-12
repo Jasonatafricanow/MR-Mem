@@ -1,21 +1,26 @@
 """
-Per-Store and Per-Scope Compile Profile Contract for MR-Mem (`src/mr_mem/contracts/compile_profile.py`).
+Per-Store and Per-Scope Compile Profile Contract for MR-Mem
+(`src/mr_mem/contracts/compile_profile.py`).
 
-Unifies Coding (`Build`) and Writing (`文字类工作`) under the lean 2-axis `work` profile while keeping
-`companion` for personal/lifestyle chat and `legacy` for 100% byte-identical Gen-1 (`v0.1.0-gen1`) benchmark replay.
+Unifies Coding (`Build`) and Writing (`文字类工作`) under the lean 2-axis `work` profile while
+keeping `companion` for personal/lifestyle chat and `legacy` for 100% byte-identical Gen-1
+(`v0.1.0-gen1`) benchmark replay.
 """
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-import re
-from typing import Mapping
 
 
 class CompileProfile(StrEnum):
-    LEGACY = "legacy"          # Preserves v0.1.0-gen1 / Arm 10b (63.02) 122/122 zero-diff behavior
-    COMPANION = "companion"    # Personal/lifestyle chat: >=88% user coverage, 0-user SB ban, personal habit/event retention
-    WORK = "work"              # Coding (Build) & Writing: 2-axis outcome+decision skeleton, drops headcount shackles, forces raw_base=True
+    # Preserves v0.1.0-gen1 / Arm 10b (63.02) 122/122 zero-diff behavior
+    LEGACY = "legacy"
+    # Personal/lifestyle chat: >=88% user coverage, 0-user SB ban, personal habit/event retention
+    COMPANION = "companion"
+    # Coding (Build) & Writing: 2-axis outcome+decision skeleton, forces raw_base=True
+    WORK = "work"
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +78,11 @@ _ALIASES: dict[str, CompileProfile] = {
 }
 
 
-def parse_compile_profile(value: str | CompileProfile | None, *, default: CompileProfile = CompileProfile.LEGACY) -> CompileProfile:
+def parse_compile_profile(
+    value: str | CompileProfile | None,
+    *,
+    default: CompileProfile = CompileProfile.LEGACY,
+) -> CompileProfile:
     if value is None:
         return default
     if isinstance(value, CompileProfile):
@@ -95,9 +104,11 @@ def resolve_scope_compile_profile(
     """
     Deterministic precedence for compile profile resolution:
     1. Per-request explicit override (`memory_add(compile_profile=...)` / HTTP header)
-    2. Per-scope / per-tenant mapping in `RuntimeConfig.scope_compile_profiles[user_id]` (supports exact or prefix `work:*` match)
+    2. Per-scope / per-tenant mapping in `RuntimeConfig.scope_compile_profiles[user_id]`
+       (supports exact or prefix `work:*` match)
     3. Store-wide `RuntimeConfig.compile_profile`
-    4. Fallback from `RuntimeConfig.scene` (`scene == 'work'` -> `WORK`, else `LEGACY` to protect existing 508 tests!)
+    4. Fallback from `RuntimeConfig.scene` (`scene == 'work'` -> `WORK`,
+       else `LEGACY` to protect existing 508 tests!)
     """
     if request_override is not None and str(request_override).strip():
         prof = parse_compile_profile(request_override)
@@ -120,7 +131,8 @@ def resolve_scope_compile_profile(
 
 
 def scrub_forbidden_numbers_lossless(text: str, *, technical: bool = True) -> str:
-    """Lossless final-retry numeric/date/line scrubber preserving topology edges instead of dropping the compile window."""
+    """Lossless final-retry numeric/date/line scrubber preserving topology edges instead of
+    dropping the compile window."""
     t = (text or "").strip()
     if not t:
         return t
@@ -128,10 +140,14 @@ def scrub_forbidden_numbers_lossless(text: str, *, technical: bool = True) -> st
         (re.compile(r"[$€£¥]\s*\d+(?:,\d{3})*(?:\.\d+)?"), "若干金额"),
         (re.compile(r"(?<!\d)\d{1,2}:\d{2}(?!\d)"), "特定时刻"),
         (re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%"), "一定比例"),
-        (re.compile(r"(?:(?:19|20)\d{2}\s*年\s*)?(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]"), "此前日期"),
+        (
+            re.compile(r"(?:(?:19|20)\d{2}\s*年\s*)?(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]"),
+            "此前日期",
+        ),
         (
             re.compile(
-                r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?(?!\d)",
+                r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}"
+                r"(?:,\s*(?:19|20)\d{2})?(?!\d)",
                 re.IGNORECASE,
             ),
             "earlier date",
@@ -144,15 +160,23 @@ def scrub_forbidden_numbers_lossless(text: str, *, technical: bool = True) -> st
             [
                 (
                     re.compile(
-                        r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
+                        r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|"
+                        r"chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
                         re.IGNORECASE,
                     ),
                     "实测开销",
                 ),
-                (re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE), "对应代码处"),
                 (
                     re.compile(
-                        r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
+                        r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)",
+                        re.IGNORECASE,
+                    ),
+                    "对应代码处",
+                ),
+                (
+                    re.compile(
+                        r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))"
+                        r"(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
                     ),
                     "目标提交",
                 ),
