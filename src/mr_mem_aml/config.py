@@ -126,8 +126,8 @@ class RuntimeConfig:
     # When resolved to "work" or "companion", raw_base=True is automatically guaranteed as the
     # raw sub-span hybrid retrieval safety net.
     compile_profile: str | None = None
-    # Optional per-scope / per-user_id compile profile map supporting exact keys or "prefix*" globs
-    # (e.g. {"work:*": "work", "coding:*": "work", "writing:*": "work", "companion:*": "companion"}).
+    # Optional per-scope / per-user_id compile profile map supporting exact keys or "prefix*"
+    # globs (e.g. {"work:*": "work", "coding:*": "work", "companion:*": "companion"}).
     scope_compile_profiles: dict[str, str] | None = None
 
     def __post_init__(self) -> None:

@@ -326,6 +326,7 @@ class MrMemClient:
         turn_id: str | None = None,
         occurred_at: int | float | datetime | str | None = None,
         user_id: str | None = None,
+        compile_profile: str | None = None,
     ) -> dict[str, Any]:
         if occurred_at is None:
             ts_ms: int | None = int(datetime.now(UTC).timestamp() * 1000)
@@ -344,6 +345,7 @@ class MrMemClient:
             session_id=session_id,
             request_id=turn_id,
             user_id=user_id,
+            compile_profile=compile_profile,
         )
 
     def search(
