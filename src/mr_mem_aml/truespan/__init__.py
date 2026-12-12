@@ -51,6 +51,7 @@ from mr_mem_aml.truespan.segmenter import (
     render_spans_for_prompt,
     segment_single_message,
 )
+from mr_mem_aml.truespan.service import READOUT_PRESETS, TrueSpanV41Service
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
 
 __version__ = "4.1.1"
@@ -69,6 +70,7 @@ __all__ = [
     "DynamicSessionRuntime",
     "FastLibraryBuilder",
     "LineTrajectory",
+    "READOUT_PRESETS",
     "SQLiteTrueSpanRepository",
     "SaturatedBM25",
     "SimpleBM25",
@@ -76,6 +78,7 @@ __all__ = [
     "StoredSB",
     "TrueSpanReadout",
     "TrueSpanStore",
+    "TrueSpanV41Service",
     "allows_state_mutation",
     "build_repair_prompt",
     "build_window_prompt",

@@ -489,6 +489,7 @@ class SQLiteTrueSpanRepository:
         noop_span_ids: Sequence[str] = (),
         *,
         window_id: str | None = None,
+        window_sha256: str | None = None,
         mode: str = "dynamic",
         compile_profile: str = "companion",
         raw_compiler_response: str = "",
@@ -499,7 +500,7 @@ class SQLiteTrueSpanRepository:
         Crash-idempotent atomic window ingestion + SQLite WAL commit:
         If `window_sha256` already exists in `window_commits`, returns the cached result without re-ingesting.
         """
-        win_sha = self.compute_window_sha256(
+        win_sha = window_sha256 or self.compute_window_sha256(
             window_spans,
             compiled_blocks,
             noop_span_ids,

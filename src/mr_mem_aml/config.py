@@ -129,12 +129,21 @@ class RuntimeConfig:
     # Optional per-scope / per-user_id compile profile map supporting exact keys or "prefix*"
     # globs (e.g. {"work:*": "work", "coding:*": "work", "companion:*": "companion"}).
     scope_compile_profiles: dict[str, str] | None = None
+    # Engine mode: "legacy" (default v0.2.1) or "truespan_v41" (SQLiteTrueSpanRepository
+    # + DynamicSessionRuntime exposing /v1/memory/{add,search,sleep}).
+    engine_mode: str = "legacy"
+    # Optional SQLite WAL path when engine_mode == "truespan_v41".
+    sqlite_path: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.tz_minutes) is not int or not -840 <= self.tz_minutes <= 840:
             raise ValueError("tz_minutes must be an integer in [-840, 840]")
         if self.scene not in ("chat", "work"):
             raise ValueError("scene must be 'chat' or 'work'")
+        if self.engine_mode not in ("legacy", "truespan_v41"):
+            raise ValueError(
+                f"engine_mode must be 'legacy' or 'truespan_v41', got {self.engine_mode!r}"
+            )
         if self.compile_profile is not None:
             parse_compile_profile(self.compile_profile)
         if self.scope_compile_profiles is not None:

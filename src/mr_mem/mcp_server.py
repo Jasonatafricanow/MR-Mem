@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -354,12 +356,208 @@ class _EmbeddedBackend:
         self.host.close()
 
 
+class _TrueSpanV41EmbeddedBackend:
+    """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
+
+    mode = "truespan_v41_embedded"
+
+    def __init__(
+        self,
+        *,
+        sqlite_path: str | None = None,
+        data_dir: str | None = None,
+        compile_profile: str | None = None,
+        scope_compile_profiles: dict[str, str] | None = None,
+    ) -> None:
+        from mr_mem_aml.truespan.service import TrueSpanV41Service
+
+        self.compiler_configured: bool | None = False
+        if sqlite_path:
+            self.service = TrueSpanV41Service(
+                sqlite_path=sqlite_path,
+                compile_profile=compile_profile or "legacy",
+                scope_compile_profiles=scope_compile_profiles,
+            )
+        else:
+            self.service = TrueSpanV41Service.from_env(
+                data_dir=data_dir,
+                compile_profile=compile_profile,
+                scope_compile_profiles=scope_compile_profiles,
+            )
+
+    def add(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        request_id: str | None = None,
+        compile_profile: str | None = None,
+        source_kind: str | None = None,
+        window_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "session_id": session_id,
+            "messages": messages,
+        }
+        if request_id is not None:
+            payload["request_id"] = request_id
+        if compile_profile is not None:
+            payload["compile_profile"] = compile_profile
+        if source_kind is not None:
+            payload["source_kind"] = source_kind
+        if window_sha256 is not None:
+            payload["window_sha256"] = window_sha256
+        return self.service.add(payload)
+
+    def search(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 8,
+        as_of: str | None = None,
+        preset: str = "v4.1_interactive",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "query": query,
+            "preset": preset,
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self.service.search(payload)
+
+    def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"user_id": user_id}
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self.service.sleep(payload)
+
+    def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
+        return self.sleep(user_id=user_id, as_of=as_of)
+
+    def health(self) -> dict[str, Any]:
+        return self.service.health()
+
+    def close(self) -> None:
+        self.service.close()
+
+
+class _TrueSpanV41RemoteBackend:
+    """Remote HTTP proxy targeting MR-Mem TrueSpan v4.1.1 (`/v1/memory/{add,search,sleep}`)."""
+
+    mode = "truespan_v41_remote"
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        token_env: str | None = None,
+        compile_profile: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self.base_url = url.rstrip("/")
+        self.token = (os.environ.get(token_env, "").strip() if token_env else "") or None
+        self.compile_profile = (
+            parse_compile_profile(compile_profile).value if compile_profile is not None else None
+        )
+        self.timeout = float(timeout)
+        self.compiler_configured: bool | None = None
+
+    def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        headers = {"Accept": "application/json"}
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise MrMemError(f"HTTP {exc.code} on {path}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise MrMemError(f"Request to {path} failed: {exc.reason}") from exc
+
+    def add(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        request_id: str | None = None,
+        compile_profile: str | None = None,
+        source_kind: str | None = None,
+        window_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        eff_prof = compile_profile if compile_profile is not None else self.compile_profile
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "session_id": session_id,
+            "messages": messages,
+        }
+        if request_id is not None:
+            payload["request_id"] = request_id
+        if eff_prof is not None:
+            payload["compile_profile"] = eff_prof
+        if source_kind is not None:
+            payload["source_kind"] = source_kind
+        if window_sha256 is not None:
+            payload["window_sha256"] = window_sha256
+        return self._req("POST", "/v1/memory/add", payload)
+
+    def search(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int = 8,
+        as_of: str | None = None,
+        preset: str = "v4.1_interactive",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "query": query,
+            "preset": preset,
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self._req("POST", "/v1/memory/search", payload)
+
+    def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"user_id": user_id}
+        if as_of is not None:
+            payload["as_of"] = as_of
+        return self._req("POST", "/v1/memory/sleep", payload)
+
+    def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
+        return self.sleep(user_id=user_id, as_of=as_of)
+
+    def health(self) -> dict[str, Any]:
+        return self._req("GET", "/health")
+
+    def close(self) -> None:
+        return None
+
+
 class MrMemMcpServer:
     """Line-delimited JSON-RPC 2.0 MCP server for MR-Mem."""
 
     def __init__(
         self,
-        backend: _RemoteBackend | _EmbeddedBackend,
+        backend: (
+            _RemoteBackend
+            | _EmbeddedBackend
+            | _TrueSpanV41EmbeddedBackend
+            | _TrueSpanV41RemoteBackend
+        ),
         *,
         user_id: str = "default",
         allow_multi_user: bool = False,
@@ -371,6 +569,9 @@ class MrMemMcpServer:
         self.allow_multi_user = bool(allow_multi_user)
         self.enable_purge = bool(enable_purge)
         self.enable_sleep_consolidation = bool(enable_sleep_consolidation)
+        self._is_truespan_v41 = isinstance(
+            backend, (_TrueSpanV41EmbeddedBackend, _TrueSpanV41RemoteBackend)
+        )
 
     def _resolve_user(self, arguments: dict[str, Any]) -> str:
         if "user_id" in arguments and arguments["user_id"] is not None:
@@ -397,6 +598,93 @@ class MrMemMcpServer:
                     **props,
                 }
             return props
+
+        if self._is_truespan_v41:
+            return [
+                {
+                    "name": "memory_add",
+                    "description": (
+                        "Commit a micro-window into TrueSpan v4.1.1 SQLite WAL with scope "
+                        "CompileProfile routing, source_kind passthrough, and window_sha256."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "messages": {
+                                    "type": "array",
+                                    "items": {"type": "object"},
+                                },
+                                "content": {"type": "string"},
+                                "role": {"type": "string", "default": "user"},
+                                "timestamp": {},
+                                "speaker": {"type": "string"},
+                                "session_id": {"type": "string", "default": "mcp"},
+                                "request_id": {"type": "string"},
+                                "window_sha256": {"type": "string"},
+                                "compile_profile": {
+                                    "type": "string",
+                                    "enum": ["work", "companion", "legacy"],
+                                },
+                                "source_kind": {
+                                    "type": "string",
+                                    "enum": [
+                                        "user_authored",
+                                        "pasted_external",
+                                        "tool_log",
+                                        "longform_essay",
+                                    ],
+                                },
+                            }
+                        ),
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "memory_search",
+                    "description": (
+                        "Query TrueSpan v4.1.1 whitened Null-Z pure-mechanism readout with "
+                        "v4.1_benchmark / v4.1_interactive presets and bitemporal as_of cutoff."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "query": {"type": "string"},
+                                "preset": {
+                                    "type": "string",
+                                    "enum": ["v4.1_benchmark", "v4.1_interactive"],
+                                    "default": "v4.1_interactive",
+                                },
+                                "as_of": {"type": "string"},
+                            }
+                        ),
+                        "required": ["query"],
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "memory_sleep",
+                    "description": (
+                        "Run zero-LLM consolidate_sleep(), persist SQLite WAL runtime state, "
+                        "and execute all 5 SQL verify_integrity() checks."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user({"as_of": {"type": "string"}}),
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "memory_status",
+                    "description": "Inspect MR-Mem TrueSpan v4.1.1 mode, scope, and SQLite health.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                },
+            ]
 
         tools: list[dict[str, Any]] = [
             {
@@ -580,10 +868,18 @@ class MrMemMcpServer:
             query = arguments.get("query")
             if not isinstance(query, str) or not query.strip():
                 raise MrMemValidationError("query must be a nonempty string")
+            as_of = arguments.get("as_of")
+            if self._is_truespan_v41:
+                preset = arguments.get("preset", "v4.1_interactive")
+                return self.backend.search(
+                    user_id=uid,
+                    query=query,
+                    as_of=as_of,
+                    preset=str(preset),
+                )
             top_k = arguments.get("top_k", 8)
             if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
                 raise MrMemValidationError("top_k must be an integer >= 1")
-            as_of = arguments.get("as_of")
             return self.backend.search(user_id=uid, query=query, top_k=top_k, as_of=as_of)
 
         if name == "memory_add":
@@ -613,7 +909,21 @@ class MrMemMcpServer:
             }
             if compile_profile is not None:
                 add_kwargs["compile_profile"] = compile_profile
+            if self._is_truespan_v41:
+                if arguments.get("source_kind") is not None:
+                    add_kwargs["source_kind"] = str(arguments["source_kind"])
+                if arguments.get("window_sha256") is not None:
+                    add_kwargs["window_sha256"] = str(arguments["window_sha256"])
             return self.backend.add(**add_kwargs)
+
+        if name == "memory_sleep":
+            uid = self._resolve_user(arguments)
+            as_of = arguments.get("as_of")
+            if as_of is not None and (not isinstance(as_of, str) or not as_of.strip()):
+                raise MrMemValidationError("as_of must be a nonempty ISO-8601 string")
+            if hasattr(self.backend, "sleep"):
+                return self.backend.sleep(user_id=uid, as_of=as_of)
+            return self.backend.consolidate_sleep(user_id=uid, as_of=as_of)
 
         if name == "memory_discover":
             uid = self._resolve_user(arguments)
@@ -892,10 +1202,52 @@ def main(argv: list[str] | None = None) -> int:
             "(env: MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1)"
         ),
     )
+    parser.add_argument(
+        "--engine-mode",
+        choices=("legacy", "truespan_v41"),
+        default=(os.environ.get("MR_MEM_ENGINE_MODE") or "legacy").strip().lower(),
+        help="Engine mode: legacy (default v0.2.1) or truespan_v41 (env: MR_MEM_ENGINE_MODE)",
+    )
+    parser.add_argument(
+        "--sqlite-path",
+        default=os.environ.get("MR_MEM_SQLITE_PATH"),
+        help="SQLite WAL path for embedded truespan_v41 mode (env: MR_MEM_SQLITE_PATH)",
+    )
+    parser.add_argument(
+        "--scope-profiles-json",
+        default=os.environ.get("MR_MEM_SCOPE_PROFILES_JSON"),
+        help="Scope-to-compile-profile JSON map (env: MR_MEM_SCOPE_PROFILES_JSON)",
+    )
     args = parser.parse_args(argv)
 
-    if args.url:
-        backend: _RemoteBackend | _EmbeddedBackend = _RemoteBackend(
+    scope_profiles: dict[str, str] | None = None
+    if args.scope_profiles_json and args.scope_profiles_json.strip():
+        parsed_sp = json.loads(args.scope_profiles_json)
+        if not isinstance(parsed_sp, dict):
+            raise SystemExit("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
+        scope_profiles = {str(k): str(v) for k, v in parsed_sp.items()}
+
+    if args.engine_mode == "truespan_v41":
+        if args.url:
+            backend: (
+                _RemoteBackend
+                | _EmbeddedBackend
+                | _TrueSpanV41EmbeddedBackend
+                | _TrueSpanV41RemoteBackend
+            ) = _TrueSpanV41RemoteBackend(
+                url=args.url,
+                token_env=args.token_env,
+                compile_profile=args.compile_profile,
+            )
+        else:
+            backend = _TrueSpanV41EmbeddedBackend(
+                sqlite_path=args.sqlite_path,
+                data_dir=args.data_dir,
+                compile_profile=args.compile_profile,
+                scope_compile_profiles=scope_profiles,
+            )
+    elif args.url:
+        backend = _RemoteBackend(
             url=args.url,
             user_id=args.user_id,
             token_env=args.token_env,

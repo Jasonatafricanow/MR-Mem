@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 from collections.abc import Mapping
@@ -59,6 +60,21 @@ def load_effective_config(
     if (raw := _env_value(source_env, "MR_MEM_COMPILE_PROFILE")) is not None:
         updates["compile_profile"] = raw
 
+    if (raw := _env_value(source_env, "MR_MEM_ENGINE_MODE")) is not None:
+        updates["engine_mode"] = raw.lower()
+
+    if (raw := _env_value(source_env, "MR_MEM_SQLITE_PATH")) is not None:
+        updates["sqlite_path"] = raw
+
+    if (raw := _env_value(source_env, "MR_MEM_SCOPE_PROFILES_JSON")) is not None:
+        try:
+            parsed_scopes = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"MR_MEM_SCOPE_PROFILES_JSON must be valid JSON: {exc}") from exc
+        if not isinstance(parsed_scopes, dict):
+            raise ValueError("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
+        updates["scope_compile_profiles"] = {str(k): str(v) for k, v in parsed_scopes.items()}
+
     if (raw := _env_value(source_env, "MR_MEM_LINE_PROFILE")) is not None:
         line_read = dict(config.line_read or {})
         line_read["profile"] = raw
@@ -112,9 +128,10 @@ def missing_required_env(
     """Return sorted required auth/provider env var names missing from ``env``."""
     source_env = os.environ if env is None else env
     required = {config.auth_token_env}
-    for spec in (config.compiler, config.embedding, config.decision):
-        if spec and spec.get("api_key_env"):
-            required.add(spec["api_key_env"])
+    if config.engine_mode != "truespan_v41":
+        for spec in (config.compiler, config.embedding, config.decision):
+            if spec and spec.get("api_key_env"):
+                required.add(spec["api_key_env"])
     return sorted(name for name in required if name and not source_env.get(name, "").strip())
 
 
