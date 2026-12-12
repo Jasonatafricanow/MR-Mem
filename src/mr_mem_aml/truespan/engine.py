@@ -626,6 +626,7 @@ class TrueSpanReadout:
         self.sat_bm_sbs_proc: SaturatedBM25 | None = None
         self.surface2_proc_siblings: dict[int, set[int]] = {}
         self.nontrivial_proc_mask: np.ndarray | None = None
+        self._using_custom_proc_sigs: bool = False
         self._full_build(
             precomputed_v_spans=precomputed_v_spans, precomputed_v_sbs=precomputed_v_sbs
         )
@@ -637,6 +638,7 @@ class TrueSpanReadout:
         *,
         b_blocks: Sequence[Any] = (),
         mature_lines: Sequence[Any] = (),
+        custom_process_sigs: dict[str, str] | None = None,
         max_matter_cos: float = 0.35,
         min_proc_cos: float = 0.72,
     ) -> dict[str, Any]:
@@ -651,6 +653,7 @@ class TrueSpanReadout:
             self.sat_bm_sbs_proc = None
             self.surface2_proc_siblings = {}
             self.nontrivial_proc_mask = None
+            self._using_custom_proc_sigs = False
             return {"process_sigs": 0, "nontrivial_sbs": 0, "surface2_nodes": 0}
 
         blk_by_id = self.store.block_by_id
@@ -674,6 +677,7 @@ class TrueSpanReadout:
             neighbor_contexts=neighbor_contexts,
             b_blocks=b_blocks,
             mature_lines=mature_lines,
+            custom_process_sigs=custom_process_sigs,
             max_matter_cos=max_matter_cos,
             min_proc_cos=min_proc_cos,
         )
@@ -683,6 +687,7 @@ class TrueSpanReadout:
         self.sat_bm_sbs_proc = SaturatedBM25(sigs)
         self.surface2_proc_siblings = s2_sibs
         self.nontrivial_proc_mask = nt_mask
+        self._using_custom_proc_sigs = bool(custom_process_sigs)
         return {
             "process_sigs": len(sigs),
             "nontrivial_sbs": int(np.sum(nt_mask)),
@@ -1539,10 +1544,14 @@ class TrueSpanReadout:
             and self.nontrivial_proc_mask is not None
             and (proc_nav_max_matter_seeds is None or matter_seed_count <= proc_nav_max_matter_seeds)
         ):
-            from .dual_subspace import delexicalize_to_process_natural
+            from .dual_subspace import delexicalize_to_process_natural, strip_syntax_entities
 
-            q_proc_txt, q_is_nt = delexicalize_to_process_natural(core_q)
-            q_for_proc = q_proc_txt if q_is_nt else core_q
+            if self._using_custom_proc_sigs:
+                q_clean = strip_syntax_entities(core_q)
+                q_for_proc = q_clean if len(q_clean) >= 6 else core_q
+            else:
+                q_proc_txt, q_is_nt = delexicalize_to_process_natural(core_q)
+                q_for_proc = q_proc_txt if q_is_nt else core_q
             qp_raw = self.encode_fn([q_for_proc])[0]
             if qp_raw.shape[0] == self.proc_mean_vec.shape[1]:
                 qp_c = qp_raw - self.proc_mean_vec[0]
@@ -1553,9 +1562,15 @@ class TrueSpanReadout:
             b_proc = self.sat_bm_sbs_proc.raw_score(q_for_proc)
             z_sb_process = compute_whitened_null_z(c_proc, b_proc, eff_sb_mask)
             for bi in range(len(self.store.blocks)):
+                nt_ok = (
+                    (self.nontrivial_proc_mask[bi] > 0)
+                    if self._using_custom_proc_sigs
+                    else True
+                )
                 if (
                     eff_sb_mask[bi] > 0
                     and full_sb_vis[bi] > 0
+                    and nt_ok
                     and float(z_sb_process[bi]) >= z_proc_or
                 ):
                     base_set.add(bi)
