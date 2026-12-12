@@ -442,6 +442,7 @@ class MemoryRuntime:
         # cut into pieces has its units replaced by them (RawUnit.blocks)
         self._whole_owners: dict[str, tuple[str, ...]] = {}
         self._pieced: set[str] = set()
+        self._stage_d_siblings: dict[str, dict[str, set[str]]] = {}
         self.raw = None
         for memory in self.core.canonical.load_all():
             self._link_blocks(memory)
@@ -3948,6 +3949,154 @@ class MemoryRuntime:
             "active_ids": active_ids,
             "explicit_forgotten": tuple(explicit_forgotten),
             "forgotten_ids": forgotten_ids,
+        }
+
+    def consolidate_sleep(self, payload: object) -> dict:
+        """Zero-LLM background idle / sleep consolidation running Stage D BitemporalA4RRuntime.
+
+        Discovers cross-session trajectories and drift candidates over the user's active canonical
+        SBs without calling any LLM, and caches per-user Stage D sibling neighborhoods.
+        """
+        import numpy as np
+
+        from mr_mem_aml.truespan.bitemporal_a4r import (
+            BitemporalA4RRuntime,
+            BitemporalBlock,
+            parse_iso_utc,
+        )
+        from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
+
+        if not isinstance(payload, dict):
+            raise InvalidRequest("JSON object required")
+        user_id = payload.get("user_id")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise InvalidRequest("user_id must be a nonempty string")
+        user_id = user_id.strip()
+
+        raw_as_of = payload.get("as_of") or payload.get("known_cutoff")
+        if raw_as_of is not None:
+            if not isinstance(raw_as_of, str) or not raw_as_of.strip():
+                raise InvalidRequest("as_of must be an ISO-8601 string when present")
+            try:
+                cutoff = parse_iso_utc(raw_as_of)
+            except ValueError as exc:
+                raise InvalidRequest(f"invalid as_of timestamp: {exc}") from exc
+            if cutoff is None:
+                raise InvalidRequest("as_of must be an ISO-8601 string")
+        else:
+            cutoff = datetime(2099, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+        scope = user_scope(user_id)
+        ctx = self._cutoff_context(scope, user_id, cutoff)
+        active_ids: set[str] = ctx["active_ids"]
+        forgotten_ids: set[str] = ctx["forgotten_ids"]
+        visible_records: set[str] = ctx["visible_records"]
+
+        b_blocks: list[BitemporalBlock] = []
+        block_meta: dict[str, tuple[str, str]] = {}
+        for mem in self.core.canonical.load_all():
+            if mem.scope != scope or mem.known_at > cutoff:
+                continue
+            if mem.memory_id not in active_ids or mem.memory_id in forgotten_ids:
+                continue
+            refs = mem.provenance.source_refs
+            if refs and not all(r.record_id in visible_records for r in refs):
+                continue
+            ev_at = self._evidence_time(mem)
+            occ_iso = (ev_at or mem.known_at).astimezone(UTC).isoformat()
+            known_iso = mem.known_at.astimezone(UTC).isoformat()
+            sess_id = refs[0].session_id if refs else "S1"
+            attrs = dict(mem.attributes)
+            text = str(attrs.get("matter") or mem.content or "").strip()
+            if not text:
+                continue
+            b_blocks.append(
+                BitemporalBlock(
+                    block_id=mem.memory_id,
+                    text=text,
+                    domain="work",
+                    session_id=sess_id,
+                    raw_span_ids=tuple(r.record_id for r in refs),
+                    occurred_start=occ_iso,
+                    occurred_end=occ_iso,
+                    known_at=known_iso,
+                    explicit_after=tuple(mem.supports_memory_ids),
+                    updates=(mem.supersedes_memory_id,) if mem.supersedes_memory_id else (),
+                )
+            )
+            block_meta[mem.memory_id] = (sess_id, text)
+
+        sibs: dict[str, set[str]] = {}
+        uncovered_pairs: list[dict[str, str]] = []
+        mature_lines = 0
+
+        if len(b_blocks) >= 2:
+            cached_vecs = (
+                self.index.vectors_for_scope(scope) if self.index is not None else {}
+            )
+            text_to_vec: dict[str, np.ndarray] = {}
+            for blk in b_blocks:
+                vec = cached_vecs.get(blk.block_id)
+                if vec is not None:
+                    arr = np.asarray(vec, dtype=np.float32)
+                    nrm = float(np.linalg.norm(arr))
+                    if nrm > 1e-8:
+                        text_to_vec[blk.text] = arr / nrm
+
+            if len(text_to_vec) == len({b.text for b in b_blocks}):
+                def _encode(texts: list[str]) -> np.ndarray:
+                    return np.stack([text_to_vec[t] for t in texts], axis=0).astype(np.float32)
+            else:
+                def _encode(texts: list[str]) -> np.ndarray:
+                    return local_ngram_encode(texts, dim=512)
+
+            rt = BitemporalA4RRuntime(encode_matter_fn=_encode)
+            rt.add_blocks(b_blocks)
+            snap = rt.snapshot_at(cutoff.isoformat())
+            mature_lines = len(snap.mature_lines)
+
+            existing_edges: set[tuple[str, str]] = set()
+            for blk in b_blocks:
+                for ref in blk.explicit_after + blk.updates:
+                    existing_edges.add(tuple(sorted((blk.block_id, ref))))
+            seen_pairs = set(existing_edges)
+
+            for ln in snap.mature_lines:
+                for bid in ln.block_ids:
+                    sibs.setdefault(bid, set()).update(ln.block_ids)
+                    sibs[bid].discard(bid)
+                for idx in range(len(ln.block_ids) - 1):
+                    u_id, v_id = ln.block_ids[idx], ln.block_ids[idx + 1]
+                    if u_id not in block_meta or v_id not in block_meta:
+                        continue
+                    u_sess, u_txt = block_meta[u_id]
+                    v_sess, v_txt = block_meta[v_id]
+                    if u_sess == v_sess:
+                        continue
+                    key = tuple(sorted((u_id, v_id)))
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        uncovered_pairs.append(
+                            {
+                                "earlier_id": u_id,
+                                "earlier_session": u_sess,
+                                "earlier_text": u_txt,
+                                "later_id": v_id,
+                                "later_session": v_sess,
+                                "later_text": v_txt,
+                                "line_id": ln.line_id,
+                            }
+                        )
+
+        self._stage_d_siblings[user_id] = sibs
+        return {
+            "status": "ok",
+            "user_id": user_id,
+            "as_of": cutoff.isoformat(),
+            "active_blocks": len(b_blocks),
+            "mature_lines": mature_lines,
+            "stage_d_sibling_nodes": len(sibs),
+            "uncovered_cross_session_drift_pairs": uncovered_pairs,
         }
 
     def export_memories(
