@@ -1,4 +1,4 @@
-"""TrueSpan v4.1 Unified (cold+hot dual-mode kernel) and Stage D bitemporal A4-R runtime."""
+"""TrueSpan v4.1.1 Unified (cold+hot dual-mode kernel, SQLite WAL & Stage D bitemporal A4-R)."""
 
 from mr_mem_aml.truespan.bitemporal_a4r import (
     A4RConfig,
@@ -10,6 +10,7 @@ from mr_mem_aml.truespan.bitemporal_a4r import (
 )
 from mr_mem_aml.truespan.contract import (
     COMPILE_PROFILES,
+    STATIC_SYSTEM_PREFIX_END,
     CompiledSB,
     ContractViolation,
     allows_state_mutation,
@@ -21,6 +22,7 @@ from mr_mem_aml.truespan.contract import (
     parse_and_lock_window,
     resolve_compile_profile,
     sanitize_sb_text_numbers,
+    split_static_dynamic_prompt,
     strip_reasoning_think_tags,
 )
 from mr_mem_aml.truespan.engine import (
@@ -40,14 +42,18 @@ from mr_mem_aml.truespan.runtime_modes import (
     local_ngram_encode,
 )
 from mr_mem_aml.truespan.segmenter import (
+    VALID_SOURCE_KINDS,
     Span,
     chunk_exchange_windows,
+    classify_piece_source_kind,
+    is_longform_essay_text,
     presegment_messages,
     render_spans_for_prompt,
     segment_single_message,
 )
+from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
 
-__version__ = "4.1.0"
+__version__ = "4.1.1"
 
 __all__ = [
     "A4RConfig",
@@ -55,11 +61,15 @@ __all__ = [
     "BitemporalA4RRuntime",
     "BitemporalBlock",
     "COMPILE_PROFILES",
+    "SCHEMA_VERSION",
+    "STATIC_SYSTEM_PREFIX_END",
+    "VALID_SOURCE_KINDS",
     "CompiledSB",
     "ContractViolation",
     "DynamicSessionRuntime",
     "FastLibraryBuilder",
     "LineTrajectory",
+    "SQLiteTrueSpanRepository",
     "SaturatedBM25",
     "SimpleBM25",
     "Span",
@@ -70,11 +80,13 @@ __all__ = [
     "build_repair_prompt",
     "build_window_prompt",
     "chunk_exchange_windows",
+    "classify_piece_source_kind",
     "close_orphan_assistant_evidence",
     "compute_whitened_null_z",
     "dewrap_query",
     "extract_noop_span_ids",
     "hybrid_norm_score",
+    "is_longform_essay_text",
     "lint_sb_text",
     "local_ngram_encode",
     "pareto_admit_and_converge",
@@ -84,6 +96,7 @@ __all__ = [
     "resolve_compile_profile",
     "sanitize_sb_text_numbers",
     "segment_single_message",
+    "split_static_dynamic_prompt",
     "strip_reasoning_think_tags",
     "tokenize_mixed",
 ]

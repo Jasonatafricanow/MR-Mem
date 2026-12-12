@@ -155,6 +155,14 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - **代码与成本收口（`50/50` 单测全绿）**：`contract.py` 新增排除共享根提问的 `close_orphan_assistant_evidence`（全库绑定片 `7,465 → 10,009`，墓碑/`NOOP` 零泄漏）；`engine.py` 落地保持全局零分布不动的无失真双向或门与基于 `core_seed_sbs` 的非级联星型并集（2 跳因果 DAG + `as_of` 门控 Stage D 轨迹兄弟 + `Surface-3` 结构同群；此前试过的全局 `MaxPool` 与级联串联展开均实测证伪放弃）；`runtime_modes.py` 补齐冷启动 `18.1k` tok 跳读规划、会话隔离分片、同场切缝唤醒及热启动并发字典隔离、无上限白化 `Z` 唤醒、规范标签吸附与零 LLM `consolidate_sleep()`。冷启动全库 `75` 次调用仅产约 `21.0` 万输出 tok（`~0.26x`），仅为 Microsoft GraphRAG（`1.5x–3.0x`）输出成本的 `1/8 ~ 1/12`，且查询期 `0` 次中间 LLM 调用。
    - **120 包双盲终审结果**：在更省的均值 `31,216` tok / 中位数 `21,650` tok 下，`TrueSpan v4.1 Full Structure` 官方独立裁判准确率跃升至 **`82.76%`**（双遍逆序一致率 `97.50%`），配对净胜更高预算 `P1+`（`69.64%` @ 均值 `31,883` / 中位数 `26,174` tok）**`+13.12 ± 4.19 pp`（`t = +3.13`，`21 胜 / 35 平 / 4 负`）**，较 `v4.0` 再净增 **`+9.27 ± 3.45 pp`（`t = +2.68`，`16 胜 / 40 平 / 4 负`）**；其中 `H3` 双时态分桶 `12/12` 题拿满 **`100.00%`**，`H1` 达 `91.67%`，`H4` 复现枚举领先 `P1+` `+22.96 pp`（`73.12% vs 50.16%`），全集满分题 `41/60`（`68.33%`）、零分题仅剩 `3/60`（`SLQ-HARD-07 / 21 / 49`）、过时污染错误 `0/60`（`0.00%`）。
 
+### 12-12 工程加固封版（`TrueSpan v4.1.1`）：KV 静态前缀、来源分流、双活冲突与 SQLite WAL 持久化
+
+在冻结两份生产规范（[CONFIG_GUIDE_V41.md](CONFIG_GUIDE_V41.md) 与 [STORAGE_SCHEMA_AND_MIGRATION_V41.md](STORAGE_SCHEMA_AND_MIGRATION_V41.md)）后，分三批次完成 `v4.1.1` 生产级工程加固并合入 `feat/truespan-v41-unified`：
+
+1. **Batch 1（`segmenter.py`、`contract.py`）**：新增 `Span.source_kind`（`user_authored / pasted_external / tool_log / longform_essay`），自动剥离多行外部引用与终端堆栈日志（不计入 `companion` 覆盖率分母，禁止单独越权触发 `updates`）并支持 PR #19 单作者长文手稿按章节论点链切分；冻结 `STATIC_SYSTEM_PREFIX_END` 之前的 100% 字节恒等 KV Prefix Cache 静态系统前缀；新增非对角线回溯日期字段 `occurred_at_hint`（ISO-8601 校验）与未决矛盾双活边 `contradicts` 双射校验，完全向后兼容历史缓存 JSON。
+2. **Batch 2（`engine.py`、`runtime_modes.py`）**：热启动 `OPEN_FRONTIER` 累计满 `12` 片自动封口滚入历史候选区（配入库超 `16` 片自动分叉续接 `after` 守卫），对齐冷热原子上限；落地 `contradicts / contradicted_by` 双活对称拉起与 `[CONFLICT_WITH]` 读出标注，`consolidate_sleep()` 接通非对角线 `occurred_at_hint`；补齐 `FastLibraryBuilder.run_coldstart_pipeline` 与无墓碑变更下的 $O(\Delta)$ `TrueSpanReadout.sync_incremental()` 增量向量及 BM25 热追加。
+3. **Batch 3（`storage_sqlite.py`、`__init__.py`）**：落地 9 表 `SQLiteTrueSpanRepository`（连接级 WAL 与外键强约束、`window_sha256` 崩溃重放幂等拦截、`embed_vectors` 二进制 float32 向量页零重编码加载、多会话前沿状态持久化、`VACUUM INTO` 热备份、`v0.1.0-gen1` 影子迁移及 5 项 SQL 不变量自检）；全库 `18,898` 切片 + `1,061` 块经 SQLite WAL 落盘重载后，60 题 `Synthetic-Life-Quant v1.1.1` 检索结果与内存态 `60/60` 逐题完全一致（均值 `31,216` tok，中位数 `21,650` tok，原始召回 `74.94%`，整题全找齐 `48.33%`）。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
