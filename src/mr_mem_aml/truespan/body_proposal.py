@@ -149,24 +149,101 @@ def build_body_piggyback_static_prefix(compile_profile: str | None = None) -> st
     )
 
 
+def _format_inspiration_piggyback_block(
+    inspiration_candidate: Mapping[str, Any] | Any,
+    *,
+    max_block_tokens: int = 90,
+) -> str:
+    """Format a single `[INSPIRATION_CANDIDATE id=insp_xxx]` block strictly within `<= 90` tokens."""
+    if isinstance(inspiration_candidate, Mapping):
+        mat_id = str(
+            inspiration_candidate.get("material_id") or inspiration_candidate.get("id") or ""
+        ).strip()
+        content = str(inspiration_candidate.get("content") or "").strip()
+    else:
+        mat_id = str(getattr(inspiration_candidate, "material_id", "") or "").strip()
+        content = str(getattr(inspiration_candidate, "content", "") or "").strip()
+    if not mat_id or not content:
+        return ""
+
+    header = f"[INSPIRATION_CANDIDATE id={mat_id}]"
+    guide = "(仅自然切题时以探讨口吻顺带提及，不切题静默忽略；提及/否决记入consumed_inspiration_ids/dismissed_inspiration_ids)"
+    cap = max(32, min(int(max_block_tokens), 90))
+    clean_body = " ".join(content.split())
+
+    def _assemble(body: str) -> str:
+        return f"{header}\n{body}\n{guide}"
+
+    block = _assemble(clean_body)
+    if estimate_prompt_tokens(block) <= cap:
+        return block
+
+    # Binary search longest clean prefix of content fitting strictly within `cap` tokens
+    lo, hi = 8, len(clean_body)
+    best = _assemble(_truncate_chars(clean_body, 8))
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_block = _assemble(_truncate_chars(clean_body, mid))
+        if estimate_prompt_tokens(cand_block) <= cap:
+            best = cand_block
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if estimate_prompt_tokens(best) <= cap:
+        return best
+
+    # Ultra-short fallback if `mat_id` itself is unusually long
+    short_guide = "(仅自然切题时探讨提及，否则静默忽略)"
+    lo, hi = 6, len(clean_body)
+    best_short = f"{header}\n{_truncate_chars(clean_body, 6)}\n{short_guide}"
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_block = f"{header}\n{_truncate_chars(clean_body, mid)}\n{short_guide}"
+        if estimate_prompt_tokens(cand_block) <= cap:
+            best_short = cand_block
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_short
+
+
 def build_body_piggyback_instruction(
     compile_profile: str | None = None,
     open_frontier: Sequence[str | Mapping[str, Any]] = (),
     awakened_candidates: Sequence[str | Mapping[str, Any]] = (),
     *,
     canonical_facets: Sequence[str] = (),
-    max_tokens: int = 340,
+    inspiration_candidate: Mapping[str, Any] | Any | None = None,
+    max_tokens: int | None = None,
     max_frontier_items: int = 3,
     max_candidate_items: int = 5,
     max_item_chars: int = 48,
 ) -> str:
     """
-    Build a compact (`< 350` tokens) Body system/context trailer for inline semantic proposals.
+    Build a compact Body system/context trailer for inline semantic proposals.
+
+    - Without ``inspiration_candidate``: strictly ``< 350`` tokens (default ``max_tokens=340``).
+    - With ``inspiration_candidate``: ``open_frontier`` + ``awakened_candidates`` get budget
+      priority first, followed by a single ``[INSPIRATION_CANDIDATE id=insp_xxx]`` block
+      (``<= 90`` tokens), keeping total strictly ``<= 420`` tokens.
 
     Everything above `PIGGYBACK_STATIC_PREFIX_END` depends solely on normalized `compile_profile`
     (`work` vs `companion`) so Host prompt-prefix caching stays 100% byte-identical across turns.
     """
-    effective_cap = max(180, min(int(max_tokens), 349))
+    insp_block = (
+        _format_inspiration_piggyback_block(inspiration_candidate, max_block_tokens=90)
+        if inspiration_candidate is not None
+        else ""
+    )
+    has_insp = bool(insp_block)
+    if has_insp:
+        total_cap = max(240, min(int(max_tokens) if max_tokens is not None else 420, 420))
+        insp_toks = estimate_prompt_tokens(insp_block) + 1
+        effective_cap = max(180, min(330, total_cap - insp_toks))
+    else:
+        total_cap = max(180, min(int(max_tokens) if max_tokens is not None else 340, 349))
+        effective_cap = total_cap
+
     static_prefix = build_body_piggyback_static_prefix(compile_profile)
     static_toks = estimate_prompt_tokens(static_prefix)
 
@@ -231,6 +308,17 @@ def build_body_piggyback_instruction(
         if used_toks + ft <= effective_cap:
             dyn_sections.append(facet_line)
             used_toks += ft
+
+    if has_insp:
+        # Ensure combined prompt strictly respects `<= total_cap` (<= 420 tok)
+        base_text = static_prefix + ("\n" + "\n".join(dyn_sections) if dyn_sections else "")
+        avail_for_insp = min(90, max(0, total_cap - estimate_prompt_tokens(base_text) - 1))
+        if avail_for_insp >= 32:
+            fitted_insp = _format_inspiration_piggyback_block(
+                inspiration_candidate, max_block_tokens=avail_for_insp
+            )
+            if fitted_insp and estimate_prompt_tokens(base_text + "\n" + fitted_insp) <= total_cap:
+                dyn_sections.append(fitted_insp)
 
     if not dyn_sections:
         return static_prefix
@@ -458,6 +546,8 @@ class BodySemanticProposal:
     noop_spans: tuple[str, ...] = ()
     skip_spans: tuple[str, ...] = ()
     window_action: str | None = None
+    consumed_inspiration_ids: tuple[str, ...] = ()
+    dismissed_inspiration_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.window_action is not None:
@@ -484,6 +574,16 @@ class BodySemanticProposal:
         skip_spans = _normalize_str_tuple(
             data.get("skip_spans"), field_name="skip_spans", upper=True
         )
+        consumed_insp_ids = _normalize_str_tuple(
+            data.get("consumed_inspiration_ids"),
+            field_name="consumed_inspiration_ids",
+            upper=False,
+        )
+        dismissed_insp_ids = _normalize_str_tuple(
+            data.get("dismissed_inspiration_ids"),
+            field_name="dismissed_inspiration_ids",
+            upper=False,
+        )
 
         raw_win_action = data.get("window_action")
         if raw_win_action is not None and not isinstance(raw_win_action, str):
@@ -504,7 +604,13 @@ class BodySemanticProposal:
                     raw_win_action = top_act
                 else:
                     items.append(BodyProposalItem.from_dict(data))
-            elif raw_win_action is None and not noop_spans and not skip_spans:
+            elif (
+                raw_win_action is None
+                and not noop_spans
+                and not skip_spans
+                and not consumed_insp_ids
+                and not dismissed_insp_ids
+            ):
                 raise ValueError("inline_proposal must contain 'items' (or shorthand 'action')")
         else:
             if not isinstance(raw_items, list):
@@ -520,6 +626,8 @@ class BodySemanticProposal:
             noop_spans=noop_spans,
             skip_spans=skip_spans,
             window_action=raw_win_action,
+            consumed_inspiration_ids=consumed_insp_ids,
+            dismissed_inspiration_ids=dismissed_insp_ids,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -534,6 +642,10 @@ class BodySemanticProposal:
             out["skip_spans"] = list(self.skip_spans)
         if self.window_action is not None:
             out["window_action"] = self.window_action
+        if self.consumed_inspiration_ids:
+            out["consumed_inspiration_ids"] = list(self.consumed_inspiration_ids)
+        if self.dismissed_inspiration_ids:
+            out["dismissed_inspiration_ids"] = list(self.dismissed_inspiration_ids)
         return out
 
 

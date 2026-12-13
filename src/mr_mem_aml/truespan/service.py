@@ -27,6 +27,7 @@ from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_REPAIRED,
     admit_or_fallback,
     build_body_piggyback_instruction,
+    parse_body_proposal,
     split_body_piggyback_instruction,
 )
 from mr_mem_aml.truespan.contract import (
@@ -37,6 +38,12 @@ from mr_mem_aml.truespan.contract import (
     lint_sb_text,
     parse_and_lock_window,
 )
+from mr_mem_aml.truespan.inspiration_trigger import (
+    SQLiteInspirationStore,
+    select_preturn_inspiration_piggyback,
+    settle_inspiration_feedback,
+)
+from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.purge import purge_truespan_store
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.security import (
@@ -553,6 +560,48 @@ class TrueSpanV41Service:
             "compiler_llm_calls": 0,
             "fallback_reasons": {},
         }
+        self._inspiration_store: SQLiteInspirationStore | None = None
+
+    def get_inspiration_store(self) -> SQLiteInspirationStore:
+        """Lazily initialize derived SQLite inspiration pool & negative ledger on the same WAL DB."""
+        with self._lock:
+            if self._inspiration_store is None:
+                self._inspiration_store = SQLiteInspirationStore(self.sqlite_path)
+            return self._inspiration_store
+
+    @staticmethod
+    def _extract_inspiration_settlement_ids(
+        inline_proposal: Any,
+        payload: Mapping[str, Any],
+    ) -> tuple[list[str], list[str]]:
+        consumed: list[str] = []
+        dismissed: list[str] = []
+
+        def _extend_clean(dst: list[str], raw: Any) -> None:
+            if isinstance(raw, str) and raw.strip():
+                val = raw.strip()
+                if val not in dst:
+                    dst.append(val)
+            elif isinstance(raw, (list, tuple)):
+                for elem in raw:
+                    if isinstance(elem, str) and elem.strip():
+                        val = elem.strip()
+                        if val not in dst:
+                            dst.append(val)
+
+        if inline_proposal is not None:
+            try:
+                parsed = parse_body_proposal(inline_proposal)
+                _extend_clean(consumed, parsed.consumed_inspiration_ids)
+                _extend_clean(dismissed, parsed.dismissed_inspiration_ids)
+            except ValueError:
+                if isinstance(inline_proposal, Mapping):
+                    _extend_clean(consumed, inline_proposal.get("consumed_inspiration_ids"))
+                    _extend_clean(dismissed, inline_proposal.get("dismissed_inspiration_ids"))
+
+        _extend_clean(consumed, payload.get("consumed_inspiration_ids"))
+        _extend_clean(dismissed, payload.get("dismissed_inspiration_ids"))
+        return consumed, dismissed
 
     @classmethod
     def from_env(
@@ -902,6 +951,10 @@ class TrueSpanV41Service:
         resolved: CompileProfile,
         max_frontier: int = 3,
         max_candidates: int = 5,
+        include_inspiration_piggyback: bool = False,
+        as_of: str | None = None,
+        query_sb_z_scores: np.ndarray | None = None,
+        matched_sb_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         engine_profile = "work" if resolved is CompileProfile.WORK else "companion"
         open_lines, open_ids, rolled_lines, rolled_ids = self.runtime._partition_frontier_blocks(
@@ -972,16 +1025,53 @@ class TrueSpanV41Service:
                 }
             )
 
+        selected_insp: dict[str, str] | None = None
+        if include_inspiration_piggyback:
+            insp_store = self.get_inspiration_store()
+            pending_recs = insp_store.list_materials(statuses=("PENDING",))
+            need_forest = any(bool(r.anchor_tree_ids) for r in pending_recs)
+            forest = None
+            matched_trees: list[str] = []
+            ro_for_insp = self.runtime.readout() if self.runtime.store.blocks else None
+            if need_forest and self.runtime.store.blocks and ro_for_insp is not None:
+                pre_vecs = {
+                    b.global_id: ro_for_insp.v_sbs[bi]
+                    for bi, b in enumerate(self.runtime.store.blocks)
+                    if bi < len(ro_for_insp.v_sbs)
+                }
+                forest = build_emergent_project_trees(
+                    self.runtime.store,
+                    self.encode_fn,
+                    precomputed_sb_vecs=pre_vecs,
+                )
+                for mid in matched_sb_ids:
+                    for tid in forest.sb_to_tree_ids.get(mid, ()):
+                        if tid not in matched_trees:
+                            matched_trees.append(tid)
+            mat, _ = select_preturn_inspiration_piggyback(
+                query.strip(),
+                inspiration_store=insp_store,
+                store=self.runtime.store,
+                readout=ro_for_insp,
+                project_forest=forest,
+                matched_tree_ids=matched_trees,
+                query_sb_z_scores=query_sb_z_scores,
+                as_of=as_of,
+            )
+            if mat is not None:
+                selected_insp = mat.to_dict()
+
         instruction = build_body_piggyback_instruction(
             engine_profile,
             open_lines[-max(1, int(max_frontier)) :],
             combined_woken_lines[: max(1, int(max_candidates))],
             canonical_facets=canonical_facets,
+            inspiration_candidate=selected_insp,
             max_frontier_items=max(1, int(max_frontier)),
             max_candidate_items=max(1, int(max_candidates)),
         )
         static_prefix, dynamic_tail = split_body_piggyback_instruction(instruction)
-        return {
+        ctx_out: dict[str, Any] = {
             "engine_mode": "truespan_v41",
             "user_id": user_id,
             "session_id": session_id,
@@ -994,6 +1084,9 @@ class TrueSpanV41Service:
             "body_piggyback_static_prefix": static_prefix,
             "body_piggyback_dynamic_tail": dynamic_tail,
         }
+        if include_inspiration_piggyback:
+            ctx_out["inspiration_piggyback"] = selected_insp
+        return ctx_out
 
     def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Pre-turn context loader returning `open_frontier + wakeup_candidates + body_piggyback_instruction`."""
@@ -1012,6 +1105,9 @@ class TrueSpanV41Service:
         )
         max_frontier = int(payload.get("max_frontier") or 3)
         max_candidates = int(payload.get("max_candidates") or 5)
+        include_insp = bool(payload.get("include_inspiration_piggyback", False))
+        as_of_raw = payload.get("as_of")
+        as_of = str(as_of_raw).strip() if as_of_raw is not None and str(as_of_raw).strip() else None
         with self._lock:
             return self._build_turn_proposal_context_locked(
                 user_id=user_id,
@@ -1020,6 +1116,8 @@ class TrueSpanV41Service:
                 resolved=resolved,
                 max_frontier=max_frontier,
                 max_candidates=max_candidates,
+                include_inspiration_piggyback=include_insp,
+                as_of=as_of,
             )
 
     def add(self, payload: Mapping[str, Any], *, _already_scrubbed: bool = False) -> dict[str, Any]:
@@ -1257,6 +1355,41 @@ class TrueSpanV41Service:
                     )
             self.repo.save_runtime_state(self.runtime)
 
+            consumed_insp_ids, dismissed_insp_ids = self._extract_inspiration_settlement_ids(
+                inline_proposal, payload
+            )
+            insp_settlement: dict[str, Any] | None = None
+            if consumed_insp_ids or dismissed_insp_ids:
+                insp_store = self.get_inspiration_store()
+                dismissed_set = set(dismissed_insp_ids)
+                settled_dismissed: list[dict[str, Any]] = []
+                settled_consumed: list[dict[str, Any]] = []
+                for mid in dismissed_insp_ids:
+                    settled_dismissed.append(
+                        settle_inspiration_feedback(
+                            insp_store,
+                            mid,
+                            "DISMISSED",
+                            reason="turn_proposal_dismissed",
+                            store=self.runtime.store,
+                        )
+                    )
+                for mid in consumed_insp_ids:
+                    if mid in dismissed_set:
+                        continue
+                    settled_consumed.append(
+                        settle_inspiration_feedback(
+                            insp_store,
+                            mid,
+                            "CONSUMED",
+                            reason="turn_proposal_consumed",
+                        )
+                    )
+                insp_settlement = {
+                    "consumed": settled_consumed,
+                    "dismissed": settled_dismissed,
+                }
+
             resp: dict[str, Any] = {
                 "status": "committed",
                 "idempotent_hit": bool(commit_res["idempotent_hit"]),
@@ -1281,6 +1414,8 @@ class TrueSpanV41Service:
                 resp["repaired_block_ids"] = repaired_block_ids
             if fallback_violations:
                 resp["fallback_violations"] = fallback_violations
+            if insp_settlement is not None:
+                resp["inspiration_settlement"] = insp_settlement
             return resp
 
     def search(
@@ -1323,6 +1458,11 @@ class TrueSpanV41Service:
         include_proposal_ctx = (not is_abstract_only) and bool(
             payload.get("include_proposal_context") or payload.get("include_frontier")
         )
+        include_inspiration_piggyback = (
+            (not is_abstract_only)
+            and include_proposal_ctx
+            and bool(payload.get("include_inspiration_piggyback", False))
+        )
         req_user_id = str(payload.get("user_id") or "default").strip() or "default"
         req_session_id = str(payload.get("session_id") or "default").strip() or "default"
         req_profile = payload.get("compile_profile")
@@ -1352,6 +1492,8 @@ class TrueSpanV41Service:
                         session_id=req_session_id,
                         query=query.strip(),
                         resolved=resolved_p,
+                        include_inspiration_piggyback=include_inspiration_piggyback,
+                        as_of=str(as_of_raw) if as_of_raw is not None else None,
                     )
                     empty_res.update(
                         {
@@ -1364,6 +1506,8 @@ class TrueSpanV41Service:
                             "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
                         }
                     )
+                    if include_inspiration_piggyback:
+                        empty_res["inspiration_piggyback"] = pctx.get("inspiration_piggyback")
                 return empty_res
 
             ro = self.runtime.readout()
@@ -1640,6 +1784,10 @@ class TrueSpanV41Service:
                     session_id=req_session_id,
                     query=query.strip(),
                     resolved=resolved_p,
+                    include_inspiration_piggyback=include_inspiration_piggyback,
+                    as_of=str(as_of_raw) if as_of_raw is not None else None,
+                    query_sb_z_scores=z_scores if len(z_scores) == len(store.blocks) else None,
+                    matched_sb_ids=[s["global_id"] for s in summaries],
                 )
                 result.update(
                     {
@@ -1652,6 +1800,8 @@ class TrueSpanV41Service:
                         "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
                     }
                 )
+                if include_inspiration_piggyback:
+                    result["inspiration_piggyback"] = pctx.get("inspiration_piggyback")
             return result
 
     def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
