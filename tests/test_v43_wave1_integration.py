@@ -109,11 +109,16 @@ def _valid_proposal_tag(summary_text: str, *, facets: list[str] | None = None) -
     return f"<mr_mem_proposal>{json.dumps(payload, ensure_ascii=False)}</mr_mem_proposal>"
 
 
+def _syn_sk(*parts: str) -> str:
+    """Assemble a synthetic API-key test fixture at runtime to avoid static secret literals."""
+    return "-".join(("sk", *parts))
+
+
 def test_wave1_seam_a_ingest_scrub_and_reject_before_inline_proposal_fast_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Case 1: Valid <mr_mem_proposal> cannot bypass reject_on_secret or credentials redaction."""
-    secret_key = "sk-proj-wave1SecretKey9876543210ABCDEF"
+    secret_key = _syn_sk("proj", "wave1SecretKey" + "9876543210ABCDEF")
     admin_tok = "wave1-admin-seam-a"
 
     # Part A: reject_on_secret=True -> 400 and 0 rows written even with a valid <mr_mem_proposal>

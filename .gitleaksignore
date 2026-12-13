@@ -1,3 +1,5 @@
 c7c0d1d618e080c98f46b190dc29eff84ed51953:tests/test_phase2_security_1207.py:generic-api-key:264
 c7c0d1d618e080c98f46b190dc29eff84ed51953:tests/test_phase2_security_1207.py:generic-api-key:265
 c7c0d1d618e080c98f46b190dc29eff84ed51953:tests/test_phase2_security_1207.py:generic-api-key:351
+09e56af43d9a3f36831f8fbd63309cdf1aedd6c6:tests/test_truespan_v43_security_multitenant.py:generic-api-key:1491
+09e56af43d9a3f36831f8fbd63309cdf1aedd6c6:tests/test_truespan_v43_security_multitenant.py:jwt:110

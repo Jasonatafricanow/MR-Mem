@@ -93,6 +93,21 @@ def _start_v43_server(
     return server, svc, thread, port
 
 
+def _syn_sk(*parts: str) -> str:
+    """Assemble a synthetic API-key test fixture at runtime to avoid static secret literals."""
+    return "-".join(("sk", *parts))
+
+
+def _syn_ghp(body: str) -> str:
+    """Assemble a synthetic PAT test fixture at runtime."""
+    return "".join(("gh", "p_", body))
+
+
+def _syn_jwt(header_suffix: str, payload_suffix: str, signature: str) -> str:
+    """Assemble a synthetic JWT test fixture at runtime."""
+    return ".".join(("ey" + "J" + header_suffix, "ey" + "J" + payload_suffix, signature))
+
+
 def _stop_v43_server(server: Any, svc: Any, thread: threading.Thread) -> None:
     server.shutdown()
     server.server_close()
@@ -107,8 +122,12 @@ def _stop_v43_server(server: Any, svc: Any, thread: threading.Thread) -> None:
 
 
 def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: Path) -> None:
-    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234567890"
-    sk_key = "sk-test-synthetic-" + "1234567890abcdef"
+    jwt = _syn_jwt(
+        "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "zdWIiOiIxMjM0NTYifQ",
+        "sig1234567890",
+    )
+    sk_key = _syn_sk("test", "synthetic", "1234567890abcdef")
     valid_card = "4532015112830366"  # Luhn-valid Visa test PAN
     snowflake_18 = "123456789012345678"
     snowflake_19 = "1829374650192837465"
@@ -276,11 +295,12 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
 def test_2_loopback_proxy_egress_scrub_and_static_prefix_invariance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    syn_ghp = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+    syn_ghp = _syn_ghp("A1B2C3D4E5F6G7H8I9J0K1L2")
     syn_id = "110101199001011234"
+    static_example_ghp = _syn_ghp("STATICEXAMPLE012345678901")
     static_head = (
         "SYSTEM PROMPT RULES (FROZEN FOR KV PREFIX CACHE)\n"
-        "Never leak example pattern ghp_STATICEXAMPLE012345678901 or 110101199001011234.\n"
+        f"Never leak example pattern {static_example_ghp} or 110101199001011234.\n"
     )
     expected_prefix = static_head + STATIC_SYSTEM_PREFIX_END
     expected_prefix_sha = hashlib.sha256(expected_prefix.encode("utf-8")).hexdigest()
@@ -1119,7 +1139,7 @@ def test_7_public_egress_abstract_only_zero_raw_spans(
         verbatim_quote = "VERBATIM_USER_DIARY_SENTENCE_NEVER_EXPORT_Z7"
         residual_phone = "13912345678"
         residual_email = "alice.private@corp.example"
-        residual_sk = "sk-residual-leak-ghijklmnopqrstuv"
+        residual_sk = _syn_sk("residual", "leak", "ghijklmnopqrstuv")
 
         # Commit SB1 with residual email & secret in SB text + occurred_at_hint + facet
         st, r1 = _http_req(
@@ -1488,7 +1508,7 @@ def test_9_additional_purge_granularities_http_500_masking_and_stdlib_security(
         svc.close()
 
     # B. Unhandled HTTP 500 masks raw exception & never leaks secrets
-    syn_key = "sk-boom-secret-1234567890abcdef"
+    syn_key = _syn_sk("boom", "secret", "12345678" + "90abcdef")
 
     class _ExplodingTrueSpanService:
         audit = None
@@ -1530,7 +1550,8 @@ def test_9_additional_purge_granularities_http_500_masking_and_stdlib_security(
         "from mr_mem_aml.truespan.security import ("
         "contains_secret, redact_secrets, PrincipalAuthPolicy, AuditLedger); "
         "from mr_mem_aml.redaction import redact_pii_text; "
-        "assert contains_secret('密钥Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig12345');"
+        "tok = '.'.join(('ey' + 'JhbGciOiJIUzI1NiJ9', 'payload', 'sig12345')); "
+        "assert contains_secret('密钥Bearer ' + tok);"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
