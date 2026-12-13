@@ -100,6 +100,25 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "parse_body_proposal": ("mr_mem_aml.truespan.body_proposal", "parse_body_proposal"),
     "proposal_from_compiled_wire": ("mr_mem_aml.truespan.body_proposal", "proposal_from_compiled_wire"),
     "split_body_piggyback_instruction": ("mr_mem_aml.truespan.body_proposal", "split_body_piggyback_instruction"),
+    # v4.3 Surface-1 emergent Project Tree & label-free Surface-3 discovery
+    "ProjectNode": ("mr_mem_aml.truespan.project_tree", "ProjectNode"),
+    "ProjectTreeConfig": ("mr_mem_aml.truespan.project_tree", "ProjectTreeConfig"),
+    "ProjectTreeForest": ("mr_mem_aml.truespan.project_tree", "ProjectTreeForest"),
+    "SubLineNode": ("mr_mem_aml.truespan.project_tree", "SubLineNode"),
+    "Surface3DiscoveryConfig": ("mr_mem_aml.truespan.project_tree", "Surface3DiscoveryConfig"),
+    "Surface3DiscoveryResult": ("mr_mem_aml.truespan.project_tree", "Surface3DiscoveryResult"),
+    "UnlabeledSurface3Cohort": ("mr_mem_aml.truespan.project_tree", "UnlabeledSurface3Cohort"),
+    "build_emergent_project_trees": ("mr_mem_aml.truespan.project_tree", "build_emergent_project_trees"),
+    "classify_domain_surface_orthogonality": (
+        "mr_mem_aml.truespan.project_tree",
+        "classify_domain_surface_orthogonality",
+    ),
+    "discover_unlabeled_surface3_cohorts": (
+        "mr_mem_aml.truespan.project_tree",
+        "discover_unlabeled_surface3_cohorts",
+    ),
+    "extract_event_frame": ("mr_mem_aml.truespan.project_tree", "extract_event_frame"),
+    "merge_surface3_groups": ("mr_mem_aml.truespan.project_tree", "merge_surface3_groups"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
