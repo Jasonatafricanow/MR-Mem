@@ -216,6 +216,16 @@ class TenantTrueSpanPool:
         self._init_locks: dict[str, threading.Lock] = {}
         self._closing_users: dict[str, threading.Event] = {}
         self._eviction_count = 0
+        self._evicted_proposal_telemetry: dict[str, Any] = {
+            "total_adds": 0,
+            "idempotent_hits": 0,
+            "body_inline_zero_llm": 0,
+            "body_inline_repaired_zero_llm": 0,
+            "compiler_fallback": 0,
+            "override": 0,
+            "compiler_llm_calls": 0,
+            "fallback_reasons": {},
+        }
 
         self._shared_service: TrueSpanV41Service | None = None
         if self.tenant_isolation == "shared":
@@ -387,12 +397,30 @@ class TenantTrueSpanPool:
                 to_close.append((slot, ev))
         return to_close
 
+    @staticmethod
+    def _merge_telemetry_into(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+        for key in (
+            "total_adds",
+            "idempotent_hits",
+            "body_inline_zero_llm",
+            "body_inline_repaired_zero_llm",
+            "compiler_fallback",
+            "override",
+            "compiler_llm_calls",
+        ):
+            target[key] = int(target.get(key, 0)) + int(source.get(key, 0))
+        dst_reasons: dict[str, int] = target["fallback_reasons"]
+        for reason, cnt in (source.get("fallback_reasons") or {}).items():
+            dst_reasons[str(reason)] = int(dst_reasons.get(str(reason), 0)) + int(cnt)
+
     def _finalize_closed_slots(self, to_close: Sequence[tuple[_TenantSlot, threading.Event]]) -> None:
         for slot, ev in to_close:
+            snap = slot.service.proposal_telemetry()
             try:
                 slot.service.close()
             finally:
                 with self._guard:
+                    self._merge_telemetry_into(self._evicted_proposal_telemetry, snap)
                     self._closing_users.pop(slot.user_id, None)
                 ev.set()
 
@@ -506,7 +534,10 @@ class TenantTrueSpanPool:
                 self._closing_users[uid] = ev
         try:
             if slot is not None:
+                snap = slot.service.proposal_telemetry()
                 slot.service.close()
+                with self._guard:
+                    self._merge_telemetry_into(self._evicted_proposal_telemetry, snap)
             db_path = tenant_sqlite_path(self.data_dir, uid)
             for suffix in ("", "-wal", "-shm"):
                 p = Path(str(db_path) + suffix)
@@ -569,7 +600,7 @@ class TenantTrueSpanPool:
 
         if not self._tenant_exists(uid):
             preset = str(payload.get("preset") or "v4.1_interactive").strip()
-            empty = {
+            empty: dict[str, Any] = {
                 "engine_mode": "truespan_v41",
                 "preset": preset,
                 "as_of": payload.get("as_of"),
@@ -578,14 +609,92 @@ class TenantTrueSpanPool:
                 "conflict_pairs": [],
                 "data": [],
             }
-            if enforced_read_tier == "abstract_only" or bool(
+            is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
                 payload.get("disallow_raw_spans", False)
-            ):
+            )
+            if is_abstract_only:
                 return project_search_abstract_only(empty)
+            if payload.get("include_proposal_context") or payload.get("include_frontier"):
+                from .body_proposal import (
+                    build_body_piggyback_instruction,
+                    split_body_piggyback_instruction,
+                )
+
+                req_prof = payload.get("compile_profile")
+                eff_prof = (
+                    req_prof.strip().lower()
+                    if isinstance(req_prof, str) and req_prof.strip()
+                    else self.default_compile_profile
+                )
+                engine_prof = "work" if eff_prof == "work" else "companion"
+                instruction = build_body_piggyback_instruction(
+                    engine_prof,
+                    (),
+                    (),
+                    canonical_facets=self.canonical_facets,
+                )
+                static_prefix, dynamic_tail = split_body_piggyback_instruction(instruction)
+                empty.update(
+                    {
+                        "open_frontier": [],
+                        "wakeup_candidates": [],
+                        "canonical_facets": list(self.canonical_facets),
+                        "next_msg_idx": 1,
+                        "body_piggyback_instruction": instruction,
+                        "body_piggyback_static_prefix": static_prefix,
+                        "body_piggyback_dynamic_tail": dynamic_tail,
+                    }
+                )
             return empty
 
         with self.lease(uid) as svc:
             return svc.search(payload, enforced_read_tier=enforced_read_tier)
+
+    def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.prepare_turn_context(payload)
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        with self.lease(uid) as svc:
+            return svc.prepare_turn_context(payload)
+
+    def proposal_telemetry(self) -> dict[str, Any]:
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.proposal_telemetry()
+        with self._guard:
+            agg: dict[str, Any] = {
+                "total_adds": int(self._evicted_proposal_telemetry["total_adds"]),
+                "idempotent_hits": int(self._evicted_proposal_telemetry["idempotent_hits"]),
+                "body_inline_zero_llm": int(
+                    self._evicted_proposal_telemetry["body_inline_zero_llm"]
+                ),
+                "body_inline_repaired_zero_llm": int(
+                    self._evicted_proposal_telemetry["body_inline_repaired_zero_llm"]
+                ),
+                "compiler_fallback": int(self._evicted_proposal_telemetry["compiler_fallback"]),
+                "override": int(self._evicted_proposal_telemetry["override"]),
+                "compiler_llm_calls": int(self._evicted_proposal_telemetry["compiler_llm_calls"]),
+                "fallback_reasons": dict(self._evicted_proposal_telemetry["fallback_reasons"]),
+            }
+            slots = list(self._slots.values())
+        for slot in slots:
+            self._merge_telemetry_into(agg, slot.service.proposal_telemetry())
+        non_idem = max(
+            0,
+            int(agg["body_inline_zero_llm"])
+            + int(agg["body_inline_repaired_zero_llm"])
+            + int(agg["compiler_fallback"]),
+        )
+        zero_llm_hits = int(agg["body_inline_zero_llm"]) + int(
+            agg["body_inline_repaired_zero_llm"]
+        )
+        agg["zero_llm_fast_path_rate"] = (
+            round(zero_llm_hits / non_idem, 4) if non_idem > 0 else 0.0
+        )
+        return agg
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self.tenant_isolation == "shared":
@@ -697,6 +806,7 @@ class TenantTrueSpanPool:
             "compiler_model": self.compiler_model,
             "compile_profile": self.default_compile_profile,
             "scope_compile_profiles": dict(self.scope_compile_profiles),
+            "proposal_telemetry": self.proposal_telemetry(),
         }
         if self.audit is not None:
             body["audit"] = self.audit.health_summary()

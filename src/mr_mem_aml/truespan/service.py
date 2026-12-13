@@ -21,6 +21,14 @@ from mr_mem.contracts.compile_profile import (
     resolve_scope_compile_profile,
     scrub_forbidden_numbers_lossless,
 )
+from mr_mem_aml.truespan.body_proposal import (
+    ADMISSION_PATH_FALLBACK,
+    ADMISSION_PATH_FAST,
+    ADMISSION_PATH_REPAIRED,
+    admit_or_fallback,
+    build_body_piggyback_instruction,
+    split_body_piggyback_instruction,
+)
 from mr_mem_aml.truespan.contract import (
     CompiledSB,
     ContractViolation,
@@ -535,6 +543,16 @@ class TrueSpanV41Service:
                 "work" if self.default_compile_profile == "work" else "companion"
             )
             self.runtime.domain = "rd" if self.default_compile_profile == "work" else "chat"
+        self._proposal_telemetry: dict[str, Any] = {
+            "total_adds": 0,
+            "idempotent_hits": 0,
+            "body_inline_zero_llm": 0,
+            "body_inline_repaired_zero_llm": 0,
+            "compiler_fallback": 0,
+            "override": 0,
+            "compiler_llm_calls": 0,
+            "fallback_reasons": {},
+        }
 
     @classmethod
     def from_env(
@@ -763,8 +781,249 @@ class TrueSpanV41Service:
         raw_resp = "ANALYSIS:\n" + "\n".join(analysis_lines) + "\n\nJSON:\n" + raw_json
         return compiled, noop_sids, raw_resp
 
+    def _run_online_compiler(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        start_idx: int,
+        explicit_sk: dict[int, str],
+        doc_mode: str | None,
+        engine_profile: str,
+        eff_domain: str,
+    ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
+        assert self.compile_fn is not None
+        self.runtime.compile_profile = engine_profile
+        self.runtime.domain = eff_domain
+        prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
+        spans = prep["spans"]
+        if explicit_sk:
+            spans = [
+                dc_replace(sp, source_kind=explicit_sk[sp.msg_idx - start_idx])
+                if (sp.msg_idx - start_idx) in explicit_sk
+                else sp
+                for sp in spans
+            ]
+        prompt_text = prep["prompt"]
+        last_err: Exception | None = None
+        raw_out = ""
+        compiled_sbs: list[CompiledSB] = []
+        llm_calls = 0
+        for attempt in range(3):
+            call_prompt = (
+                prompt_text
+                if attempt == 0
+                else (
+                    prompt_text
+                    + "\n\n[VALIDATION_ERROR_RETRY — FIX STRICTLY AND OUTPUT COMPLETE ANALYSIS + JSON]\n"
+                    + str(last_err)
+                )
+            )
+            llm_calls += 1
+            raw_out = self.compile_fn(call_prompt)
+            try:
+                compiled_sbs, _ = parse_and_lock_window(
+                    raw_out,
+                    spans,
+                    prior_step_ids=prep["all_visible_prior_ids"],
+                    open_frontier_ids=prep["frontier_ids"],
+                    pending_frontier_spans=prep.get("pending_spans", ()),
+                    domain=eff_domain,
+                    compile_profile=engine_profile,
+                    allow_final_retry_numeric_scrub=(attempt >= 1),
+                    max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
+                    max_spans_per_sb=self.max_spans_per_sb,
+                    auto_close_orphan_evidence=False,
+                )
+                last_err = None
+                break
+            except (ValueError, ContractViolation) as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        noop_sids = extract_noop_span_ids(raw_out, spans)
+        explicit_skip_sids: set[str] = set()
+        for m_sk in re.finditer(
+            r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
+            raw_out,
+            re.MULTILINE,
+        ):
+            for tok_s in m_sk.group(1).split(","):
+                explicit_skip_sids.add(tok_s.strip())
+        max_msg_by_sess: dict[str, int] = {}
+        for sp_w in spans:
+            max_msg_by_sess[sp_w.session_id] = max(
+                max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
+            )
+        trailing_unconfirmed = {
+            sp_w.span_id
+            for sp_w in spans
+            if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
+        }
+        compiled_sbs = close_orphan_assistant_evidence(
+            list(prep.get("pending_spans", ())) + list(spans),
+            compiled_sbs,
+            set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
+            domain=eff_domain,
+            max_spans_per_sb=self.max_spans_per_sb,
+        )
+        return spans, compiled_sbs, noop_sids, raw_out, llm_calls
+
+    def _record_fallback_reason(self, reason: str | None) -> None:
+        if not reason:
+            return
+        reasons: dict[str, int] = self._proposal_telemetry["fallback_reasons"]
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+
+    def proposal_telemetry(self) -> dict[str, Any]:
+        """Thread-safe snapshot of inline-proposal admission and compiler-fallback telemetry."""
+        with self._lock:
+            snap = dict(self._proposal_telemetry)
+            snap["fallback_reasons"] = dict(self._proposal_telemetry["fallback_reasons"])
+            non_idem = max(
+                0,
+                int(snap["body_inline_zero_llm"])
+                + int(snap["body_inline_repaired_zero_llm"])
+                + int(snap["compiler_fallback"]),
+            )
+            zero_llm_hits = int(snap["body_inline_zero_llm"]) + int(
+                snap["body_inline_repaired_zero_llm"]
+            )
+            snap["zero_llm_fast_path_rate"] = (
+                round(zero_llm_hits / non_idem, 4) if non_idem > 0 else 0.0
+            )
+            return snap
+
+    def _build_turn_proposal_context_locked(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        query: str,
+        resolved: CompileProfile,
+        max_frontier: int = 3,
+        max_candidates: int = 5,
+    ) -> dict[str, Any]:
+        engine_profile = "work" if resolved is CompileProfile.WORK else "companion"
+        open_lines, open_ids, rolled_lines, rolled_ids = self.runtime._partition_frontier_blocks(
+            session_id
+        )
+        probe_spans = (
+            presegment_messages(
+                [
+                    {
+                        "session_id": session_id,
+                        "role": "user",
+                        "speaker": "User",
+                        "content": query.strip(),
+                    }
+                ],
+                start_msg_idx=self.runtime.next_msg_idx,
+            )
+            if query.strip()
+            else []
+        )
+        pending_spans = self.runtime._pending_frontier_spans(session_id)
+        anaph_ctx = [sp.full_text for sp in pending_spans[-2:]] + (
+            open_lines[-1:] or rolled_lines[-1:]
+        )
+        woken_lines, woken_ids = self.runtime.wakeup_historical_candidates(
+            probe_spans,
+            exclude_ids=(open_ids | rolled_ids),
+            anaphora_context=anaph_ctx,
+        )
+        combined_woken_lines = rolled_lines + woken_lines
+        canonical_facets = self.runtime.controlled_facets_for_prompt()
+
+        open_frontier_cards: list[dict[str, Any]] = []
+        for gid in sorted(open_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0):
+            blk = self.runtime.store.block_by_id.get(gid)
+            if blk is None:
+                continue
+            open_frontier_cards.append(
+                {
+                    "global_id": blk.global_id,
+                    "session_id": blk.session_id,
+                    "span_count": len(blk.spans),
+                    "max_spans": self.max_spans_per_sb,
+                    "facets": list(blk.facets),
+                    "text": blk.text,
+                }
+            )
+        open_frontier_cards = open_frontier_cards[-max(1, int(max_frontier)) :]
+
+        ordered_woken_ids = sorted(
+            rolled_ids | woken_ids,
+            key=lambda g: int(g[1:]) if g[1:].isdigit() else 0,
+        )
+        wakeup_cards: list[dict[str, Any]] = []
+        for gid in ordered_woken_ids[: max(1, int(max_candidates))]:
+            blk = self.runtime.store.block_by_id.get(gid)
+            if blk is None:
+                continue
+            wakeup_cards.append(
+                {
+                    "global_id": blk.global_id,
+                    "session_id": blk.session_id,
+                    "standing": bool(blk.standing),
+                    "rolled_over": gid in rolled_ids,
+                    "facets": list(blk.facets),
+                    "conflict_with": sorted(set(blk.contradicts) | set(blk.contradicted_by)),
+                    "text": blk.text,
+                }
+            )
+
+        instruction = build_body_piggyback_instruction(
+            engine_profile,
+            open_lines[-max(1, int(max_frontier)) :],
+            combined_woken_lines[: max(1, int(max_candidates))],
+            canonical_facets=canonical_facets,
+            max_frontier_items=max(1, int(max_frontier)),
+            max_candidate_items=max(1, int(max_candidates)),
+        )
+        static_prefix, dynamic_tail = split_body_piggyback_instruction(instruction)
+        return {
+            "engine_mode": "truespan_v41",
+            "user_id": user_id,
+            "session_id": session_id,
+            "compile_profile": resolved.value,
+            "next_msg_idx": int(self.runtime.next_msg_idx),
+            "open_frontier": open_frontier_cards,
+            "wakeup_candidates": wakeup_cards,
+            "canonical_facets": list(canonical_facets),
+            "body_piggyback_instruction": instruction,
+            "body_piggyback_static_prefix": static_prefix,
+            "body_piggyback_dynamic_tail": dynamic_tail,
+        }
+
+    def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Pre-turn context loader returning `open_frontier + wakeup_candidates + body_piggyback_instruction`."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("JSON object required")
+        user_id = str(payload.get("user_id") or "default").strip() or "default"
+        session_id = str(payload.get("session_id") or "default").strip() or "default"
+        query = str(payload.get("query") or payload.get("message") or "").strip()
+        req_profile = payload.get("compile_profile")
+        if req_profile is not None and not isinstance(req_profile, str):
+            raise ValueError("compile_profile must be a string")
+        raw_scope = payload.get("scope")
+        scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+        resolved = self._resolve_profile(
+            user_id=user_id, request_override=req_profile, scope=scope
+        )
+        max_frontier = int(payload.get("max_frontier") or 3)
+        max_candidates = int(payload.get("max_candidates") or 5)
+        with self._lock:
+            return self._build_turn_proposal_context_locked(
+                user_id=user_id,
+                session_id=session_id,
+                query=query,
+                resolved=resolved,
+                max_frontier=max_frontier,
+                max_candidates=max_candidates,
+            )
+
     def add(self, payload: Mapping[str, Any], *, _already_scrubbed: bool = False) -> dict[str, Any]:
-        """POST /v1/memory/add & MCP memory_add: idempotent WAL commit with ingest gate & scope routing."""
+        """POST /v1/memory/add & MCP memory_add: idempotent WAL commit with ingest gate, inline-proposal fast-path & compiler fallback."""
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         if not _already_scrubbed:
@@ -789,6 +1048,7 @@ class TrueSpanV41Service:
         eff_domain = "rd" if resolved is CompileProfile.WORK else "chat"
         doc_mode = str(payload.get("doc_mode") or "").strip() or None
         raw_compiler_override = payload.get("raw_compiler_output")
+        inline_proposal = payload.get("inline_proposal")
         facets = [str(f).strip() for f in (payload.get("facets") or ()) if str(f).strip()]
         contradicts = [str(c).strip() for c in (payload.get("contradicts") or ()) if str(c).strip()]
         occurred_at_hint = payload.get("occurred_at_hint")
@@ -820,6 +1080,7 @@ class TrueSpanV41Service:
             win_sha = hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
         with self._lock:
+            self._proposal_telemetry["total_adds"] += 1
             # Fast crash-idempotent check before advancing next_msg_idx or calling any LLM
             conn = self.repo._connect()
             try:
@@ -830,10 +1091,14 @@ class TrueSpanV41Service:
             finally:
                 conn.close()
             if row is not None:
+                self._proposal_telemetry["idempotent_hits"] += 1
                 return {
                     "status": "duplicate_replayed",
                     "idempotent_hit": True,
                     "engine_mode": "truespan_v41",
+                    "admission_path": "idempotent_replay",
+                    "compiler_llm_calls": 0,
+                    "fallback_reason": None,
                     "user_id": user_id,
                     "session_id": session_id,
                     "compile_profile": resolved.value,
@@ -853,18 +1118,35 @@ class TrueSpanV41Service:
                     adjusted.append(dc_replace(sp, source_kind=sk) if sk else sp)
                 spans = adjusted
 
-            _, open_ids = self.runtime._open_frontier_blocks(session_id)
-            frontier_ids = sorted(open_ids)
+            sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
+            frontier_ids_set: set[str] = set()
+            pending_spans: list[Span] = []
+            for sess_i in sessions_in_batch:
+                _, f_ids, _, _ = self.runtime._partition_frontier_blocks(sess_i)
+                frontier_ids_set.update(f_ids)
+                pending_spans.extend(self.runtime._pending_frontier_spans(sess_i))
+            frontier_ids = sorted(frontier_ids_set)
+            all_visible_prior_ids = {
+                b.global_id for b in self.runtime.store.blocks if b.lifecycle == "active"
+            }
 
             compiler_used = "deterministic"
+            admission_path = ADMISSION_PATH_FALLBACK
+            compiler_llm_calls = 0
+            fallback_reason: str | None = None
+            fallback_violations: list[str] = []
+            repaired_block_ids: list[str] = []
+
             if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
                 compiler_used = "override"
+                admission_path = "override"
                 raw_out = raw_compiler_override
                 compiled_sbs, _ = parse_and_lock_window(
                     raw_out,
                     spans,
-                    prior_step_ids=set(self.runtime.store.block_by_id.keys()),
-                    open_frontier_ids=set(frontier_ids),
+                    prior_step_ids=all_visible_prior_ids,
+                    open_frontier_ids=frontier_ids_set,
+                    pending_frontier_spans=pending_spans,
                     domain=eff_domain,
                     compile_profile=engine_profile,
                     allow_final_retry_numeric_scrub=True,
@@ -872,98 +1154,68 @@ class TrueSpanV41Service:
                     max_spans_per_sb=self.max_spans_per_sb,
                     auto_close_orphan_evidence=False,
                 )
-                noop_sids = extract_noop_span_ids(raw_out, spans)
+                noop_sids: set[str] | list[str] = extract_noop_span_ids(raw_out, spans)
                 compiled_sbs = close_orphan_assistant_evidence(
-                    spans,
+                    list(pending_spans) + list(spans),
                     compiled_sbs,
                     noop_sids,
                     domain=eff_domain,
                     max_spans_per_sb=self.max_spans_per_sb,
                 )
-            elif self.compile_fn is not None:
-                compiler_used = "online_llm"
-                self.runtime.compile_profile = engine_profile
-                self.runtime.domain = eff_domain
-                prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
-                spans = prep["spans"]
-                if explicit_sk:
-                    spans = [
-                        dc_replace(sp, source_kind=explicit_sk[sp.msg_idx - start_idx])
-                        if (sp.msg_idx - start_idx) in explicit_sk
-                        else sp
-                        for sp in spans
-                    ]
-                prompt_text = prep["prompt"]
-                last_err: Exception | None = None
-                raw_out = ""
-                compiled_sbs = []
-                for attempt in range(3):
-                    call_prompt = (
-                        prompt_text
-                        if attempt == 0
-                        else (
-                            prompt_text
-                            + "\n\n[VALIDATION_ERROR_RETRY — FIX STRICTLY AND OUTPUT COMPLETE ANALYSIS + JSON]\n"
-                            + str(last_err)
-                        )
-                    )
-                    raw_out = self.compile_fn(call_prompt)
-                    try:
-                        compiled_sbs, _ = parse_and_lock_window(
-                            raw_out,
-                            spans,
-                            prior_step_ids=prep["all_visible_prior_ids"],
-                            open_frontier_ids=prep["frontier_ids"],
-                            pending_frontier_spans=prep.get("pending_spans", ()),
-                            domain=eff_domain,
-                            compile_profile=engine_profile,
-                            allow_final_retry_numeric_scrub=(attempt >= 1),
-                            max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
-                            max_spans_per_sb=self.max_spans_per_sb,
-                            auto_close_orphan_evidence=False,
-                        )
-                        last_err = None
-                        break
-                    except (ValueError, ContractViolation) as exc:
-                        last_err = exc
-                if last_err is not None:
-                    raise last_err
-                noop_sids = extract_noop_span_ids(raw_out, spans)
-                explicit_skip_sids: set[str] = set()
-                for m_sk in re.finditer(
-                    r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
-                    raw_out,
-                    re.MULTILINE,
-                ):
-                    for tok_s in m_sk.group(1).split(","):
-                        explicit_skip_sids.add(tok_s.strip())
-                max_msg_by_sess: dict[str, int] = {}
-                for sp_w in spans:
-                    max_msg_by_sess[sp_w.session_id] = max(
-                        max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
-                    )
-                trailing_unconfirmed = {
-                    sp_w.span_id
-                    for sp_w in spans
-                    if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
-                }
-                compiled_sbs = close_orphan_assistant_evidence(
-                    list(prep.get("pending_spans", ())) + list(spans),
-                    compiled_sbs,
-                    set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
+                self._proposal_telemetry["override"] += 1
+            else:
+                adm = admit_or_fallback(
+                    inline_proposal,
+                    spans,
+                    prior_step_ids=all_visible_prior_ids,
+                    open_frontier_ids=frontier_ids_set,
+                    pending_frontier_spans=pending_spans,
+                    existing_blocks_by_id=self.runtime.store.block_by_id,
                     domain=eff_domain,
+                    compile_profile=engine_profile,
                     max_spans_per_sb=self.max_spans_per_sb,
                 )
-            else:
-                compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
-                    spans,
-                    session_id=session_id,
-                    resolved_profile=resolved,
-                    frontier_ids=frontier_ids,
-                    contradicts=contradicts,
-                    occurred_at_hint=occurred_at_hint,
-                    facets=facets,
-                )
+                if adm.admitted and adm.admission_path in (
+                    ADMISSION_PATH_FAST,
+                    ADMISSION_PATH_REPAIRED,
+                ):
+                    admission_path = adm.admission_path
+                    compiler_used = "body_inline"
+                    compiled_sbs = adm.compiled_sbs
+                    noop_sids = list(adm.noop_span_ids)
+                    raw_out = adm.raw_wire_output
+                    repaired_block_ids = list(adm.repaired_block_ids)
+                    self._proposal_telemetry[admission_path] += 1
+                else:
+                    admission_path = ADMISSION_PATH_FALLBACK
+                    fallback_reason = adm.fallback_reason or "no_inline_proposal"
+                    fallback_violations = list(adm.violations)
+                    self._proposal_telemetry["compiler_fallback"] += 1
+                    self._record_fallback_reason(fallback_reason)
+                    if self.compile_fn is not None:
+                        compiler_used = "online_llm"
+                        spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
+                            self._run_online_compiler(
+                                messages=messages,
+                                start_idx=start_idx,
+                                explicit_sk=explicit_sk,
+                                doc_mode=doc_mode,
+                                engine_profile=engine_profile,
+                                eff_domain=eff_domain,
+                            )
+                        )
+                        self._proposal_telemetry["compiler_llm_calls"] += compiler_llm_calls
+                    else:
+                        compiler_used = "deterministic"
+                        compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
+                            spans,
+                            session_id=session_id,
+                            resolved_profile=resolved,
+                            frontier_ids=frontier_ids,
+                            contradicts=contradicts,
+                            occurred_at_hint=occurred_at_hint,
+                            facets=facets,
+                        )
 
             for cb in compiled_sbs:
                 if cb.facets:
@@ -1005,11 +1257,14 @@ class TrueSpanV41Service:
                     )
             self.repo.save_runtime_state(self.runtime)
 
-            return {
+            resp: dict[str, Any] = {
                 "status": "committed",
                 "idempotent_hit": bool(commit_res["idempotent_hit"]),
                 "engine_mode": "truespan_v41",
                 "compiler_used": compiler_used,
+                "admission_path": admission_path,
+                "compiler_llm_calls": compiler_llm_calls,
+                "fallback_reason": fallback_reason,
                 "user_id": user_id,
                 "session_id": session_id,
                 "compile_profile": resolved.value,
@@ -1022,6 +1277,11 @@ class TrueSpanV41Service:
                     1 for b in self.runtime.store.blocks if b.lifecycle == "active"
                 ),
             }
+            if repaired_block_ids:
+                resp["repaired_block_ids"] = repaired_block_ids
+            if fallback_violations:
+                resp["fallback_violations"] = fallback_violations
+            return resp
 
     def search(
         self,
@@ -1060,10 +1320,19 @@ class TrueSpanV41Service:
         if as_of_raw is not None and str(as_of_raw).strip():
             as_of_ep = _parse_iso_epoch(str(as_of_raw))
 
+        include_proposal_ctx = (not is_abstract_only) and bool(
+            payload.get("include_proposal_context") or payload.get("include_frontier")
+        )
+        req_user_id = str(payload.get("user_id") or "default").strip() or "default"
+        req_session_id = str(payload.get("session_id") or "default").strip() or "default"
+        req_profile = payload.get("compile_profile")
+        if req_profile is not None and not isinstance(req_profile, str):
+            raise ValueError("compile_profile must be a string")
+
         with self._lock:
             store = self.runtime.store
             if not store.blocks and not store.spans:
-                empty_res = {
+                empty_res: dict[str, Any] = {
                     "engine_mode": "truespan_v41",
                     "preset": preset,
                     "as_of": as_of_raw,
@@ -1072,7 +1341,30 @@ class TrueSpanV41Service:
                     "conflict_pairs": [],
                     "data": [],
                 }
-                return project_search_abstract_only(empty_res) if is_abstract_only else empty_res
+                if is_abstract_only:
+                    return project_search_abstract_only(empty_res)
+                if include_proposal_ctx:
+                    resolved_p = self._resolve_profile(
+                        user_id=req_user_id, request_override=req_profile, scope=req_scope
+                    )
+                    pctx = self._build_turn_proposal_context_locked(
+                        user_id=req_user_id,
+                        session_id=req_session_id,
+                        query=query.strip(),
+                        resolved=resolved_p,
+                    )
+                    empty_res.update(
+                        {
+                            "open_frontier": pctx["open_frontier"],
+                            "wakeup_candidates": pctx["wakeup_candidates"],
+                            "canonical_facets": pctx["canonical_facets"],
+                            "next_msg_idx": pctx["next_msg_idx"],
+                            "body_piggyback_instruction": pctx["body_piggyback_instruction"],
+                            "body_piggyback_static_prefix": pctx["body_piggyback_static_prefix"],
+                            "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
+                        }
+                    )
+                return empty_res
 
             ro = self.runtime.readout()
             active_sb_mask: np.ndarray | None = None
@@ -1328,7 +1620,7 @@ class TrueSpanV41Service:
                     }
                 )
 
-            result = {
+            result: dict[str, Any] = {
                 "engine_mode": "truespan_v41",
                 "preset": preset,
                 "as_of": as_of_raw,
@@ -1337,7 +1629,30 @@ class TrueSpanV41Service:
                 "conflict_pairs": conflict_pairs,
                 "data": data_items,
             }
-            return project_search_abstract_only(result) if is_abstract_only else result
+            if is_abstract_only:
+                return project_search_abstract_only(result)
+            if include_proposal_ctx:
+                resolved_p = self._resolve_profile(
+                    user_id=req_user_id, request_override=req_profile, scope=req_scope
+                )
+                pctx = self._build_turn_proposal_context_locked(
+                    user_id=req_user_id,
+                    session_id=req_session_id,
+                    query=query.strip(),
+                    resolved=resolved_p,
+                )
+                result.update(
+                    {
+                        "open_frontier": pctx["open_frontier"],
+                        "wakeup_candidates": pctx["wakeup_candidates"],
+                        "canonical_facets": pctx["canonical_facets"],
+                        "next_msg_idx": pctx["next_msg_idx"],
+                        "body_piggyback_instruction": pctx["body_piggyback_instruction"],
+                        "body_piggyback_static_prefix": pctx["body_piggyback_static_prefix"],
+                        "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
+                    }
+                )
+            return result
 
     def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """POST /v1/memory/purge & /admin/purge: fine-grained physical cascade deletion & zeroing."""
@@ -1423,6 +1738,7 @@ class TrueSpanV41Service:
                 "blocks": len(store.blocks),
                 "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
                 "integrity": integrity,
+                "proposal_telemetry": self.proposal_telemetry(),
             }
             if self.audit is not None:
                 body["audit"] = self.audit.health_summary()

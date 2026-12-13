@@ -302,6 +302,36 @@ def scrub_ingest_text(
     return out
 
 
+def _scrub_ingest_nested(
+    value: Any,
+    *,
+    mode: str,
+    reject_on_secret: bool,
+) -> Any:
+    if isinstance(value, str):
+        return scrub_ingest_text(value, mode=mode, reject_on_secret=reject_on_secret)
+    if isinstance(value, Mapping):
+        return {
+            k: _scrub_ingest_nested(v, mode=mode, reject_on_secret=reject_on_secret)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _scrub_ingest_nested(v, mode=mode, reject_on_secret=reject_on_secret)
+            for v in value
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _scrub_ingest_nested(v, mode=mode, reject_on_secret=reject_on_secret)
+            for v in value
+        )
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _scrub_ingest_nested(
+            value.to_dict(), mode=mode, reject_on_secret=reject_on_secret
+        )
+    return value
+
+
 def scrub_ingest_payload(
     payload: Mapping[str, Any],
     *,
@@ -336,6 +366,13 @@ def scrub_ingest_payload(
             else:
                 clean_msgs.append(item)
         out["messages"] = clean_msgs
+
+    if out.get("inline_proposal") is not None:
+        out["inline_proposal"] = _scrub_ingest_nested(
+            out["inline_proposal"],
+            mode=ingest_mode,
+            reject_on_secret=reject_on_secret,
+        )
 
     return out
 
@@ -886,6 +923,17 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
     out["conflict_pairs"] = [list(pair) for pair in (result.get("conflict_pairs") or ())]
     out["data"] = clean_data
     out["read_tier"] = "abstract_only"
+    for _ctx_key in (
+        "open_frontier",
+        "wakeup_candidates",
+        "canonical_facets",
+        "next_msg_idx",
+        "body_piggyback_instruction",
+        "body_piggyback_static_prefix",
+        "body_piggyback_dynamic_tail",
+        "proposal_context",
+    ):
+        out.pop(_ctx_key, None)
     return out
 
 

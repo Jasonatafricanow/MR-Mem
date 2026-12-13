@@ -1181,6 +1181,8 @@ def make_handler(
                                 "window_id": str(res.get("window_id") or ""),
                                 "span_count": int(res.get("span_count", 0)),
                                 "idempotent_hit": bool(res.get("idempotent_hit", False)),
+                                "admission_path": str(res.get("admission_path") or ""),
+                                "compiler_llm_calls": int(res.get("compiler_llm_calls", 0)),
                                 "ms": elapsed_ms,
                             },
                         )
