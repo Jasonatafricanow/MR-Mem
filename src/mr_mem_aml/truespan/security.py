@@ -53,6 +53,10 @@ class InvalidRequest(ValueError):
     """Client input or policy violation mapped to HTTP 400."""
 
 
+class ForbiddenRequest(PermissionError):
+    """Authorization or read-tier policy violation mapped to HTTP 403."""
+
+
 def set_secure_permissions(path: Path | str, *, is_dir: bool = False) -> None:
     """Apply restrictive POSIX permissions (0o700 dirs / 0o600 files) where supported."""
     if os.name == "nt":
@@ -803,6 +807,34 @@ class PrincipalAuthPolicy:
             return False, "forbidden: purge capability or scope denied"
 
         if route in (
+            "/v1/memory/inspirations/reserve",
+            "/v1/memory/inspirations/consume",
+            "/v1/memory/inspirations/release",
+            "/v1/memory/inspirations/dismiss",
+        ):
+            if principal.read_tier == "abstract_only":
+                return False, "forbidden: abstract_only read_tier cannot access inspirations"
+            req_cap = (
+                "memory.write"
+                if route == "/v1/memory/inspirations/dismiss"
+                else "memory.read"
+            )
+            if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
+                if req_cap not in principal.capabilities:
+                    return False, "forbidden: scope or capability denied"
+                return True, None
+            cap_ok = req_cap in principal.capabilities
+            user_ok = (
+                isinstance(target_user_id, str)
+                and bool(target_user_id.strip())
+                and match_user_id(target_user_id, principal.user_ids)
+            )
+            scope_ok = match_scope(eff_scope, principal.allowed_scopes)
+            if not (cap_ok and user_ok and scope_ok):
+                return False, "forbidden: scope or capability denied"
+            return True, None
+
+        if route in (
             "/add",
             "/search",
             "/discover",
@@ -957,6 +989,10 @@ VALID_EVENT_TYPES = frozenset(
         "export_memories",
         "export_segments",
         "export_evidence",
+        "inspiration_reserve",
+        "inspiration_consume",
+        "inspiration_release",
+        "inspiration_dismiss",
     }
 )
 GENESIS_HASH = "0" * 64

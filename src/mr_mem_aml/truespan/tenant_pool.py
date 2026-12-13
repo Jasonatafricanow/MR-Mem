@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from .security import (
     AuditLedger,
+    ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
     project_search_abstract_only,
@@ -696,6 +697,112 @@ class TenantTrueSpanPool:
         )
         return agg
 
+    @staticmethod
+    def _enforce_inspiration_access(
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> None:
+        if enforced_read_tier == "abstract_only" or bool(payload.get("disallow_raw_spans", False)):
+            raise ForbiddenRequest(
+                "forbidden: abstract_only / disallow_raw_spans cannot access inspirations"
+            )
+
+    def reserve_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.reserve_inspiration(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        raw_ttl = payload.get("lease_ttl_minutes", 30)
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
+            raise InvalidRequest("lease_ttl_minutes must be a positive integer")
+        if not self._tenant_exists(uid):
+            return {"ok": True, "material": None}
+        with self.lease(uid) as svc:
+            return svc.reserve_inspiration(payload, enforced_read_tier=enforced_read_tier)
+
+    def consume_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.consume_inspiration(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        if not self._tenant_exists(uid):
+            return {"ok": True, "material_id": None}
+        with self.lease(uid) as svc:
+            return svc.consume_inspiration(payload, enforced_read_tier=enforced_read_tier)
+
+    def release_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.release_inspiration(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        if not self._tenant_exists(uid):
+            return {"ok": True, "material_id": None}
+        with self.lease(uid) as svc:
+            return svc.release_inspiration(payload, enforced_read_tier=enforced_read_tier)
+
+    def dismiss_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.dismiss_inspiration(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        material_id = payload.get("material_id")
+        if not isinstance(material_id, str) or not material_id.strip():
+            raise InvalidRequest("material_id must be a nonempty string")
+        if not self._tenant_exists(uid):
+            return {"ok": True, "dismissed": False, "pair_sig": None}
+        with self.lease(uid) as svc:
+            return svc.dismiss_inspiration(payload, enforced_read_tier=enforced_read_tier)
+
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None
@@ -703,8 +810,14 @@ class TenantTrueSpanPool:
 
         req = payload if isinstance(payload, Mapping) else {}
         uid = extract_tenant_id(req, tenant_isolation="per_user")
+        discover_insp = bool(req.get("discover_inspirations", False))
+        insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
+        if discover_insp and insp_mode_raw not in ("daydream", "dream"):
+            raise InvalidRequest(
+                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
+            )
         if not self._tenant_exists(uid):
-            return {
+            empty_sleep: dict[str, Any] = {
                 "status": "ok",
                 "healthy": True,
                 "engine_mode": "truespan_v41",
@@ -732,6 +845,14 @@ class TenantTrueSpanPool:
                     "noop_spans": 0,
                 },
             }
+            if discover_insp:
+                empty_sleep["inspiration_report"] = {
+                    "mode": insp_mode_raw,
+                    "new_active_sbs": 0,
+                    "discovered_materials": 0,
+                    "pending_materials": 0,
+                }
+            return empty_sleep
         with self.lease(uid) as svc:
             return svc.sleep(req)
 
