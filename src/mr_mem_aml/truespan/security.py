@@ -932,6 +932,9 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
         "body_piggyback_static_prefix",
         "body_piggyback_dynamic_tail",
         "proposal_context",
+        "inspiration_piggyback",
+        "inspiration_candidates",
+        "inspiration_materials",
     ):
         out.pop(_ctx_key, None)
     return out

@@ -119,6 +119,50 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "extract_event_frame": ("mr_mem_aml.truespan.project_tree", "extract_event_frame"),
     "merge_surface3_groups": ("mr_mem_aml.truespan.project_tree", "merge_surface3_groups"),
+    # v4.3 proactive inspiration trigger contract, lineage-root ledger & pre-turn piggyback
+    "DEFAULT_INSPIRATION_TTL_DAYS": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "DEFAULT_INSPIRATION_TTL_DAYS",
+    ),
+    "EPISTEMIC_DOWNGRADE_PREFIX": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "EPISTEMIC_DOWNGRADE_PREFIX",
+    ),
+    "HardGateResult": ("mr_mem_aml.truespan.inspiration_trigger", "HardGateResult"),
+    "InspirationCandidate": ("mr_mem_aml.truespan.inspiration_trigger", "InspirationCandidate"),
+    "InspirationMaterial": ("mr_mem_aml.truespan.inspiration_trigger", "InspirationMaterial"),
+    "InspirationRecord": ("mr_mem_aml.truespan.inspiration_trigger", "InspirationRecord"),
+    "RejectedInspiration": ("mr_mem_aml.truespan.inspiration_trigger", "RejectedInspiration"),
+    "SQLiteInspirationStore": ("mr_mem_aml.truespan.inspiration_trigger", "SQLiteInspirationStore"),
+    "canonical_lineage_root": ("mr_mem_aml.truespan.inspiration_trigger", "canonical_lineage_root"),
+    "check_inspiration_hard_gates": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "check_inspiration_hard_gates",
+    ),
+    "compute_cohort_root_signature": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "compute_cohort_root_signature",
+    ),
+    "compute_pairwise_root_signature": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "compute_pairwise_root_signature",
+    ),
+    "discover_sleep_inspirations": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "discover_sleep_inspirations",
+    ),
+    "revalidate_pending_inspirations": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "revalidate_pending_inspirations",
+    ),
+    "select_preturn_inspiration_piggyback": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "select_preturn_inspiration_piggyback",
+    ),
+    "settle_inspiration_feedback": (
+        "mr_mem_aml.truespan.inspiration_trigger",
+        "settle_inspiration_feedback",
+    ),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
