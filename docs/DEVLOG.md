@@ -189,6 +189,16 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - **`exp/v42.2-oneshot-llm-vprocess @ e37fd3c`（锁死参数一枪定音 `NO_GO_ARCHIVE`）**：严守反过拟合红线，事前锁死 `matter_seed_count <= 3`、`z_proc_or = 4.6`、`s2_proc_sib_z = 2.5` 零调参，将全库 `1,059` 个活跃 `SB` 经 `scrub_egress_text` 脱敏拆 5 批并发交 `gemini-4-hydrogen-low` 执行慢路径统一自然语言去实体投影（`1,059 / 1,059` 一次有效解析，查询期 `0` LLM 调用）。唯一一次门禁实测 `MeanTok = 30,253 (+192) / Med = 21,146 / SpRec = 75.36% (+0.56 pp) / FullQ = 30/60`，未过门禁 4，当场封存归档。抽检 `N532 / N570 / N1044` 投影文本证实：每批 212 块无参照条件下对单块做低思考一元映射 $f(\text{SB}_i)$ 只能退化为同域词面近义改写（残留“健康检查探进程”“突破推送被限流吞没”“逐字核对拦截”各自业务动词），在 `bge-small-zh-v1.5` 空间内依然正交——真跨域同构（`Path B / Surface-2`）在物理上必须依赖深睡眠期的成对或簇级对比抽象而非单点批改写。至此实验线干净收口，正式锁定 **`82.76%`（`TrueSpan v4.1.1 @ 9749cc41`）** 为第一阶段生产交付基线，转入 `MR-Mem dev`（`v0.3.0-truespan-v41.1`）合流与 `mr-mem-mcp` / `Agent-WorkBench` 宿主接线。
 7. **主仓 `dev` 合流、服务层/MCP 暴露与 `Agent-WorkBench` 双轨接线落盘（`v0.3.0-truespan-v41.1`）**：基于 `origin/dev @ 0b1a8df` 以 `--no-ff` 合入 `feat/truespan-v41-unified @ 9749cc41`（合并提交 `9e970bc`），并在 `6531cac` 补齐 `TrueSpanV41Service`、HTTP `/v1/memory/{add,search,sleep}` 路由、`mr-mem-mcp` 的 `truespan_v41` 嵌入式与远端双模式接线，以及 `scripts/container_entrypoint.py` 在 API Key 校验前加载 `MR_MEM_ENGINE_MODE` / `MR_MEM_SQLITE_PATH` / `MR_MEM_COMPILE_PROFILE` / `MR_MEM_SCOPE_PROFILES_JSON`（未显式开启时 `100%` 保持 `CompileProfile.LEGACY` 与既有 `v0.2.1` 零回归）。全仓 `ruff check` 零告警、`pytest -q` `540 / 540` 全绿，已推送 `origin/dev` 并推送附注标签 `v0.3.0-truespan-v41.1`。同步在 `Agent-WorkBench` 基于 `main @ 370ecbb`（含 `ecde044`）推送 `origin/feat/mrmem-truespan-v41-adapter @ c7f99d2`，保留 `legacy`（`:8880`）与 `v2` 逻辑零改动，新增 `WORKBENCH_MRMEM_API_MODE=truespan_v41`（默认旁路端口 `http://127.0.0.1:8882`，按 `work:*` / `personal:*` 作用域自动路由）与 `daemon.mjs` 非阻塞空闲 `/v1/memory/sleep` 钩子（`294 / 294` Python 单测 + `5 / 5` Node 守护进程测试全绿）。详见 [TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md](TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md)。
 
+### 12-13 TrueSpan v4.3 双仓合龙记录（`v0.4.0-truespan-v43`）
+
+在严格锁定 `v4.1.1` 被动检索内核（`engine.py` 与 `runtime_modes.py` 相对 Wave-1 `77567fb` 保持 `0 diff`）的前提下，将 TrueSpan v4.3 五条正交能力线与 `Mind-Runtime` 窄契约主动唤醒闭环一次性收口至双仓主干：
+
+1. **Track 5 多租户物理隔离与隐私防泄密底座**：落地 `per_user` 独立 SQLite 分片与租约安全 LRU 租户池（`TenantTrueSpanPool`）、入库与回环反向代理出站零前缀破坏脱敏（CJK 紧贴凭证/PII + Luhn 银行卡守卫 + `reject_on_secret` 零写入）、三维 Scoped Token 鉴权（含公域 `abstract_only` 强制零原文投影与 Admin 分离）、细粒度级联物理销毁（`.sqlite`/WAL 零残留）及防篡改 SHA-256 哈希链审计账本（`AuditLedger`）；同步清理历史测试假密钥字面量并锁定 LF `.gitleaksignore` + `.gitattributes`，达成 `gitleaks --log-opts="--all"` 全历史零泄漏。
+2. **Track 2 `Body` 呼吸行内提案（`body_proposal.py` + `ADR-0036`）**：打通对话当轮 `Body` 随回复附带 `<mr_mem_proposal>` 语义提案的零额外编译快路径（入库脱敏与 `reject_on_secret` 强制前置，失败自动降级既有增量编译器，KV 静态前缀 100% 字节恒等）。
+3. **Track 4 `Surface-1` 涌现式 `ProjectTree` 与无标签 `Surface-3`**：基于语义演化拓扑自下而上涌现主题根锚与项目树结构，配合无自由标签漂移的 `Surface-3` 结构同群，为睡眠派生层与主动灵感提供通用几何/结构坐标。
+4. **`stretch.py` 四槽结构卡片睡眠派生与读写解耦**：固化 `updates` 预折叠、Hasse 剪枝、开尾双时态边界、SQLite 三派生表零侵入隔离（`stretches` / `stretch_links` / `rejected_stretch_pairs`，原始 v4.1.1 表结构与 5 项 SQL 不变量恒为 `0`）、动态自锚点脱敏重试（含中文复合词与 ASCII 词边界保护）及双通道睡眠预筛与永久拒绝账本；严格限定为睡眠派生层与主动灵感底座，绝不介入常规被动 `search()` 单跳扩召回。
+5. **`inspiration_trigger.py` 主动灵感引擎与 `Mind-Runtime` 双仓窄契约闭环**：落地四道硬筛（实时复核 + 根签名 `pair_sig` 永久负账本 + 认知降级表达 + 双通道互斥）、`SQLiteInspirationStore` 单事务 `BEGIN IMMEDIATE` `wake_id` 原子租约（超时回收、幂等重放、`REWRITE` 保锁、`REJECT/ABORT` 释锁、`COMMIT` 核销与 `CONSUMED -> DISMISSED` 跨轮追认拉黑）、4 个受 `abstract_only` `403` 守卫的窄契约 HTTP 端点与 `/v1/memory/sleep` 活跃 `SB` 水位线增量发现（无新增活跃 `SB` 时 0 LLM 调用）；同步在 `Mind-Runtime` 合入零 `lce-core` 依赖的 `TrueSpanInspirationBackgroundWorker`、`IntentEngine(minimum_initiative) + DeterministicActionPolicy(ALLOW)` 权限铁律、跨进程重启存根恢复销账以及送达后首轮用户回复追认拉黑闭环（主动唤醒期事实表增量恒为 `0`）。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
@@ -267,6 +277,8 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 | `exp/v42-topoclaim-and-vprocess-nav`（`@ bb31237`） | `H-TopoClaim` + `H-ProcessNav` 稀疏门控发现 + 剪除 `Exp 2`（`77.16%`） | 门禁 4 NO-GO：保留为只读实验对照锚点，不合入主线 | 
 | `exp/v42.1-sym-owner-and-sb-vprocess`（`@ 4b4c008a`） | 剪除 `Mechanism A`，单块+线自然语言 `ProcNavIntraSB` 首破 `SLQ-HARD-49`（`76.47%`） | 门禁 4 NO-GO：保留为只读实验对照锚点，不合入主线 | 
 | `exp/v42.2-oneshot-llm-vprocess`（`@ e37fd3c`） | `1,059` 块慢路径单批 LLM 去实体投影一枪定音检验（`75.36%`） | `NO_GO_ARCHIVE`：证伪单点无参照批改写，封存归档 | 
+| `exp/v43-stretch-and-structured-links`（`@ 2fe090e`） / `exp/v43.1-stretch-links-and-real30`（`@ 649bf1b`） | `Stretch` 被动单跳扩召回实验分支与 `Real-30` 对照锚点 | 保留为只读实验对照锚点；仅将 `stretch.py` 睡眠派生层及纯单测解耦并入 `dev`（被动 `engine.py` 保持 `0 diff`） | 
+| `fix/v43-privacy-gitleaks-hygiene`（`@ 378b829`） + `exp/v43-inspiration-trigger-and-piggyback` | `gitleaks` 测试夹具清零、主动灵感四道硬筛 + 原子租约 + 窄契约端点 | 已合入 `dev` 并推送附注标签 `v0.4.0-truespan-v43` | 
 
 ## 关于提交署名
 
