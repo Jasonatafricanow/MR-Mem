@@ -1269,7 +1269,7 @@ class DynamicSessionRuntime:
         stretch_repo: Any | None = None,
         open_session_ids: set[str] | None = None,
         stage_d_directed_edges: Sequence[tuple[str, str]] | None = None,
-        max_total_pairs: int = 45,
+        max_total_pairs: int = 50,
         batch_size: int = 8,
         max_workers: int = 1,
     ) -> dict[str, Any]:

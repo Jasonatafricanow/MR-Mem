@@ -597,6 +597,289 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertEqual(res_early["stretch_link_hits"], [])
         self.assertNotIn(2, res_early["sb_indices"])
 
+    def test_07_standing_multi_sb_and_revised_stretches_process_bearing(self) -> None:
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(1, "规则初版：仅检查主进程状态", ts="2026-08-01T10:00:00Z"),
+            _mk_span(2, "规则修订：增加真实回执核对", ts="2026-08-02T10:00:00Z"),
+            _mk_span(3, "规则延伸：补齐失败重发门禁", ts="2026-08-03T10:00:00Z"),
+            _mk_span(4, "单句修订前偏好", ts="2026-08-04T10:00:00Z"),
+            _mk_span(5, "单句修订后偏好", ts="2026-08-05T10:00:00Z"),
+            _mk_span(6, "冲突立场甲", ts="2026-08-06T10:00:00Z"),
+            _mk_span(7, "冲突立场乙", ts="2026-08-07T10:00:00Z"),
+            _mk_span(8, "纯静态个人偏好：简洁输出", ts="2026-08-08T10:00:00Z"),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], "长期规则初版", standing=True),
+            _mk_sb("B2", ["M2.1"], "长期规则第二阶段", standing=True, after=["B1"]),
+            _mk_sb("B3", ["M3.1"], "长期规则第三阶段", standing=True, after=["B2"]),
+            _mk_sb("B4", ["M4.1"], "旧版静态原则", standing=True),
+            _mk_sb("B5", ["M5.1"], "新版静态原则", standing=True, updates=["B4"]),
+            _mk_sb("B6", ["M6.1"], "立场甲常驻规则", standing=True),
+            _mk_sb("B7", ["M7.1"], "立场乙常驻规则", standing=True, contradicts=["B6"]),
+            _mk_sb("B8", ["M8.1"], "纯静态偏好保持简洁", standing=True),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        by_members = {tuple(s.member_sb_ids): s for s in stretches}
+
+        # Multi-SB stretch with all standing=True MUST be process_bearing=True
+        self.assertTrue(by_members[("N1", "N2", "N3")].is_process_bearing)
+        # Revised singleton standing=True SB MUST be process_bearing=True
+        self.assertEqual(by_members[("N5",)].revises_sb_ids, ["N4"])
+        self.assertTrue(by_members[("N5",)].is_process_bearing)
+        # Contradicting singleton standing=True SBs MUST be process_bearing=True
+        self.assertTrue(by_members[("N6",)].is_process_bearing)
+        self.assertTrue(by_members[("N7",)].is_process_bearing)
+        # Static unrevised singleton standing=True SB MUST remain process_bearing=False
+        self.assertFalse(by_members[("N8",)].is_process_bearing)
+
+    def test_08_cjk_compound_and_ascii_word_boundary_sanitization(self) -> None:
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(
+                1,
+                "后台进程在时间窗口内触发条件异常导致青屿门店订单丢失并涉及 alpha_engine.py",
+                session_id="S1",
+                ts="2026-08-01T10:00:00Z",
+            ),
+            _mk_span(2, "日常散步与阅读笔记记录", session_id="S2", ts="2026-08-02T10:00:00Z"),
+            _mk_span(3, "周末采购食材与整理清单", session_id="S3", ts="2026-08-03T10:00:00Z"),
+        ]
+        c_sbs = [
+            _mk_sb(
+                "B1",
+                ["M1.1"],
+                (
+                    "排查后台进程在时间窗口内状态转移异常导致青屿门店订单静默丢弃并修复 "
+                    "alpha_engine.py"
+                ),
+                session_id="S1",
+                facets=["青屿门店"],
+            ),
+            _mk_sb("B2", ["M2.1"], "整理日常散步与阅读笔记", session_id="S2"),
+            _mk_sb("B3", ["M3.1"], "整理周末采购食材与清单", session_id="S3"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        bm = build_stretch_bm25(store, stretches)
+        banned = extract_self_anchor_banned_terms(store, stretches[0], bm)
+        # Cross-word 2-grams from generic compounds must NEVER be extracted
+        self.assertNotIn("台进", banned)
+        self.assertNotIn("间窗", banned)
+        self.assertIn("青屿门店", banned)
+        self.assertIn("alpha_engine.py", banned)
+
+        # Even if cross-word 2-grams are manually supplied, generic compounds stay intact
+        # and post_lint_leaks == 0
+        manual_banned = [*banned, "台进", "间窗", "bar"]
+        card = StretchStructureCard(
+            stretch_id="S1",
+            arc_type="SILENT_BLINDSPOT",
+            operator_tags=["SILENT_DROP", "INDEPENDENT_RECEIPT_AUDIT"],
+            slot_expectation="表层探针仅检查后台进程存活并假定时间窗口内运转正常",
+            slot_rupture="青屿门店写入在状态转移与触发条件异常时被静默丢弃，sidebar与bar边界不同",
+            slot_diagnosis="通过外部独立对照核验 alpha_engine.py 暴露真实状态背离",
+            slot_operator="改用时间窗口分段审计并在后台进程外引入独立回执门禁",
+        )
+        cleaned = sanitize_structure_card(card, manual_banned)
+        self.assertIn("后台进程", cleaned.slot_expectation)
+        self.assertIn("时间窗口", cleaned.slot_expectation)
+        self.assertIn("状态转移", cleaned.slot_rupture)
+        self.assertIn("触发条件", cleaned.slot_rupture)
+        self.assertIn("后台进程", cleaned.slot_operator)
+        self.assertIn("时间窗口", cleaned.slot_operator)
+        self.assertNotIn("后目标对象程", cleaned.slot_expectation)
+        self.assertNotIn("时目标对象口", cleaned.slot_expectation)
+        self.assertNotIn("青屿门店", cleaned.slot_rupture)
+        self.assertIn("sidebar", cleaned.slot_rupture)  # ASCII boundary preserved!
+        self.assertEqual(lint_structure_card(cleaned, manual_banned), [])
+
+    def test_09_dual_lane_prescreen_cross_arc_operator_and_bridge_and_idempotency(self) -> None:
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(
+                1,
+                "量化行情推送被限流吞没后增加独立回执审计",
+                session_id="S1",
+                ts="2026-08-01T10:00:00Z",
+            ),
+            _mk_span(
+                2,
+                "健康记账逐字核对过严后引入独立回执审计",
+                session_id="S2",
+                ts="2026-08-05T10:00:00Z",
+            ),
+            _mk_span(
+                3,
+                "量化行情历史回补接口排查并补齐回执审计",
+                session_id="S3",
+                ts="2026-08-08T10:00:00Z",
+            ),
+        ]
+        c_sbs = [
+            _mk_sb(
+                "B1",
+                ["M1.1"],
+                "量化行情推送链路因频控静默丢弃消息，引入独立回执审计补发修复",
+                session_id="S1",
+                facets=["QuantPush"],
+            ),
+            _mk_sb(
+                "B2",
+                ["M2.1"],
+                "健康记账因逐字校验过严拦截写入，放宽校验并增设独立回执审计修复",
+                session_id="S2",
+                facets=["HealthLog"],
+            ),
+            _mk_sb(
+                "B3",
+                ["M3.1"],
+                "量化行情历史回补链路延续排查字段过滤问题并完善独立回执审计",
+                session_id="S3",
+                facets=["QuantPush"],
+            ),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        stretches[0].arc_type = "SILENT_BLINDSPOT"
+        stretches[0].operator_tags = ["SILENT_DROP", "INDEPENDENT_RECEIPT_AUDIT"]
+        stretches[0].slot_expectation = "E_Q"
+        stretches[0].slot_rupture = "R_BLINDSPOT"
+        stretches[0].slot_diagnosis = "D_Q"
+        stretches[0].slot_operator = "O_RECEIPT"
+
+        stretches[1].arc_type = "OVER_STRICT_GUARD"
+        stretches[1].operator_tags = ["ASYMMETRIC_GUARD", "INDEPENDENT_RECEIPT_AUDIT"]
+        stretches[1].slot_expectation = "E_H"
+        stretches[1].slot_rupture = "R_STRICT"
+        stretches[1].slot_diagnosis = "D_H"
+        stretches[1].slot_operator = "O_RECEIPT"
+
+        stretches[2].arc_type = "DRIFTED_CHAIN"
+        stretches[2].operator_tags = ["STATE_STALENESS"]
+        stretches[2].slot_expectation = "O_RECEIPT"  # P_late aligns with O_early!
+        stretches[2].slot_rupture = "R_DRIFT"
+        stretches[2].slot_diagnosis = "D_Q2"
+        stretches[2].slot_operator = "O_OTHER"
+
+        # Orthogonal matter for S0 vs S1 (mc=0), high matter for S0 vs S2 (mc=0.85 > 0.72).
+        # Negative rupture cos (-0.10) + positive operator cos (+0.95) + shared tag -> rescued!
+        vec_map = {
+            stretches[0].stretch_summary: np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            stretches[1].stretch_summary: np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            stretches[2].stretch_summary: np.array([0.85, 0.0, 0.52678, 0.0], dtype=np.float32),
+            "R_BLINDSPOT": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            "R_STRICT": np.array([-0.10, 0.995, 0.0, 0.0], dtype=np.float32),
+            "R_DRIFT": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+            "O_RECEIPT": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            "O_OTHER": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            "E_Q": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            "E_H": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            "D_Q": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            "D_H": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            "D_Q2": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+        }
+
+        def custom_enc(texts: list[str]) -> np.ndarray:
+            return np.stack([vec_map[t] for t in texts], axis=0)
+
+        cands, stats = prescreen_stretch_pairs(
+            store, stretches, custom_enc, corpus_matter_mean=None
+        )
+        kinds = {
+            (c["stretch_a"].stretch_id, c["stretch_b"].stretch_id): c["link_kind"]
+            for c in cands
+        }
+        s0_id, s1_id, s2_id = (
+            stretches[0].stretch_id,
+            stretches[1].stretch_id,
+            stretches[2].stretch_id,
+        )
+        self.assertEqual(kinds.get((s0_id, s1_id)), "SURFACE2_ANALOGY")
+        self.assertEqual(kinds.get((s0_id, s2_id)), "CROSS_SESSION_BRIDGE")
+        self.assertLessEqual(len(cands), 50)
+        self.assertEqual(stats["analogy_candidates"], 1)
+        self.assertEqual(stats["bridge_candidates"], 1)
+
+        # Idempotent second pass with all pairs rejected returns 0 pairs
+        rej = {c["pair_sha256"] for c in cands}
+        cands_2, _ = prescreen_stretch_pairs(
+            store, stretches, custom_enc, rejected_pair_shas=rej, corpus_matter_mean=None
+        )
+        self.assertEqual(cands_2, [])
+
+    def test_10_active_source_sbs_one_hop_links_and_anti_snowball(self) -> None:
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(1, "风控探针告警初始化排查", session_id="S1", ts="2026-08-01T10:00:00Z"),
+            _mk_span(2, "量化筛选阈值过严导致静默漏报", session_id="S1", ts="2026-08-02T10:00:00Z"),
+            _mk_span(3, "运动打卡逐字核对拦截记录修复", session_id="S2", ts="2026-08-10T10:00:00Z"),
+            _mk_span(
+                4,
+                "第三域餐饮订座校验过严拦截修复",
+                session_id="S3",
+                ts="2026-08-15T10:00:00Z",
+            ),
+        ]
+        # N1 -> N2 (same stretch S1); S1 --analogy--> S2(N3) --analogy--> S3(N4)
+        # Query hits N1 as seed, DAG expands to N2 (or S1), 1-hop wakes N3, MUST NOT 2-hop wake N4!
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], "风控探针告警初始化排查与日志定位", session_id="S1"),
+            _mk_sb(
+                "B2",
+                ["M2.1"],
+                "量化筛选阈值过严导致静默漏报并放宽修复",
+                session_id="S1",
+                after=["B1"],
+            ),
+            _mk_sb("B3", ["M3.1"], "运动打卡逐字核对拦截记录并增设回执修复", session_id="S2"),
+            _mk_sb("B4", ["M4.1"], "餐饮订座校验过严拦截记录并放宽规则修复", session_id="S3"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        st_1 = next(s for s in stretches if "N2" in s.member_sb_ids)
+        st_2 = next(s for s in stretches if "N3" in s.member_sb_ids)
+        st_3 = next(s for s in stretches if "N4" in s.member_sb_ids)
+        links = [
+            StretchLink(
+                link_id="SL_12",
+                stretch_a_id=st_1.stretch_id,
+                stretch_b_id=st_2.stretch_id,
+                link_kind="SURFACE2_ANALOGY",
+                confidence=0.88,
+                rationale="strict guard silent drop isomorphism",
+                derived_known_at="2026-08-10T10:00:00Z",
+            ),
+            StretchLink(
+                link_id="SL_23",
+                stretch_a_id=st_2.stretch_id,
+                stretch_b_id=st_3.stretch_id,
+                link_kind="SURFACE2_ANALOGY",
+                confidence=0.90,
+                rationale="second hop chain must not fire",
+                derived_known_at="2026-08-15T10:00:00Z",
+            ),
+        ]
+        s_idx = StretchQueryIndex(store, stretches, links, local_ngram_encode)
+        ro = TrueSpanReadout(store, local_ngram_encode, domain="rd", compile_profile="work")
+        res = ro.retrieve_pure_mechanism(
+            "风控探针初始化排查与不同领域有哪些共同模式？",
+            z_sig=0.8,
+            stretch_index=s_idx,
+            as_of="2026-08-20T00:00:00Z",
+            layered_readout=False,
+            enable_stretch_links=True,
+        )
+        # 1-hop wakes N3 (idx 2) with mapping_note; anti-snowball prevents 2-hop waking N4 (idx 3)!
+        self.assertIn(2, res["sb_indices"])
+        self.assertNotIn(3, res["sb_indices"])
+        self.assertEqual(len(res["stretch_link_hits"]), 1)
+        self.assertIn(
+            "Verified Cross-Domain Isomorphism",
+            res["stretch_link_hits"][0]["mapping_note"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

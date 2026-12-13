@@ -1402,6 +1402,10 @@ class TrueSpanReadout:
         sparse_matter_max_seeds: int = 3,
         slot_z_sig: float = 3.2,
         max_slot_seeds: int = 3,
+        stretch_link_min_conf: float = 0.80,
+        max_bridge_sbs: int = 4,
+        max_analogy_sbs: int = 3,
+        analogy_dst_z_trigger: float = 0.8,
     ) -> dict[str, Any]:
         """
         v4.1.1 + exp/v43 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout (0 query-time LLM calls):
@@ -1557,6 +1561,7 @@ class TrueSpanReadout:
                     q_seed.append(ubi)
         admitted_sbs.update(core_seed_sbs)
 
+        dag_expanded_sbs: set[int] = set()
         hop1_added: set[int] = set()
         for bi in list(core_seed_sbs):
             blk_b = self.store.blocks[bi]
@@ -1565,6 +1570,7 @@ class TrueSpanReadout:
                 if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= 1.6:
                     if rbi not in admitted_sbs:
                         hop1_added.add(rbi)
+                    dag_expanded_sbs.add(rbi)
                     admitted_sbs.add(rbi)
         if dag_hop2_z is not None:
             for bi in list(hop1_added):
@@ -1576,6 +1582,7 @@ class TrueSpanReadout:
                         and eff_sb_mask[rbi] > 0
                         and float(z_scores[rbi]) >= dag_hop2_z
                     ):
+                        dag_expanded_sbs.add(rbi)
                         admitted_sbs.add(rbi)
 
         if stage_d_siblings is not None and stage_d_z is not None:
@@ -1586,9 +1593,10 @@ class TrueSpanReadout:
                         and full_sb_vis[sbi] > 0
                         and float(z_scores[sbi]) >= stage_d_z
                     ):
+                        dag_expanded_sbs.add(sbi)
                         admitted_sbs.add(sbi)
 
-        # Phase 3: Zero-LLM `stretch_links` traversal (`CROSS_SESSION_BRIDGE` + `SURFACE2_ANALOGY`)
+        # Phase 3 (v4.3.1): Strict 1-hop non-cascading `stretch_links` traversal from `active_source_sbs`
         link_woken_bis: set[int] = set()
         stretch_link_hits: list[dict[str, Any]] = []
         seen_hit_links: set[str] = set()
@@ -1596,31 +1604,72 @@ class TrueSpanReadout:
         if enable_stretch_links and stretch_index is not None:
             from .stretch import has_cross_experience_intent
 
-            def _admit_stretch_members(target_sid: str) -> list[int]:
-                added_loc: list[int] = []
+            def _active_terminal_member_bis(target_sid: str) -> list[int]:
+                out_bis: list[int] = []
                 for mbi in stretch_index.stretch_member_bis.get(target_sid, ()):
-                    if eff_sb_mask[mbi] > 0 and full_sb_vis[mbi] > 0:
-                        admitted_sbs.add(mbi)
+                    if eff_sb_mask[mbi] <= 0 or full_sb_vis[mbi] <= 0:
+                        continue
+                    blk_m = self.store.blocks[mbi]
+                    if blk_m.lifecycle != "active" or blk_m.forgets:
+                        continue
+                    has_active_upd = any(
+                        (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
+                        for uid in blk_m.updated_by
+                    )
+                    if not has_active_upd:
+                        out_bis.append(mbi)
+                return out_bis
+
+            def _select_bridge_bis(term_bis: list[int]) -> list[int]:
+                if len(term_bis) <= max_bridge_sbs:
+                    return list(term_bis)
+                top = sorted(term_bis, key=lambda mbi: (-float(z_scores[mbi]), mbi))[:max_bridge_sbs]
+                return sorted(top)
+
+            def _select_analogy_core_bis(term_bis: list[int]) -> list[int]:
+                if len(term_bis) <= max_analogy_sbs:
+                    return list(term_bis)
+                # R -> O turning-point core: final resolution (O), penultimate rupture pivot (R),
+                # plus highest query-scoring earlier member (chronologically ordered, <= max_analogy_sbs).
+                picked: list[int] = []
+                for cand in (term_bis[-1], term_bis[-2]):
+                    if cand not in picked:
+                        picked.append(cand)
+                remaining = [mbi for mbi in term_bis if mbi not in picked]
+                if remaining and len(picked) < max_analogy_sbs:
+                    best_rem = max(remaining, key=lambda mbi: (float(z_scores[mbi]), mbi))
+                    picked.append(best_rem)
+                return sorted(picked[:max_analogy_sbs])
+
+            def _admit_selected_bis(sel_bis: list[int]) -> list[int]:
+                added_loc: list[int] = []
+                for mbi in sel_bis:
+                    if mbi not in admitted_sbs:
                         link_woken_bis.add(mbi)
-                        added_loc.append(mbi)
+                    admitted_sbs.add(mbi)
+                    added_loc.append(mbi)
                 return added_loc
 
-            # Path 1: `CROSS_SESSION_BRIDGE` gated by `derived_known_at <= as_of` from `core_seed_sbs`
-            core_sids = {
+            active_source_sbs = core_seed_sbs | dag_expanded_sbs
+            active_source_sids = {
                 stretch_index.bi_to_stretch_id[bi]
-                for bi in core_seed_sbs
+                for bi in active_source_sbs
                 if bi in stretch_index.bi_to_stretch_id
             }
-            for src_sid in sorted(core_sids):
+
+            # Path 1: `CROSS_SESSION_BRIDGE` (`conf >= stretch_link_min_conf`, strict 1-hop from `active_source_sbs`)
+            for src_sid in sorted(active_source_sids):
                 for dst_sid, li in stretch_index.bridge_adj.get(src_sid, ()):
+                    lk = stretch_index.links[li]
+                    if lk.confidence < stretch_link_min_conf or lk.link_id in seen_hit_links:
+                        continue
                     if not stretch_index.is_link_visible(
                         li, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
                     ):
                         continue
-                    lk = stretch_index.links[li]
-                    if lk.link_id in seen_hit_links:
-                        continue
-                    woken = _admit_stretch_members(dst_sid)
+                    dst_terms = _active_terminal_member_bis(dst_sid)
+                    sel_bis = _select_bridge_bis(dst_terms)
+                    woken = _admit_selected_bis(sel_bis)
                     if woken:
                         seen_hit_links.add(lk.link_id)
                         stretch_link_hits.append(
@@ -1631,44 +1680,93 @@ class TrueSpanReadout:
                                 "dst_stretch_id": dst_sid,
                                 "confidence": lk.confidence,
                                 "rationale": lk.rationale,
+                                "mapping_note": (
+                                    f"[Verified Cross-Session Bridge: {src_sid} <-> {dst_sid}] "
+                                    f"{lk.rationale}"
+                                ),
                                 "woken_sb_ids": [self.store.blocks[mbi].global_id for mbi in woken],
                             }
                         )
 
-            # Path 2: `SURFACE2_ANALOGY` on sparse V_matter cold-start OR cross-experience intent
-            is_sparse_matter = matter_seed_count <= sparse_matter_max_seeds
+            # Path 2: `SURFACE2_ANALOGY` (`conf >= stretch_link_min_conf`, strict 1-hop)
             is_cross_intent = has_cross_experience_intent(core_q)
-            if is_sparse_matter or is_cross_intent:
-                analogy_seed_sids: list[str] = []
+            active_source_sessions = {
+                self.store.blocks[bi].session_id
+                for bi in active_source_sbs
+                if self.store.blocks[bi].session_id
+            }
+            multi_session_sources = len(active_source_sessions) >= 2
+            is_sparse_matter = matter_seed_count <= sparse_matter_max_seeds
+
+            for src_sid in sorted(active_source_sids):
+                for dst_sid, li in stretch_index.analogy_adj.get(src_sid, ()):
+                    lk = stretch_index.links[li]
+                    if lk.confidence < stretch_link_min_conf or lk.link_id in seen_hit_links:
+                        continue
+                    if not stretch_index.is_link_visible(
+                        li, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
+                    ):
+                        continue
+                    dst_terms = _active_terminal_member_bis(dst_sid)
+                    if not dst_terms:
+                        continue
+                    max_dst_z = max(float(z_scores[mbi]) for mbi in dst_terms)
+                    if not (
+                        is_cross_intent
+                        or multi_session_sources
+                        or max_dst_z >= analogy_dst_z_trigger
+                    ):
+                        continue
+                    sel_bis = _select_analogy_core_bis(dst_terms)
+                    woken = _admit_selected_bis(sel_bis)
+                    if woken:
+                        seen_hit_links.add(lk.link_id)
+                        stretch_link_hits.append(
+                            {
+                                "link_id": lk.link_id,
+                                "link_kind": lk.link_kind,
+                                "src_stretch_id": src_sid,
+                                "dst_stretch_id": dst_sid,
+                                "confidence": lk.confidence,
+                                "rationale": lk.rationale,
+                                "mapping_note": (
+                                    f"[Verified Cross-Domain Isomorphism: {src_sid} <-> {dst_sid}] "
+                                    f"{lk.rationale}"
+                                ),
+                                "woken_sb_ids": [self.store.blocks[mbi].global_id for mbi in woken],
+                            }
+                        )
+
+            # Sparse V_matter cold-start fallback: when query has cross-experience intent & <=3 matter seeds
+            if is_sparse_matter and is_cross_intent:
                 slot_scores = stretch_index.score_query_slots(
                     core_q, q_raw, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
                 )
+                slot_seed_sids: list[str] = []
                 for sid_c, z_f, z_r, z_o in slot_scores:
-                    if len(analogy_seed_sids) >= max_slot_seeds:
+                    if len(slot_seed_sids) >= max_slot_seeds:
                         break
                     if (z_f >= slot_z_sig and z_r >= 1.5 and z_o >= 1.5) or (
                         z_f >= slot_z_sig + 0.8
                     ):
-                        analogy_seed_sids.append(sid_c)
-                for src_sid in sorted(core_sids):
-                    if src_sid not in analogy_seed_sids and stretch_index.analogy_adj.get(src_sid):
-                        analogy_seed_sids.append(src_sid)
-
-                for seed_sid in analogy_seed_sids:
+                        slot_seed_sids.append(sid_c)
+                for seed_sid in slot_seed_sids:
                     if not stretch_index.is_stretch_summary_visible(
                         seed_sid, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
                     ):
                         continue
-                    _admit_stretch_members(seed_sid)
+                    _admit_selected_bis(_select_analogy_core_bis(_active_terminal_member_bis(seed_sid)))
                     for dst_sid, li in stretch_index.analogy_adj.get(seed_sid, ()):
+                        lk = stretch_index.links[li]
+                        if lk.confidence < stretch_link_min_conf or lk.link_id in seen_hit_links:
+                            continue
                         if not stretch_index.is_link_visible(
                             li, as_of_ep=eff_as_of_ep, sb_full_vis=full_sb_vis
                         ):
                             continue
-                        lk = stretch_index.links[li]
-                        if lk.link_id in seen_hit_links:
-                            continue
-                        woken = _admit_stretch_members(dst_sid)
+                        dst_terms = _active_terminal_member_bis(dst_sid)
+                        sel_bis = _select_analogy_core_bis(dst_terms)
+                        woken = _admit_selected_bis(sel_bis)
                         if woken:
                             seen_hit_links.add(lk.link_id)
                             stretch_link_hits.append(
@@ -1679,6 +1777,10 @@ class TrueSpanReadout:
                                     "dst_stretch_id": dst_sid,
                                     "confidence": lk.confidence,
                                     "rationale": lk.rationale,
+                                    "mapping_note": (
+                                        f"[Verified Cross-Domain Isomorphism: {seed_sid} <-> {dst_sid}] "
+                                        f"{lk.rationale}"
+                                    ),
                                     "woken_sb_ids": [
                                         self.store.blocks[mbi].global_id for mbi in woken
                                     ],
@@ -1686,10 +1788,11 @@ class TrueSpanReadout:
                             )
 
         # Dual-alive `contradicts` / `contradicted_by` symmetric conflict peer closure
+        # (Anti-snowball iron law: `link_woken_bis` NEVER triggers further graph expansion.)
         conflict_pulled_bis: set[int] = set()
         conflict_pairs_set: set[tuple[str, str]] = set()
         conflict_notes: dict[int, list[str]] = {}
-        for bi in list(admitted_sbs):
+        for bi in list(admitted_sbs - link_woken_bis):
             blk_c = self.store.blocks[bi]
             for peer_id in blk_c.contradicts + blk_c.contradicted_by:
                 pbi = id_to_bi.get(peer_id)
@@ -1702,7 +1805,7 @@ class TrueSpanReadout:
                     )
                     conflict_pairs_set.add((pair[0], pair[1]))
 
-        queue_f = list(admitted_sbs)
+        queue_f = list(admitted_sbs - link_woken_bis)
         while queue_f:
             cur_bi = queue_f.pop()
             for ub_id in self.store.blocks[cur_bi].updated_by:
