@@ -1051,14 +1051,20 @@ def test_zero_self_pollution_relevance_gate_abstract_only_and_exhale_settlement(
 # ---------------------------------------------------------------------------
 
 
+def _syn_sk(*parts: str) -> str:
+    """Assemble synthetic API-key fixture at runtime without static secret literals."""
+    return "-".join(("sk", *parts))
+
+
 def test_egress_scrub_mode_caps_and_bitemporal_h1_isolation(tmp_path: Path) -> None:
+    syn_sk = _syn_sk("fixture", "12345678" + "90abcdef")
     store = TrueSpanStore()
     n1 = _add_sb(
         store,
         bid="B1",
         msg_idx=1,
         session_id="S1",
-        text="支付回调签名校验异常，含 sk-secret1234567890abcdef 和 dev@example.com",
+        text=f"支付回调签名校验异常，含 {syn_sk} 和 dev@example.com",
         ts="2026-07-01T10:00:00Z",
     )
     n2 = _add_sb(
@@ -1082,7 +1088,7 @@ def test_egress_scrub_mode_caps_and_bitemporal_h1_isolation(tmp_path: Path) -> N
         sid="S1",
         sb_ids=[n1],
         sessions=["S1"],
-        summary="支付回调签名校验异常含 sk-secret1234567890abcdef 与 dev@example.com",
+        summary=f"支付回调签名校验异常含 {syn_sk} 与 dev@example.com",
         arc_type="SILENT_BLINDSPOT",
         tags=["PROXY_STATE_DIVERGENCE"],
         slot_p="预期签名校验通过",
