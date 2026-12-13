@@ -79,6 +79,27 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "tenant_sqlite_path": ("mr_mem_aml.truespan.tenant_pool", "tenant_sqlite_path"),
     "is_sb_contaminated": ("mr_mem_aml.truespan.purge", "is_sb_contaminated"),
     "purge_truespan_store": ("mr_mem_aml.truespan.purge", "purge_truespan_store"),
+    # v4.3 body inline proposal fast-path
+    "ADMISSION_PATH_FALLBACK": ("mr_mem_aml.truespan.body_proposal", "ADMISSION_PATH_FALLBACK"),
+    "ADMISSION_PATH_FAST": ("mr_mem_aml.truespan.body_proposal", "ADMISSION_PATH_FAST"),
+    "ADMISSION_PATH_REPAIRED": ("mr_mem_aml.truespan.body_proposal", "ADMISSION_PATH_REPAIRED"),
+    "PIGGYBACK_STATIC_PREFIX_END": ("mr_mem_aml.truespan.body_proposal", "PIGGYBACK_STATIC_PREFIX_END"),
+    "PROPOSAL_CLOSE_TAG": ("mr_mem_aml.truespan.body_proposal", "PROPOSAL_CLOSE_TAG"),
+    "PROPOSAL_OPEN_TAG": ("mr_mem_aml.truespan.body_proposal", "PROPOSAL_OPEN_TAG"),
+    "PROPOSAL_SCHEMA_VERSION": ("mr_mem_aml.truespan.body_proposal", "PROPOSAL_SCHEMA_VERSION"),
+    "VALID_PROPOSAL_ACTIONS": ("mr_mem_aml.truespan.body_proposal", "VALID_PROPOSAL_ACTIONS"),
+    "AdmissionResult": ("mr_mem_aml.truespan.body_proposal", "AdmissionResult"),
+    "BodyProposalItem": ("mr_mem_aml.truespan.body_proposal", "BodyProposalItem"),
+    "BodySemanticProposal": ("mr_mem_aml.truespan.body_proposal", "BodySemanticProposal"),
+    "ExtractedBodyProposal": ("mr_mem_aml.truespan.body_proposal", "ExtractedBodyProposal"),
+    "admit_or_fallback": ("mr_mem_aml.truespan.body_proposal", "admit_or_fallback"),
+    "build_body_piggyback_instruction": ("mr_mem_aml.truespan.body_proposal", "build_body_piggyback_instruction"),
+    "build_body_piggyback_static_prefix": ("mr_mem_aml.truespan.body_proposal", "build_body_piggyback_static_prefix"),
+    "estimate_prompt_tokens": ("mr_mem_aml.truespan.body_proposal", "estimate_prompt_tokens"),
+    "extract_and_strip_body_proposal": ("mr_mem_aml.truespan.body_proposal", "extract_and_strip_body_proposal"),
+    "parse_body_proposal": ("mr_mem_aml.truespan.body_proposal", "parse_body_proposal"),
+    "proposal_from_compiled_wire": ("mr_mem_aml.truespan.body_proposal", "proposal_from_compiled_wire"),
+    "split_body_piggyback_instruction": ("mr_mem_aml.truespan.body_proposal", "split_body_piggyback_instruction"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
