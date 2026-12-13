@@ -40,6 +40,8 @@ from mr_mem_aml.truespan.contract import (
 )
 from mr_mem_aml.truespan.inspiration_trigger import (
     SQLiteInspirationStore,
+    discover_sleep_inspirations,
+    revalidate_pending_inspirations,
     select_preturn_inspiration_piggyback,
     settle_inspiration_feedback,
 )
@@ -48,6 +50,7 @@ from mr_mem_aml.truespan.purge import purge_truespan_store
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.security import (
     AuditLedger,
+    ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
     match_scope,
@@ -1824,11 +1827,142 @@ class TrueSpanV41Service:
                 tenant_isolation=self.tenant_isolation,
             )
 
+    @staticmethod
+    def _enforce_inspiration_access(
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> None:
+        if enforced_read_tier == "abstract_only" or bool(payload.get("disallow_raw_spans", False)):
+            raise ForbiddenRequest(
+                "forbidden: abstract_only / disallow_raw_spans cannot access inspirations"
+            )
+
+    def reserve_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/reserve: atomically lease 1 PENDING material for wake_id."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        raw_ttl = payload.get("lease_ttl_minutes", 30)
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
+            raise InvalidRequest("lease_ttl_minutes must be a positive integer")
+        now_val = payload.get("now")
+        as_of_raw = payload.get("as_of")
+        as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
+        with self._lock:
+            insp_store = self.get_inspiration_store()
+            mat = insp_store.reserve_next(
+                wake_id.strip(),
+                now=now_val,
+                lease_ttl_minutes=raw_ttl,
+                store=self.runtime.store,
+                as_of=as_of_str,
+            )
+            return {
+                "ok": True,
+                "material": mat.to_dict() if mat is not None else None,
+            }
+
+    def consume_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/consume: idempotently mark RESERVED lease as CONSUMED."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        now_val = payload.get("now")
+        with self._lock:
+            insp_store = self.get_inspiration_store()
+            mat_id = insp_store.consume_for_wake(wake_id.strip(), now=now_val)
+            return {
+                "ok": True,
+                "material_id": mat_id,
+            }
+
+    def release_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/release: return RESERVED lease back to PENDING."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        wake_id = payload.get("wake_id")
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise InvalidRequest("wake_id must be a nonempty string")
+        with self._lock:
+            insp_store = self.get_inspiration_store()
+            mat_id = insp_store.release_for_wake(wake_id.strip())
+            return {
+                "ok": True,
+                "material_id": mat_id,
+            }
+
+    def dismiss_inspiration(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED and record root sig."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        material_id = payload.get("material_id")
+        if not isinstance(material_id, str) or not material_id.strip():
+            raise InvalidRequest("material_id must be a nonempty string")
+        raw_reason = payload.get("reason")
+        reason = (
+            raw_reason.strip()
+            if isinstance(raw_reason, str) and raw_reason.strip()
+            else "user_dismissed"
+        )
+        now_val = payload.get("now")
+        with self._lock:
+            insp_store = self.get_inspiration_store()
+            res = settle_inspiration_feedback(
+                insp_store,
+                material_id.strip(),
+                "DISMISSED",
+                reason=reason,
+                store=self.runtime.store,
+                now=now_val,
+            )
+            dismissed = bool(res.get("found") and res.get("dismissed"))
+            return {
+                "ok": True,
+                "dismissed": dismissed,
+                "pair_sig": str(res["pair_sig"]) if dismissed and res.get("pair_sig") else None,
+            }
+
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep & MCP memory_sleep: zero-LLM consolidation + WAL state + SQL integrity."""
         req = payload if isinstance(payload, Mapping) else {}
-        as_of = str(req.get("as_of") or "2099-12-31T23:59:59Z").strip()
+        explicit_as_of = req.get("as_of")
+        as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
         auto_wire = bool(req.get("auto_wire_high_conf_after", False))
+        discover_insp = bool(req.get("discover_inspirations", False))
+        insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
+        if discover_insp and insp_mode_raw not in ("daydream", "dream"):
+            raise InvalidRequest(
+                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
+            )
 
         with self._lock:
             consol = self.runtime.consolidate_sleep(
@@ -1847,7 +1981,7 @@ class TrueSpanV41Service:
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
             store = self.runtime.store
-            return {
+            body: dict[str, Any] = {
                 "status": "ok" if healthy else "degraded",
                 "healthy": healthy,
                 "engine_mode": "truespan_v41",
@@ -1863,6 +1997,113 @@ class TrueSpanV41Service:
                     "noop_spans": len(store.noop_span_ids),
                 },
             }
+            if discover_insp:
+                body["inspiration_report"] = self._run_incremental_inspiration_discovery_locked(
+                    mode=insp_mode_raw,
+                    as_of=(
+                        str(explicit_as_of).strip()
+                        if isinstance(explicit_as_of, str) and explicit_as_of.strip()
+                        else None
+                    ),
+                    now=req.get("now"),
+                )
+            return body
+
+    def _run_incremental_inspiration_discovery_locked(
+        self,
+        *,
+        mode: str,
+        as_of: str | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        """Watermark-gated sleep inspiration discovery (0 LLM calls when no new active SBs)."""
+        store = self.runtime.store
+        insp_store = self.get_inspiration_store()
+        active_sb_ids = sorted(b.global_id for b in store.blocks if b.lifecycle == "active")
+        prev_watermark = insp_store.get_discovery_watermark_sb_ids()
+        new_active_sbs = [gid for gid in active_sb_ids if gid not in prev_watermark]
+        eff_now = now if now is not None else datetime.now(UTC)
+
+        if not new_active_sbs:
+            revalidate_pending_inspirations(
+                insp_store,
+                store,
+                now=eff_now,
+                as_of=as_of,
+            )
+            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+            return {
+                "mode": mode,
+                "new_active_sbs": 0,
+                "discovered_materials": 0,
+                "pending_materials": pending_count,
+            }
+
+        from mr_mem_aml.truespan.stretch import (
+            SQLiteStretchStore,
+            build_stretches_from_store,
+            extract_stretch_cards,
+        )
+
+        stretch_repo = SQLiteStretchStore(self.sqlite_path)
+        stored_stretches = stretch_repo.load_stretches()
+        stored_links = stretch_repo.load_stretch_links()
+        live_stored = [
+            st
+            for st in stored_stretches
+            if st.member_sb_ids and all(mid in store.block_by_id for mid in st.member_sb_ids)
+        ]
+        covered_shas = {st.stretch_sha256 for st in live_stored}
+        covered_member_sets = {frozenset(st.member_sb_ids) for st in live_stored}
+
+        built = build_stretches_from_store(store, as_of=as_of)
+        fresh = [
+            st
+            for st in built
+            if st.stretch_sha256 not in covered_shas
+            and frozenset(st.member_sb_ids) not in covered_member_sets
+        ]
+        if fresh:
+            extract_stretch_cards(store, fresh, llm_fn=None)
+            effective_stretches = [*live_stored, *fresh]
+        else:
+            effective_stretches = live_stored
+
+        project_forest = None
+        if store.blocks:
+            ro = self.runtime.readout()
+            pre_vecs = {
+                b.global_id: ro.v_sbs[bi]
+                for bi, b in enumerate(store.blocks)
+                if bi < len(ro.v_sbs)
+            }
+            project_forest = build_emergent_project_trees(
+                store,
+                self.encode_fn,
+                precomputed_sb_vecs=pre_vecs,
+            )
+
+        disc = discover_sleep_inspirations(
+            store,
+            effective_stretches,
+            inspiration_store=insp_store,
+            stretch_links=stored_links,
+            stretch_repo=stretch_repo,
+            project_forest=project_forest,
+            encode_fn=self.encode_fn,
+            llm_fn=self.compile_fn,
+            mode=mode.upper(),
+            as_of=as_of,
+            now=eff_now,
+        )
+        insp_store.set_discovery_watermark_sb_ids(active_sb_ids, now=eff_now)
+        pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+        return {
+            "mode": mode,
+            "new_active_sbs": len(new_active_sbs),
+            "discovered_materials": len(disc["materials"]),
+            "pending_materials": pending_count,
+        }
 
     def health(self) -> dict[str, Any]:
         with self._lock:

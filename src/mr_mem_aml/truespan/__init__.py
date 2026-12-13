@@ -66,6 +66,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SQLiteTrueSpanRepository": ("mr_mem_aml.truespan.storage_sqlite", "SQLiteTrueSpanRepository"),
     # v4.3 security, multi-tenant pool, and cascade purge
     "AuditLedger": ("mr_mem_aml.truespan.security", "AuditLedger"),
+    "ForbiddenRequest": ("mr_mem_aml.truespan.security", "ForbiddenRequest"),
     "InvalidRequest": ("mr_mem_aml.truespan.security", "InvalidRequest"),
     "Principal": ("mr_mem_aml.truespan.security", "Principal"),
     "PrincipalAuthPolicy": ("mr_mem_aml.truespan.security", "PrincipalAuthPolicy"),

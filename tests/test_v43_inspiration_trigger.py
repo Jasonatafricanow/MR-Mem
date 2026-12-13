@@ -1203,3 +1203,391 @@ def test_egress_scrub_mode_caps_and_bitemporal_h1_isolation(tmp_path: Path) -> N
         InspirationMaterial(material_id="", content="nonempty")
     with pytest.raises(ValueError):
         InspirationMaterial(material_id="insp_1", content="   ")
+
+
+def test_atomic_wake_lease_migration_reclaim_idempotency_and_consumed_dismiss(
+    tmp_path: Path,
+) -> None:
+    """Task 1.2: column migration, atomic wake lease, zombie reclaim & CONSUMED->DISMISSED."""
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    db_path = tmp_path / "legacy_insp.sqlite"
+    # Create legacy schema WITHOUT reserved_wake_id / reserved_at / consumed_at
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE inspiration_materials (
+            material_id TEXT PRIMARY KEY,
+            pair_sig TEXT NOT NULL,
+            trigger_kind TEXT NOT NULL,
+            content TEXT NOT NULL,
+            anchor_tree_ids_json TEXT NOT NULL DEFAULT '[]',
+            support_sb_ids_json TEXT NOT NULL DEFAULT '[]',
+            priority_score REAL NOT NULL DEFAULT 0.0,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            status TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    insp_store = SQLiteInspirationStore(db_path)
+    # Verify ALTER TABLE migration added the 3 lease columns
+    conn = sqlite3.connect(str(db_path))
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(inspiration_materials);").fetchall()}
+    conn.close()
+    assert {"reserved_wake_id", "reserved_at", "consumed_at"}.issubset(cols)
+
+    store = TrueSpanStore()
+    n1 = _add_sb(
+        store,
+        bid="B1",
+        msg_idx=1,
+        session_id="S1",
+        text="order_router.py 静默吞异常导致重连超时",
+        ts="2026-08-01T10:00:00Z",
+    )
+    n2 = _add_sb(
+        store,
+        bid="B2",
+        msg_idx=2,
+        session_id="S2",
+        text="backup_sync.py 也出现静默吞异常告警缺失",
+        ts="2026-08-03T10:00:00Z",
+    )
+    sig1 = compute_pairwise_root_signature(TRIGGER_CROSS_DOMAIN, n1, n2)
+    insp_store.insert_material(
+        InspirationRecord(
+            material_id="insp_lease_1",
+            pair_sig=sig1,
+            trigger_kind=TRIGGER_CROSS_DOMAIN,
+            content=sanitize_inspiration_content(
+                "order_router.py 与 backup_sync.py 均出现静默吞异常，建议核查是否共用守卫？"
+            ),
+            support_sb_ids=(n1, n2),
+            created_at="2026-08-05T08:00:00Z",
+            expires_at="2026-08-20T08:00:00Z",
+            status="PENDING",
+            priority_score=0.95,
+        )
+    )
+
+    t0 = datetime(2026, 8, 6, 10, 0, tzinfo=UTC)
+    # 1. Atomic reserve + idempotent re-reserve
+    m1 = insp_store.reserve_next("wake-1", now=t0, lease_ttl_minutes=30, store=store)
+    assert m1 is not None and m1.material_id == "insp_lease_1"
+    m1_again = insp_store.reserve_next(
+        "wake-1", now=t0 + timedelta(minutes=1), lease_ttl_minutes=30, store=store
+    )
+    assert m1_again == m1
+
+    # While RESERVED, another wake gets None AND pre-turn piggyback skips it
+    assert (
+        insp_store.reserve_next(
+            "wake-2", now=t0 + timedelta(minutes=2), lease_ttl_minutes=30, store=store
+        )
+        is None
+    )
+    pre_mat, _ = select_preturn_inspiration_piggyback(
+        "order_router.py 静默吞异常怎么排查",
+        inspiration_store=insp_store,
+        store=store,
+        now=t0 + timedelta(minutes=2),
+    )
+    assert pre_mat is None
+
+    # 2. Zombie lease timeout (> 30 min) auto-reclaims to PENDING and lets wake-2 lease it
+    m2 = insp_store.reserve_next(
+        "wake-2", now=t0 + timedelta(minutes=31), lease_ttl_minutes=30, store=store
+    )
+    assert m2 is not None and m2.material_id == "insp_lease_1"
+    rec_after_reclaim = insp_store.get_material("insp_lease_1")
+    assert rec_after_reclaim is not None and rec_after_reclaim.reserved_wake_id == "wake-2"
+
+    # 3. Release returns RESERVED -> PENDING and clears reserved_wake_id
+    rel_id = insp_store.release_for_wake("wake-2")
+    assert rel_id == "insp_lease_1"
+    rec_rel = insp_store.get_material("insp_lease_1")
+    assert rec_rel is not None and rec_rel.status == "PENDING" and rec_rel.reserved_wake_id is None
+
+    # 4. Re-reserve for wake-3 and consume (idempotent)
+    m3 = insp_store.reserve_next(
+        "wake-3", now=t0 + timedelta(minutes=35), lease_ttl_minutes=30, store=store
+    )
+    assert m3 is not None and m3.material_id == "insp_lease_1"
+    c1 = insp_store.consume_for_wake("wake-3", now=t0 + timedelta(minutes=36))
+    c2 = insp_store.consume_for_wake("wake-3", now=t0 + timedelta(minutes=37))
+    assert c1 == "insp_lease_1" and c2 == "insp_lease_1"
+    rec_cons = insp_store.get_material("insp_lease_1")
+    assert (
+        rec_cons is not None
+        and rec_cons.status == "CONSUMED"
+        and rec_cons.consumed_at is not None
+    )
+    # Re-reserving already-consumed wake-3 returns None and does not allocate new material
+    assert (
+        insp_store.reserve_next(
+            "wake-3", now=t0 + timedelta(minutes=38), lease_ttl_minutes=30, store=store
+        )
+        is None
+    )
+
+    # 5. Cross-turn rebuttal: CONSUMED -> DISMISSED writes pair_sig & clears lease
+    sb_before = [(b.global_id, b.text, b.lifecycle) for b in store.blocks]
+    settled = settle_inspiration_feedback(
+        insp_store,
+        "insp_lease_1",
+        "dismissed",
+        reason="user_rejected_after_proactive",
+        store=store,
+        now=t0 + timedelta(hours=1),
+    )
+    assert settled["status"] == "DISMISSED"
+    assert settled["dismissed"] is True
+    assert settled["rejected_recorded"] is True
+    assert settled["pair_sig"] == sig1
+    rec_dis = insp_store.get_material("insp_lease_1")
+    assert (
+        rec_dis is not None
+        and rec_dis.status == "DISMISSED"
+        and rec_dis.reserved_wake_id is None
+    )
+    assert sig1 in insp_store.load_rejected_sigs()
+    assert [(b.global_id, b.text, b.lifecycle) for b in store.blocks] == sb_before
+
+
+def test_truespan_inspiration_http_endpoints_multitenant_security_and_sleep_watermark(
+    tmp_path: Path,
+) -> None:
+    """Task 1.3: 4 HTTP endpoints, per_user isolation, abstract_only 403+audit, sleep watermark."""
+    import sqlite3
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from mr_mem_aml.config import RuntimeConfig
+    from mr_mem_aml.server import _Server, make_handler
+    from mr_mem_aml.truespan.security import PrincipalAuthPolicy
+    from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
+
+    llm_calls: list[str] = []
+
+    def _counting_llm(prompt: str) -> str:
+        llm_calls.append(prompt)
+        return "[]"
+
+    pool = TenantTrueSpanPool(
+        data_dir=tmp_path / "mt_data",
+        tenant_isolation="per_user",
+        compile_profile="work",
+        encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
+        compile_fn=_counting_llm,
+        enable_audit=True,
+    )
+    cfg = RuntimeConfig(
+        data_dir=tmp_path / "mt_data",
+        compiler={"type": "command", "argv": ["true"]},
+        host="127.0.0.1",
+        port=0,
+        engine_mode="truespan_v41",
+        tenant_isolation="per_user",
+    )
+    auth = PrincipalAuthPolicy(
+        scoped_tokens={
+            "tok-full-all": {
+                "principal_id": "agent_full",
+                "user_ids": ["*"],
+                "allowed_scopes": ["*"],
+                "capabilities": ["memory.read", "memory.write", "memory.sleep"],
+                "read_tier": "full",
+            },
+            "tok-public-abs": {
+                "principal_id": "public_abs",
+                "user_ids": ["*"],
+                "allowed_scopes": ["*"],
+                "capabilities": ["memory.read", "memory.write"],
+                "read_tier": "abstract_only",
+            },
+        },
+        host="127.0.0.1",
+    )
+    server = _Server(
+        (cfg.host, cfg.port),
+        make_handler(None, None, truespan_service=pool, auth_policy=auth),
+    )
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+
+    def _post(
+        path: str,
+        body: dict[str, object],
+        token: str = "tok-full-all",
+    ) -> tuple[int, dict[str, object]]:
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    try:
+        # Seed tenant user:xiyue and user:kayla with distinct records
+        for uid, msg, mid, content_txt in (
+            (
+                "user:xiyue",
+                "确定 xiyue 项目网关超时重试采用指数退避策略",
+                "insp_xiyue_01",
+                "网关超时重试链路与日志告警可能共用同一防抖配置，建议核查？",
+            ),
+            (
+                "user:kayla",
+                "确定 kayla 离线任务采用独立队列隔离重试",
+                "insp_kayla_01",
+                "离线队列与批处理校验可能存在相似死信隐患，建议核查？",
+            ),
+        ):
+            st, res_add = _post(
+                "/v1/memory/add",
+                {
+                    "user_id": uid,
+                    "session_id": "s1",
+                    "request_id": f"req-{uid}",
+                    "messages": [
+                        {"role": "user", "content": msg, "timestamp": "2026-08-01T10:00:00Z"},
+                    ],
+                    "inline_proposal": {
+                        "v": 1,
+                        "items": [{"action": "new", "anchors": ["user"], "text": msg}],
+                    },
+                },
+            )
+            assert st == 200 and res_add["status"] == "committed"
+            with pool.lease(uid) as svc:
+                svc.get_inspiration_store().insert_material(
+                    InspirationRecord(
+                        material_id=mid,
+                        pair_sig=compute_pairwise_root_signature(TRIGGER_CROSS_DOMAIN, "N1", "N1"),
+                        trigger_kind=TRIGGER_CROSS_DOMAIN,
+                        content=sanitize_inspiration_content(content_txt),
+                        support_sb_ids=("N1",),
+                        created_at="2026-08-02T00:00:00Z",
+                        expires_at="2099-08-20T00:00:00Z",
+                        status="PENDING",
+                        priority_score=0.90,
+                    )
+                )
+
+        # 1. Security red line: abstract_only token & disallow_raw_spans=True both return 403
+        for ep, payload in (
+            ("/v1/memory/inspirations/reserve", {"user_id": "user:xiyue", "wake_id": "w-abs"}),
+            ("/v1/memory/inspirations/consume", {"user_id": "user:xiyue", "wake_id": "w-abs"}),
+            ("/v1/memory/inspirations/release", {"user_id": "user:xiyue", "wake_id": "w-abs"}),
+            (
+                "/v1/memory/inspirations/dismiss",
+                {"user_id": "user:xiyue", "material_id": "insp_xiyue_01"},
+            ),
+        ):
+            code_abs, _ = _post(ep, payload, token="tok-public-abs")
+            assert code_abs == 403
+            code_dis, _ = _post(ep, {**payload, "disallow_raw_spans": True}, token="tok-full-all")
+            assert code_dis == 403
+
+        # 2. Tenant-isolated reserve / release / consume / dismiss
+        c_res, b_res = _post(
+            "/v1/memory/inspirations/reserve",
+            {"user_id": "user:xiyue", "wake_id": "wake-x1", "lease_ttl_minutes": 30},
+        )
+        assert c_res == 200 and b_res["ok"] is True
+        mat_x = b_res["material"]
+        assert isinstance(mat_x, dict) and mat_x["material_id"] == "insp_xiyue_01"
+
+        c_k, b_k = _post(
+            "/v1/memory/inspirations/reserve",
+            {"user_id": "user:kayla", "wake_id": "wake-k1", "lease_ttl_minutes": 30},
+        )
+        assert c_k == 200
+        mat_k = b_k["material"]
+        assert isinstance(mat_k, dict) and mat_k["material_id"] == "insp_kayla_01"
+
+        # Release kayla and confirm re-reservable; consume xiyue and dismiss post-consume
+        c_rel, b_rel = _post(
+            "/v1/memory/inspirations/release",
+            {"user_id": "user:kayla", "wake_id": "wake-k1"},
+        )
+        assert c_rel == 200 and b_rel["material_id"] == "insp_kayla_01"
+
+        c_con, b_con = _post(
+            "/v1/memory/inspirations/consume",
+            {"user_id": "user:xiyue", "wake_id": "wake-x1"},
+        )
+        assert c_con == 200 and b_con["material_id"] == "insp_xiyue_01"
+
+        c_dism, b_dism = _post(
+            "/v1/memory/inspirations/dismiss",
+            {
+                "user_id": "user:xiyue",
+                "material_id": "insp_xiyue_01",
+                "reason": "user_dismissed",
+            },
+        )
+        assert c_dism == 200 and b_dism["ok"] is True and b_dism["dismissed"] is True
+        assert isinstance(b_dism["pair_sig"], str) and b_dism["pair_sig"].startswith("pir_")
+
+        # 3. /v1/memory/sleep watermark -> 0 LLM on repeat without new active SBs
+        llm_calls.clear()
+        c_sl1, b_sl1 = _post(
+            "/v1/memory/sleep",
+            {
+                "user_id": "user:xiyue",
+                "discover_inspirations": True,
+                "inspiration_mode": "daydream",
+            },
+        )
+        assert c_sl1 == 200 and isinstance(b_sl1.get("inspiration_report"), dict)
+        rep1 = b_sl1["inspiration_report"]
+        assert rep1["mode"] == "daydream"
+        assert rep1["new_active_sbs"] == 1
+        calls_after_1 = len(llm_calls)
+
+        c_sl2, b_sl2 = _post(
+            "/v1/memory/sleep",
+            {
+                "user_id": "user:xiyue",
+                "discover_inspirations": True,
+                "inspiration_mode": "dream",
+            },
+        )
+        assert c_sl2 == 200 and isinstance(b_sl2.get("inspiration_report"), dict)
+        rep2 = b_sl2["inspiration_report"]
+        assert rep2["new_active_sbs"] == 0
+        assert rep2["discovered_materials"] == 0
+        assert len(llm_calls) == calls_after_1
+
+        # 4. AuditLedger integrity & zero plaintext leakage
+        assert pool.audit is not None
+        ok_chain, count, err = pool.audit.verify_chain()
+        assert ok_chain is True and err is None and count >= 10
+        aconn = sqlite3.connect(str(pool.audit.path))
+        all_meta = "\n".join(
+            str(r[0]) for r in aconn.execute("SELECT meta_json FROM audit_events;").fetchall()
+        )
+        aconn.close()
+        assert "防抖配置" not in all_meta
+        assert "死信隐患" not in all_meta
+    finally:
+        server.shutdown()
+        server.server_close()
+        pool.close()

@@ -48,6 +48,7 @@ from mr_mem_aml.truespan.security import (
     VALID_CAPABILITIES as VALID_CAPABILITIES,
 )
 from mr_mem_aml.truespan.security import (
+    ForbiddenRequest,
     Principal,
     PrincipalAuthPolicy,
     PrivacyPolicy,
@@ -1155,6 +1156,10 @@ def make_handler(
                     "/v1/memory/search",
                     "/v1/memory/sleep",
                     "/v1/memory/purge",
+                    "/v1/memory/inspirations/reserve",
+                    "/v1/memory/inspirations/consume",
+                    "/v1/memory/inspirations/release",
+                    "/v1/memory/inspirations/dismiss",
                 ) or (route == "/admin/purge" and host is None and truespan_service is not None)
                 if is_truespan_route:
                     if truespan_service is None:
@@ -1162,6 +1167,116 @@ def make_handler(
                             404,
                             {"error": "truespan_v41 engine mode is not enabled on this server"},
                         )
+                    if route in (
+                        "/v1/memory/inspirations/reserve",
+                        "/v1/memory/inspirations/consume",
+                        "/v1/memory/inspirations/release",
+                        "/v1/memory/inspirations/dismiss",
+                    ):
+                        disallow_raw = isinstance(payload, dict) and bool(
+                            payload.get("disallow_raw_spans", False)
+                        )
+                        if principal.read_tier == "abstract_only" or disallow_raw:
+                            self._audit(
+                                "auth_denied",
+                                principal.principal_id,
+                                user_str,
+                                403,
+                                {
+                                    "route": route,
+                                    "read_tier": principal.read_tier,
+                                    "disallow_raw_spans": disallow_raw,
+                                },
+                            )
+                            return self._send(
+                                403,
+                                {
+                                    "error": (
+                                        "forbidden: abstract_only / disallow_raw_spans "
+                                        "cannot access inspirations"
+                                    )
+                                },
+                            )
+                        if route == "/v1/memory/inspirations/reserve":
+                            res = truespan_service.reserve_inspiration(
+                                payload, enforced_read_tier=principal.read_tier
+                            )
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            mat = res.get("material")
+                            self._audit(
+                                "inspiration_reserve",
+                                principal.principal_id,
+                                user_str,
+                                200,
+                                {
+                                    "wake_id": str(payload.get("wake_id") or "")
+                                    if isinstance(payload, dict)
+                                    else "",
+                                    "reserved": mat is not None,
+                                    "material_id": str(mat.get("material_id") or "")
+                                    if isinstance(mat, dict)
+                                    else "",
+                                    "ms": elapsed_ms,
+                                },
+                            )
+                            return self._send(200, res)
+                        if route == "/v1/memory/inspirations/consume":
+                            res = truespan_service.consume_inspiration(
+                                payload, enforced_read_tier=principal.read_tier
+                            )
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            self._audit(
+                                "inspiration_consume",
+                                principal.principal_id,
+                                user_str,
+                                200,
+                                {
+                                    "wake_id": str(payload.get("wake_id") or "")
+                                    if isinstance(payload, dict)
+                                    else "",
+                                    "material_id": str(res.get("material_id") or ""),
+                                    "ms": elapsed_ms,
+                                },
+                            )
+                            return self._send(200, res)
+                        if route == "/v1/memory/inspirations/release":
+                            res = truespan_service.release_inspiration(
+                                payload, enforced_read_tier=principal.read_tier
+                            )
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            self._audit(
+                                "inspiration_release",
+                                principal.principal_id,
+                                user_str,
+                                200,
+                                {
+                                    "wake_id": str(payload.get("wake_id") or "")
+                                    if isinstance(payload, dict)
+                                    else "",
+                                    "material_id": str(res.get("material_id") or ""),
+                                    "ms": elapsed_ms,
+                                },
+                            )
+                            return self._send(200, res)
+                        res = truespan_service.dismiss_inspiration(
+                            payload, enforced_read_tier=principal.read_tier
+                        )
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        self._audit(
+                            "inspiration_dismiss",
+                            principal.principal_id,
+                            user_str,
+                            200,
+                            {
+                                "material_id": str(payload.get("material_id") or "")
+                                if isinstance(payload, dict)
+                                else "",
+                                "dismissed": bool(res.get("dismissed", False)),
+                                "pair_sig": str(res.get("pair_sig") or ""),
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
                     if route == "/v1/memory/add":
                         cp_hdr = self.headers.get("X-MRMem-Compile-Profile")
                         if (
@@ -1316,6 +1431,15 @@ def make_handler(
                     )
                     return self._send(200, res)
                 return self._send(404, {"error": "not found"})
+            except ForbiddenRequest as exc:
+                self._audit(
+                    "auth_denied",
+                    principal.principal_id,
+                    user_str,
+                    403,
+                    {"route": route, "read_tier": principal.read_tier},
+                )
+                return self._send(403, {"error": sanitize_log_text(exc, limit=300)})
             except ConflictingReplay as exc:
                 # 409 is retried by AML; a payload conflict is permanent.
                 return self._send(422, {"error": sanitize_log_text(exc, limit=300)})
