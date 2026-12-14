@@ -74,11 +74,12 @@ _RECENCY_EVAL_RE = re.compile(
 )
 
 _HAS_EVIDENCE_INSTRUCTIONS = (
-    "上述候选记忆中，是否至少有一条包含与用户查询部分或全部相关的真实事实、经历、案例、偏好或演化线索？"
-    "注意：\n"
-    "1. 对于多维度/跨领域综合对比、多跳追问或枚举类长问题，只要候选里覆盖了其中任意相关子问题或线索即判是；\n"
-    "2. 仅当全部候选均为无关噪音、纯寒暄、无关实体误撞（例如问用户本人却只召回虚构角色），"
-    "或候选事件与查询明确限定的具体月份/年份/国家/城市地点发生直接矛盾（时间或地点锚点错位）时才判否。"
+    "判断候选记忆中是否包含能回应用户查询的真实线索。请严格按以下优先级裁定：\n"
+    "1.【一票否决·错位与无关】若用户只是泛泛寒暄、问的是无关/虚构事件（例如问用户本人却只召回虚构角色），"
+    "或用户明确限定了具体时间锚点（某年某月/具体日期）或具体地点（某国家/城市/商圈），"
+    "而候选记忆里只有明显不同月份/年份或明显不同地点的相似事件——即便事件本身或菜名/话题相似，也必须判否！\n"
+    "2.【多维综合放行】在不存在上述时间/地点矛盾的前提下，若用户提出的是长问题、多跳追问、多领域对比或枚举汇总，"
+    "只要至少有一条候选记忆覆盖了其中任意真实子问题或前置演化线索，即判是。"
 )
 
 
@@ -541,9 +542,9 @@ class GeminiDecisionFilter:
             questions[f"rel_{gid}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"记忆 [{gid}] 是否与用户查询（或其任一子问题/演化背景）实质相关，"
-                    "且不与查询明确限定的具体月份/年份/地点发生直接矛盾？"
-                    "纯粹无关噪音，或时间月份/国家城市地点明显错位则判否。"
+                    f"记忆 [{gid}] 是否与用户查询实质相关（包含直接答案、同主题事实或任一子问题的前置演化线索），"
+                    "且未与查询明确限定的月份/年份或国家/城市地点发生矛盾？"
+                    "无关噪音或时间/地点错位必须判否。"
                 ),
             }
 
@@ -594,14 +595,7 @@ class GeminiDecisionFilter:
         base_meta["outcome"] = "ok"
 
         # Gate 1: Full abstain when overall evidence probability is below threshold
-        # (guarded against monolithic false-abstain on multi-part synthesis queries when >=2
-        # explicitly-scored individual blocks still score strongly relevant >= 0.65).
-        strong_hits = sum(
-            1
-            for gid, p in rel_probs.items()
-            if f"rel_{gid}" in answers and p >= 0.65
-        )
-        if has_ev_prob < self.config.abstain_threshold and strong_hits < 2:
+        if has_ev_prob < self.config.abstain_threshold:
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["abstained"] = True
             base_meta["pruned_sb_ids"] = pruned_all
