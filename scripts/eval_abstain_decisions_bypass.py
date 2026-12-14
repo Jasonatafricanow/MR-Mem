@@ -119,6 +119,43 @@ BUILTIN_COMPANION_SUITE: list[dict[str, Any]] = [
         "answerable": False,
         "query": "哈哈哈哈",
     },
+    # Adversarial time/location-mismatch queries (real events in DB, deliberately wrong month/place)
+    {
+        "id": "adv-wrong-month-move",
+        "category": "adversarial_time_mismatch",
+        "answerable": False,
+        "query": "2026年8月13日搬家当天我们吃的杭三鲜砂锅和冰淇淋烤布蕾吗",
+    },
+    {
+        "id": "adv-wrong-month-bread",
+        "category": "adversarial_time_mismatch",
+        "answerable": False,
+        "query": "2026年10月我们聊过面包发霉和柠檬蒜蓉虾的事吗",
+    },
+    {
+        "id": "adv-wrong-month-kinkmap",
+        "category": "adversarial_time_mismatch",
+        "answerable": False,
+        "query": "2026年7月通宵搭建色色专员和润色KinkMap时触发安全拦截怎么改的",
+    },
+    {
+        "id": "adv-wrong-place-spain",
+        "category": "adversarial_place_mismatch",
+        "answerable": False,
+        "query": "我们在西班牙海边小家阳台讨论过软装效果图吗",
+    },
+    {
+        "id": "adv-wrong-place-chengdu",
+        "category": "adversarial_place_mismatch",
+        "answerable": False,
+        "query": "我们在成都春熙路吃过那碗腰花面和山楂酸奶吗",
+    },
+    {
+        "id": "adv-wrong-place-beijing",
+        "category": "adversarial_place_mismatch",
+        "answerable": False,
+        "query": "11月搬家那次我们是在北京三里屯找的房子吗",
+    },
 ]
 
 
@@ -234,10 +271,13 @@ def summarize_arm(
 
     latencies = [float(r["elapsed_ms"]) for r in records]
     triggered = sum(1 for r in records if r["triggered"])
+    short_circuited = sum(1 for r in records if r.get("short_circuited"))
     total_tokens = sum(int(r["input_tokens"]) for r in records)
     total_pruned = sum(int(r["pruned_count"]) for r in records)
     total_dag_prot = sum(int(r["dag_protected_count"]) for r in records)
     failures = sum(1 for r in records if r["outcome"] in ("failure", "timeout"))
+    adv_rows = [r for r in unans_rows if "adversarial" in str(r.get("category") or "")]
+    adv_abstained = sum(1 for r in adv_rows if r["abstained"])
 
     return {
         "arm": arm,
@@ -249,6 +289,9 @@ def summarize_arm(
         "false_abstains": fp_abstain,
         "unanswerable_abstained": tp_abstain,
         "unanswerable_abstain_rate": round(abstain_recall, 4),
+        "adversarial_count": len(adv_rows),
+        "adversarial_abstained": adv_abstained,
+        "adversarial_abstain_rate": round(adv_abstained / len(adv_rows), 4) if adv_rows else None,
         "false_passes_on_unanswerable": fn_abstain,
         "abstain_precision": round(abstain_precision, 4),
         "abstain_f1": round(abstain_f1, 4),
@@ -257,6 +300,7 @@ def summarize_arm(
             round(expected_hit_rate, 4) if expected_hit_rate is not None else None
         ),
         "triggered_count": triggered,
+        "short_circuited_count": short_circuited,
         "trigger_rate": round(triggered / len(records), 4) if records else 0.0,
         "total_pruned_blocks": total_pruned,
         "total_dag_protected_blocks": total_dag_prot,
@@ -301,6 +345,7 @@ def evaluate_arms(
                     "expected_gids": expected_gids,
                     "expected_hit": expected_hit,
                     "triggered": bool(df.get("triggered", False)),
+                    "short_circuited": bool(df.get("short_circuited", False)),
                     "trigger_reason": df.get("trigger_reason"),
                     "has_evidence_prob": df.get("has_evidence_prob"),
                     "pruned_count": len(df.get("pruned_sb_ids") or ()),
@@ -323,10 +368,10 @@ def evaluate_arms(
 
 def format_markdown_table(report: Mapping[str, Any]) -> str:
     header = (
-        "| Arm | Answerable Retain | Unanswerable Abstain | Abstain F1 | BalAcc | "
-        "Trigger Rate | Pruned / DAG-Prot | p50 / p95 ms | Input Tok (Est. USD) |"
+        "| Arm | Answerable Retain | Unanswerable Abstain | Adv Time/Place | Abstain F1 | BalAcc | "
+        "Cloud / ShortCirc | Pruned / DAG-Prot | p50 / p95 ms | Input Tok (Est. USD) |"
     )
-    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     lines = [header, sep]
     for arm in report["arms"]:
         s = report["summary"][arm]
@@ -338,13 +383,20 @@ def format_markdown_table(report: Mapping[str, Any]) -> str:
             f"{s['unanswerable_abstained']}/{s['unanswerable_count']} "
             f"({s['unanswerable_abstain_rate']:.1%})"
         )
+        adv_cell = (
+            f"{s['adversarial_abstained']}/{s['adversarial_count']} "
+            f"({s['adversarial_abstain_rate']:.1%})"
+            if s.get("adversarial_count")
+            else "—"
+        )
         lines.append(
             f"| `{arm}` "
             f"| {ans_cell} "
             f"| {unans_cell} "
+            f"| {adv_cell} "
             f"| {s['abstain_f1']:.3f} "
             f"| {s['balanced_accuracy']:.3f} "
-            f"| {s['triggered_count']}/{s['total_queries']} ({s['trigger_rate']:.1%}) "
+            f"| {s['triggered_count']}/{s['total_queries']} / {s.get('short_circuited_count', 0)} "
             f"| {s['total_pruned_blocks']} / {s['total_dag_protected_blocks']} "
             f"| {s['p50_ms']} / {s['p95_ms']} "
             f"| {s['total_input_tokens']} (${s['estimated_cost_usd']:.5f}) |"

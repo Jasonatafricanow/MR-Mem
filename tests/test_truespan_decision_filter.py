@@ -20,7 +20,10 @@ def _make_summary(
     text: str = "测试记忆摘要内容",
     timestamp: str = "2026-12-10T12:00:00Z",
     spans: list[str] | None = None,
+    updates: list[str] | None = None,
     updated_by: list[str] | None = None,
+    after: list[str] | None = None,
+    continued_by: list[str] | None = None,
     conflict_with: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -31,7 +34,10 @@ def _make_summary(
         "occurred_at_hint": timestamp[:10],
         "facets": ["test"],
         "spans": spans if spans is not None else [f"sp_{gid}"],
+        "updates": updates or [],
         "updated_by": updated_by or [],
+        "after": after or [],
+        "continued_by": continued_by or [],
         "conflict_with": conflict_with or [],
         "z_score": z_score,
     }
@@ -54,7 +60,8 @@ def _make_span(gid: str, *, raw_fallback: bool = False) -> dict[str, Any]:
     }
 
 
-def test_uncertain_mode_skips_high_confidence_rich_hits() -> None:
+def test_uncertain_mode_skips_crisp_single_point_high_z_keyword_hit() -> None:
+    """Crisp high-z keyword hit (even with n=2) skips cloud call with 0 ms overhead."""
     called = 0
 
     def fake_decide(_inp: str, _qs: dict[str, Any]) -> dict[str, Any]:
@@ -62,14 +69,14 @@ def test_uncertain_mode_skips_high_confidence_rich_hits() -> None:
         called += 1
         return {"answers": {"has_relevant_evidence": {"noul": 0.01}}}
 
-    cfg = GeminiDecisionConfig(mode="uncertain", low_hit_threshold=5, uncertain_max_z=6.5)
+    cfg = GeminiDecisionConfig(mode="uncertain", uncertain_max_z=6.5)
     flt = GeminiDecisionFilter(cfg, decide_fn=fake_decide)
 
-    summaries = [_make_summary(f"N{i}", z_score=7.0 + i * 0.2) for i in range(1, 9)]
-    spans = [_make_span(f"N{i}") for i in range(1, 9)]
+    summaries = [_make_summary("N2386", z_score=10.71), _make_summary("N1668", z_score=3.58)]
+    spans = [_make_span("N2386"), _make_span("N1668")]
 
     out = flt.filter_readout(
-        query="真实强命中问题",
+        query="富阳 腰花面",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
@@ -79,45 +86,78 @@ def test_uncertain_mode_skips_high_confidence_rich_hits() -> None:
     assert out["abstained"] is False
     assert out["meta"]["triggered"] is False
     assert out["meta"]["outcome"] == "skipped"
-    assert len(out["summaries"]) == 8
-    assert len(out["spans"]) == 8
+    assert len(out["summaries"]) == 2
+    assert len(out["spans"]) == 2
 
 
-def test_uncertain_mode_triggers_on_low_hit_and_abstains() -> None:
-    def fake_decide(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
-        assert "has_relevant_evidence" in qs
+def test_fallback_argmax_short_circuits_locally_in_uncertain_and_always() -> None:
+    """fallback_argmax_used=True abstains locally with ZERO cloud calls in uncertain/always."""
+    called = 0
+
+    def fake_decide(_inp: str, _qs: dict[str, Any]) -> dict[str, Any]:
+        nonlocal called
+        called += 1
+        return {"answers": {"has_relevant_evidence": {"noul": 0.99}}}
+
+    for mode in ("uncertain", "always"):
+        cfg = GeminiDecisionConfig(mode=mode)
+        flt = GeminiDecisionFilter(cfg, decide_fn=fake_decide)
+        summaries = [_make_summary("N1", z_score=3.72), _make_summary("N2", z_score=2.47)]
+        spans = [_make_span("N1"), _make_span("N2")]
+
+        out = flt.filter_readout(
+            query="早安呀",
+            summaries=summaries,
+            spans=spans,
+            conflict_pairs=[],
+            fallback_argmax_used=True,
+        )
+        assert called == 0
+        assert out["abstained"] is True
+        assert out["summaries"] == []
+        assert out["spans"] == []
+        assert out["meta"]["triggered"] is False
+        assert out["meta"]["short_circuited"] is True
+        assert out["meta"]["outcome"] == "short_circuit_abstain"
+        assert out["meta"]["input_tokens"] == 0
+        health = flt.health()
+        assert health["short_circuited"] == 1
+        assert health["abstained"] == 1
+        assert health["pruned_blocks"] == 2
+
+
+def test_high_z_temporal_or_question_anchor_still_triggers_abstain() -> None:
+    """Wrong-month / wrong-location question triggers even when max_z >= 9.0."""
+    called = 0
+
+    def fake_decide(_inp: str, _qs: dict[str, Any]) -> dict[str, Any]:
+        nonlocal called
+        called += 1
         return {
-            "answers": {
-                "has_relevant_evidence": {"noul": 0.04, "confidence": 0.96},
-                "rel_N1": {"noul": 0.03},
-                "rel_N2": {"noul": 0.05},
-            },
-            "usage": {"total_input_tokens": 310, "total_output_tokens": 0},
+            "answers": {"has_relevant_evidence": {"noul": 0.06}},
+            "usage": {"total_input_tokens": 420},
         }
 
-    cfg = GeminiDecisionConfig(mode="uncertain", low_hit_threshold=8, abstain_threshold=0.35)
+    cfg = GeminiDecisionConfig(mode="uncertain", uncertain_max_z=6.5)
     flt = GeminiDecisionFilter(cfg, decide_fn=fake_decide)
-    summaries = [_make_summary("N1", z_score=3.84), _make_summary("N2", z_score=2.49)]
-    spans = [_make_span("N1"), _make_span("N2")]
+    summaries = [
+        _make_summary("N2192", z_score=9.45, timestamp="2026-11-13T20:55:00Z"),
+        _make_summary("N2178", z_score=8.10, timestamp="2026-11-12T19:15:00Z"),
+    ]
+    spans = [_make_span("N2192"), _make_span("N2178")]
 
     out = flt.filter_readout(
-        query="火星殖民 量子超导 企鹅滑雪 2029-05",
+        query="2026年8月搬家当天我们吃的杭三鲜砂锅吗",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
-        fallback_argmax_used=True,
+        fallback_argmax_used=False,
     )
+    assert called == 1
     assert out["abstained"] is True
     assert out["summaries"] == []
     assert out["spans"] == []
-    assert out["meta"]["triggered"] is True
-    assert "fallback_argmax" in (out["meta"]["trigger_reason"] or "")
-    assert out["meta"]["has_evidence_prob"] == 0.04
-    assert out["meta"]["input_tokens"] == 310
-    health = flt.health()
-    assert health["abstained"] == 1
-    assert health["pruned_blocks"] == 2
-    assert health["total_input_tokens"] == 310
+    assert "question_or_anchor_cue" in (out["meta"]["trigger_reason"] or "")
 
 
 def test_uncertain_mode_triggers_on_moderate_max_z_entity_collision() -> None:
@@ -146,42 +186,60 @@ def test_uncertain_mode_triggers_on_moderate_max_z_entity_collision() -> None:
     assert "uncertain_z" in (out["meta"]["trigger_reason"] or "")
 
 
-def test_prunes_clear_noise_while_protecting_multihop_dag_neighbors() -> None:
-    """Unlinked noise N99 is pruned, while DAG ancestor N10 (updated_by N20) survives."""
+def test_prunes_unlinked_tail_and_orphan_spans_while_protecting_full_dag_closure() -> None:
+    """Gate 2 drops unlinked tail blocks & orphan spans, while protecting full DAG closure."""
 
-    def fake_decide(_inp: str, _qs: dict[str, Any]) -> dict[str, Any]:
+    def fake_decide(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        # Only top-2 by z_score (N20, N99) enter eval_cands
+        assert set(qs.keys()) == {"has_relevant_evidence", "rel_N20", "rel_N99"}
         return {
             "answers": {
                 "has_relevant_evidence": {"noul": 0.91},
                 "rel_N20": {"noul": 0.94},
-                "rel_N10": {"noul": 0.11},  # low standalone score, but DAG-linked to N20!
-                "rel_N99": {"noul": 0.05},  # unlinked garbage -> must be pruned
+                "rel_N99": {"noul": 0.05},  # evaluated noise -> pruned
             },
             "usage": {"total_input_tokens": 520},
         }
 
-    cfg = GeminiDecisionConfig(mode="always", abstain_threshold=0.35, prune_threshold=0.20)
+    cfg = GeminiDecisionConfig(
+        mode="always",
+        max_eval_candidates=2,
+        abstain_threshold=0.35,
+        prune_threshold=0.20,
+    )
     flt = GeminiDecisionFilter(cfg, decide_fn=fake_decide)
     summaries = [
-        _make_summary("N10", z_score=2.40, updated_by=["N20"]),
-        _make_summary("N20", z_score=8.90),
+        # Outside eval_cands, linked to N20 via after/continued_by -> MUST be DAG-protected!
+        _make_summary("N10", z_score=2.10, continued_by=["N20"]),
+        _make_summary("N20", z_score=8.90, after=["N10"], continued_by=["N30"]),
+        # 2-hop / tail partner outside eval_cands -> MUST be DAG-protected!
+        _make_summary("N30", z_score=2.40, after=["N20"]),
+        # Evaluated noise -> pruned
         _make_summary("N99", z_score=5.10),
+        # Unlinked tail block outside eval_cands -> MUST NOT leak through!
+        _make_summary("N88", z_score=1.90),
     ]
-    spans = [_make_span("N10"), _make_span("N20"), _make_span("N99")]
+    spans = [
+        _make_span("N10"),
+        _make_span("N20"),
+        _make_span("N30"),
+        _make_span("N99"),
+        _make_span("N88"),
+    ]
 
     out = flt.filter_readout(
         query="色色专员和KinkMap是怎么一步步改过来的",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
-        dag_neighbors={"N20": {"N10"}, "N10": {"N20"}},
     )
     kept_gids = [s["global_id"] for s in out["summaries"]]
     assert out["abstained"] is False
-    assert kept_gids == ["N10", "N20"]
-    assert out["meta"]["pruned_sb_ids"] == ["N99"]
-    assert out["meta"]["dag_protected_sb_ids"] == ["N10"]
-    assert [sp["span_id"] for sp in out["spans"]] == ["sp_N10", "sp_N20"]
+    assert kept_gids == ["N10", "N20", "N30"]
+    assert out["meta"]["pruned_sb_ids"] == ["N99", "N88"]
+    assert out["meta"]["dag_protected_sb_ids"] == ["N10", "N30"]
+    # Orphan spans from pruned blocks N99 and N88 must be removed
+    assert [sp["span_id"] for sp in out["spans"]] == ["sp_N10", "sp_N20", "sp_N30"]
 
 
 def test_fail_soft_on_timeout_and_cloud_egress_secret_scrubbing() -> None:
