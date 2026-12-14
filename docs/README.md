@@ -18,6 +18,7 @@
 | [CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md](CEILING_CALIBRATION_AND_GEN1_CLOSURE_1208.md) | 12-08 裁判零信任审计、强弱模型 2×2 上限校准（`50.45 / 58.58 / 63.02 / 70.47`）、公开基准双口径勘误、证伪减法清理与第一代 `main` 封板收口 | 记录（12-08 – 12-09） |
 | [TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md](TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md) | 12-12 `TrueSpan v4.1.1` 冷热双模封版报告、GraphRAG 成本对标、SLQ 120 包双盲 `82.76%` 与 `exp/v42..v42.2` 十臂五门禁消融账本 | 记录（12-12） |
 | [TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md](TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) | 12-13 至 12-14 `MR-Mem v0.4.0 / v0.4.1` 与 `Mind-Runtime v0.3.1 / v0.3.2` 封版交接与评审整改总档（五轨架构、`Real-30` 双盲、`Gemini Decisions 1` 零输出拒答门、NAS 三服务对齐） | 现行（12-14） |
+| [GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md](GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) | 12-14 `TrueSpan v0.4.1` 默认中文配置在冻结 Gen-1 英文 `122 题 × 2-Pass` 老尺子上的零调参同尺回测与边界审计（`33.00 / 30.07` vs `P1 50.45 / Arm 10b 63.02`，遗忘零泄漏 `14/14`） | 记录（12-14） |
 | [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | AML 2026 第二轮技术报告：系统结构、开发测量、正式评测和复盘 | 记录（10-31 – 11-02） |
 
 ## 结构与边界

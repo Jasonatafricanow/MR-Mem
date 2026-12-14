@@ -214,6 +214,10 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 3. **双仓发版、同行评审收口与飞牛 NAS 正式对齐**：
    - `MR-Mem v0.4.1`（`64df77e`，合入 `feat/truespan-gemini-decisions-abstain`，`quality` + `privacy` CI 全绿）与 `Mind-Runtime v0.3.2`（`7061a29`，修复 `test_proactive_http_loop.py` 适配 `longing` 24h 半衰期的唯一红灯并将 `quality.yml` `mrmem-core` 锁版本升级至 `64df77e`，`quality` / `semantic-delta-host` / `historical-tools` 7/7 CI 全绿）均已正式打标并发布 GitHub Release；飞牛 NAS `:8883 / :8882 / :8881` 全部切换至正式标签镜像。
    - 吸收外部同行评审建议，将封版交接总档纳入仓库 [TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md](TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md)，完成 4 处历史算术/统计口径勘误，并在 `README.md`、`README.zh-CN.md` 与 `docs/CONFIG_GUIDE_V41.md` 补齐本地/云端安全数据流与语种换模边界说明。
+4. **Gen-2 (`TrueSpan v0.4.1`) 在冻结 Gen-1 英文 `122 题 × 2-Pass` 老尺子上的零调参同尺回测（一枪定音封账）**：
+   - 在冻结 `BEAM-100K`（60 题）+ `PM2-32K`（62 题）上以 `MR-Mem v0.4.1` 默认中文生产配置（`BAAI/bge-small-zh-v1.5` 512d ONNX + `v4.1_interactive` 零调参）跑完 `488/488` 次双遍 `gemini-4-hydrogen-low` 评测（5 个隔离库全部 5 项 SQL 不变量为 `0`，`PM2` 自动封存 `35` 个遗忘块 / `222` 切片，**`14/14` 遗忘题 `100%` 零原话泄漏**）。
+   - 实测总均分：`off = 33.00`（`BEAM 33.77 / PM2 32.26`，相对 `P1 50.45` 为 `-17.45 ± 4.37, t=-3.99`，相对 `Arm 10b 63.02` 为 `-30.02 ± 4.42, t=-6.79`；均读出 `BEAM 11,951c / PM2 1,201c`）；`uncertain = 30.07`（`BEAM 25.31 / PM2 34.68`，`BEAM:abstention` 升至 `58.33` 追平 `Arm 10b`，`gemini-decision-1` 费用 `$0.00534`）。
+   - 负结果实证根因：中文编码器 `bge-small-zh-v1.5` 叠加纯英文小库（`89–111` 活跃块）导致 `41.7%` `BEAM` 题与 `62.9%` `PM2` 题未能越过 `z_sig = 3.80` 而落入 `fallback_argmax`（`uncertain` 进而 Gate 0 短路拒答 `29/60` 与 `53/62`），叠加缺少全局 `standing` 置顶与第三人称 `[FORGET]` 墓碑提示。实测数据直接印证“纯英文/多语种部署必须切换对应编码器并适配小库门限”，不针对英文老尺反向调参，完整正负分项归档于 [GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md](GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md)。
 
 ## 没有合入的 PR
 
