@@ -52,7 +52,7 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 | **What is on `main`** | The submitted version plus the first wave of measured post-competition gains: SBs carried with their linked steps, message years written into the readout, and precise readout (dev set 37.1 → 43.1, stable over two answer passes) |
 | **What is on `dev`** | Unified LCE & bidirectional precise readout: calibrated SB granularity with `V_matter` / `V_logic` dual subspaces, `/discover` cross-domain pattern discovery, natural-breakpoint stretch gating, multi-speaker interleaved chats, two-scale spatial skeleton (Path B), and full two-way pointer completion + assistant down-weighting (**33/33 = 100%** deterministic gold raw delivery, −72% long-chat AI noise, **53.45** overall / **60.00** clean E2E on fixed `gemini-4-hydrogen-low` vs P1 36.21 / 42.00, zero recompilation) |
 | **How it got here** | [Research log](docs/DEVLOG.md) — what was built, what was dropped and why |
-| **Design** | [Frozen definitions](docs/LCE_FROZEN.md) · [LCE design](docs/LCE_DESIGN.md) · [technical report](docs/TECHNICAL_REPORT.md) · [configuration guide](docs/CONFIG_GUIDE.md) |
+| **Design** | [Frozen definitions](docs/LCE_FROZEN.md) · [LCE design](docs/LCE_DESIGN.md) · [technical report](docs/TECHNICAL_REPORT.md) · [v0.4.1 sealed handover & audit](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [Gen-2 config guide](docs/CONFIG_GUIDE_V41.md) |
 
 | Branch | What it holds |
 |---|---|
@@ -270,6 +270,28 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 | `src/mr_mem_aml` | The AML service: raw & two-way pointer store, natural-breakpoint gated compiler (dual-subspace `matter`/`logic` SBs, stretches), Line tree & two-scale spatial gathering, precise readout (`line_read.py`), HTTP server (`/add`, `/search`, `/discover`, `/admin/flush`, `/health`) |
 | `tests/` | Contract and regression tests for the above |
 | `docs/` | Design, decisions, reports — start from the [documentation map](docs/README.md) |
+
+## Production Security Dataflow, Trust Boundaries & Language Scope (Gen-2 / TrueSpan v0.4.1)
+
+### Local vs. cloud trust boundary
+
+1. **100% local, zero-egress baseline**: Local vector encoding (`BAAI/bge-small-zh-v1.5`, 512-dim ONNX with `HF_HUB_OFFLINE=1`), SQLite WAL persistence (`SQLiteTrueSpanRepository`), and default retrieval (`MR_MEM_TRUESPAN_DECISION_MODE=off`) execute entirely inside the local process with zero outbound network traffic.
+2. **Optional cloud egress safeguards**: Outbound API requests occur only when optional cloud lightweight compilation or `MR_MEM_TRUESPAN_DECISION_MODE=uncertain|always` (`gemini-decision-1`, zero output tokens) is explicitly enabled. Every outbound and multi-tenant boundary is enforced through:
+   - **`security.py`**: pre-storage ingress secret scanning (HTTP 400 rejection with zero disk persistence when `reject_on_secret=True`) and pre-egress credential/PII scrubbing (`scrub_egress_text`).
+   - **`tenant_pool.py`**: `per_user` isolated SQLite databases and independent whitening baselines (`corpus_mean_blob`).
+   - **`purge.py`**: `/v1/memory/purge` reference-counted cascading deletion with physical byte zeroing across SQLite and WAL.
+   - **`AuditLedger`**: tamper-evident zero-plaintext SHA-256 hash-chained audit log.
+   - **Paid Tier zero-retention requirement**: Any cloud compilation or `gemini-decision-1` deployment handling private conversations must bind a Paid Tier API key with zero data retention.
+
+### Language & embedding model boundary
+
+- Default retrieval combines `BAAI/bge-small-zh-v1.5` (sliding-window pooled 512d ONNX) with mixed CJK/ASCII BM25 tokenization (`tokenize_mixed`), tuned for Chinese and mixed Chinese/English code, engineering, and daily dialogue corpora.
+- Deployments on pure English or multilingual corpora should replace the embedding model with a matching English or multilingual encoder and run a full recomputation of `embed_vectors` and `corpus_mean_blob` (vectors from different encoders must never be mixed in the same cosine space).
+
+### Path A vs. Path B maturity status
+
+- **Path A (trusted long-horizon evidence retrieval, bitemporal state governance & abstention gate)**: sealed and production-verified through `MR-Mem v0.4.1` (`TrueSpan v4.1.1 / v0.4.x`).
+- **Path B (sleep-time cross-session cognitive growth, `Stretch` projection & active inspiration)**: hard-gated skeleton (`H1–H4` zero-LLM filters, atomic lease state machine) landed and currently in live natural-traffic silent observation.
 
 ## Architecture
 
