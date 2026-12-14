@@ -139,13 +139,15 @@ def load_dataset(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"Invalid dataset row #{idx}: missing nonempty 'query'")
         if "answerable" not in row or not isinstance(row["answerable"], bool):
             raise ValueError(f"Invalid dataset row #{idx}: boolean 'answerable' is required")
+        default_cat = "answerable" if row["answerable"] else "unanswerable"
+        exp_gids = [str(g) for g in (row.get("expected_gids") or ()) if str(g).strip()]
         out.append(
             {
                 "id": str(row.get("id") or f"q-{idx + 1:03d}"),
-                "category": str(row.get("category") or ("answerable" if row["answerable"] else "unanswerable")),
+                "category": str(row.get("category") or default_cat),
                 "answerable": bool(row["answerable"]),
                 "query": str(row["query"]).strip(),
-                "expected_gids": [str(g) for g in (row.get("expected_gids") or ()) if str(g).strip()],
+                "expected_gids": exp_gids,
                 "as_of": str(row["as_of"]).strip() if row.get("as_of") else None,
             }
         )
@@ -251,7 +253,9 @@ def summarize_arm(
         "abstain_precision": round(abstain_precision, 4),
         "abstain_f1": round(abstain_f1, 4),
         "balanced_accuracy": round(balanced_acc, 4),
-        "expected_gid_hit_rate": round(expected_hit_rate, 4) if expected_hit_rate is not None else None,
+        "expected_gid_hit_rate": (
+            round(expected_hit_rate, 4) if expected_hit_rate is not None else None
+        ),
         "triggered_count": triggered,
         "trigger_rate": round(triggered / len(records), 4) if records else 0.0,
         "total_pruned_blocks": total_pruned,
@@ -326,10 +330,18 @@ def format_markdown_table(report: Mapping[str, Any]) -> str:
     lines = [header, sep]
     for arm in report["arms"]:
         s = report["summary"][arm]
+        ans_cell = (
+            f"{s['answerable_retained']}/{s['answerable_count']} "
+            f"({s['answerable_retention_rate']:.1%})"
+        )
+        unans_cell = (
+            f"{s['unanswerable_abstained']}/{s['unanswerable_count']} "
+            f"({s['unanswerable_abstain_rate']:.1%})"
+        )
         lines.append(
             f"| `{arm}` "
-            f"| {s['answerable_retained']}/{s['answerable_count']} ({s['answerable_retention_rate']:.1%}) "
-            f"| {s['unanswerable_abstained']}/{s['unanswerable_count']} ({s['unanswerable_abstain_rate']:.1%}) "
+            f"| {ans_cell} "
+            f"| {unans_cell} "
             f"| {s['abstain_f1']:.3f} "
             f"| {s['balanced_accuracy']:.3f} "
             f"| {s['triggered_count']}/{s['total_queries']} ({s['trigger_rate']:.1%}) "
@@ -342,13 +354,19 @@ def format_markdown_table(report: Mapping[str, Any]) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="3-arm (off / uncertain / always) TrueSpan Gemini Decisions 1 abstention benchmark"
+        description=(
+            "3-arm (off / uncertain / always) TrueSpan Gemini Decisions 1 abstention benchmark"
+        )
     )
     parser.add_argument("--url", default="http://127.0.0.1:8883", help="TrueSpan service base URL")
-    parser.add_argument("--token-env", default="MRMEM_AML_TOKEN", help="Env var holding Bearer token")
+    parser.add_argument(
+        "--token-env", default="MRMEM_AML_TOKEN", help="Env var holding Bearer token"
+    )
     parser.add_argument("--user-id", default="jason:xiyue", help="Target user_id")
     parser.add_argument("--preset", default="v4.1_interactive", help="TrueSpan readout preset")
-    parser.add_argument("--dataset", type=Path, default=None, help="JSON/JSONL benchmark dataset path")
+    parser.add_argument(
+        "--dataset", type=Path, default=None, help="JSON/JSONL benchmark dataset path"
+    )
     parser.add_argument(
         "--builtin-companion-suite",
         action="store_true",
