@@ -1739,7 +1739,10 @@ class TrueSpanV41Service:
                         "occurred_at_hint": b.occurred_at_hint,
                         "facets": list(b.facets),
                         "spans": list(b.spans),
+                        "updates": list(b.updates),
                         "updated_by": list(b.updated_by),
+                        "after": list(b.after),
+                        "continued_by": list(b.continued_by),
                         "conflict_with": cf_peers,
                         "z_score": round(float(z_scores[bi]), 4) if bi < len(z_scores) else 0.0,
                     }
@@ -1814,6 +1817,10 @@ class TrueSpanV41Service:
                 "global_id": s["global_id"],
                 "session_id": s["session_id"],
                 "facets": s["facets"],
+                "updates": s.get("updates", []),
+                "updated_by": s.get("updated_by", []),
+                "after": s.get("after", []),
+                "continued_by": s.get("continued_by", []),
                 "conflict_with": s["conflict_with"],
                 "z_score": s["z_score"],
             }

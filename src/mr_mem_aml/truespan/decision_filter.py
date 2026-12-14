@@ -3,24 +3,29 @@
 TrueSpan v4.1 deliberately avoids fixed Top-K cutoffs and preserves low-z multi-hop DAG
 neighbors (`updates`, `after`, `continued_by`, `contradicts`). However, because whitened
 Null-Z is purely relative (`(z_raw - median) / MAD`) with an `argmax` fallback when no
-block crosses `z_sig`, unanswerable queries, off-topic entity collisions, or short phatic
-messages can still emit small or moderate-z noisy clusters.
+block crosses `z_sig`, unanswerable queries, off-topic entity collisions, temporal/location
+mismatches, or short phatic messages can still emit noisy clusters.
 
 This sidecar reuses the MR-Mem readout-bypass architecture on Google's specialized
 **Gemini Decisions API** (`POST /v1beta/decisions`, model `gemini-decision-1`):
 - Evaluates a global `has_relevant_evidence` (`noul`) abstain check AND per-candidate
   `rel_<global_id>` (`noul`) relevance checks in **one single forward pass** with
   **zero output tokens**.
+- Local short-circuit: when ``fallback_argmax_used == True`` (zero blocks crossed
+  `z_sig`/`z_span_or`/`z_dir_or`), ``uncertain`` and ``always`` modes immediately abstain
+  locally with **0 cloud calls and 0 ms overhead**.
 - Trigger modes:
   - ``"off"``: pure zero-LLM TrueSpan readout (default unless enabled).
-  - ``"uncertain"``: elastic trigger when the readout looks sparse or uncertain
-    (`len(summaries) <= low_hit_threshold`, `max_z < uncertain_max_z`, or
-    `fallback_argmax_used == True`). High-confidence rich hits pay 0 ms / $0.
-  - ``"always"``: evaluate every non-empty readout (ideal for unanswerable / abstention
-    benchmarks or maximum-precision production mode).
-- Multi-hop DAG protection: never prunes any block connected via `updates` / `updated_by` /
-  `after` / `continued_by` / `conflict_with` to a retained block, and never drops
-  unevaluated elastic-tail blocks when evidence exists.
+  - ``"uncertain"``: elastic trigger when ``max_z < uncertain_max_z`` OR the query carries
+    explicit verification/question or temporal/location anchor cues (catching high-z wrong-
+    month / wrong-location adversarial queries while skipping crisp single-point keyword
+    hits with 0 ms overhead).
+  - ``"always"``: evaluate every non-short-circuited non-empty readout.
+- Multi-hop DAG closure & orphan span cleanup: evaluates up to ``max_eval_candidates``
+  (default 28) top-z blocks, retains ``seed_kept`` plus the full DAG-connected closure
+  (``updates`` / ``updated_by`` / ``after`` / ``continued_by`` / ``conflict_with``) across
+  all returned blocks, drops unlinked tail blocks, and prunes orphan spans from dropped
+  blocks.
 - Paid Tier 1 egress compliance: scrubs credentials (and optional PII) via `PrivacyPolicy`
   before outbound cloud requests; strictly fail-soft on timeout/error.
 """
@@ -29,8 +34,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,12 +52,35 @@ VALID_DECISION_MODES = frozenset({"off", "uncertain", "always"})
 DEFAULT_GEMINI_DECISIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_DECISION_MODEL = "gemini-decision-1"
 
-_HAS_EVIDENCE_INSTRUCTIONS = (
-    "上述候选记忆中，是否至少有一条包含与用户查询真正相关的事实、经历、偏好、演化背景或可回答线索？"
-    "注意：如果用户只是泛泛寒暄（如早安/晚安/哈哈/好的收到），或候选记忆与用户询问的核心实体/事件"
-    "驴唇不对马嘴（例如仅因重名或虚构设定误撞、根本没有回答依据），则判否。"
-    "如果是模糊提问或多跳演变追问，只要候选里包含相关主题或前置背景线索，则判是。"
+# Triggers cloud verification in `uncertain` mode even on high-z hits when the query contains
+# explicit temporal/location anchors or verification question forms (e.g. wrong-month / wrong-place
+# adversarial queries whose entity keywords still spike BM25/BGE z_score).
+_QUESTION_OR_ANCHOR_RE = re.compile(
+    r"(?:"
+    r"\d{4}\s*[-/年]\s*\d{1,2}"
+    r"|\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?"
+    r"|去年|前年|上个月|上月|昨天|昨晚|昨夜|今天|今早|今晚"
+    r"|吗|有没有|是否|是不是|对不对|在哪|哪儿|哪里|什么时候|哪天|哪个月"
+    r"|[?？]"
+    r"|\b(?:did|does|do|was|were|have|has|had|when|where|which|january|february|march|"
+    r"april|may|june|july|august|september|october|november|december|20\d{2}|yesterday|"
+    r"last\s+(?:week|month|year))\b"
+    r")",
+    flags=re.IGNORECASE,
 )
+
+_HAS_EVIDENCE_INSTRUCTIONS = (
+    "上述候选记忆中，是否至少有一条包含能支撑用户查询的真实事实、经历、偏好或演化背景？"
+    "请严格核对以下两条红线：\n"
+    "1. 寒暄或无关实体误撞（例如问用户本人偏好却只召回虚构角色卡，或完全没提过该事件）必须判否；\n"
+    "2. 若用户查询明确限定了具体时间锚点（如某年某月、具体日期）或具体地点（如某国家/城市/商圈），"
+    "而候选记忆里只有发生在明显不同月份/年份或不同地点的相似事件（时间错位或地点错位），必须判否！\n"
+    "若查询未发生时间/地点矛盾，且候选里包含直接答案、同主题事实或合理的多跳前置背景，则判是。"
+)
+
+
+def _has_question_or_anchor_cue(query: str) -> bool:
+    return bool(_QUESTION_OR_ANCHOR_RE.search(query or ""))
 
 
 def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
@@ -77,9 +107,9 @@ class GeminiDecisionConfig:
     model: str = DEFAULT_GEMINI_DECISION_MODEL
     base_url: str = DEFAULT_GEMINI_DECISIONS_BASE_URL
     api_key: str = ""
-    low_hit_threshold: int = 8
+    low_hit_threshold: int = 0  # disabled by default so crisp single-point high-z hits pay 0ms
     uncertain_max_z: float = 6.5
-    max_eval_candidates: int = 12
+    max_eval_candidates: int = 28
     abstain_threshold: float = 0.35
     prune_threshold: float = 0.20
     timeout: float = 5.0
@@ -95,13 +125,23 @@ class GeminiDecisionConfig:
                 f"Invalid decision mode {self.mode!r}; expected one of {sorted(VALID_DECISION_MODES)}"
             )
         object.__setattr__(self, "mode", norm_mode)
-        object.__setattr__(self, "base_url", (self.base_url or DEFAULT_GEMINI_DECISIONS_BASE_URL).strip().rstrip("/"))
+        object.__setattr__(
+            self,
+            "base_url",
+            (self.base_url or DEFAULT_GEMINI_DECISIONS_BASE_URL).strip().rstrip("/"),
+        )
         object.__setattr__(self, "model", (self.model or DEFAULT_GEMINI_DECISION_MODEL).strip())
-        object.__setattr__(self, "low_hit_threshold", _clamp_int(self.low_hit_threshold, 8, 1, 64))
+        object.__setattr__(self, "low_hit_threshold", _clamp_int(self.low_hit_threshold, 0, 0, 64))
         object.__setattr__(self, "uncertain_max_z", _clamp_float(self.uncertain_max_z, 6.5, 0.0, 50.0))
-        object.__setattr__(self, "max_eval_candidates", _clamp_int(self.max_eval_candidates, 12, 1, 32))
-        object.__setattr__(self, "abstain_threshold", _clamp_float(self.abstain_threshold, 0.35, 0.01, 0.99))
-        object.__setattr__(self, "prune_threshold", _clamp_float(self.prune_threshold, 0.20, 0.01, 0.99))
+        object.__setattr__(
+            self, "max_eval_candidates", _clamp_int(self.max_eval_candidates, 28, 1, 64)
+        )
+        object.__setattr__(
+            self, "abstain_threshold", _clamp_float(self.abstain_threshold, 0.35, 0.01, 0.99)
+        )
+        object.__setattr__(
+            self, "prune_threshold", _clamp_float(self.prune_threshold, 0.20, 0.01, 0.99)
+        )
         object.__setattr__(self, "timeout", _clamp_float(self.timeout, 5.0, 0.5, 60.0))
 
     @classmethod
@@ -130,7 +170,6 @@ class GeminiDecisionConfig:
             or (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY") or "").strip()
             or (src.get("GEMINI_API_KEY") or "").strip()
         )
-        # If mode is off and no explicit key is configured, leave filter unconfigured unless caller opts in.
         if raw_mode == "off" and not api_key:
             return None
         base_url = (
@@ -166,11 +205,19 @@ class GeminiDecisionConfig:
             model=model,
             base_url=base_url,
             api_key=api_key,
-            low_hit_threshold=_clamp_int(src.get("MR_MEM_TRUESPAN_DECISION_LOW_HIT_MAX"), 8, 1, 64),
-            uncertain_max_z=_clamp_float(src.get("MR_MEM_TRUESPAN_DECISION_UNCERTAIN_MAX_Z"), 6.5, 0.0, 50.0),
-            max_eval_candidates=_clamp_int(src.get("MR_MEM_TRUESPAN_DECISION_MAX_CANDIDATES"), 12, 1, 32),
-            abstain_threshold=_clamp_float(src.get("MR_MEM_TRUESPAN_DECISION_ABSTAIN_THRESHOLD"), 0.35, 0.01, 0.99),
-            prune_threshold=_clamp_float(src.get("MR_MEM_TRUESPAN_DECISION_PRUNE_THRESHOLD"), 0.20, 0.01, 0.99),
+            low_hit_threshold=_clamp_int(src.get("MR_MEM_TRUESPAN_DECISION_LOW_HIT_MAX"), 0, 0, 64),
+            uncertain_max_z=_clamp_float(
+                src.get("MR_MEM_TRUESPAN_DECISION_UNCERTAIN_MAX_Z"), 6.5, 0.0, 50.0
+            ),
+            max_eval_candidates=_clamp_int(
+                src.get("MR_MEM_TRUESPAN_DECISION_MAX_CANDIDATES"), 28, 1, 64
+            ),
+            abstain_threshold=_clamp_float(
+                src.get("MR_MEM_TRUESPAN_DECISION_ABSTAIN_THRESHOLD"), 0.35, 0.01, 0.99
+            ),
+            prune_threshold=_clamp_float(
+                src.get("MR_MEM_TRUESPAN_DECISION_PRUNE_THRESHOLD"), 0.20, 0.01, 0.99
+            ),
             timeout=_clamp_float(src.get("MR_MEM_TRUESPAN_DECISION_TIMEOUT"), 5.0, 0.5, 60.0),
             proxy_url=proxy_url,
             trust_zone=trust_zone,
@@ -195,6 +242,7 @@ class GeminiDecisionFilter:
         self._stats: dict[str, Any] = {
             "requests": 0,
             "triggered": 0,
+            "short_circuited": 0,
             "abstained": 0,
             "pruned_blocks": 0,
             "failures": 0,
@@ -226,6 +274,7 @@ class GeminiDecisionFilter:
             "model": self.config.model,
             "low_hit_threshold": self.config.low_hit_threshold,
             "uncertain_max_z": self.config.uncertain_max_z,
+            "max_eval_candidates": self.config.max_eval_candidates,
             "abstain_threshold": self.config.abstain_threshold,
             "prune_threshold": self.config.prune_threshold,
             **stats,
@@ -297,22 +346,52 @@ class GeminiDecisionFilter:
         self,
         *,
         effective_mode: str,
+        query: str,
         summaries: Sequence[Mapping[str, Any]],
         max_z: float,
-        fallback_argmax_used: bool,
     ) -> str | None:
         if effective_mode == "off" or not summaries:
             return None
         if effective_mode == "always":
             return "always"
         reasons: list[str] = []
-        if fallback_argmax_used:
-            reasons.append("fallback_argmax")
-        if len(summaries) <= self.config.low_hit_threshold:
-            reasons.append(f"low_hit(n={len(summaries)}<={self.config.low_hit_threshold})")
         if max_z < self.config.uncertain_max_z:
             reasons.append(f"uncertain_z(max_z={max_z:.2f}<{self.config.uncertain_max_z:.2f})")
+        if _has_question_or_anchor_cue(query):
+            reasons.append("question_or_anchor_cue")
+        if self.config.low_hit_threshold > 0 and len(summaries) <= self.config.low_hit_threshold:
+            reasons.append(f"low_hit(n={len(summaries)}<={self.config.low_hit_threshold})")
         return "+".join(reasons) if reasons else None
+
+    @staticmethod
+    def _build_dag_adjacency(
+        summaries: Sequence[Mapping[str, Any]],
+        dag_neighbors: Mapping[str, set[str]] | None,
+    ) -> dict[str, set[str]]:
+        adj: dict[str, set[str]] = {}
+        if dag_neighbors:
+            for gid, nbs in dag_neighbors.items():
+                gid_s = str(gid)
+                for nb in nbs:
+                    nb_s = str(nb)
+                    if nb_s and nb_s != gid_s:
+                        adj.setdefault(gid_s, set()).add(nb_s)
+                        adj.setdefault(nb_s, set()).add(gid_s)
+        for s in summaries:
+            gid = str(s["global_id"])
+            edges = (
+                list(s.get("updates") or ())
+                + list(s.get("updated_by") or ())
+                + list(s.get("after") or ())
+                + list(s.get("continued_by") or ())
+                + list(s.get("conflict_with") or ())
+            )
+            for nb in edges:
+                nb_s = str(nb)
+                if nb_s and nb_s != gid:
+                    adj.setdefault(gid, set()).add(nb_s)
+                    adj.setdefault(nb_s, set()).add(gid)
+        return adj
 
     def filter_readout(
         self,
@@ -330,9 +409,9 @@ class GeminiDecisionFilter:
 
         Returns a dict with:
         - ``summaries``: filtered list of summary dicts (chronological order preserved)
-        - ``spans``: filtered list of span dicts
+        - ``spans``: filtered list of span dicts (orphan spans from dropped blocks removed)
         - ``conflict_pairs``: filtered conflict pairs
-        - ``abstained``: bool (True if the sidecar judged the readout irrelevant/unanswerable)
+        - ``abstained``: bool (True if locally short-circuited or judged irrelevant/mismatched)
         - ``meta``: structured telemetry dict suitable for response metadata & benchmarks
         """
         eff_mode = self.config.mode
@@ -342,12 +421,6 @@ class GeminiDecisionFilter:
                 eff_mode = cand_mode
 
         max_z = max((float(s.get("z_score", 0.0)) for s in summaries), default=0.0)
-        reason = self._trigger_reason(
-            effective_mode=eff_mode,
-            summaries=summaries,
-            max_z=max_z,
-            fallback_argmax_used=fallback_argmax_used,
-        )
         with self._lock:
             self._stats["requests"] += 1
 
@@ -355,7 +428,8 @@ class GeminiDecisionFilter:
             "mode": eff_mode,
             "model": self.config.model,
             "triggered": False,
-            "trigger_reason": reason,
+            "short_circuited": False,
+            "trigger_reason": None,
             "abstained": False,
             "has_evidence_prob": None,
             "evaluated_count": 0,
@@ -367,6 +441,46 @@ class GeminiDecisionFilter:
             "max_z_score": round(max_z, 4),
             "outcome": "skipped",
         }
+
+        if eff_mode == "off" or not summaries:
+            return {
+                "summaries": list(summaries),
+                "spans": list(spans),
+                "conflict_pairs": list(conflict_pairs),
+                "abstained": False,
+                "meta": base_meta,
+            }
+
+        # Gate 0: Local zero-cost short-circuit abstain when TrueSpan fell back to argmax
+        # (zero blocks crossed z_sig / z_span_or / z_dir_or).
+        if fallback_argmax_used:
+            pruned_all = [str(s["global_id"]) for s in summaries]
+            base_meta["short_circuited"] = True
+            base_meta["trigger_reason"] = "fallback_argmax_short_circuit"
+            base_meta["abstained"] = True
+            base_meta["pruned_sb_ids"] = pruned_all
+            base_meta["outcome"] = "short_circuit_abstain"
+            with self._lock:
+                self._stats["short_circuited"] += 1
+                self._stats["abstained"] += 1
+                self._stats["pruned_blocks"] += len(pruned_all)
+                if self._stats["last_outcome"] == "not_checked":
+                    self._stats["last_outcome"] = "ok"
+            return {
+                "summaries": [],
+                "spans": [],
+                "conflict_pairs": [],
+                "abstained": True,
+                "meta": base_meta,
+            }
+
+        reason = self._trigger_reason(
+            effective_mode=eff_mode,
+            query=query,
+            summaries=summaries,
+            max_z=max_z,
+        )
+        base_meta["trigger_reason"] = reason
         if reason is None:
             return {
                 "summaries": list(summaries),
@@ -388,7 +502,6 @@ class GeminiDecisionFilter:
         # Select top candidates by z_score descending for single-forward-pass evaluation
         ranked = sorted(summaries, key=lambda s: -float(s.get("z_score", 0.0)))
         eval_cands = ranked[: self.config.max_eval_candidates]
-        eval_ids = {str(s["global_id"]) for s in eval_cands}
 
         ref_date = (as_of or "").strip() or datetime.now(UTC).strftime("%Y-%m-%d")
         lines = [
@@ -411,8 +524,9 @@ class GeminiDecisionFilter:
             questions[f"rel_{gid}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"记忆 [{gid}] 是否与用户查询实质相关"
-                    "（包含直接答案、同主题事实偏好、或合理的多跳演化前置背景）？纯粹无关噪音则判否。"
+                    f"记忆 [{gid}] 是否与用户查询实质相关且不违背查询中的具体时间/地点限定"
+                    "（包含直接答案、同主题事实偏好、或合理的多跳演化前置背景）？"
+                    "纯粹无关噪音，或时间月份/地点明显错位则判否。"
                 ),
             }
 
@@ -480,7 +594,8 @@ class GeminiDecisionFilter:
                 "meta": base_meta,
             }
 
-        # Gate 2: Conservative per-block noise pruning with full multi-hop DAG neighbor protection
+        # Gate 2: Seed retention + full multi-hop DAG closure across ALL returned blocks
+        # (unlinked tail blocks outside eval_cands are NOT unconditionally retained).
         seed_kept: set[str] = {
             gid for gid, prob in rel_probs.items() if prob >= self.config.prune_threshold
         }
@@ -489,7 +604,6 @@ class GeminiDecisionFilter:
             if best_prob >= 0.15:
                 seed_kept.add(best_gid)
             else:
-                # Every evaluated candidate scored near-zero despite marginal has_ev_prob -> abstain
                 pruned_all = [str(s["global_id"]) for s in summaries]
                 base_meta["abstained"] = True
                 base_meta["pruned_sb_ids"] = pruned_all
@@ -506,47 +620,45 @@ class GeminiDecisionFilter:
                     "meta": base_meta,
                 }
 
-        # Build bidirectional DAG adjacency from passed dag_neighbors + summary metadata
-        adj: dict[str, set[str]] = {}
-        if dag_neighbors:
-            for gid, nbs in dag_neighbors.items():
-                adj.setdefault(gid, set()).update(nbs)
-                for nb in nbs:
-                    adj.setdefault(nb, set()).add(gid)
-        for s in summaries:
-            gid = str(s["global_id"])
-            for nb in list(s.get("updated_by") or ()) + list(s.get("conflict_with") or ()):
-                nb_s = str(nb)
-                adj.setdefault(gid, set()).add(nb_s)
-                adj.setdefault(nb_s, set()).add(gid)
+        all_summary_ids = {str(s["global_id"]) for s in summaries}
+        adj = self._build_dag_adjacency(summaries, dag_neighbors)
 
-        # Protect all DAG-linked neighbors of retained seeds (including low-z multi-hop ancestors/updates)
+        # Full BFS DAG closure within returned summaries (including low-z and tail DAG neighbors)
         dag_protected: set[str] = set()
-        for gid in list(seed_kept):
-            for nb in adj.get(gid, ()):
-                if nb in eval_ids and nb not in seed_kept:
+        visited = set(seed_kept)
+        queue: deque[str] = deque(seed_kept)
+        while queue:
+            cur = queue.popleft()
+            for nb in adj.get(cur, ()):
+                if nb in all_summary_ids and nb not in visited:
+                    visited.add(nb)
                     dag_protected.add(nb)
+                    queue.append(nb)
 
-        # Keep: (a) retained seeds, (b) DAG-protected neighbors, (c) unevaluated elastic tail
-        kept_ids: set[str] = set(seed_kept) | dag_protected | {
-            str(s["global_id"]) for s in summaries if str(s["global_id"]) not in eval_ids
-        }
+        kept_ids: set[str] = set(seed_kept) | dag_protected
         pruned_ids = [str(s["global_id"]) for s in summaries if str(s["global_id"]) not in kept_ids]
 
         kept_summaries: list[dict[str, Any]] = []
         allowed_span_ids: set[str] = set()
+        pruned_span_ids: set[str] = set()
         for s in summaries:
             gid = str(s["global_id"])
+            sp_ids = [str(sid) for sid in (s.get("spans") or ())]
             if gid not in kept_ids:
+                pruned_span_ids.update(sp_ids)
                 continue
             item = dict(s)
             if gid in rel_probs:
                 item["decision_prob"] = round(rel_probs[gid], 4)
             kept_summaries.append(item)
-            allowed_span_ids.update(str(sid) for sid in (s.get("spans") or ()))
+            allowed_span_ids.update(sp_ids)
 
+        # Retain only spans bound to kept summaries (plus genuine unbound raw_fallback spans)
         kept_spans = [
-            sp for sp in spans if str(sp.get("span_id")) in allowed_span_ids or bool(sp.get("raw_fallback"))
+            sp
+            for sp in spans
+            if str(sp.get("span_id")) in allowed_span_ids
+            or (bool(sp.get("raw_fallback")) and str(sp.get("span_id")) not in pruned_span_ids)
         ]
         kept_conflicts = [
             pair
