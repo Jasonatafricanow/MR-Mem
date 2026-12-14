@@ -113,16 +113,19 @@
 
 ### 4.1 编码器与编译器推荐配型
 
-1. **向量编码器（强制无截断池化）**：默认采用 `BAAI/bge-small-zh-v1.5`（`512` 维 L2 归一化 `float32`）。生产加载必须对超 `512` Token 的长代码块采用 `max_length=512, stride=256` 滑窗编码再按有效注意力掩码做加权均值归一化，严禁静默截断尾部内容。更换编码器模型后必须全量重算 `embed_vectors` 与 `corpus_mean_blob`，禁止跨模型混算余弦。
+1. **向量编码器（强制无截断池化与语种边界）**：默认采用 `BAAI/bge-small-zh-v1.5`（`512` 维 L2 归一化 `float32`，`HF_HUB_OFFLINE=1` 全程本地零外发），配合混合分词 BM25（`tokenize_mixed`）针对中文及中英混排代码、研发与日常对话语料优化。生产加载必须对超 `512` Token 的长代码块采用 `max_length=512, stride=256` 滑窗编码再按有效注意力掩码做加权均值归一化，严禁静默截断尾部内容。若部署于纯英文或多语种语料，需切换为对应英文/多语种编码器并全量重算 `embed_vectors` 与 `corpus_mean_blob`，禁止跨模型混算余弦。
 2. **云端主力编译路由**：固定采用低思考开销模型 `gemini-4-hydrogen-low`（或同级 `thinking_level=low` 模型），温度 `0.0–0.1`。严禁将重思考模型用于常规分片编译，以免思维链吃掉 `5x` 输出配额并推高尾延迟。
 3. **本地主力与云端精判混合路由（`Gemini Decision 1 v2.1`）**：
    - **冷启动大窗口建库**：强制关闭 `Gate 1`（`enable_gate1_micro_noop = false`，防止整窗误判跳过），并发跑完分片编译后开启 `Gate 2`（采用顶部一次输出 `[SB_CATALOG]`、下方仅传 `(later_id, earlier_id, kind, score)` 的去重目录协议统一裁决同场切缝对与跨场语义唤醒对）。
    - **热启动在线微窗**：开启 `Gate 1`（前置 `_NOOP_FORBIDDEN_COMMIT_RE` 硬提交动词本地否决锁，含状态变更动词时无条件禁止短路为 `NOOP`）；后台 `consolidate_sleep()` 攒够 `>= 10` 对跨场漂移候选后再批量触发一次 `Gate 2`。
    - **`Gate 3` 异常兜底**：仅在本地模型连续 `2` 次未通过 `parse_and_lock_window` 双射校验且无损数字清洗仍无法修复时，才将该单个微窗升级至云端重写。
 
-### 4.2 Paid Tier 1 零留存与出口脱敏硬约束
+### 4.2 本地与云端信任边界、Paid Tier 1 零留存与出口脱敏硬约束
 
-- **零留存通道绑定**：凡向云端接口发送含个人对话、交易账本或私有仓库日志的编译或 `Gate 1/2/3` 请求，API Key 必须绑定已启用 Paid Tier 1 数据零留存（不用于模型训练与人工标注审核）的独立计费项目；健康检查若探测到配额降级为 Free Tier，必须立即熔断外发并降级为纯本地离线入库。
+- **本地与云端数据流边界**：
+  1. **100% 本地零外发底座**：本地向量编码（`BAAI/bge-small-zh-v1.5` 512d ONNX，`HF_HUB_OFFLINE=1`）、SQLite WAL 持久化与默认检索（`MR_MEM_TRUESPAN_DECISION_MODE=off`）全程在本地进程内执行，不产生任何外部网络请求。
+  2. **按需云端调用前置防护**：仅当显式启用云端轻量编译或 `MR_MEM_TRUESPAN_DECISION_MODE=uncertain|always`（`gemini-decision-1` 零输出拒答门）时才产生出站请求，且强制流经四道生产安全边界：`security.py`（入站密钥检测 HTTP 400 零落盘拒收、出站 `scrub_egress_text` 凭据与 PII 脱敏）、`tenant_pool.py`（`per_user` 独立 SQLite 与白化基线物理分库）、`purge.py`（`/v1/memory/purge` 引用计数级联物理字节清零）以及 `AuditLedger`（零明文 SHA-256 哈希链审计账本）。
+- **零留存通道绑定**：凡向云端接口发送含个人对话、交易账本或私有仓库日志的编译、`Gate 1/2/3` 或 `gemini-decision-1` 拒答裁决请求，API Key 必须绑定已启用 Paid Tier 1 数据零留存（不用于模型训练与人工标注审核）的独立计费项目；健康检查若探测到配额降级为 Free Tier，必须立即熔断外发并降级为纯本地离线入库。
 - **前置脱敏清洗（`scrub_egress_text`）**：云端请求发出前必须流经本地正则与熵值脱敏器，将 PEM 私钥块、`Bearer / sk- / ghp_` 凭证、数据库连接密码串及身份证号替换为确定性占位符 `<REDACTED_CRED_k>`，同时保留模块名、表名与算法标识符不被误伤。
 
 ## 五、生产环境标准配置模板与调优禁区

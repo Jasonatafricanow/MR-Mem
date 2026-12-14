@@ -40,7 +40,7 @@ D2     读出开头加一条：【记忆检索的说明：……人自己的说�
 | **`main` 上是什么** | 参赛版本，加上赛后首批确认增益的改动：SB 顺着连线带出原话、读出写入消息年份时间、精准读出（开发集 37.1 → 43.1，两遍稳定） |
 | **`dev` 上是什么** | 统一 LCE 与双向精准读出：SB 最小理解单元校准与 `V_matter` / `V_logic` 双子空间点云、`/discover` 跨领域逻辑发现、自然断点门控与多人交错对话、两尺度空间骨架（Path B），以及双向指针补齐与助手信息降权（四套异构开发集零重编：金标原文送达 **100%**，长对话助手噪声 −72%，固定轻量模型端到端 **53.45** / 清洗集 **60.00**，对比 P1 基线 36.21 / 42.00） |
 | **怎么走到这里的** | [研究开发日志](docs/DEVLOG.md)：做过什么、放弃了什么、为什么 |
-| **设计** | [冻结定义](docs/LCE_FROZEN.md) · [LCE 设计稿](docs/LCE_DESIGN.md) · [技术报告](docs/TECHNICAL_REPORT.md) · [配置说明](docs/CONFIG_GUIDE.md) |
+| **设计** | [冻结定义](docs/LCE_FROZEN.md) · [LCE 设计稿](docs/LCE_DESIGN.md) · [技术报告](docs/TECHNICAL_REPORT.md) · [v0.4.1 封版交接与评审总档](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [Gen-2 配置规范](docs/CONFIG_GUIDE_V41.md) |
 
 | 分支 | 内容 |
 |---|---|
@@ -157,6 +157,28 @@ python scripts/smoke_offline.py
 | `src/mr_mem_aml` | AML 服务：原文与双向指针存储、自然断点门控编译器（SB 双子空间 `matter`/`logic`、段）、Line 树与两尺度空间收拢、精准读出（`line_read.py`）、HTTP 服务（`/add`、`/search`、`/discover`、`/admin/flush`、`/health`） |
 | `tests/` | 上面各部分的契约与回归测试 |
 | `docs/` | 设计、决策、报告，从[文档地图](docs/README.md)开始读 |
+
+## 生产安全数据流、语种边界与架构成熟度（Gen-2 / TrueSpan v0.4.1）
+
+### 本地与云端信任边界
+
+1. **100% 本地零外发底座**：本地向量编码（`BAAI/bge-small-zh-v1.5` 512d ONNX，`HF_HUB_OFFLINE=1`）、SQLite WAL 持久化（`SQLiteTrueSpanRepository`）与默认检索（`MR_MEM_TRUESPAN_DECISION_MODE=off`）全程 100% 在本地运行，不产生任何出站网络请求。
+2. **可选云端出站前置防护**：仅当显式启用云端轻量编译或 `MR_MEM_TRUESPAN_DECISION_MODE=uncertain|always`（`gemini-decision-1` 零输出拒答门）时才产生出站请求，且强制前置流经：
+   - **`security.py`**：入站密钥检测（`reject_on_secret=True` 时 HTTP 400 零落盘拒收）与出站 `scrub_egress_text` 凭据/PII 脱敏；
+   - **`tenant_pool.py`**：`per_user` 独立白化基线（`corpus_mean_blob`）物理分库隔离；
+   - **`purge.py`**：`/v1/memory/purge` 引用计数级联物理字节清零；
+   - **`AuditLedger`**：零明文 SHA-256 哈希链审计账本；
+   - **Paid Tier 数据零留存红线**：凡涉及私有对话与日志的云端编译或拒答裁决，必须绑定已启用数据零留存的 Paid Tier 计费密钥。
+
+### 语种与换模边界
+
+- 默认 `BAAI/bge-small-zh-v1.5` 编码器与混合分词 BM25（`tokenize_mixed`）针对中文及中英混排代码、研发与日常对话语料优化。
+- 纯英文或多语种语料部署时，需切换为对应英文/多语种编码器并全量重算 `embed_vectors` 与 `corpus_mean_blob`，严禁跨编码器混算余弦空间。
+
+### Path A 与 Path B 演进成熟度
+
+- **`Path A`（可信长程证据检索、双时态状态治理与拒答门控底座）**：已随 `MR-Mem v0.4.1` 封版定型并稳定运行于现网。
+- **`Path B`（睡眠期跨时间认知生长、`Stretch` 投影与主动灵感）**：已完成四道防打扰硬门控与原子租约骨架落地，当前处于现网自然流量静默观察期。
 
 ## 架构与边界
 
