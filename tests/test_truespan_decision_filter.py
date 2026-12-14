@@ -307,3 +307,70 @@ def test_config_from_env_resolves_compiler_api_key_fallback() -> None:
     assert cfg.scrub_egress is True
     assert cfg.redact_pii is True
     assert GeminiDecisionConfig.from_env({}) is None
+
+
+def test_eval_abstain_decisions_bypass_three_arm_metrics(tmp_path: Path) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_abstain_decisions_bypass.py"
+    spec = importlib.util.spec_from_file_location("eval_abstain_decisions_bypass", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ds_file = tmp_path / "bench.jsonl"
+    ds_file.write_text(
+        "\n".join(
+            [
+                '{"id":"q1","query":"真实问题","answerable":true,"expected_gids":["N10"]}',
+                '{"id":"q2","query":"编造问题","answerable":false}',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    dataset = mod.load_dataset(ds_file)
+    assert len(dataset) == 2
+
+    def fake_search(item: dict[str, Any], arm: str) -> dict[str, Any]:
+        if arm == "off":
+            return {
+                "abstained": False,
+                "summaries": [{"global_id": "N10", "z_score": 8.0}],
+                "decision_filter": {"triggered": False, "outcome": "skipped"},
+            }
+        if not item["answerable"]:
+            return {
+                "abstained": True,
+                "summaries": [],
+                "decision_filter": {
+                    "triggered": True,
+                    "has_evidence_prob": 0.05,
+                    "pruned_sb_ids": ["N1", "N2"],
+                    "dag_protected_sb_ids": [],
+                    "input_tokens": 500,
+                    "outcome": "ok",
+                },
+            }
+        return {
+            "abstained": False,
+            "summaries": [{"global_id": "N10", "z_score": 8.0}],
+            "decision_filter": {
+                "triggered": arm == "always",
+                "has_evidence_prob": 0.95 if arm == "always" else None,
+                "pruned_sb_ids": [],
+                "dag_protected_sb_ids": ["N9"] if arm == "always" else [],
+                "input_tokens": 600 if arm == "always" else 0,
+                "outcome": "ok" if arm == "always" else "skipped",
+            },
+        }
+
+    report = mod.evaluate_arms(dataset, fake_search)
+    assert report["summary"]["off"]["unanswerable_abstain_rate"] == 0.0
+    assert report["summary"]["uncertain"]["unanswerable_abstain_rate"] == 1.0
+    assert report["summary"]["uncertain"]["answerable_retention_rate"] == 1.0
+    assert report["summary"]["uncertain"]["expected_gid_hit_rate"] == 1.0
+    assert report["summary"]["uncertain"]["trigger_rate"] == 0.5
+    assert report["summary"]["always"]["trigger_rate"] == 1.0
+    assert report["summary"]["always"]["total_dag_protected_blocks"] == 1
+    md = mod.format_markdown_table(report)
+    assert "`uncertain`" in md and "`always`" in md
