@@ -312,7 +312,9 @@ def test_config_from_env_resolves_compiler_api_key_fallback() -> None:
 def test_eval_abstain_decisions_bypass_three_arm_metrics(tmp_path: Path) -> None:
     import importlib.util
 
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eval_abstain_decisions_bypass.py"
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "eval_abstain_decisions_bypass.py"
+    )
     spec = importlib.util.spec_from_file_location("eval_abstain_decisions_bypass", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
