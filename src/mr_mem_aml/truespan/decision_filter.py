@@ -69,13 +69,16 @@ _QUESTION_OR_ANCHOR_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_RECENCY_EVAL_RE = re.compile(
+    r"(今天|昨天|昨晚|今晚|当天|刚刚|刚才|最近|截至当前|yesterday|today)", flags=re.IGNORECASE
+)
+
 _HAS_EVIDENCE_INSTRUCTIONS = (
-    "上述候选记忆中，是否至少有一条包含能支撑用户查询的真实事实、经历、偏好或演化背景？"
-    "请严格核对以下两条红线：\n"
-    "1. 寒暄或无关实体误撞（例如问用户本人偏好却只召回虚构角色卡，或完全没提过该事件）必须判否；\n"
-    "2. 若用户查询明确限定了具体时间锚点（如某年某月、具体日期）或具体地点（如某国家/城市/商圈），"
-    "而候选记忆里只有发生在明显不同月份/年份或不同地点的相似事件（时间错位或地点错位），必须判否！\n"
-    "若查询未发生时间/地点矛盾，且候选里包含直接答案、同主题事实或合理的多跳前置背景，则判是。"
+    "上述候选记忆中，是否至少有一条包含与用户查询部分或全部相关的真实事实、经历、案例、偏好或演化线索？"
+    "注意：\n"
+    "1. 对于多维度/跨领域综合对比、多跳追问或枚举类长问题，只要候选里覆盖了其中任意相关子问题或线索即判是；\n"
+    "2. 仅当全部候选均为无关噪音、纯寒暄、无关实体误撞（例如问用户本人却只召回虚构角色），"
+    "或候选事件与查询明确限定的具体月份/年份/国家/城市地点发生直接矛盾（时间或地点锚点错位）时才判否。"
 )
 
 
@@ -499,9 +502,23 @@ class GeminiDecisionFilter:
                 "meta": base_meta,
             }
 
-        # Select top candidates by z_score descending for single-forward-pass evaluation
+        # Select top candidates by z_score descending for single-forward-pass evaluation;
+        # for explicit recency queries, also include newest blocks so recent events aren't
+        # buried behind older lexical matches.
         ranked = sorted(summaries, key=lambda s: -float(s.get("z_score", 0.0)))
-        eval_cands = ranked[: self.config.max_eval_candidates]
+        eval_cands = list(ranked[: self.config.max_eval_candidates])
+        if _RECENCY_EVAL_RE.search(query) and len(summaries) > len(eval_cands):
+            newest = sorted(
+                summaries,
+                key=lambda s: str(s.get("occurred_at_hint") or s.get("timestamp") or ""),
+                reverse=True,
+            )[:8]
+            seen_eval = {str(s["global_id"]) for s in eval_cands}
+            for nb in newest:
+                gid_nb = str(nb["global_id"])
+                if gid_nb not in seen_eval:
+                    eval_cands.append(nb)
+                    seen_eval.add(gid_nb)
 
         ref_date = (as_of or "").strip() or datetime.now(UTC).strftime("%Y-%m-%d")
         lines = [
@@ -524,9 +541,9 @@ class GeminiDecisionFilter:
             questions[f"rel_{gid}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"记忆 [{gid}] 是否与用户查询实质相关且不违背查询中的具体时间/地点限定"
-                    "（包含直接答案、同主题事实偏好、或合理的多跳演化前置背景）？"
-                    "纯粹无关噪音，或时间月份/地点明显错位则判否。"
+                    f"记忆 [{gid}] 是否与用户查询（或其任一子问题/演化背景）实质相关，"
+                    "且不与查询明确限定的具体月份/年份/地点发生直接矛盾？"
+                    "纯粹无关噪音，或时间月份/国家城市地点明显错位则判否。"
                 ),
             }
 
@@ -577,7 +594,10 @@ class GeminiDecisionFilter:
         base_meta["outcome"] = "ok"
 
         # Gate 1: Full abstain when overall evidence probability is below threshold
-        if has_ev_prob < self.config.abstain_threshold:
+        # (guarded against monolithic false-abstain on multi-part synthesis queries when >=2
+        # individual blocks still score strongly relevant >= 0.65).
+        strong_hits = sum(1 for p in rel_probs.values() if p >= 0.65)
+        if has_ev_prob < self.config.abstain_threshold and strong_hits < 2:
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["abstained"] = True
             base_meta["pruned_sb_ids"] = pruned_all
