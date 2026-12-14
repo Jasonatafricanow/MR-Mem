@@ -155,10 +155,12 @@ class GeminiDecisionConfig:
         if scrub_raw is not None and str(scrub_raw).strip():
             scrub_egress = parse_env_bool(scrub_raw, default=True)
         elif privacy is not None:
-            scrub_egress = bool(privacy.cloud_redact_credentials)
+            scrub_egress = bool(getattr(privacy, "egress_scrub", True))
         else:
             scrub_egress = True
-        redact_pii = bool(privacy.cloud_redact_pii) if privacy is not None else False
+        redact_pii = (
+            bool(getattr(privacy, "egress_redact_pii", False)) if privacy is not None else False
+        )
         return cls(
             mode=raw_mode,
             model=model,

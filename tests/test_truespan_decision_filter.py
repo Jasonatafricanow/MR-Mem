@@ -288,17 +288,22 @@ def test_truespan_service_search_integrates_decision_filter_and_mode_override(
 
 
 def test_config_from_env_resolves_compiler_api_key_fallback() -> None:
+    from mr_mem_aml.truespan.security import PrivacyPolicy
+
     cfg = GeminiDecisionConfig.from_env(
         {
             "MR_MEM_TRUESPAN_DECISION_MODE": "uncertain",
             "MR_MEM_TRUESPAN_COMPILER_API_KEY": "test-paid-tier-key",
             "MR_MEM_TRUESPAN_DECISION_LOW_HIT_MAX": "6",
             "MR_MEM_TRUESPAN_DECISION_ABSTAIN_THRESHOLD": "0.35",
-        }
+        },
+        privacy=PrivacyPolicy(egress_scrub=True, egress_redact_pii=True),
     )
     assert cfg is not None
     assert cfg.mode == "uncertain"
     assert cfg.api_key == "test-paid-tier-key"
     assert cfg.low_hit_threshold == 6
     assert cfg.abstain_threshold == 0.35
+    assert cfg.scrub_egress is True
+    assert cfg.redact_pii is True
     assert GeminiDecisionConfig.from_env({}) is None
