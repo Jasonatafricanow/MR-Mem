@@ -595,8 +595,12 @@ class GeminiDecisionFilter:
 
         # Gate 1: Full abstain when overall evidence probability is below threshold
         # (guarded against monolithic false-abstain on multi-part synthesis queries when >=2
-        # individual blocks still score strongly relevant >= 0.65).
-        strong_hits = sum(1 for p in rel_probs.values() if p >= 0.65)
+        # explicitly-scored individual blocks still score strongly relevant >= 0.65).
+        strong_hits = sum(
+            1
+            for gid, p in rel_probs.items()
+            if f"rel_{gid}" in answers and p >= 0.65
+        )
         if has_ev_prob < self.config.abstain_threshold and strong_hits < 2:
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["abstained"] = True
