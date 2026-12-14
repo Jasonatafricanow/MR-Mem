@@ -1420,6 +1420,7 @@ class TrueSpanReadout:
                 "conflict_notes": {},
                 "z_scores": np.zeros(0, dtype=np.float32),
                 "span_affinities": np.zeros(0, dtype=np.float32),
+                "fallback_argmax_used": False,
             }
 
         q_raw = self.encode_fn([core_q])[0]
@@ -1466,8 +1467,10 @@ class TrueSpanReadout:
             for bi in range(len(self.store.blocks)):
                 if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
                     base_set.add(bi)
+        fallback_argmax_used = False
         if not base_set:
             base_set = {int(np.argmax(z_scores))}
+            fallback_argmax_used = True
         base_sbs = sorted(base_set)
 
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
@@ -1635,4 +1638,5 @@ class TrueSpanReadout:
             "conflict_notes": conflict_notes,
             "z_scores": z_scores,
             "span_affinities": z_sp,
+            "fallback_argmax_used": fallback_argmax_used,
         }

@@ -38,6 +38,11 @@ from mr_mem_aml.truespan.contract import (
     lint_sb_text,
     parse_and_lock_window,
 )
+from mr_mem_aml.truespan.decision_filter import (
+    VALID_DECISION_MODES,
+    GeminiDecisionConfig,
+    GeminiDecisionFilter,
+)
 from mr_mem_aml.truespan.inspiration_trigger import (
     SQLiteInspirationStore,
     discover_sleep_inspirations,
@@ -495,6 +500,7 @@ class TrueSpanV41Service:
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         tenant_isolation: str = "shared",
+        decision_filter: GeminiDecisionFilter | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.sqlite_path = Path(sqlite_path).expanduser().resolve()
@@ -538,6 +544,13 @@ class TrueSpanV41Service:
         else:
             self.compile_fn = compile_fn
             self.compiler_model = compiler_model or "custom-compiler"
+        if decision_filter is not None:
+            self.decision_filter: GeminiDecisionFilter | None = decision_filter
+        else:
+            dec_cfg = GeminiDecisionConfig.from_env(privacy=self.privacy)
+            self.decision_filter = (
+                GeminiDecisionFilter(dec_cfg) if dec_cfg is not None else None
+            )
         self.max_open_frontier_spans = int(max_open_frontier_spans)
         self.max_spans_per_sb = int(max_spans_per_sb)
 
@@ -618,6 +631,7 @@ class TrueSpanV41Service:
         compile_fn: Callable[[str], str] | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
+        decision_filter: GeminiDecisionFilter | None = None,
     ) -> TrueSpanV41Service:
         src = os.environ if env is None else env
         raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
@@ -660,6 +674,11 @@ class TrueSpanV41Service:
             if isinstance(privacy, PrivacyPolicy)
             else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
         )
+        eff_decision = decision_filter
+        if eff_decision is None:
+            dec_cfg = GeminiDecisionConfig.from_env(src, privacy=eff_privacy)
+            if dec_cfg is not None:
+                eff_decision = GeminiDecisionFilter(dec_cfg)
 
         return cls(
             sqlite_path=db_path,
@@ -672,6 +691,7 @@ class TrueSpanV41Service:
             compiler_model=resolved_compiler_model,
             privacy=eff_privacy,
             audit_ledger=audit_ledger,
+            decision_filter=eff_decision,
         )
 
     def _resolve_profile(
@@ -1471,6 +1491,18 @@ class TrueSpanV41Service:
         req_profile = payload.get("compile_profile")
         if req_profile is not None and not isinstance(req_profile, str):
             raise ValueError("compile_profile must be a string")
+        raw_decision_mode = payload.get("decision_mode")
+        req_decision_mode: str | None = None
+        if raw_decision_mode is not None:
+            if not isinstance(raw_decision_mode, str):
+                raise InvalidRequest("decision_mode must be a string")
+            cand_dm = raw_decision_mode.strip().lower()
+            if cand_dm:
+                if cand_dm not in VALID_DECISION_MODES:
+                    raise InvalidRequest(
+                        f"Unsupported decision_mode {cand_dm!r}; expected one of {sorted(VALID_DECISION_MODES)}"
+                    )
+                req_decision_mode = cand_dm
 
         with self._lock:
             store = self.runtime.store
@@ -1605,6 +1637,7 @@ class TrueSpanV41Service:
             z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
             conflict_notes = res.get("conflict_notes", {})
             raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
+            fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
             visible_sb_indices = list(res["visible_note_sb_indices"])
             selected_span_indices = list(res["span_indices"])
 
@@ -1690,8 +1723,13 @@ class TrueSpanV41Service:
                     selected_span_indices.sort()
 
             summaries: list[dict[str, Any]] = []
+            dag_neighbors: dict[str, set[str]] = {}
             for bi in visible_sb_indices:
                 b = store.blocks[bi]
+                cf_peers = list(conflict_notes.get(bi, ()))
+                nbs = set(b.updates) | set(b.updated_by) | set(b.after) | set(b.continued_by) | set(cf_peers)
+                if nbs:
+                    dag_neighbors[b.global_id] = nbs
                 summaries.append(
                     {
                         "global_id": b.global_id,
@@ -1701,8 +1739,11 @@ class TrueSpanV41Service:
                         "occurred_at_hint": b.occurred_at_hint,
                         "facets": list(b.facets),
                         "spans": list(b.spans),
+                        "updates": list(b.updates),
                         "updated_by": list(b.updated_by),
-                        "conflict_with": list(conflict_notes.get(bi, ())),
+                        "after": list(b.after),
+                        "continued_by": list(b.continued_by),
+                        "conflict_with": cf_peers,
                         "z_score": round(float(z_scores[bi]), 4) if bi < len(z_scores) else 0.0,
                     }
                 )
@@ -1728,57 +1769,8 @@ class TrueSpanV41Service:
                 )
 
             conflict_pairs = [[a, b] for a, b in res.get("conflict_pairs", ())]
-            data_items: list[dict[str, Any]] = []
-            for s in summaries:
-                cf_tag = (
-                    f" [CONFLICT_WITH: {', '.join(s['conflict_with'])}]"
-                    if s["conflict_with"]
-                    else ""
-                )
-                data_items.append(
-                    {
-                        "id": f"sb:{s['global_id']}",
-                        "text": f"{s['text']}{cf_tag}",
-                        "timestamp": s["timestamp"],
-                        "metadata": {
-                            "kind": "summary",
-                            "global_id": s["global_id"],
-                            "session_id": s["session_id"],
-                            "facets": s["facets"],
-                            "conflict_with": s["conflict_with"],
-                            "z_score": s["z_score"],
-                        },
-                    }
-                )
-            for sp_d in spans_out:
-                data_items.append(
-                    {
-                        "id": f"span:{sp_d['span_id']}",
-                        "text": f"{sp_d['speaker']}: {sp_d['full_text']}",
-                        "timestamp": sp_d["timestamp"],
-                        "metadata": {
-                            "kind": "span",
-                            "span_id": sp_d["span_id"],
-                            "session_id": sp_d["session_id"],
-                            "role": sp_d["role"],
-                            "source_kind": sp_d["source_kind"],
-                            "raw_fallback": sp_d["raw_fallback"],
-                        },
-                    }
-                )
-
-            result: dict[str, Any] = {
-                "engine_mode": "truespan_v41",
-                "preset": preset,
-                "as_of": as_of_raw,
-                "summaries": summaries,
-                "spans": spans_out,
-                "conflict_pairs": conflict_pairs,
-                "data": data_items,
-            }
-            if is_abstract_only:
-                return project_search_abstract_only(result)
-            if include_proposal_ctx:
+            pctx: dict[str, Any] | None = None
+            if (not is_abstract_only) and include_proposal_ctx:
                 resolved_p = self._resolve_profile(
                     user_id=req_user_id, request_override=req_profile, scope=req_scope
                 )
@@ -1792,20 +1784,106 @@ class TrueSpanV41Service:
                     query_sb_z_scores=z_scores if len(z_scores) == len(store.blocks) else None,
                     matched_sb_ids=[s["global_id"] for s in summaries],
                 )
-                result.update(
-                    {
-                        "open_frontier": pctx["open_frontier"],
-                        "wakeup_candidates": pctx["wakeup_candidates"],
-                        "canonical_facets": pctx["canonical_facets"],
-                        "next_msg_idx": pctx["next_msg_idx"],
-                        "body_piggyback_instruction": pctx["body_piggyback_instruction"],
-                        "body_piggyback_static_prefix": pctx["body_piggyback_static_prefix"],
-                        "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
-                    }
-                )
-                if include_inspiration_piggyback:
-                    result["inspiration_piggyback"] = pctx.get("inspiration_piggyback")
-            return result
+
+        # Run optional Gemini Decisions 1 sidecar filter OUTSIDE self._lock so outbound I/O never blocks /add or /search.
+        abstained = False
+        decision_meta: dict[str, Any] | None = None
+        if self.decision_filter is not None and summaries:
+            dec_res = self.decision_filter.filter_readout(
+                query=query.strip(),
+                summaries=summaries,
+                spans=spans_out,
+                conflict_pairs=conflict_pairs,
+                dag_neighbors=dag_neighbors,
+                fallback_argmax_used=fallback_argmax_used,
+                as_of=str(as_of_raw) if as_of_raw is not None else None,
+                mode_override=req_decision_mode,
+            )
+            summaries = dec_res["summaries"]
+            spans_out = dec_res["spans"]
+            conflict_pairs = dec_res["conflict_pairs"]
+            abstained = bool(dec_res["abstained"])
+            decision_meta = dec_res["meta"]
+
+        data_items: list[dict[str, Any]] = []
+        for s in summaries:
+            cf_tag = (
+                f" [CONFLICT_WITH: {', '.join(s['conflict_with'])}]"
+                if s["conflict_with"]
+                else ""
+            )
+            meta_d: dict[str, Any] = {
+                "kind": "summary",
+                "global_id": s["global_id"],
+                "session_id": s["session_id"],
+                "facets": s["facets"],
+                "updates": s.get("updates", []),
+                "updated_by": s.get("updated_by", []),
+                "after": s.get("after", []),
+                "continued_by": s.get("continued_by", []),
+                "conflict_with": s["conflict_with"],
+                "z_score": s["z_score"],
+            }
+            if "decision_prob" in s:
+                meta_d["decision_prob"] = s["decision_prob"]
+            data_items.append(
+                {
+                    "id": f"sb:{s['global_id']}",
+                    "text": f"{s['text']}{cf_tag}",
+                    "timestamp": s["timestamp"],
+                    "metadata": meta_d,
+                }
+            )
+        for sp_d in spans_out:
+            data_items.append(
+                {
+                    "id": f"span:{sp_d['span_id']}",
+                    "text": f"{sp_d['speaker']}: {sp_d['full_text']}",
+                    "timestamp": sp_d["timestamp"],
+                    "metadata": {
+                        "kind": "span",
+                        "span_id": sp_d["span_id"],
+                        "session_id": sp_d["session_id"],
+                        "role": sp_d["role"],
+                        "source_kind": sp_d["source_kind"],
+                        "raw_fallback": sp_d["raw_fallback"],
+                    },
+                }
+            )
+
+        result: dict[str, Any] = {
+            "engine_mode": "truespan_v41",
+            "preset": preset,
+            "as_of": as_of_raw,
+            "abstained": abstained,
+            "summaries": summaries,
+            "spans": spans_out,
+            "conflict_pairs": conflict_pairs,
+            "data": data_items,
+        }
+        if decision_meta is not None:
+            result["decision_filter"] = decision_meta
+        if is_abstract_only:
+            projected = project_search_abstract_only(result)
+            projected["abstained"] = abstained
+            if decision_meta is not None:
+                projected["decision_filter"] = decision_meta
+            return projected
+        if pctx is not None:
+            result.update(
+                {
+                    "open_frontier": pctx["open_frontier"],
+                    "wakeup_candidates": pctx["wakeup_candidates"],
+                    "canonical_facets": pctx["canonical_facets"],
+                    "next_msg_idx": pctx["next_msg_idx"],
+                    "body_piggyback_instruction": pctx["body_piggyback_instruction"],
+                    "body_piggyback_static_prefix": pctx["body_piggyback_static_prefix"],
+                    "body_piggyback_dynamic_tail": pctx["body_piggyback_dynamic_tail"],
+                }
+            )
+            if include_inspiration_piggyback:
+                result["inspiration_piggyback"] = pctx.get("inspiration_piggyback")
+        return result
 
     def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """POST /v1/memory/purge & /admin/purge: fine-grained physical cascade deletion & zeroing."""
@@ -2130,6 +2208,11 @@ class TrueSpanV41Service:
                 "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
                 "integrity": integrity,
                 "proposal_telemetry": self.proposal_telemetry(),
+                "decision": (
+                    self.decision_filter.health()
+                    if self.decision_filter is not None
+                    else {"configured": False, "status": "disabled", "mode": "off"}
+                ),
             }
             if self.audit is not None:
                 body["audit"] = self.audit.health_summary()
