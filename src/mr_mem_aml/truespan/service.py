@@ -31,6 +31,7 @@ from mr_mem_aml.truespan.body_proposal import (
     parse_body_proposal,
     split_body_piggyback_instruction,
 )
+from mr_mem_aml.truespan.colocated_redaction import build_colocated_span_redactor
 from mr_mem_aml.truespan.contract import (
     CompiledSB,
     ContractViolation,
@@ -1672,6 +1673,7 @@ class TrueSpanV41Service:
 
             quote_spans: list[dict[str, Any]] = []
             if include_raw_quotes:
+                redact_span_text = build_colocated_span_redactor(store)
                 for sid in b.spans:
                     si = span_id_to_idx.get(sid)
                     if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
@@ -1679,7 +1681,7 @@ class TrueSpanV41Service:
                     sp = store.spans[si]
                     if sp.role != "user":
                         continue
-                    qtxt = (sp.full_text or "").strip()
+                    qtxt = (redact_span_text(sp) or "").strip()
                     if not qtxt or _FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
                         continue
                     rem = max_chars - used_chars
@@ -2496,6 +2498,7 @@ class TrueSpanV41Service:
             spans_out: list[dict[str, Any]] = []
             if include_spans:
                 noop_sids_out = getattr(store, "noop_span_ids", set())
+                redact_span_text = build_colocated_span_redactor(store)
                 for si in selected_span_indices:
                     sp = store.spans[si]
                     sp_entry: dict[str, Any] = {
@@ -2509,7 +2512,7 @@ class TrueSpanV41Service:
                         "timestamp": sp.timestamp,
                         "kind": sp.kind,
                         "source_kind": sp.source_kind,
-                        "full_text": sp.full_text,
+                        "full_text": redact_span_text(sp),
                         "raw_fallback": si in raw_fb_set,
                     }
                     if has_time_window and include_noop:

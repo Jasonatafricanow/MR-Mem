@@ -1,0 +1,175 @@
+{
+  "version": "v0.4.4",
+  "date": "2026-12-15",
+  "fixture_audit": {
+    "seed_turns": 18,
+    "turns": 48,
+    "category_counts": {
+      "explicit_update": 12,
+      "euphemistic_update": 12,
+      "noop": 12,
+      "contradiction": 6,
+      "forgets": 6
+    },
+    "followup_turns": 6,
+    "euphemistic_regex_hits": 0,
+    "explicit_regex_hits": 12
+  },
+  "compiler_model": "gemini-4-hydrogen-low",
+  "mode_a": {
+    "active_blocks": 63,
+    "total_blocks": 75,
+    "mean_spans_per_active_sb": 1.524,
+    "explicit_update_commit_recall": 1.0,
+    "explicit_update_edge_recall": 1.0,
+    "explicit_update_probe_pass_rate": 1.0,
+    "euphemistic_update_commit_recall": 1.0,
+    "euphemistic_update_edge_recall": 1.0,
+    "euphemistic_noop_miss_count": 0,
+    "euphemistic_noop_miss_rate": 0.0,
+    "euphemistic_missed_turn_ids": [],
+    "euphemistic_missed_mean_survival_turns": 0.0,
+    "euphemistic_missed_followup_healed": "0/0",
+    "euphemistic_update_probe_pass_rate": 1.0,
+    "euphemistic_probe_by_offset": {
+      "+1": 1.0,
+      "+3": 1.0,
+      "+6": 1.0
+    },
+    "contradiction_dual_alive_probe_rate": 1.0,
+    "contradiction_edge_count": 6,
+    "forgets_zero_leak_probe_rate": 1.0,
+    "forgets_explicit_sealed_count": "3/3",
+    "forgets_implicit_sealed_count": "3/3",
+    "noop_routing_precision": 1.0,
+    "overall_probe_pass_rate": 1.0,
+    "integrity": {
+      "leaked_active_bindings": 0,
+      "oversized_atomic_sbs": 0,
+      "illegal_self_loops": 0,
+      "updates_contradicts_collision": 0,
+      "corrupted_vector_blobs": 0
+    },
+    "integrity_all_zero": true,
+    "proposal_telemetry": {
+      "total_adds": 54,
+      "idempotent_hits": 0,
+      "body_inline_zero_llm": 52,
+      "body_inline_repaired_zero_llm": 0,
+      "compiler_fallback": 2,
+      "override": 0,
+      "compiler_llm_calls": 2,
+      "fallback_reasons": {
+        "unknown_anchor": 2
+      },
+      "zero_llm_fast_path_rate": 0.963
+    },
+    "inline_proposal_telemetry": {
+      "admitted_fast_path": 52,
+      "admitted_auto_repair": 0,
+      "fallback_total": 2,
+      "fast_path_rate": 0.963,
+      "by_reason": {
+        "no_inline_proposal": 0,
+        "invalid_proposal_schema": 0,
+        "noop_forbidden_commit_violation": 0,
+        "contract_bijection_violation": 0,
+        "unknown_anchor": 2
+      }
+    }
+  },
+  "mode_b": {
+    "active_blocks": 65,
+    "total_blocks": 77,
+    "mean_spans_per_active_sb": 1.538,
+    "explicit_update_commit_recall": 1.0,
+    "explicit_update_edge_recall": 1.0,
+    "explicit_update_probe_pass_rate": 1.0,
+    "euphemistic_update_commit_recall": 1.0,
+    "euphemistic_update_edge_recall": 1.0,
+    "euphemistic_noop_miss_count": 0,
+    "euphemistic_noop_miss_rate": 0.0,
+    "euphemistic_missed_turn_ids": [],
+    "euphemistic_missed_mean_survival_turns": 0.0,
+    "euphemistic_missed_followup_healed": "0/0",
+    "euphemistic_update_probe_pass_rate": 1.0,
+    "euphemistic_probe_by_offset": {
+      "+1": 1.0,
+      "+3": 1.0,
+      "+6": 1.0
+    },
+    "contradiction_dual_alive_probe_rate": 1.0,
+    "contradiction_edge_count": 6,
+    "forgets_zero_leak_probe_rate": 1.0,
+    "forgets_explicit_sealed_count": "3/3",
+    "forgets_implicit_sealed_count": "3/3",
+    "noop_routing_precision": 1.0,
+    "overall_probe_pass_rate": 1.0,
+    "integrity": {
+      "leaked_active_bindings": 0,
+      "oversized_atomic_sbs": 0,
+      "illegal_self_loops": 0,
+      "updates_contradicts_collision": 0,
+      "corrupted_vector_blobs": 0
+    },
+    "integrity_all_zero": true,
+    "proposal_telemetry": {
+      "total_adds": 54,
+      "idempotent_hits": 0,
+      "body_inline_zero_llm": 0,
+      "body_inline_repaired_zero_llm": 0,
+      "compiler_fallback": 54,
+      "override": 0,
+      "compiler_llm_calls": 54,
+      "fallback_reasons": {
+        "no_inline_proposal": 54
+      },
+      "zero_llm_fast_path_rate": 0.0
+    },
+    "inline_proposal_telemetry": {
+      "admitted_fast_path": 0,
+      "admitted_auto_repair": 0,
+      "fallback_total": 54,
+      "fast_path_rate": 0.0,
+      "by_reason": {
+        "no_inline_proposal": 54,
+        "invalid_proposal_schema": 0,
+        "noop_forbidden_commit_violation": 0,
+        "contract_bijection_violation": 0
+      }
+    }
+  },
+  "head_to_head": {
+    "downstream_probe_total": 108,
+    "downstream_probe_agreement_count": 108,
+    "downstream_probe_agreement_rate": 1.0,
+    "mode_a_body_llm_calls": 48,
+    "mode_a_tag_leaks": 0,
+    "mode_a_fast_path_hits": 52,
+    "mode_a_fast_path_rate": 0.963,
+    "mode_a_guardrail1_fallback_count": 0,
+    "mode_a_guardrail1_fallback_rate": 0.0,
+    "mode_a_extra_compiler_llm_calls": 2,
+    "mode_b_extra_compiler_llm_calls": 54,
+    "extra_compiler_llm_savings_rate": 0.963
+  },
+  "controlled_euphemistic_noop_leak_audit": {
+    "tested_euphemistic_topics": [
+      "T02",
+      "T07",
+      "T10",
+      "T15",
+      "T26",
+      "T45"
+    ],
+    "guardrail1_bypass_rate": 1.0,
+    "stale_state_survival_rate_by_offset": {
+      "+1": 1.0,
+      "+3": 1.0,
+      "+6": 1.0
+    },
+    "mean_stale_survival_turns_before_followup": 6,
+    "followup_self_healing_count": "6/6",
+    "followup_self_healing_rate": 1.0
+  }
+}
