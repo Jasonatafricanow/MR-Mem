@@ -40,23 +40,23 @@ D2     读出开头加一条：【记忆检索的说明：……人自己的说�
 | | |
 |---|---|
 | **在哪里测过** | AML 2026 第二轮 Full（11-19 正式榜单：综合 **59.78**，第 26 名；记忆治理 D1、D2 均并列第 4；见[下文](#aml-2026-成绩与成本)）；`Synthetic-Life-Quant v1.1.1`（`n = 60`，120 包双盲）；冻结 Gen-1 `BEAM-100K`（`n = 60`）+ `PM2-32K`（`n = 62`）双遍同尺审计；`Real-30`（`n = 3` 时间切点定性/方向性压缩核验）；以及 `Companion-18`（`n = 18` 现网确定性对抗回归探针） |
-| **`main` / `dev` 基线（`v0.4.2`）** | 统一 `TrueSpan v0.4.2` 内核（发版时 `main == dev`）：支持宿主内联 `<mr_mem_proposal>` 与全托管 `Stage 1–7` HTTP/MCP 双接入模态、`source_kind` 切分、`forgets -> is_sealed = 1` 物理硬屏蔽 + 按需零原话 `[FORGET]` 墓碑、`contradicts` 双活对账、`< 150` 块平滑缩放白化零分布检索、独立 `standing_blocks`（`<= 1,200c`）常驻槽、`time_from / time_to / include_noop` 时间窗情节回放、可选 `gemini-decision-1` 零输出拒答旁路（默认 `off`）、`per_user` SQLite WAL 分库与离线 `reembed_truespan_sqlite.py` |
+| **`main` / `dev` 基线（`v0.4.3`）** | 统一 `TrueSpan v0.4.3` 内核（发版时 `main == dev`）：三锁正交并发拆锁（`_state_lock / _compile_lock / _sleep_lock`，零持锁外网 I/O）、倒排索引比特级 BM25、`O(Δ)` 增量 WAL 落盘、`consume_for_wake` 事务内原子 `H1` 复核（`100/100` 拦截封存竞态）、`GET /health` `telemetry.inline_proposal` 降级遥测，支持宿主内联 `<mr_mem_proposal>` 与全托管 `Stage 1–7` HTTP/MCP 双接入模态、`source_kind` 切分、`forgets -> is_sealed = 1` 物理硬屏蔽 + 按需零原话 `[FORGET]` 墓碑、`contradicts` 双活对账、`< 150` 块平滑缩放白化零分布检索、独立 `standing_blocks`（`<= 1,200c`）常驻槽、`time_from / time_to / include_noop` 时间窗情节回放、可选 `gemini-decision-1` 零输出拒答旁路（默认 `off`）、`per_user` SQLite WAL 分库与离线 `reembed_truespan_sqlite.py` |
 | **怎么走到这里的** | [研究开发日志](docs/DEVLOG.md)：做过什么、放弃了什么、为什么 |
-| **设计与审计文档** | [冻结定义](docs/LCE_FROZEN.md) · [架构与边界](docs/ARCHITECTURE.md) · [Gen-2 配置规范（v0.4.2）](docs/CONFIG_GUIDE_V41.md) · [v0.4.1 封版交接与评审总档](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122 题同尺回测审计](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [技术报告](docs/TECHNICAL_REPORT.md) |
+| **设计与审计文档** | [冻结定义](docs/LCE_FROZEN.md) · [架构与边界](docs/ARCHITECTURE.md) · [Gen-2 配置规范（v0.4.3）](docs/CONFIG_GUIDE_V41.md) · [v0.4.3 并发、方差与模式 A/B 实证审计](docs/TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md) · [v0.4.1 封版交接与评审总档](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122 题同尺回测审计](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [技术报告](docs/TECHNICAL_REPORT.md) |
 
 | 分支 | 内容 |
 |---|---|
-| `main` | 现行已验证发版主干（`v0.4.2`），发版时与 `dev` 对齐 |
-| `dev` | 活跃开发主干（`v0.4.2` 与 `main` 对齐；试验开关默认关闭） |
+| `main` | 现行已验证发版主干（`v0.4.3`），发版时与 `dev` 对齐 |
+| `dev` | 活跃开发主干（`v0.4.3` 与 `main` 对齐；试验开关默认关闭） |
 | `feat/aml-20261013` | AML 2026 第二轮参赛版本，只读冻结 |
 
 成绩来自公开数据上的开发测量和一次正式评测，不是独立验证。
 
-## 产品快速启动与双接入模态（`v0.4.2`）
+## 产品快速启动与双接入模态（`v0.4.3`）
 
 ### 安装与可选依赖
 
-MR-Mem `v0.4.2` 在 Python 3.12+ 环境下零 Git 依赖安装：
+MR-Mem `v0.4.3` 在 Python 3.12+ 环境下零 Git 依赖安装：
 
 ```bash
 pip install .                # 核心包 + MrMemClient + mr-mem-mcp
@@ -69,7 +69,7 @@ pip install ".[dev,aml]"     # 开发与测试工具链（pytest + ruff）
 
 为清晰回应“宿主语义权威与侧车全托管引擎”的职责分工，MR-Mem 显式提供两种接入模态：
 
-- **模式 A（Host-Driven Inline / Stage 5 Canonical Admission，架构设计选择）**：当宿主（如 Mind-Runtime Body 随回合回复输出 `<mr_mem_proposal>`，或宿主经 `SourceRefReader` 调用 `SemanticAdmissionService.admit`）负责在线语义提案时，`MR-Mem` 执行 `contract.py` 确定性集合双射校验、生命周期状态结算（`updates`、`contradicts`、`forgets`）与持久化准入，快路径零额外编译 LLM 调用；内联提案缺失或校验失败时自动降级增量编译器。
+- **模式 A（Host-Driven Inline / Stage 5 Canonical Admission，架构设计选择）**：当宿主（如 Mind-Runtime Body 随回合回复输出 `<mr_mem_proposal>`，或宿主经 `SourceRefReader` 调用 `SemanticAdmissionService.admit`）负责在线语义提案时，`MR-Mem` 执行 `contract.py` 确定性集合双射校验、生命周期状态结算（`updates`、`contradicts`、`forgets`）与持久化准入，快路径零额外编译 LLM 调用（开源 48 轮语料实测快路径命中率 `96.3%`，下游 `108/108` 探针与模式 B 一致率 `100%`，`GET /health` `telemetry.inline_proposal` 透出降级分类计数）；内联提案缺失或校验失败时自动降级增量编译器。
 - **模式 B（Full-Managed TrueSpan Engine，HTTP `/v1/memory/{add,search,sleep}` 与 `mr-mem-mcp`）**：作为独立 HTTP 侧车或 MCP 服务运行时，`MR-Mem` 内部完整托管 `Stage 1–7`：`segmenter.py` `source_kind` 切分（`user_authored`、`pasted_external`、`tool_log`、`longform_essay`）→ 冷热窗口编译与 `close_orphan_assistant_evidence` → SQLite WAL 准入（`SQLiteTrueSpanRepository`）→ 白化零分布检索、独立 `standing_blocks`（`<= 1,200c`）常驻槽、按需 `[FORGET]` 墓碑与时间窗回放（`time_from / time_to / include_spans / include_noop`）。
 - **上游编译依赖边界（已知非目标/限制）**：模式 B 中 `raw_fallback_z = 5.30` 可为未封存的孤立字面事实提供兜底直出，但零词面重叠的宽画像覆盖（如隐式偏好选择题）与隐式遗忘标记仍取决于上游编译契约的覆盖质量。
 
@@ -80,7 +80,7 @@ pip install ".[dev,aml]"     # 开发与测试工具链（pytest + ruff）
 - **零依赖官方 SDK**：`src/mr_mem/client.py`（Python）与 `sdk/js/index.mjs`（`@mr-mem/client`，Node.js 20+）。
 
 ```bash
-docker build -t mrmem-truespan:v0.4.2 .
+docker build -t mrmem-truespan:v0.4.3 .
 docker run -d --name mrmem-truespan \
   -p 127.0.0.1:8882:8765 \
   -v mrmem-data:/var/lib/mrmem \
@@ -92,13 +92,13 @@ docker run -d --name mrmem-truespan \
   -e MR_MEM_TRUESPAN_DECISION_MODE="off" \
   -e HF_HUB_OFFLINE="1" \
   -e MR_MEM_TZ_MINUTES="480" \
-  mrmem-truespan:v0.4.2
+  mrmem-truespan:v0.4.3
 ```
 
 | 环境变量 | 默认值 / 示例 | 作用 |
 |---|---|---|
 | `MRMEM_AML_TOKEN` | *(必填)* | HTTP API Bearer 鉴权令牌 |
-| `MR_MEM_ENGINE_MODE` | `legacy`（Gen-2 设为 `truespan_v41`） | 选择 `TrueSpan v0.4.2` SQLite WAL 内核或旧版 AML 服务 |
+| `MR_MEM_ENGINE_MODE` | `legacy`（Gen-2 设为 `truespan_v41`） | 选择 `TrueSpan v0.4.3` SQLite WAL 内核或旧版 AML 服务 |
 | `MR_MEM_SQLITE_PATH` | `/var/lib/mrmem/truespan_v41.sqlite` | `truespan_v41` 持久化 SQLite WAL 路径 |
 | `MR_MEM_SCOPE_MODE` | `per_user` | 租户隔离模式（`per_user` 按用户物理隔离 SQLite 文件与白化基线） |
 | `MR_MEM_COMPILE_PROFILE` | `legacy`（`work` / `companion` / `legacy`） | 默认编译偏好（可由 `MR_MEM_SCOPE_PROFILES_JSON` 或请求头 `X-MRMem-Compile-Profile` 覆写） |
@@ -211,7 +211,7 @@ python scripts/smoke_offline.py
 | `tests/` | 上面各部分的契约与回归测试 |
 | `docs/` | 设计、决策、报告，从[文档地图](docs/README.md)开始读 |
 
-## 生产安全数据流、门控账本、实证范围与开放边界（Gen-2 / TrueSpan v0.4.2）
+## 生产安全数据流、门控账本、实证范围与开放边界（Gen-2 / TrueSpan v0.4.3）
 
 ### 本地与云端信任边界
 

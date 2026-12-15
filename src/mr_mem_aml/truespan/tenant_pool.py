@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .body_proposal import build_inline_proposal_telemetry
 from .security import (
     AuditLedger,
     ForbiddenRequest,
@@ -759,7 +760,15 @@ class TenantTrueSpanPool:
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
         if not self._tenant_exists(uid):
-            return {"ok": True, "material_id": None}
+            return {
+                "ok": True,
+                "consumed": False,
+                "valid": False,
+                "invalidated_by_support": False,
+                "material_id": None,
+                "status": None,
+                "reason": "tenant_not_found",
+            }
         with self.lease(uid) as svc:
             return svc.consume_inspiration(payload, enforced_read_tier=enforced_read_tier)
 
@@ -782,7 +791,15 @@ class TenantTrueSpanPool:
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
         if not self._tenant_exists(uid):
-            return {"ok": True, "material_id": None}
+            return {
+                "ok": True,
+                "consumed": False,
+                "valid": False,
+                "invalidated_by_support": False,
+                "material_id": None,
+                "status": None,
+                "reason": "tenant_not_found",
+            }
         with self.lease(uid) as svc:
             return svc.release_inspiration(payload, enforced_read_tier=enforced_read_tier)
 
@@ -917,6 +934,7 @@ class TenantTrueSpanPool:
         with self._guard:
             loaded = len(self._slots)
             evictions = self._eviction_count
+        prop_telem = self.proposal_telemetry()
         body = {
             "status": "ok",
             "healthy": True,
@@ -933,7 +951,10 @@ class TenantTrueSpanPool:
             "compiler_model": self.compiler_model,
             "compile_profile": self.default_compile_profile,
             "scope_compile_profiles": dict(self.scope_compile_profiles),
-            "proposal_telemetry": self.proposal_telemetry(),
+            "proposal_telemetry": prop_telem,
+            "telemetry": {
+                "inline_proposal": build_inline_proposal_telemetry(prop_telem),
+            },
         }
         if self.audit is not None:
             body["audit"] = self.audit.health_summary()
