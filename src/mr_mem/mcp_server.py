@@ -419,14 +419,33 @@ class _TrueSpanV41EmbeddedBackend:
         top_k: int = 8,
         as_of: str | None = None,
         preset: str = "v4.1_interactive",
+        include_spans: bool = True,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        filter_session_id: str | None = None,
+        overview_mode: str | None = None,
+        include_standing: bool = True,
+        standing_max_chars: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "user_id": user_id,
             "query": query,
             "preset": preset,
+            "include_spans": include_spans,
+            "include_standing": include_standing,
         }
         if as_of is not None:
             payload["as_of"] = as_of
+        if time_from is not None:
+            payload["time_from"] = time_from
+        if time_to is not None:
+            payload["time_to"] = time_to
+        if filter_session_id is not None:
+            payload["filter_session_id"] = filter_session_id
+        if overview_mode is not None:
+            payload["overview_mode"] = overview_mode
+        if standing_max_chars is not None:
+            payload["standing_max_chars"] = standing_max_chars
         return self.service.search(payload)
 
     def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
@@ -521,14 +540,33 @@ class _TrueSpanV41RemoteBackend:
         top_k: int = 8,
         as_of: str | None = None,
         preset: str = "v4.1_interactive",
+        include_spans: bool = True,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        filter_session_id: str | None = None,
+        overview_mode: str | None = None,
+        include_standing: bool = True,
+        standing_max_chars: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "user_id": user_id,
             "query": query,
             "preset": preset,
+            "include_spans": include_spans,
+            "include_standing": include_standing,
         }
         if as_of is not None:
             payload["as_of"] = as_of
+        if time_from is not None:
+            payload["time_from"] = time_from
+        if time_to is not None:
+            payload["time_to"] = time_to
+        if filter_session_id is not None:
+            payload["filter_session_id"] = filter_session_id
+        if overview_mode is not None:
+            payload["overview_mode"] = overview_mode
+        if standing_max_chars is not None:
+            payload["standing_max_chars"] = standing_max_chars
         return self._req("POST", "/v1/memory/search", payload)
 
     def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
@@ -657,9 +695,20 @@ class MrMemMcpServer:
                                     "default": "v4.1_interactive",
                                 },
                                 "as_of": {"type": "string"},
+                                "include_spans": {"type": "boolean", "default": True},
+                                "time_from": {"type": "string"},
+                                "time_to": {"type": "string"},
+                                "filter_session_id": {"type": "string"},
+                                "overview_mode": {
+                                    "type": "string",
+                                    "enum": ["auto", "always", "off"],
+                                    "default": "auto",
+                                },
+                                "include_standing": {"type": "boolean", "default": True},
+                                "standing_max_chars": {"type": "integer", "minimum": 0},
                             }
                         ),
-                        "required": ["query"],
+                        "required": [],
                         "additionalProperties": False,
                     },
                 },
@@ -865,8 +914,18 @@ class MrMemMcpServer:
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "memory_search":
             uid = self._resolve_user(arguments)
+            time_from = arguments.get("time_from")
+            time_to = arguments.get("time_to")
+            has_tw = bool(
+                (isinstance(time_from, str) and time_from.strip())
+                or (isinstance(time_to, str) and time_to.strip())
+            )
             query = arguments.get("query")
-            if not isinstance(query, str) or not query.strip():
+            if self._is_truespan_v41 and has_tw and query is None:
+                query = ""
+            if not isinstance(query, str) or (
+                not query.strip() and not (self._is_truespan_v41 and has_tw)
+            ):
                 raise MrMemValidationError("query must be a nonempty string")
             as_of = arguments.get("as_of")
             if self._is_truespan_v41:
@@ -876,6 +935,25 @@ class MrMemMcpServer:
                     query=query,
                     as_of=as_of,
                     preset=str(preset),
+                    include_spans=bool(arguments.get("include_spans", True)),
+                    time_from=str(time_from) if time_from is not None else None,
+                    time_to=str(time_to) if time_to is not None else None,
+                    filter_session_id=(
+                        str(arguments["filter_session_id"])
+                        if arguments.get("filter_session_id") is not None
+                        else None
+                    ),
+                    overview_mode=(
+                        str(arguments["overview_mode"])
+                        if arguments.get("overview_mode") is not None
+                        else None
+                    ),
+                    include_standing=bool(arguments.get("include_standing", True)),
+                    standing_max_chars=(
+                        int(arguments["standing_max_chars"])
+                        if arguments.get("standing_max_chars") is not None
+                        else None
+                    ),
                 )
             top_k = arguments.get("top_k", 8)
             if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:

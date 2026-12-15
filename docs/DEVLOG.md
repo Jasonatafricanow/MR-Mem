@@ -219,6 +219,15 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - 实测总均分与红线裁决（严守“纯噪声无差别带 `±1.5 ~ ±2.0` 且 `|t| < 1.0`”与“显著升降红线 `|t| >= 1.96`”，严禁以 `MDE = 4.7` 掩盖回退）：`off = 33.00`（`BEAM 33.77 / PM2 32.26`，相对 `P1 50.45` 为 `-17.45 ± 4.37, t = -3.99`，相对 `Arm 10b 63.02` 为 `-30.02 ± 4.42, t = -6.79`）、`uncertain = 30.07`（`BEAM 25.31 / PM2 34.68`，相对 `Arm 10b` 为 `-32.95 ± 5.37, t = -6.13`，`BEAM:abstention` 升至 `58.33` 噪声带内持平 `Arm 10b`，`gemini-decision-1` 费用 `$0.00534`），双臂均构成**同尺统计显著回退**。零残差拆解显示 `PM2-32K` 贡献 `-16.80` 分（`56.0%`，集中于四选一低词面重叠隐式偏好/医疗/治疗背景：`neutral_preferences -3.28`、`anti_stereotypical_pref -2.87`、`health_and_medical_conditions -2.87 [t=-3.50]`、`therapy_background -2.46`、`stereotypical_pref -2.46 [t=-2.45]`），`BEAM-100K` 贡献 `-13.21` 分（`44.0%`，集中于全局综述与时序：`summarization -2.55 [t=-10.89]`、`event_ordering -2.40 [t=-3.35]`、`instruction_following -1.64`）。
    - 负结果实证根因：中文编码器 `bge-small-zh-v1.5` 叠加纯英文小库（`89–111` 活跃块）导致 `41.7%` `BEAM` 题与 `62.9%` `PM2` 题未能越过 `z_sig = 3.80` 而落入 `fallback_argmax`（`uncertain` 进而 Gate 0 短路拒答 `29/60` 与 `53/62`），叠加缺少全局 `standing` 置顶与第三人称 `[FORGET]` 墓碑提示。实测数据直接印证“纯英文/多语种部署必须切换对应编码器并适配小库门限”，不针对英文老尺反向调参，完整正负分项与 17 类零残差账本归档于 [GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md](GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md)。
 
+### 12-15 TrueSpan v0.4.2（纯 MR-Mem 全托管补完：小库自适应、常驻通道、时间窗回放与宏观综述）
+
+吸收上述 122 题同尺审计暴露的四条非语种结构缺口与现网冷启动小库（`:8882` 44 块）及时间区间回放需求，在分支 `feat/truespan-v042-small-corpus-standing-timewindow` 完成四项正交机制补完（不改写中文大库参数，先将 NAS `:8882` 临时切回 `decision_mode="off"` 解除小库盲拒风险）：
+
+1. **小库（`n_active < 150`）白化方差底自适应与禁 Gate 0 盲拒（`engine.py` + `decision_filter.py`）**：当 `n_valid < 150` 时将 `b_floor` 按 `max(1.0, 4.0 * ln(N) / ln(1000))` 平滑缩放，`24 <= n_active < 150` 触发 `fallback_argmax` 时返回前 `3` 块而非单块，并在 `active_block_count < 150` 时禁止 Gate 0 本地 0ms 盲拒、转交 `gemini-decision-1` 实审候选；`n_valid >= 150` 路径严格不变，在冻结 `SLQ 60`（`N = 1,061`）上实测 **60/60 比特级一致**（`SpRec = 0.7480, FullQ = 30/60, MeanTok = 19,919.1`）。
+2. **独立低预算 `STANDING` 常驻槽与按需第三人称 `[FORGET]` 墓碑（`service.py` + `security.py`）**：新增独立 `standing_blocks` 通道（默认 `<= 1,200c`，不受查询零词面重叠与 `decision_filter` 裁剪影响）；仅当查询命中语料中心化余弦/词法门控时按需输出 `spans: []` 的第三人称 `[FORGET]` 墓碑（严禁泄漏 `is_sealed = 1` 原话切片，且对无关查询保持零粉红大象泄漏）；`abstract_only` 读级同步强制剥离原始切片并脱敏。
+3. **原生 `include_spans`、`time_from / time_to` 情节时间窗回放与零 LLM 宏观综述路由（`service.py` + `tenant_pool.py` + `mcp_server.py`）**：`/v1/memory/search` 与 MCP `memory_search` 原生支持按 `[time_from, min(time_to, as_of)]` 空查询直读 `is_sealed = 0, is_noop = 0` 原话切片（绕过 Null-Z 与 `decision_filter`），并针对全局总结与事件排序类查询自动路由零 LLM `ProjectTree + Stretch + 全跨度保尾时间线` 宏观综述（`overview_mode = auto | always | off`）。
+4. **质量门禁与零重编译 122Q × 2-Pass 同尺复测**：全仓 `ruff` 0 告警、`smoke_offline.py` 通过、`pytest` 全部 `600+` 项（含新增 `tests/test_truespan_v042_full_managed.py` 5 项端到端测试）0 失败，`docs/LCE_FROZEN.md` 保持 `0 diff`。在不换中文编码器、不重编 5 套旧 SQLite 库的前提下零重编译复测 122Q × 2-Pass（488 次调用 0 失败）：`v0.4.2 off` 从 `33.00` 统计显著跃升至 **`44.71`**（相对 `v0.4.1 off` **`+11.71 ± 3.49, t = +3.36, 26W/8L/88T`**；`BEAM 33.77 -> 46.74, +12.97 ± 3.70, t = +3.50`；`beam:summarization 7.36 -> 63.96`、`beam:event_ordering 9.17 -> 49.31`、`pm2:therapy_background 28.57 -> 71.43`），`v0.4.2 uncertain` 从 `30.07` 升至 **`38.89`**（`BEAM` 暴涨 **`+18.76 ± 4.50, t = +4.17`**，Gate 0 盲拒由 `64/122` 归零至 `0/122`，`PM2` 遗忘 `14/14` 零原话暴露）。按统计红线如实定性：相对 `Gen-1 Arm 10b (63.02)` 仍存在 `-18.31 ± 3.97 (t = -4.61)` 显著差距，已清晰剥离为纯英文旧库继续沿用中文 `bge-small-zh-v1.5` 编码器与旧库标签份额，详表见 [GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md](GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) 第五节。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
@@ -300,6 +309,7 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 | `exp/v43-stretch-and-structured-links`（`@ 2fe090e`） / `exp/v43.1-stretch-links-and-real30`（`@ 649bf1b`） | `Stretch` 被动单跳扩召回实验分支与 `Real-30` 对照锚点 | 保留为只读实验对照锚点；仅将 `stretch.py` 睡眠派生层及纯单测解耦并入 `dev`（被动 `engine.py` 保持 `0 diff`） | 
 | `fix/v43-privacy-gitleaks-hygiene`（`@ 378b829`） + `exp/v43-inspiration-trigger-and-piggyback` | `gitleaks` 测试夹具清零、主动灵感四道硬筛 + 原子租约 + 窄契约端点 | 已合入 `dev` / `main` 并发布 `v0.4.0`（`73f0372`）与 `v0.4.0-truespan-v43` |
 | `feat/truespan-gemini-decisions-abstain`（`@ a8cf00d`） | `Gemini Decisions 1` `noul` 零输出拒答旁路、Gate 0 本地短路、28+8 近期候选与全图 5 类边 BFS 闭包 | 已 `--no-ff` 合入 `main` / `dev`（`64df77e`）并发布正式 Release `v0.4.1` | 
+| `feat/truespan-v042-small-corpus-standing-timewindow` | `v0.4.2` 全托管检索补完：`< 150` 小库 `ln(N)` 自适应 `b_floor` 与禁 Gate 0 盲拒、`STANDING` 低预算置顶槽与按需第三人称 `[FORGET]` 墓碑、`/v1/memory/search` 与 MCP `include_spans / time_from / time_to` 时间窗回放及 `ProjectTree / Stretch` 宏观综述路由（`SLQ 60` 60/60 比特级一致，122Q 零重编译 `off` `33.00 -> 44.71, +11.71 ± 3.49, t=+3.36`） | 待评审验收后合入 `main` 发布 `v0.4.2` | 
 
 ## 关于提交署名
 

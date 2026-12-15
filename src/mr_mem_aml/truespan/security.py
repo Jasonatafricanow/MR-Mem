@@ -950,8 +950,124 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
 
+    clean_standing: list[dict[str, Any]] = []
+    for sb_st in result.get("standing_blocks") or ():
+        if not isinstance(sb_st, Mapping):
+            continue
+        clean_text = redact_pii_text(redact_secrets(str(sb_st.get("text") or "")))
+        clean_facets = [
+            redact_pii_text(redact_secrets(str(f)))
+            for f in (sb_st.get("facets") or ())
+            if str(f).strip()
+        ]
+        st_item = {
+            "global_id": sb_st.get("global_id"),
+            "session_id": sb_st.get("session_id"),
+            "text": clean_text,
+            "timestamp": sb_st.get("timestamp", ""),
+            "facets": clean_facets,
+            "spans": [],
+            "pinned_standing": True,
+        }
+        clean_standing.append(st_item)
+        clean_data.append(
+            {
+                "id": f"standing:{st_item['global_id']}",
+                "text": f"[STANDING] {clean_text}",
+                "timestamp": st_item["timestamp"],
+                "metadata": {
+                    "kind": "standing",
+                    "global_id": st_item["global_id"],
+                    "session_id": st_item["session_id"],
+                    "facets": clean_facets,
+                    "pinned_standing": True,
+                },
+            }
+        )
+
+    clean_forgets: list[dict[str, Any]] = []
+    for ft in result.get("forget_tombstones") or ():
+        if not isinstance(ft, Mapping):
+            continue
+        ft_text = redact_pii_text(redact_secrets(str(ft.get("text") or "")))
+        ft_item = {
+            "global_id": ft.get("global_id"),
+            "session_id": ft.get("session_id"),
+            "timestamp": ft.get("timestamp", ""),
+            "text": ft_text,
+            "target_ids": list(ft.get("target_ids") or ()),
+            "spans": [],
+        }
+        clean_forgets.append(ft_item)
+        clean_data.append(
+            {
+                "id": f"forget:{ft_item['global_id']}",
+                "text": ft_text,
+                "timestamp": ft_item["timestamp"],
+                "metadata": {
+                    "kind": "forget_tombstone",
+                    "global_id": ft_item["global_id"],
+                    "target_ids": ft_item["target_ids"],
+                },
+            }
+        )
+
+    raw_macro = result.get("macro_overview")
+    if isinstance(raw_macro, Mapping):
+        clean_rendered = redact_pii_text(redact_secrets(str(raw_macro.get("rendered_text") or "")))
+        clean_timeline = [
+            {
+                "global_id": ml.get("global_id"),
+                "session_id": ml.get("session_id"),
+                "timestamp": ml.get("timestamp", ""),
+                "text": redact_pii_text(redact_secrets(str(ml.get("text") or ""))),
+            }
+            for ml in (raw_macro.get("timeline") or ())
+            if isinstance(ml, Mapping)
+        ]
+        clean_trees = [
+            {
+                **dict(tr),
+                "label": redact_pii_text(redact_secrets(str(tr.get("label") or ""))),
+            }
+            for tr in (raw_macro.get("trees") or ())
+            if isinstance(tr, Mapping)
+        ]
+        clean_stretches = [
+            {
+                **dict(sr),
+                "summary": redact_pii_text(redact_secrets(str(sr.get("summary") or ""))),
+            }
+            for sr in (raw_macro.get("stretches") or ())
+            if isinstance(sr, Mapping)
+        ]
+        out["macro_overview"] = {
+            "trees": clean_trees,
+            "stretches": clean_stretches,
+            "timeline": clean_timeline,
+            "rendered_text": clean_rendered,
+        }
+        if clean_rendered:
+            clean_data.append(
+                {
+                    "id": "macro:overview",
+                    "text": clean_rendered,
+                    "timestamp": "",
+                    "metadata": {
+                        "kind": "macro_overview",
+                        "tree_count": len(clean_trees),
+                        "stretch_count": len(clean_stretches),
+                        "timeline_count": len(clean_timeline),
+                    },
+                }
+            )
+
     out["summaries"] = clean_summaries
     out["spans"] = []
+    if "standing_blocks" in result or clean_standing:
+        out["standing_blocks"] = clean_standing
+    if "forget_tombstones" in result or clean_forgets:
+        out["forget_tombstones"] = clean_forgets
     out["conflict_pairs"] = [list(pair) for pair in (result.get("conflict_pairs") or ())]
     out["data"] = clean_data
     out["read_tier"] = "abstract_only"
