@@ -649,6 +649,12 @@ class MrMemMcpServer:
                         "Commit a micro-window into TrueSpan v4.1.1 SQLite WAL with scope "
                         "CompileProfile routing, source_kind passthrough, and window_sha256."
                     ),
+                    "annotations": {
+                        "readOnlyHint": False,
+                        "destructiveHint": False,
+                        "idempotentHint": False,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": _with_user(
@@ -688,6 +694,12 @@ class MrMemMcpServer:
                         "Query TrueSpan v4.1.1 whitened Null-Z pure-mechanism readout with "
                         "v4.1_benchmark / v4.1_interactive presets and bitemporal as_of cutoff."
                     ),
+                    "annotations": {
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": _with_user(
@@ -723,6 +735,12 @@ class MrMemMcpServer:
                         "Run zero-LLM consolidate_sleep(), persist SQLite WAL runtime state, "
                         "and execute all 5 SQL verify_integrity() checks."
                     ),
+                    "annotations": {
+                        "readOnlyHint": False,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": _with_user({"as_of": {"type": "string"}}),
@@ -732,6 +750,12 @@ class MrMemMcpServer:
                 {
                     "name": "memory_status",
                     "description": "Inspect MR-Mem TrueSpan v4.1.1 mode, scope, and SQLite health.",
+                    "annotations": {
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {},
@@ -747,6 +771,12 @@ class MrMemMcpServer:
                     "Search MR-Mem long-term memory for a query using elastic Path A readout. "
                     "Reads latest frontier by default (as_of omitted) and filters empty meta."
                 ),
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": _with_user(
@@ -778,6 +808,12 @@ class MrMemMcpServer:
                     "Store new conversation messages or a single note in MR-Mem. "
                     "Accepts Unix ms or timezone-aware ISO-8601 timestamps."
                 ),
+                "annotations": {
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": _with_user(
@@ -830,6 +866,12 @@ class MrMemMcpServer:
                     "Orthogonal V_logic retrieval for troubleshooting, architecture, and "
                     "causal mechanism recall."
                 ),
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": _with_user(
@@ -854,6 +896,12 @@ class MrMemMcpServer:
             {
                 "name": "memory_status",
                 "description": "Inspect MR-Mem connection mode, tenant scope, and runtime health.",
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -870,6 +918,12 @@ class MrMemMcpServer:
                         "Run zero-LLM Stage D sleep consolidation (BitemporalA4RRuntime) "
                         "to refresh cross-session trajectory siblings and surface drift pairs."
                     ),
+                    "annotations": {
+                        "readOnlyHint": False,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": _with_user(
@@ -892,6 +946,12 @@ class MrMemMcpServer:
                         "Irreversible six-layer physical cascade purge by session_id, "
                         "record_ids, or entire user (requires confirm_entire_user=true)."
                     ),
+                    "annotations": {
+                        "readOnlyHint": False,
+                        "destructiveHint": True,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": _with_user(

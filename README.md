@@ -8,6 +8,8 @@
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 
+<!-- mcp-name: io.github.jasonatafricanow/mr-mem -->
+
 **A memory system that keeps what was said as the authority and what it understood as a
 traceable projection.** MR-Mem stores every message as raw evidence, compiles conversations
 into **minimal complete semantic blocks** (**SB**s — enough context to avoid taking words out
@@ -48,26 +50,25 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 
 | | |
 |---|---|
-| **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)), plus public BEAM, PersonaMem-v2, CLBench and CLBench-Life locally |
-| **What is on `main`** | The submitted version plus the first wave of measured post-competition gains: SBs carried with their linked steps, message years written into the readout, and precise readout (dev set 37.1 → 43.1, stable over two answer passes) |
-| **What is on `dev`** | Unified LCE & bidirectional precise readout: calibrated SB granularity with `V_matter` / `V_logic` dual subspaces, `/discover` cross-domain pattern discovery, natural-breakpoint stretch gating, multi-speaker interleaved chats, two-scale spatial skeleton (Path B), and full two-way pointer completion + assistant down-weighting (**33/33 = 100%** deterministic gold raw delivery, −72% long-chat AI noise, **53.45** overall / **60.00** clean E2E on fixed `gemini-4-hydrogen-low` vs P1 36.21 / 42.00, zero recompilation) |
+| **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)); `Synthetic-Life-Quant v1.1.1` (`n = 60`, 120-pack double-blind); frozen Gen-1 `BEAM-100K` (`n = 60`) + `PM2-32K` (`n = 62`) 2-Pass same-ruler audit; `Real-30` (`n = 3` time-cutoff directional compression check); and `Companion-18` (`n = 18` production adversarial regression probe) |
+| **What is on `main` / `dev` (`v0.4.2`)** | Unified `TrueSpan v0.4.2` engine (`main == dev` at release `v0.4.2`): dual-mode host-inline `<mr_mem_proposal>` and full-managed `Stage 1–7` HTTP/MCP service, `source_kind` slicing, `forgets -> is_sealed = 1` physical sealing + on-demand `[FORGET]` tombstones, `contradicts` dual-active reconciliation, whitened null-distribution retrieval with `< 150`-block continuous scaling, independent `standing_blocks` (`<= 1,200c`) slot, `time_from / time_to / include_noop` episodic replay, optional `gemini-decision-1` zero-output abstention bypass (default `off`), `per_user` SQLite WAL isolation, and offline `reembed_truespan_sqlite.py` |
 | **How it got here** | [Research log](docs/DEVLOG.md) — what was built, what was dropped and why |
-| **Design** | [Frozen definitions](docs/LCE_FROZEN.md) · [LCE design](docs/LCE_DESIGN.md) · [technical report](docs/TECHNICAL_REPORT.md) · [v0.4.1 sealed handover & audit](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [Gen-2 config guide](docs/CONFIG_GUIDE_V41.md) |
+| **Design & Audits** | [Frozen definitions](docs/LCE_FROZEN.md) · [Architecture & boundaries](docs/ARCHITECTURE.md) · [Gen-2 config guide (v0.4.2)](docs/CONFIG_GUIDE_V41.md) · [v0.4.1 sealed handover & audit](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122Q same-ruler audit](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [Technical report](docs/TECHNICAL_REPORT.md) |
 
 | Branch | What it holds |
 |---|---|
-| `main` | The submitted version plus the first post-competition baseline |
-| `feat/aml-20261013` | The AML submission, frozen |
-| `dev` | Active trunk (dual-subspace point cloud, two-way precise readout, assistant down-weighting, spatial gathering; experimental switches default off) |
+| `main` | Current measured release trunk (`v0.4.2`), aligned with `dev` at release |
+| `dev` | Active integration trunk (synced with `main` at `v0.4.2`; experimental switches default off) |
+| `feat/aml-20261013` | Frozen AML 2026 Round 2 submission snapshot (historical baseline) |
 
 Scores are development measurements on public data and one official run, not independent
 validation.
 
-## Product Quickstart (v0.2.1)
+## Product Quickstart (v0.4.2)
 
 ### Installation & optional extras
 
-MR-Mem v0.2.1 installs cleanly with zero git dependencies on Python 3.12+:
+MR-Mem `v0.4.2` installs cleanly with zero git dependencies on Python 3.12+:
 
 ```bash
 pip install .                # core package + MrMemClient + mr-mem-mcp
@@ -76,10 +77,18 @@ pip install ".[vector]"      # optional local vector adapters (qdrant-client + f
 pip install ".[dev,aml]"     # development & test tooling (pytest + ruff)
 ```
 
+### Dual integration modalities (Stage 5 inline vs. full-managed TrueSpan)
+
+MR-Mem exposes two explicit integration modalities so hosts do not have to choose between an inline semantic authority and a standalone sidecar engine:
+
+- **Mode A — Host-Driven Inline / Stage 5 Canonical Admission (architecture design choice)**: When a host already runs an online reasoning model (for example Mind-Runtime Body emitting `<mr_mem_proposal>` alongside its turn reply, or a host calling `SemanticAdmissionService.admit` with verified `SourceRef` metadata), the host supplies semantic proposals and MR-Mem executes deterministic `contract.py` set-bijection validation, lifecycle state settlement (`updates`, `contradicts`, `forgets`), and durable admission with zero extra compilation LLM calls on the fast path. Failed or malformed inline proposals degrade cleanly to the incremental compiler fallback.
+- **Mode B — Full-Managed TrueSpan Engine (HTTP `/v1/memory/{add,search,sleep}` & `mr-mem-mcp`)**: When mounted as a standalone sidecar service or MCP server, MR-Mem internally executes `Stage 1–7`: `segmenter.py` `source_kind` slicing (`user_authored`, `pasted_external`, `tool_log`, `longform_essay`) -> cold/hot window compilation and `close_orphan_assistant_evidence` -> SQLite WAL admission (`SQLiteTrueSpanRepository`) -> whitened null-distribution retrieval, independent `standing_blocks` (`<= 1,200c`), on-demand `[FORGET]` tombstones, and episodic time-window replay (`time_from`, `time_to`, `include_spans`, `include_noop`).
+- **Upstream compilation dependency boundary (known limit)**: In Mode B, `raw_fallback_z = 5.30` provides a verbatim safety net for unsealed isolated facts that were not bound to an active SB, but broad zero-lexical-overlap user-profile coverage (such as implicit preference multiple-choice benchmarks) and implicit forget tagging remain bounded by upstream compilation contract quality.
+
 ### CLI entrypoints (`pyproject.toml`)
 
-- **`mr-mem-aml`**: standalone HTTP memory server (container listens on `:8765`). Exposes `GET /health`, `POST /add`, `POST /search`, `POST /discover`, `POST /admin/flush`, `POST /admin/purge`, and read-only export endpoints (`POST /v1/export/memories`, `POST /v1/export/segments`, `POST /v1/export/evidence`) consumed by [Atlas](https://github.com/Jasonatafricanow/Atlas) and [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp).
-- **`mr-mem-mcp`**: standard stdio MCP server (`mr_mem.mcp_server:main`) for direct mounting into external agent hosts.
+- **`mr-mem-aml`**: standalone HTTP memory server (container listens on `:8765`). Supports both Gen-2 `truespan_v41` routes (`POST /v1/memory/add`, `POST /v1/memory/search`, `POST /v1/memory/sleep`, `POST /v1/memory/purge`, `/v1/memory/inspirations/{reserve,consume,release,dismiss}`, `GET /health`) and backward-compatible legacy routes (`POST /add`, `POST /search`, `POST /discover`, `POST /admin/flush`, `POST /admin/purge`, and read-only export endpoints `POST /v1/export/{memories,segments,evidence}` consumed by [Atlas](https://github.com/Jasonatafricanow/Atlas) and [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp)).
+- **`mr-mem-mcp`**: standard stdio MCP server (`mr_mem.mcp_server:main`) supporting both embedded SQLite and remote HTTP `truespan_v41` modes (exposing `memory_add`, `memory_search` with `time_from / time_to / include_spans / include_noop / overview_mode`, and `memory_sleep`).
 
 ### Python & JavaScript SDKs (`MrMemClient`)
 
@@ -88,7 +97,7 @@ Zero-dependency official clients ship in `src/mr_mem/client.py` (Python) and `sd
 ```python
 from mr_mem.client import MrMemClient
 
-client = MrMemClient("http://127.0.0.1:8880", user_id="default", token="<token>")
+client = MrMemClient("http://127.0.0.1:8882", user_id="default", token="<token>")
 client.add_turn("We moved the release window to Friday.", "Noted.", session_id="s-1")
 hits = client.search("When is the release window?", top_k=5)
 ```
@@ -96,7 +105,7 @@ hits = client.search("When is the release window?", top_k=5)
 ```js
 import { MrMemClient } from "./sdk/js/index.mjs";
 
-const client = new MrMemClient({ baseUrl: "http://127.0.0.1:8880", userId: "default", token: "<token>" });
+const client = new MrMemClient({ baseUrl: "http://127.0.0.1:8882", userId: "default", token: "<token>" });
 await client.addTurn("We moved the release window to Friday.", "Noted.", { sessionId: "s-1" });
 const hits = await client.search("When is the release window?", { topK: 5 });
 ```
@@ -106,34 +115,34 @@ const hits = await client.search("When is the release window?", { topK: 5 });
 Build and run the standalone HTTP memory service with the root `Dockerfile` (entrypoint `scripts/container_entrypoint.py`, persistent data volume `/var/lib/mrmem`, port `8765`, built-in `GET /health` healthcheck):
 
 ```bash
-docker build -t mr-mem:0.2.1 .
-docker run -d --name mr-mem \
-  -p 127.0.0.1:8880:8765 \
+docker build -t mrmem-truespan:v0.4.2 .
+docker run -d --name mrmem-truespan \
+  -p 127.0.0.1:8882:8765 \
   -v mrmem-data:/var/lib/mrmem \
   -e MRMEM_AML_TOKEN="<token>" \
-  -e QWEN_PLAN_API_KEY="<compiler-api-key>" \
-  -e DASHSCOPE_API_KEY="<embedding-api-key>" \
+  -e MR_MEM_ENGINE_MODE="truespan_v41" \
+  -e MR_MEM_SQLITE_PATH="/var/lib/mrmem/truespan_v41.sqlite" \
   -e MR_MEM_SCOPE_MODE="per_user" \
-  -e MR_MEM_POLICY_PROFILE="production_assistant" \
-  -e MR_MEM_LINE_PROFILE="elastic" \
-  -e MR_MEM_DECISION="off" \
+  -e MR_MEM_COMPILE_PROFILE="companion" \
+  -e MR_MEM_TRUESPAN_DECISION_MODE="off" \
+  -e HF_HUB_OFFLINE="1" \
   -e MR_MEM_TZ_MINUTES="480" \
-  mr-mem:0.2.1
+  mrmem-truespan:v0.4.2
 ```
 
 | Environment variable | Default / Example | Purpose |
 |---|---|---|
 | `MRMEM_AML_TOKEN` | *(required)* | Bearer token for HTTP API authentication |
-| `QWEN_PLAN_API_KEY` | *(required)* | Compiler model provider API key |
-| `DASHSCOPE_API_KEY` | *(required)* | Embedding provider API key |
-| `MR_MEM_SCOPE_MODE` | `per_user` | Tenant isolation mode applied at startup before key checks |
-| `MR_MEM_POLICY_PROFILE` | `production_assistant` | Retrieval & readout policy profile |
-| `MR_MEM_COMPILE_PROFILE` | `legacy` (`work` / `companion` / `legacy`) | Default compile profile (`work` and `companion` enforce `raw_base=true`; overridable per scope or via `X-MRMem-Compile-Profile`) |
-| `MR_MEM_LINE_PROFILE` | `elastic` | Line readout profile (`elastic` default) |
-| `MR_MEM_DECISION` | `off` | Optional decision reranker switch (`off` / `on`; when `on`, supports `MR_MEM_DECISION_BASE_URL`, `MR_MEM_DECISION_API_KEY_ENV`, `MR_MEM_DECISION_MODEL`) |
+| `MR_MEM_ENGINE_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.2` SQLite WAL engine or legacy AML server |
+| `MR_MEM_SQLITE_PATH` | `/var/lib/mrmem/truespan_v41.sqlite` | SQLite WAL store path for `truespan_v41` mode |
+| `MR_MEM_SCOPE_MODE` | `per_user` | Tenant isolation mode applied at startup before key checks (`per_user` isolates SQLite files and whitening baselines) |
+| `MR_MEM_COMPILE_PROFILE` | `legacy` (`work` / `companion` / `legacy`) | Default compile profile (`work` and `companion` enforce `raw_base=true`; overridable per scope via `MR_MEM_SCOPE_PROFILES_JSON` or `X-MRMem-Compile-Profile`) |
+| `MR_MEM_TRUESPAN_DECISION_MODE` | `off` (`off` / `uncertain` / `always`) | Optional `gemini-decision-1` zero-output abstention & noise filter (default `off` for 100% local zero-egress retrieval) |
+| `MR_MEM_TRUESPAN_DECISION_SMALL_CORPUS_MAX_BLOCKS` | `150` | Active-block threshold below which Gate 0 local blind abstention is disabled so `gemini-decision-1` evaluates candidates directly |
+| `MR_MEM_TRUESPAN_COMPILER_API_KEY` | *(optional Paid Tier key)* | Paid Tier zero-retention API key used only when cloud compilation or `decision_mode=uncertain|always` is explicitly enabled |
+| `MR_MEM_POLICY_PROFILE` | `production_assistant` | Retrieval & readout policy profile (legacy AML mode) |
+| `MR_MEM_LINE_PROFILE` | `elastic` | Line readout profile (`elastic` default in legacy mode) |
 | `MR_MEM_COMPILE_BEFORE_SEARCH` | `true` | Flush pending compile window before serving `/search` (`true` / `false`) |
-| `MR_MEM_SEARCH_CLOSES_TAIL` | `true` | Allow `/search` to close the open background tail window (`true` / `false`) |
-| `MRMEM_COMPILE_CONCURRENCY` | `1` | Max concurrent background compile workers |
 | `MR_MEM_TZ_MINUTES` | `480` | Local timezone offset in minutes (e.g. `480` for UTC+8) |
 
 ## AML 2026: results and cost
@@ -211,14 +220,7 @@ increasing compile cost:
      dropped **72%**, and E2E score reached **53.45** overall / **60.00** on clean items (vs
      P1 36.21 / 42.00).
 
-**Known limits.** 59.78 is the platform's re-score of the submitted run; the post-competition
-changes above were made after the run and are not in that number, so their effect on the
-answer score waits for the next AML round. The weakest areas in the preliminary sub-scores (the leaderboard does not
-publish all of them) are personalization and care (E, 47.21: preference following 48.42,
-background and health 46.28) and deletion and forgetting (D3, 20.00): explicit standing instructions are pinned,
-but health context and implicit preferences stay in ordinary gist-only SBs (without attached
-source text in the submitted run), and forget requests are only split out by keyword rather
-than filtered out of retrieval. Details in [technical report §4.1 and §6.4](docs/TECHNICAL_REPORT.md).
+**Known limits (historical `feat/aml-20261013` snapshot vs. current `TrueSpan v0.4.2`).** 59.78 is the platform's re-score of the frozen `feat/aml-20261013` submission; post-competition changes are not in that score. In that early `feat/aml-20261013` submission, the weakest preliminary sub-scores were personalization and care (E, 47.21: preference following 48.42, background and health 46.28) and deletion and forgetting (D3, 20.00), because forget requests in `feat/aml-20261013` were only split out by keyword rather than hard-filtered at retrieval time (see [technical report §4.1 and §6.4](docs/TECHNICAL_REPORT.md)). In current **`TrueSpan v0.4.2`**, `forgets` enforces physical hard filtering (`is_sealed = 1` on both user source spans and adjacent assistant echoes, blocked across normal retrieval, `raw_fallback_z`, and time-window replay) plus on-demand zero-verbatim third-person `[FORGET]` tombstones; explicit `standing=True` blocks are served in an independent `<= 1,200c` slot evaluated inside `decision_filter`. Unmarked implicit preferences and unflagged forget turns still depend on upstream compilation coverage (see [122Q same-ruler audit §5](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md)).
 
 **Reading the result.** 59.78 on AML Full is 2.5 points from the top five, and both governance
 sub-scores are among the leaders; the spend is a public, reproducible number (¥135 for the
@@ -271,7 +273,7 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 | `tests/` | Contract and regression tests for the above |
 | `docs/` | Design, decisions, reports — start from the [documentation map](docs/README.md) |
 
-## Production Security Dataflow, Trust Boundaries & Language Scope (Gen-2 / TrueSpan v0.4.1)
+## Production Security Dataflow, Economics, Empirical Scope & Open Boundaries (Gen-2 / TrueSpan v0.4.2)
 
 ### Local vs. cloud trust boundary
 
@@ -283,15 +285,31 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
    - **`AuditLedger`**: tamper-evident zero-plaintext SHA-256 hash-chained audit log.
    - **Paid Tier zero-retention requirement**: Any cloud compilation or `gemini-decision-1` deployment handling private conversations must bind a Paid Tier API key with zero data retention.
 
-### Language & embedding model boundary
+### `Gemini Decision 1` (`gemini-decision-1`) billing, no-caching property & break-even economics
 
-- Default retrieval combines `BAAI/bge-small-zh-v1.5` (sliding-window pooled 512d ONNX) with mixed CJK/ASCII BM25 tokenization (`tokenize_mixed`), tuned for Chinese and mixed Chinese/English code, engineering, and daily dialogue corpora.
-- Deployments on pure English or multilingual corpora should replace the embedding model with a matching English or multilingual encoder and run a full recomputation of `embed_vectors` and `corpus_mean_blob` (vectors from different encoders must never be mixed in the same cosine space).
+- **Native API billing property (design fact)**: `gemini-decision-1` evaluates `has_relevant_evidence` and per-candidate `rel_<global_id>` probabilities in one forward pass with **zero output tokens** billed at **`$0.10 / 1M` input tokens**. The Decisions API does **not** support Context Caching or Batch discounts.
+- **Gate 1 local high-significance bypass**: In `uncertain` mode, queries with `max_z >= 6.5` and no explicit temporal/location anchor or verification-question cue skip the cloud call completely (`0` cloud calls, `0 ms` cloud latency). For stores with `active_block_count >= 150`, `fallback_argmax_used == True` also short-circuits locally at Gate 0 (`0` cloud calls); for small stores (`< 150` active blocks), Gate 0 local blind abstention is disabled in `v0.4.2` so `gemini-decision-1` inspects candidates directly.
+- **Measured billing & net break-even threshold (empirical results)**:
+  - Sealed `SLQ-60` (`n = 60`, 1-pass deterministic readout, `1,061` blocks): `uncertain` retained `60/60 (100%)` answerable queries (`SpRec = 0.7425` vs `off 0.7480`, `FullQ = 30/60`) at a total gate bill of **`$0.0228 / 60` queries** (mean ~`3,800` input tok = **`$0.00038`/query**), reducing downstream readout by **`6,437` tok/query** (`19,919 -> 13,482`, `-32.3%`, `734` DAG edges preserved, `0` errors).
+  - Frozen `122Q` (`n = 122`, `v0.4.2 bge-m3`, `uncertain`): total gate bill **`$0.01574 / 122` queries** (`157,369` input tok, `0` errors).
+  - **Net cost break-even**: Under the measured `SLQ-60` reduction (`6,437` downstream tok saved per `$0.00038` gate spend), enabling `uncertain` is net cost-saving whenever the downstream answering model's uncached input price exceeds **`$0.06 / 1M` tokens**.
+
+### Empirical scope labels vs. unverified open boundaries (`v0.4.2`)
+
+- **Empirical measurements (strictly scoped)**:
+  - **`SLQ-60` (`n = 60`, `1,061` blocks, Chinese/bilingual)**: 120-pack double-blind independent judge `82.76%` vs `P1+ 69.64%` (`+13.12 ± 4.19 pp, t = +3.13`), `0/60` stale-claim errors; `v0.4.2` preserves 60/60 bit-identical readout on `N >= 150` stores.
+  - **`Companion-18` (`n = 18`, live 2,702-block store)**: **production deterministic adversarial regression probe** (not a large-scale statistical benchmark) — `v0.4.2` `uncertain` achieves `Abstain F1 = 0.957` (`Answerable 6/6`, `OOD 6/6`, `Adversarial 5/6`; up from `0.909` in `v0.4.1`).
+  - **`Real-30` (`n = 3` time cutoffs)**: **qualitative/directional compression check** (`K3` saves `93.36%` context, `28,433` vs `428,437` tok, while anti-hallucination score `12.5 vs 12.0` does not lose to full-raw stuffing). Private raw personal transcripts remain in the private local repository; only anonymized aggregate metrics and mechanism code are published.
+  - **Frozen Gen-1 `122Q × 2-Pass` same-ruler audit (`BEAM-100K n = 60` + `PM2-32K n = 62`, `gemini-4-hydrogen-low`)**: zero-recompilation 3-tier attribution (`v0.4.1 ZH -> v0.4.2 ZH -> v0.4.2 BAAI/bge-m3`) raised total score from `33.00 / 30.07` to `42.49 / 41.07` (`+9.49 ± 3.56, t = +2.66` / `+11.00 ± 3.57, t = +3.08`) and `43.99 / 44.34` (`+10.99 ± 4.62, t = +2.38` / `+14.27 ± 4.38, t = +3.25`). With offline `BAAI/bge-m3` re-embedding, `BEAM-100K` reached `49.44 / 48.49`, matching `Gen-1 P1 (49.26)` within 2-Pass noise (`|t| <= 0.17`), while the remaining `-18.68 ~ -19.03` gap (`t = -4.16 ~ -4.82`) vs `Gen-1 Arm 10b (63.02)` was isolated to `PM2-32K` broad-profile compilation breadth (`1–2` `standing` blocks / `1.7k–4.0k` chars vs `Arm 10b` `18.0k` chars).
+- **Language, small-corpus & scaling open boundaries (unverified in `v0.4.2`)**:
+  - Default retrieval combines `BAAI/bge-small-zh-v1.5` (sliding-window pooled 512d ONNX) with mixed CJK/ASCII BM25 (`tokenize_mixed`), tuned for Chinese and mixed Chinese/English code, engineering, and daily dialogue corpora. Pure-English or multilingual deployments must switch to a matching encoder and run full offline recomputation of `embed_vectors` and `corpus_mean_blob` (`scripts/reembed_truespan_sqlite.py`); vectors from different encoders must never be mixed in one cosine space.
+  - The `v0.4.2` `< 150`-block continuous scaling (`b_floor * ln(max(N, 2)) / ln(150)`) and offline `BAAI/bge-m3` vector recomputation have so far been verified **only** on five hundred-block-scale (`89–111` active blocks) pure-English stores (`BEAM-100K` / `PM2-32K`). **Not yet grid-scanned or empirically verified**: Chinese-English cross-lingual retrieval attenuation, monotonicity across the `50 -> 1,000` block transition band, and generalization across other multilingual encoders.
 
 ### Path A vs. Path B maturity status
 
-- **Path A (trusted long-horizon evidence retrieval, bitemporal state governance & abstention gate)**: sealed and production-verified through `MR-Mem v0.4.1` (`TrueSpan v4.1.1 / v0.4.x`).
+- **Path A (trusted long-horizon evidence retrieval, bitemporal state governance & abstention gate)**: sealed and production-verified through `MR-Mem v0.4.2`.
 - **Path B (sleep-time cross-session cognitive growth, `Stretch` projection & active inspiration)**: hard-gated skeleton (`H1–H4` zero-LLM filters, atomic lease state machine) landed and currently in live natural-traffic silent observation.
+- Formal system dynamics, temporal-poisoning assumptions, single-agent dual-active conflicts vs. multi-agent false-consensus isolation, and salience/ranking/metabolism decoupling are specified in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Architecture
 
@@ -311,7 +329,7 @@ deployment in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 - [Host 用户与 SourceRef 接入契约](docs/WORKBENCH_HOST_CONTRACT.md)
 - [WorkBench 总体业务蓝图](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/PROJECT_BLUEPRINT.md)
 
-In v0.2.1, [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) integrates directly with MR-Mem's `POST /add` and `POST /search` contract via its grant-checked `MemoryBridge`, and ships a unified Docker Compose stack (`deploy/compose.stack.yaml`) wiring MR-Mem alongside Mind-Runtime, WorkBench, Atlas, and Facetide. MemoryCore's frozen architecture remains unchanged.
+In `v0.4.2`, [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) integrates directly with MR-Mem's `truespan_v41` (`/v1/memory/{add,search,sleep}`) and legacy (`/add`, `/search`) contracts via its grant-checked `MemoryBridge`, while [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) connects through `MrMemClient` (`api_mode="truespan_v41"`) and `TrueSpanInspirationPort` (see Mind-Runtime's [docs/mr-mem-core.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/mr-mem-core.md)). Multi-agent deployments must isolate write namespaces (`agent:<id>:*` or dedicated `per_user` SQLite files) and use read-only or `read_tier="abstract_only"` grants for cross-agent sharing. MemoryCore's frozen architecture remains unchanged.
 
 ## Companion Suite (Full-Stack Deployment)
 

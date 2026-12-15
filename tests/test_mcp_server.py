@@ -99,6 +99,9 @@ def test_mcp_embedded_zero_key_chinese_lock_and_purge_gate(tmp_path: Path, monke
     assert tool_names == ["memory_search", "memory_add", "memory_discover", "memory_status"]
     for t in tools:
         assert "user_id" not in t["inputSchema"]["properties"]
+        ann = t.get("annotations") or {}
+        for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert isinstance(ann.get(hint), bool), f"{t['name']}.{hint} must be bool"
 
     add_res = json.loads(by_id[4]["result"]["content"][0]["text"])
     assert by_id[4]["result"]["isError"] is False
