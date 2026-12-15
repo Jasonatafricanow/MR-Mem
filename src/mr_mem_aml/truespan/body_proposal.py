@@ -1182,7 +1182,7 @@ def _classify_contract_violation_reason(errors: Sequence[str]) -> str:
     if "simultaneously `updates`" in joined and "`contradicts`" in joined:
         return "updates_contradicts_collision"
     if "bijection mismatch" in joined:
-        return "analysis_json_bijection_mismatch"
+        return "contract_bijection_violation"
     if "Substantive user span coverage" in joined:
         return "insufficient_user_span_coverage"
     if "atomic ceiling" in joined:
@@ -1550,10 +1550,44 @@ def proposal_from_compiled_wire(
     return BodySemanticProposal(items=tuple(items))
 
 
+INLINE_PROPOSAL_CANONICAL_REASONS: tuple[str, ...] = (
+    "no_inline_proposal",
+    "invalid_proposal_schema",
+    "noop_forbidden_commit_violation",
+    "contract_bijection_violation",
+)
+
+
+def build_inline_proposal_telemetry(proposal_telemetry: Mapping[str, Any]) -> dict[str, Any]:
+    """Build structured ``telemetry.inline_proposal`` observability snapshot for ``GET /health``."""
+    admitted_fast = int(proposal_telemetry.get("body_inline_zero_llm", 0))
+    admitted_repair = int(proposal_telemetry.get("body_inline_repaired_zero_llm", 0))
+    fallback_total = int(proposal_telemetry.get("compiler_fallback", 0))
+    raw_reasons = proposal_telemetry.get("fallback_reasons") or {}
+    by_reason: dict[str, int] = {k: 0 for k in INLINE_PROPOSAL_CANONICAL_REASONS}
+    for raw_k, raw_v in raw_reasons.items():
+        key = str(raw_k).strip()
+        if not key:
+            continue
+        if key == "analysis_json_bijection_mismatch":
+            key = "contract_bijection_violation"
+        by_reason[key] = int(by_reason.get(key, 0)) + int(raw_v)
+    denom = admitted_fast + admitted_repair + fallback_total
+    fast_rate = round((admitted_fast + admitted_repair) / denom, 4) if denom > 0 else 0.0
+    return {
+        "admitted_fast_path": admitted_fast,
+        "admitted_auto_repair": admitted_repair,
+        "fallback_total": fallback_total,
+        "fast_path_rate": fast_rate,
+        "by_reason": by_reason,
+    }
+
+
 __all__ = [
     "ADMISSION_PATH_FALLBACK",
     "ADMISSION_PATH_FAST",
     "ADMISSION_PATH_REPAIRED",
+    "INLINE_PROPOSAL_CANONICAL_REASONS",
     "PIGGYBACK_STATIC_PREFIX_END",
     "PROPOSAL_CLOSE_TAG",
     "PROPOSAL_OPEN_TAG",
@@ -1566,6 +1600,7 @@ __all__ = [
     "admit_or_fallback",
     "build_body_piggyback_instruction",
     "build_body_piggyback_static_prefix",
+    "build_inline_proposal_telemetry",
     "estimate_prompt_tokens",
     "extract_and_strip_body_proposal",
     "parse_body_proposal",

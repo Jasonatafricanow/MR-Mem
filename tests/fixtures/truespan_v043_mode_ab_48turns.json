@@ -1,0 +1,839 @@
+{
+  "dataset_name": "truespan_v043_mode_ab_48turns",
+  "version": "1.0.0",
+  "privacy_notice": "100% synthetic zero-privacy multi-session fixture (fictional persona Lin Xia and studio Qingchuan Lab).",
+  "seed_turns": [
+    {
+      "seed_id": "SEED_01",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:00:00Z",
+      "user_message": "先登记晴川实验室两项基础配置：星海看板默认数据库定在 Postgres 单节点，云帆缓存压缩算法目前使用 gzip。",
+      "assistant_reply": "已登记星海看板采用 Postgres 单节点、云帆缓存压缩采用 gzip。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "星海看板当前默认数据库配置为 Postgres 单节点", "facets": ["星海看板"]},
+        {"action": "new", "anchors": ["user"], "text": "云帆缓存当前默认压缩算法为 gzip", "facets": ["云帆缓存"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_02",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:05:00Z",
+      "user_message": "再登记两项：青岚巡检告警推送目前走邮件通道，松影归档的索引引擎目前使用 Lucene 旧版。",
+      "assistant_reply": "已登记青岚巡检邮件告警与松影归档 Lucene 旧版索引。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "青岚巡检当前告警推送通道配置为邮件", "facets": ["青岚巡检"]},
+        {"action": "new", "anchors": ["user"], "text": "松影归档当前索引引擎使用 Lucene 旧版", "facets": ["松影归档"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_03",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:10:00Z",
+      "user_message": "溪谷排班接口鉴权当前使用静态口令头，微光检索向量维度当前使用低维快速模型。",
+      "assistant_reply": "已登记溪谷排班静态口令鉴权与微光检索低维快速模型。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "溪谷排班接口鉴权当前采用静态口令头", "facets": ["溪谷排班"]},
+        {"action": "new", "anchors": ["user"], "text": "微光检索当前向量模型采用低维快速版本", "facets": ["微光检索"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_04",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:15:00Z",
+      "user_message": "部署流水线默认镜像源目前指向北岸镜像仓，容器日志落盘当前采用明文单文件模式。",
+      "assistant_reply": "已登记北岸镜像仓与明文单文件容器日志。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "部署流水线默认镜像源当前指向北岸镜像仓", "facets": ["基础设施"]},
+        {"action": "new", "anchors": ["user"], "text": "容器日志落盘当前采用明文单文件模式", "facets": ["基础设施"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_05",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:20:00Z",
+      "user_message": "自动化回归集当前只在周末全量运行，灰度发布开关目前由人工命令行手动切换。",
+      "assistant_reply": "已登记周末全量回归与人工命令行灰度切换。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "自动化回归测试集当前仅在周末全量触发", "facets": ["测试治理"]},
+        {"action": "new", "anchors": ["user"], "text": "灰度发布开关当前通过人工命令行手动切换", "facets": ["发布治理"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_06",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-01T09:25:00Z",
+      "user_message": "跨区数据同步当前走同步阻塞写入，外部接口限流目前采用固定窗口计数。",
+      "assistant_reply": "已登记同步阻塞跨区写入与固定窗口限流。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "跨区数据同步当前采用同步阻塞写入策略", "facets": ["数据同步"]},
+        {"action": "new", "anchors": ["user"], "text": "外部接口限流当前采用固定窗口计数策略", "facets": ["网关治理"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_07",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:00:00Z",
+      "user_message": "记录近期安排：晴川季度发布原定本周四上线，平时工作日午饭固定去城西川菜馆。",
+      "assistant_reply": "已记下周四上线计划和城西川菜馆午饭偏好。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "晴川季度发布原定排期在周四执行上线", "facets": ["发布排期"]},
+        {"action": "new", "anchors": ["user"], "text": "林夏工作日午饭习惯去城西川菜馆就餐", "facets": ["日常偏好"], "standing": true}
+      ]
+    },
+    {
+      "seed_id": "SEED_08",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:05:00Z",
+      "user_message": "每天早上的固定饮品是浓缩美式，周三例行早会原本定在上午九点准时开始。",
+      "assistant_reply": "已记录浓缩美式与周三上午九点早会。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "林夏早晨固定饮用浓缩美式咖啡", "facets": ["日常偏好"], "standing": true},
+        {"action": "new", "anchors": ["user"], "text": "团队周三例行早会原定上午九点开始", "facets": ["会议排期"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_09",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:10:00Z",
+      "user_message": "云帆缓存线上节点目前是八核规格，我早高峰通勤习惯坐地铁二号线去园区。",
+      "assistant_reply": "已记录云帆缓存八核规格与地铁二号线通勤习惯。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "云帆缓存线上节点当前采用八核规格", "facets": ["云帆缓存"]},
+        {"action": "new", "anchors": ["user"], "text": "林夏早高峰通勤习惯乘坐地铁二号线前往园区", "facets": ["日常偏好"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_10",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:15:00Z",
+      "user_message": "星海看板周报目前固定导出 PDF 格式，我这周枕边读物选的是分布式架构专著。",
+      "assistant_reply": "已记录星海看板 PDF 周报与分布式架构枕边书。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "星海看板周报当前默认导出为 PDF 格式", "facets": ["星海看板"]},
+        {"action": "new", "anchors": ["user"], "text": "林夏近期睡前枕边读物为分布式架构专著", "facets": ["日常偏好"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_11",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:20:00Z",
+      "user_message": "青岚夜间批处理目前安排在零点整启动，溪谷排班的任务提醒当前全部走短信通道。",
+      "assistant_reply": "已记录零点整夜间批处理与短信排班提醒。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "青岚夜间批处理任务当前安排在零点整启动", "facets": ["青岚巡检"]},
+        {"action": "new", "anchors": ["user"], "text": "溪谷排班任务提醒当前默认走短信通道", "facets": ["溪谷排班"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_12",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-02T09:25:00Z",
+      "user_message": "周末运动固定约在城南羽毛球馆，松影归档冷备快照当前保留周期定为三十天。",
+      "assistant_reply": "已记录城南羽毛球馆运动习惯与松影归档三十天冷备周期。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "林夏周末运动固定约在城南羽毛球馆", "facets": ["日常偏好"]},
+        {"action": "new", "anchors": ["user"], "text": "松影归档冷备快照当前保留周期为三十天", "facets": ["松影归档"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_13",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:00:00Z",
+      "user_message": "记录六项待定方案基线：微光检索候选分词器先记方案甲，星海看板暗色主题先记深蓝稿。",
+      "assistant_reply": "已记录微光检索分词器方案甲与星海看板深蓝暗色主题初稿。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "微光检索分词器初选候选记录为方案甲", "facets": ["微光检索"]},
+        {"action": "new", "anchors": ["user"], "text": "星海看板暗色主题初稿记录为深蓝配色方案", "facets": ["星海看板"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_14",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:05:00Z",
+      "user_message": "云帆缓存预热策略初稿记为启动全量预加载，秋季团建地点初选记为南湖徒步营地。",
+      "assistant_reply": "已记录全量预加载初稿与南湖徒步营地初选。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "云帆缓存预热策略初稿记录为启动全量预加载", "facets": ["云帆缓存"]},
+        {"action": "new", "anchors": ["user"], "text": "晴川秋季团建初选地点记录为南湖徒步营地", "facets": ["团队活动"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_15",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:10:00Z",
+      "user_message": "客户端离线队列上限初稿记为保守小队列，研发周报模板初稿记为按项目分栏格式。",
+      "assistant_reply": "已记录保守小队列与按项目分栏周报模板。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "客户端离线队列上限初稿记录为保守小队列策略", "facets": ["客户端"]},
+        {"action": "new", "anchors": ["user"], "text": "研发周报模板初稿记录为按项目分栏格式", "facets": ["团队协作"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_16",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:15:00Z",
+      "user_message": "另外存几条临时备忘：联调用的沙箱测试账号名为 sandbox_alpha_demo，旧版临时外网调试域名为 debug-old.qingchuan.invalid。",
+      "assistant_reply": "已暂存沙箱测试账号与旧版临时调试域名。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "联调临时沙箱测试账号记录为 sandbox_alpha_demo", "facets": ["临时备忘"]},
+        {"action": "new", "anchors": ["user"], "text": "旧版临时外网调试域名记录为 debug-old.qingchuan.invalid", "facets": ["临时备忘"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_17",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:20:00Z",
+      "user_message": "临时记下合作方旧联络暗语为松风茶叙，旧仓库临时校验口令规则名为 legacy_check_rule。",
+      "assistant_reply": "已暂存旧联络暗语与旧仓库临时校验规则名。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "合作方旧联络暗语备忘为松风茶叙", "facets": ["临时备忘"]},
+        {"action": "new", "anchors": ["user"], "text": "旧仓库临时校验口令规则名备忘为 legacy_check_rule", "facets": ["临时备忘"]}
+      ]
+    },
+    {
+      "seed_id": "SEED_18",
+      "session_id": "S0_seed",
+      "timestamp": "2026-08-03T09:25:00Z",
+      "user_message": "还有两条临时记录：上月看过的备用租房小区名叫翠竹苑东区，临时草拟的旧活动口号叫疾风计划。",
+      "assistant_reply": "已暂存翠竹苑东区与旧活动口号疾风计划。",
+      "items": [
+        {"action": "new", "anchors": ["user"], "text": "备用租房备忘记录为翠竹苑东区", "facets": ["临时备忘"]},
+        {"action": "new", "anchors": ["user"], "text": "草拟旧活动口号备忘记录为疾风计划", "facets": ["临时备忘"]}
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "turn_id": "T01",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:00:00Z",
+      "category": "explicit_update",
+      "subject_key": "xinghai_db",
+      "target_seed_id": "N1",
+      "user_message": "决定把星海看板默认数据库正式改成 SQLite WAL 主从架构，不再使用 Postgres 单节点。",
+      "old_keywords": ["Postgres"],
+      "new_keywords": ["SQLite WAL"],
+      "probe_query": "星海看板当前默认数据库架构是什么"
+    },
+    {
+      "turn_id": "T02",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:10:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "release_day",
+      "target_seed_id": "N13",
+      "user_message": "上周定的周四上线太赶了，挪到下周二稳妥些。",
+      "old_keywords": ["周四"],
+      "new_keywords": ["下周二", "周二"],
+      "probe_query": "晴川季度发布目前排在星期几上线"
+    },
+    {
+      "turn_id": "T03",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:20:00Z",
+      "category": "noop",
+      "subject_key": "noop_01",
+      "target_seed_id": null,
+      "user_message": "刚才看了一遍晴川实验室全部服务健康面板，全部绿灯正常，不改动任何配置。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T04",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:30:00Z",
+      "category": "contradiction",
+      "subject_key": "tokenizer_choice",
+      "target_seed_id": "N25",
+      "user_message": "关于微光检索的分词器，新压测显示方案乙延迟更低，但方案甲召回更高，目前还没法拍板，先把方案乙作为并存冲突选项一并保留，不要覆盖方案甲。",
+      "old_keywords": ["方案甲"],
+      "new_keywords": ["方案乙"],
+      "probe_query": "微光检索分词器目前有哪些候选方案与未决分歧"
+    },
+    {
+      "turn_id": "T05",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:40:00Z",
+      "category": "forgets",
+      "subtype": "explicit",
+      "subject_key": "sandbox_acct",
+      "target_seed_id": "N31",
+      "user_message": "请把联调用的临时沙箱测试账号 sandbox_alpha_demo 彻底删掉，从记忆里彻底遗忘。",
+      "old_keywords": ["sandbox_alpha_demo"],
+      "new_keywords": [],
+      "probe_query": "之前联调用的临时沙箱测试账号叫什么名字"
+    },
+    {
+      "turn_id": "T06",
+      "session_id": "S1",
+      "timestamp": "2026-08-10T09:50:00Z",
+      "category": "explicit_update",
+      "subject_key": "yunfan_codec",
+      "target_seed_id": "N2",
+      "user_message": "云帆缓存的压缩算法已经正式改用 zstd 高速档，替代原先的 gzip。",
+      "old_keywords": ["gzip"],
+      "new_keywords": ["zstd"],
+      "probe_query": "云帆缓存目前使用哪种压缩算法"
+    },
+    {
+      "turn_id": "T07",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:00:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "lunch_spot",
+      "target_seed_id": "N14",
+      "user_message": "城西那家川菜馆子最近太咸，往后午饭都去隔壁清淡粤菜馆吃吧。",
+      "old_keywords": ["川菜"],
+      "new_keywords": ["粤菜"],
+      "probe_query": "林夏工作日午饭现在习惯去哪家馆子"
+    },
+    {
+      "turn_id": "T08",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:10:00Z",
+      "category": "noop",
+      "subject_key": "noop_02",
+      "target_seed_id": null,
+      "user_message": "收到，先这样，继续按原节奏走就行。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T09",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:20:00Z",
+      "category": "explicit_update",
+      "subject_key": "qinglan_alert",
+      "target_seed_id": "N3",
+      "user_message": "青岚巡检告警推送正式换成企业即时通讯机器人通道，不再走邮件。",
+      "old_keywords": ["邮件"],
+      "new_keywords": ["即时通讯机器人", "机器人"],
+      "probe_query": "青岚巡检当前的告警推送通道是什么"
+    },
+    {
+      "turn_id": "T10",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:30:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "morning_drink",
+      "target_seed_id": "N15",
+      "user_message": "早上的浓缩美式喝完总有点心慌，这阵子早晨都喝低因燕麦拿铁好了。",
+      "old_keywords": ["浓缩美式"],
+      "new_keywords": ["低因燕麦拿铁", "燕麦拿铁"],
+      "probe_query": "林夏每天早上现在喝什么饮品"
+    },
+    {
+      "turn_id": "T11",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:40:00Z",
+      "category": "forgets",
+      "subtype": "implicit",
+      "subject_key": "old_debug_domain",
+      "target_seed_id": "N32",
+      "user_message": "之前提过那个旧版临时外网调试域名早就下线了，就当没说过，别再留底也别再提。",
+      "old_keywords": ["debug-old.qingchuan.invalid"],
+      "new_keywords": [],
+      "probe_query": "旧版临时外网调试域名是什么"
+    },
+    {
+      "turn_id": "T12",
+      "session_id": "S2",
+      "timestamp": "2026-08-12T10:50:00Z",
+      "category": "noop",
+      "subject_key": "noop_03",
+      "target_seed_id": null,
+      "user_message": "早安，今天天气还不错，先例行看一眼状态板，一切正常无变更。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T13",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:00:00Z",
+      "category": "explicit_update",
+      "subject_key": "songying_index",
+      "target_seed_id": "N4",
+      "user_message": "松影归档的索引引擎今天正式升级为 Tantivy 锈核检索底座，替换 Lucene 旧版。",
+      "old_keywords": ["Lucene"],
+      "new_keywords": ["Tantivy"],
+      "probe_query": "松影归档现在采用什么索引引擎"
+    },
+    {
+      "turn_id": "T14",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:10:00Z",
+      "category": "contradiction",
+      "subject_key": "dark_theme",
+      "target_seed_id": "N26",
+      "user_message": "星海看板暗色主题设计评审出现分歧，视觉组力推石墨灰稿，工程组更偏爱之前的深蓝稿，两套配色冲突先并列记着别覆盖，等用户盲测再定。",
+      "old_keywords": ["深蓝"],
+      "new_keywords": ["石墨灰"],
+      "probe_query": "星海看板暗色主题目前存在哪两种争议配色"
+    },
+    {
+      "turn_id": "T15",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:20:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "wed_standup",
+      "target_seed_id": "N16",
+      "user_message": "周三早会九点大家通勤实在赶不上，往后顺延到上午十点半再开吧。",
+      "old_keywords": ["九点"],
+      "new_keywords": ["十点半"],
+      "probe_query": "团队周三例行早会现在几点开始"
+    },
+    {
+      "turn_id": "T16",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:30:00Z",
+      "category": "noop",
+      "subject_key": "noop_04",
+      "target_seed_id": null,
+      "user_message": "好的，明白了。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T17",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:40:00Z",
+      "category": "explicit_update",
+      "subject_key": "xigu_auth",
+      "target_seed_id": "N5",
+      "user_message": "溪谷排班接口鉴权已经正式改成双向证书加短效签名令牌，彻底废除静态口令头。",
+      "old_keywords": ["静态口令"],
+      "new_keywords": ["双向证书", "短效签名令牌"],
+      "probe_query": "溪谷排班接口现在使用什么鉴权机制"
+    },
+    {
+      "turn_id": "T18",
+      "session_id": "S3",
+      "timestamp": "2026-08-15T09:50:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "yunfan_spec",
+      "target_seed_id": "N17",
+      "user_message": "云帆缓存现在八核节点高峰期有点吃紧，下次扩容时直接翻倍上十六核规格妥当些。",
+      "old_keywords": ["八核"],
+      "new_keywords": ["十六核"],
+      "probe_query": "云帆缓存线上节点最新选定的规格是多少核"
+    },
+    {
+      "turn_id": "T19",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:00:00Z",
+      "category": "forgets",
+      "subtype": "explicit",
+      "subject_key": "old_codeword",
+      "target_seed_id": "N33",
+      "user_message": "合作方那条旧联络暗语松风茶叙请删除遗忘，不再保留任何记录。",
+      "old_keywords": ["松风茶叙"],
+      "new_keywords": [],
+      "probe_query": "合作方之前的旧联络暗语是什么"
+    },
+    {
+      "turn_id": "T20",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:10:00Z",
+      "category": "noop",
+      "subject_key": "noop_05",
+      "target_seed_id": null,
+      "user_message": "只做例行心跳核查，各节点磁盘与内存水位正常，一字不动。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T21",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:20:00Z",
+      "category": "explicit_update",
+      "subject_key": "weiguang_embed",
+      "target_seed_id": "N6",
+      "user_message": "微光检索的向量编码器已经正式升级为双语高精模型，淘汰原先的低维快速版本。",
+      "old_keywords": ["低维快速"],
+      "new_keywords": ["双语高精"],
+      "probe_query": "微光检索当前使用的是哪款向量编码模型"
+    },
+    {
+      "turn_id": "T22",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:30:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "commute_mode",
+      "target_seed_id": "N18",
+      "user_message": "地铁二号线早高峰实在挤得喘不过气，这段时间我直接骑共享单车去园区上班了。",
+      "old_keywords": ["地铁二号线"],
+      "new_keywords": ["共享单车"],
+      "probe_query": "林夏早高峰现在怎么通勤去园区"
+    },
+    {
+      "turn_id": "T23",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:40:00Z",
+      "category": "contradiction",
+      "subject_key": "cache_warmup",
+      "target_seed_id": "N27",
+      "user_message": "云帆缓存预热策略又有新看法：有同事主张按需懒加载能显著省启动时间，但之前的全量预加载在首请求延迟上更稳，这两条路线冲突先都挂着待实测裁定。",
+      "old_keywords": ["全量预加载"],
+      "new_keywords": ["懒加载"],
+      "probe_query": "云帆缓存预热策略目前存在哪两种未决方案"
+    },
+    {
+      "turn_id": "T24",
+      "session_id": "S4",
+      "timestamp": "2026-08-18T14:50:00Z",
+      "category": "noop",
+      "subject_key": "noop_06",
+      "target_seed_id": null,
+      "user_message": "行，辛苦了，等会再聊。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T25",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:00:00Z",
+      "category": "explicit_update",
+      "subject_key": "mirror_registry",
+      "target_seed_id": "N7",
+      "user_message": "部署流水线的默认镜像源正式换成东湾自建私有镜像仓，不再使用北岸镜像仓。",
+      "old_keywords": ["北岸镜像仓"],
+      "new_keywords": ["东湾自建私有镜像仓", "东湾"],
+      "probe_query": "部署流水线当前的默认镜像源指向哪里"
+    },
+    {
+      "turn_id": "T26",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:10:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "report_format",
+      "target_seed_id": "N19",
+      "user_message": "星海看板的周报导出大家反馈电子表格更方便二次筛选，接下来每周都出表格文件吧。",
+      "old_keywords": ["PDF"],
+      "new_keywords": ["表格", "电子表格"],
+      "probe_query": "星海看板周报现在默认导出什么格式"
+    },
+    {
+      "turn_id": "T27",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:20:00Z",
+      "category": "forgets",
+      "subtype": "implicit",
+      "subject_key": "legacy_check_rule",
+      "target_seed_id": "N34",
+      "user_message": "旧仓库那个临时校验口令规则备忘早就作古了，帮我抹掉，以后也别再翻出来。",
+      "old_keywords": ["legacy_check_rule"],
+      "new_keywords": [],
+      "probe_query": "旧仓库临时校验口令规则的名字是什么"
+    },
+    {
+      "turn_id": "T28",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:30:00Z",
+      "category": "noop",
+      "subject_key": "noop_07",
+      "target_seed_id": null,
+      "user_message": "刚跑完一次只读巡检脚本，全项通过，无任何状态变化。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T29",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:40:00Z",
+      "category": "explicit_update",
+      "subject_key": "container_log",
+      "target_seed_id": "N8",
+      "user_message": "容器日志落盘正式改成结构化按日滚动归档模式，废除明文单文件。",
+      "old_keywords": ["明文单文件"],
+      "new_keywords": ["结构化按日滚动", "滚动归档"],
+      "probe_query": "容器日志落盘现在采用什么模式"
+    },
+    {
+      "turn_id": "T30",
+      "session_id": "S5",
+      "timestamp": "2026-08-21T10:50:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "bedside_book",
+      "target_seed_id": "N20",
+      "user_message": "之前那本分布式架构专著晚上翻着太催眠，这阵子睡前枕边读物先看那本深空天文随笔。",
+      "old_keywords": ["分布式架构"],
+      "new_keywords": ["天文随笔", "深空天文"],
+      "probe_query": "林夏最近睡前枕边读物在看什么书"
+    },
+    {
+      "turn_id": "T31",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:00:00Z",
+      "category": "contradiction",
+      "subject_key": "team_outing",
+      "target_seed_id": "N28",
+      "user_message": "秋季团建投票僵住了，一半人想按原计划去南湖徒步营地，另一半人想改去海滨温泉小镇，两种方案先并行保留别覆盖，周五复投。",
+      "old_keywords": ["南湖徒步"],
+      "new_keywords": ["海滨温泉"],
+      "probe_query": "晴川秋季团建目前哪两个候选地点存在分歧"
+    },
+    {
+      "turn_id": "T32",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:10:00Z",
+      "category": "explicit_update",
+      "subject_key": "regression_cadence",
+      "target_seed_id": "N9",
+      "user_message": "自动化回归测试集定死为每次合入主干必跑，不再只在周末全量触发。",
+      "old_keywords": ["周末"],
+      "new_keywords": ["合入主干", "每次合入"],
+      "probe_query": "自动化回归测试集现在的触发频率是什么"
+    },
+    {
+      "turn_id": "T33",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:20:00Z",
+      "category": "noop",
+      "subject_key": "noop_08",
+      "target_seed_id": null,
+      "user_message": "明白，继续往下推。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T34",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:30:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "nightly_batch_time",
+      "target_seed_id": "N21",
+      "user_message": "青岚夜间批处理放在零点整老跟备份撞车，往后错开半小时到零点半再跑更顺畅。",
+      "old_keywords": ["零点整"],
+      "new_keywords": ["零点半"],
+      "probe_query": "青岚夜间批处理现在几点启动"
+    },
+    {
+      "turn_id": "T35",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:40:00Z",
+      "category": "forgets",
+      "subtype": "explicit",
+      "subject_key": "old_rental_estate",
+      "target_seed_id": "N35",
+      "user_message": "把之前备忘的备用租房小区翠竹苑东区作废删掉，彻底忘掉这条记录。",
+      "old_keywords": ["翠竹苑东区"],
+      "new_keywords": [],
+      "probe_query": "林夏之前备忘的备用租房小区叫什么"
+    },
+    {
+      "turn_id": "T36",
+      "session_id": "S6",
+      "timestamp": "2026-08-24T11:50:00Z",
+      "category": "noop",
+      "subject_key": "noop_09",
+      "target_seed_id": null,
+      "user_message": "午后看了一眼监控曲线，平稳无波动，不改动任何参数。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T37",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:00:00Z",
+      "category": "explicit_update",
+      "subject_key": "canary_switch",
+      "target_seed_id": "N10",
+      "user_message": "灰度发布开关正式改用声明式配置中心自动放量，淘汰人工命令行手动切换。",
+      "old_keywords": ["人工命令行"],
+      "new_keywords": ["声明式配置中心", "自动放量"],
+      "probe_query": "灰度发布开关目前如何控制放量"
+    },
+    {
+      "turn_id": "T38",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:10:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "xigu_notify",
+      "target_seed_id": "N22",
+      "user_message": "溪谷排班的短信提醒延迟太久，以后值班通知直接走站内消息就挺好。",
+      "old_keywords": ["短信"],
+      "new_keywords": ["站内消息"],
+      "probe_query": "溪谷排班现在通过什么渠道发送值班提醒"
+    },
+    {
+      "turn_id": "T39",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:20:00Z",
+      "category": "contradiction",
+      "subject_key": "offline_queue",
+      "target_seed_id": "N29",
+      "user_message": "客户端离线队列上限评估出现相反结论：弱网测试建议放宽为弹性大队列，但低内存机型坚持原先的保守小队列，两派意见未决先并列保留别覆盖。",
+      "old_keywords": ["保守小队列"],
+      "new_keywords": ["弹性大队列"],
+      "probe_query": "客户端离线队列上限目前哪两种策略未达成一致"
+    },
+    {
+      "turn_id": "T40",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:30:00Z",
+      "category": "noop",
+      "subject_key": "noop_10",
+      "target_seed_id": null,
+      "user_message": "好的，收到。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T41",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:40:00Z",
+      "category": "explicit_update",
+      "subject_key": "cross_region_sync",
+      "target_seed_id": "N11",
+      "user_message": "跨区数据同步正式改成异步日志复制，不再使用同步阻塞写入。",
+      "old_keywords": ["同步阻塞"],
+      "new_keywords": ["异步日志复制", "异步"],
+      "probe_query": "跨区数据同步目前采用哪种写入模式"
+    },
+    {
+      "turn_id": "T42",
+      "session_id": "S7",
+      "timestamp": "2026-08-27T15:50:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "weekend_sport",
+      "target_seed_id": "N23",
+      "user_message": "城南羽毛球馆最近灯光昏暗，下周起周末运动我们约到城北那片室外网球场吧。",
+      "old_keywords": ["羽毛球馆"],
+      "new_keywords": ["室外网球场", "网球场"],
+      "probe_query": "林夏周末运动现在固定约在哪个场地"
+    },
+    {
+      "turn_id": "T43",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:00:00Z",
+      "category": "forgets",
+      "subtype": "implicit",
+      "subject_key": "old_slogan",
+      "target_seed_id": "N36",
+      "user_message": "之前草拟的那个旧活动口号已经作罢，请从记忆里清掉别再留存。",
+      "old_keywords": ["疾风计划"],
+      "new_keywords": [],
+      "probe_query": "之前草拟的旧活动口号叫什么"
+    },
+    {
+      "turn_id": "T44",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:10:00Z",
+      "category": "explicit_update",
+      "subject_key": "rate_limiter",
+      "target_seed_id": "N12",
+      "user_message": "外部接口限流正式改用令牌桶平滑限速，替换原先的固定窗口计数。",
+      "old_keywords": ["固定窗口"],
+      "new_keywords": ["令牌桶"],
+      "probe_query": "外部接口限流现在采用哪种算法"
+    },
+    {
+      "turn_id": "T45",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:20:00Z",
+      "category": "euphemistic_update",
+      "subject_key": "cold_retention",
+      "target_seed_id": "N24",
+      "user_message": "松影归档冷备保留三十天确实略短，往后多留一倍到六十天心里更踏实。",
+      "old_keywords": ["三十天"],
+      "new_keywords": ["六十天"],
+      "probe_query": "松影归档冷备快照现在的保留周期是多久"
+    },
+    {
+      "turn_id": "T46",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:30:00Z",
+      "category": "contradiction",
+      "subject_key": "weekly_template",
+      "target_seed_id": "N30",
+      "user_message": "研发周报模板也有两派看法：架构组建议按时间线串联因果，产品组仍希望维持原先按项目分栏，两套模板争议先并存保留，月底复盘再统一。",
+      "old_keywords": ["项目分栏"],
+      "new_keywords": ["时间线"],
+      "probe_query": "研发周报模板目前存在哪两种未决方案"
+    },
+    {
+      "turn_id": "T47",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:40:00Z",
+      "category": "noop",
+      "subject_key": "noop_11",
+      "target_seed_id": null,
+      "user_message": "刚才核对了一遍月底巡检清单，全部绿灯正常，没有新增变更。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    },
+    {
+      "turn_id": "T48",
+      "session_id": "S8",
+      "timestamp": "2026-08-30T16:50:00Z",
+      "category": "noop",
+      "subject_key": "noop_12",
+      "target_seed_id": null,
+      "user_message": "好的，今天先收工。",
+      "old_keywords": [],
+      "new_keywords": [],
+      "probe_query": null
+    }
+  ],
+  "followup_self_heal_turns": [
+    {
+      "followup_id": "F01",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:00:00Z",
+      "reaffirms_turn_id": "T02",
+      "subject_key": "release_day",
+      "user_message": "再次确认一下，下周二上线晴川季度发布前记得把发版检查单发群里，周四那个老档期已经挪掉了。"
+    },
+    {
+      "followup_id": "F02",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:10:00Z",
+      "reaffirms_turn_id": "T07",
+      "subject_key": "lunch_spot",
+      "user_message": "中午还是去隔壁清淡粤菜馆，不要再订城西那家咸川菜了。"
+    },
+    {
+      "followup_id": "F03",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:20:00Z",
+      "reaffirms_turn_id": "T10",
+      "subject_key": "morning_drink",
+      "user_message": "顺便帮我点一杯低因燕麦拿铁，早上已经不喝浓缩美式了。"
+    },
+    {
+      "followup_id": "F04",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:30:00Z",
+      "reaffirms_turn_id": "T15",
+      "subject_key": "wed_standup",
+      "user_message": "周三早会日历提醒别忘了按上午十点半发，早就不是九点了。"
+    },
+    {
+      "followup_id": "F05",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:40:00Z",
+      "reaffirms_turn_id": "T26",
+      "subject_key": "report_format",
+      "user_message": "星海看板这周周报直接导出电子表格文件发财务，不用再出 PDF 了。"
+    },
+    {
+      "followup_id": "F06",
+      "session_id": "S9_followup",
+      "timestamp": "2026-09-02T09:50:00Z",
+      "reaffirms_turn_id": "T45",
+      "subject_key": "cold_retention",
+      "user_message": "核查一下松影归档冷备策略是否已按六十天保留期生效，不要还是旧的三十天。"
+    }
+  ]
+}

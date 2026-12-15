@@ -1088,12 +1088,12 @@ class SQLiteStretchStore:
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
 
@@ -1137,6 +1137,13 @@ class SQLiteStretchStore:
                     conn.execute("DELETE FROM stretch_links;")
                     conn.execute("DELETE FROM stretches;")
                 for st in stretches:
+                    if not replace_all:
+                        # Avoid dual-UNIQUE collision when a mutated stretch keeps the same stretch_id
+                        # with a new stretch_sha256 (or vice versa) across incremental sleep() rounds.
+                        conn.execute(
+                            "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
+                            (st.stretch_id, st.stretch_sha256),
+                        )
                     conn.execute(
                         """
                         INSERT INTO stretches(

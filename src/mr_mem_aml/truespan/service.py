@@ -27,6 +27,7 @@ from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_REPAIRED,
     admit_or_fallback,
     build_body_piggyback_instruction,
+    build_inline_proposal_telemetry,
     parse_body_proposal,
     split_body_piggyback_instruction,
 )
@@ -43,9 +44,10 @@ from mr_mem_aml.truespan.decision_filter import (
     GeminiDecisionConfig,
     GeminiDecisionFilter,
 )
-from mr_mem_aml.truespan.engine import dewrap_query, tokenize_mixed
+from mr_mem_aml.truespan.engine import StoredSB, TrueSpanStore, dewrap_query, tokenize_mixed
 from mr_mem_aml.truespan.inspiration_trigger import (
     SQLiteInspirationStore,
+    _is_sb_live_canonical,
     discover_sleep_inspirations,
     revalidate_pending_inspirations,
     select_preturn_inspiration_piggyback,
@@ -563,8 +565,51 @@ def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> s
     return cleaned
 
 
+def _snapshot_truespan_store(store: TrueSpanStore) -> TrueSpanStore:
+    """Create an isolated read-only snapshot of a ``TrueSpanStore`` under ``_state_lock``."""
+    snap = TrueSpanStore()
+    snap.spans = list(store.spans)
+    snap.span_by_id = dict(store.span_by_id)
+    snap.sealed_span_ids = set(store.sealed_span_ids)
+    snap.noop_span_ids = set(store.noop_span_ids)
+    blocks_copy: list[StoredSB] = []
+    for b in store.blocks:
+        bc = StoredSB(
+            global_id=b.global_id,
+            session_id=b.session_id,
+            spans=list(b.spans),
+            text=b.text,
+            timestamp=b.timestamp,
+            standing=bool(b.standing),
+            facets=list(b.facets),
+            lifecycle=b.lifecycle,
+            after=list(b.after),
+            updates=list(b.updates),
+            forgets=list(b.forgets),
+            updated_by=list(b.updated_by),
+            continued_by=list(b.continued_by),
+            occurred_at_hint=b.occurred_at_hint,
+            compile_profile=b.compile_profile,
+            contradicts=list(b.contradicts),
+            contradicted_by=list(b.contradicted_by),
+        )
+        blocks_copy.append(bc)
+        snap.block_by_id[bc.global_id] = bc
+    snap.blocks = blocks_copy
+    return snap
+
+
 class TrueSpanV41Service:
-    """Thread-safe production service facade over `SQLiteTrueSpanRepository` + `DynamicSessionRuntime`."""
+    """Thread-safe production service facade over `SQLiteTrueSpanRepository` + `DynamicSessionRuntime`.
+
+    Uses three orthogonal locks to keep outbound LLM I/O completely outside the state lock:
+    - ``_state_lock`` (``RLock``): protects in-memory ``store / readout / telemetry`` snapshots
+      and short local SQLite WAL commits; never held during external network or LLM calls.
+    - ``_compile_lock`` (``Lock``): serializes online ``add()`` compilation windows for
+      ``OPEN_FRONTIER`` order consistency without blocking concurrent ``search()`` or ``sleep()``.
+    - ``_sleep_lock`` (``Lock``): serializes background ``sleep()`` consolidation and inspiration
+      discovery without blocking concurrent ``search()`` or ``add()`` commits.
+    """
 
     def __init__(
         self,
@@ -585,7 +630,10 @@ class TrueSpanV41Service:
         tenant_isolation: str = "shared",
         decision_filter: GeminiDecisionFilter | None = None,
     ) -> None:
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._compile_lock = threading.Lock()
+        self._sleep_lock = threading.Lock()
+        self._encode_count_lock = threading.Lock()
         self.sqlite_path = Path(sqlite_path).expanduser().resolve()
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         self.tenant_isolation = tenant_isolation
@@ -616,7 +664,8 @@ class TrueSpanV41Service:
 
         def _counted_encode(texts: list[str]) -> np.ndarray:
             if texts:
-                self._encode_calls += 1
+                with self._encode_count_lock:
+                    self._encode_calls += 1
             return raw_encode_fn(texts)
 
         self.encode_fn = _counted_encode
@@ -649,6 +698,10 @@ class TrueSpanV41Service:
                 "work" if self.default_compile_profile == "work" else "companion"
             )
             self.runtime.domain = "rd" if self.default_compile_profile == "work" else "chat"
+        elif not self.runtime.compile_profile:
+            self.runtime.compile_profile = (
+                "work" if self.default_compile_profile == "work" else "companion"
+            )
         self._proposal_telemetry: dict[str, Any] = {
             "total_adds": 0,
             "idempotent_hits": 0,
@@ -663,7 +716,7 @@ class TrueSpanV41Service:
 
     def get_inspiration_store(self) -> SQLiteInspirationStore:
         """Lazily initialize derived SQLite inspiration pool & negative ledger on the same WAL DB."""
-        with self._lock:
+        with self._state_lock:
             if self._inspiration_store is None:
                 self._inspiration_store = SQLiteInspirationStore(self.sqlite_path)
             return self._inspiration_store
@@ -936,29 +989,17 @@ class TrueSpanV41Service:
         raw_resp = "ANALYSIS:\n" + "\n".join(analysis_lines) + "\n\nJSON:\n" + raw_json
         return compiled, noop_sids, raw_resp
 
-    def _run_online_compiler(
+    def _run_online_compiler_unlocked(
         self,
         *,
-        messages: list[dict[str, Any]],
-        start_idx: int,
-        explicit_sk: dict[int, str],
-        doc_mode: str | None,
+        prep: Mapping[str, Any],
+        spans: list[Span],
         engine_profile: str,
         eff_domain: str,
     ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
+        """Run external LLM compiler retries strictly outside ``self._state_lock``."""
         assert self.compile_fn is not None
-        self.runtime.compile_profile = engine_profile
-        self.runtime.domain = eff_domain
-        prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
-        spans = prep["spans"]
-        if explicit_sk:
-            spans = [
-                dc_replace(sp, source_kind=explicit_sk[sp.msg_idx - start_idx])
-                if (sp.msg_idx - start_idx) in explicit_sk
-                else sp
-                for sp in spans
-            ]
-        prompt_text = prep["prompt"]
+        prompt_text = str(prep["prompt"])
         last_err: Exception | None = None
         raw_out = ""
         compiled_sbs: list[CompiledSB] = []
@@ -1023,6 +1064,35 @@ class TrueSpanV41Service:
         )
         return spans, compiled_sbs, noop_sids, raw_out, llm_calls
 
+    def _run_online_compiler(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        start_idx: int,
+        explicit_sk: dict[int, str],
+        doc_mode: str | None,
+        engine_profile: str,
+        eff_domain: str,
+    ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
+        with self._state_lock:
+            self.runtime.compile_profile = engine_profile
+            self.runtime.domain = eff_domain
+            prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
+            spans = list(prep["spans"])
+            if explicit_sk:
+                spans = [
+                    dc_replace(sp, source_kind=explicit_sk[sp.msg_idx - start_idx])
+                    if (sp.msg_idx - start_idx) in explicit_sk
+                    else sp
+                    for sp in spans
+                ]
+        return self._run_online_compiler_unlocked(
+            prep=prep,
+            spans=spans,
+            engine_profile=engine_profile,
+            eff_domain=eff_domain,
+        )
+
     def _record_fallback_reason(self, reason: str | None) -> None:
         if not reason:
             return
@@ -1031,7 +1101,7 @@ class TrueSpanV41Service:
 
     def proposal_telemetry(self) -> dict[str, Any]:
         """Thread-safe snapshot of inline-proposal admission and compiler-fallback telemetry."""
-        with self._lock:
+        with self._state_lock:
             snap = dict(self._proposal_telemetry)
             snap["fallback_reasons"] = dict(self._proposal_telemetry["fallback_reasons"])
             non_idem = max(
@@ -1047,6 +1117,10 @@ class TrueSpanV41Service:
                 round(zero_llm_hits / non_idem, 4) if non_idem > 0 else 0.0
             )
             return snap
+
+    def inline_proposal_telemetry(self) -> dict[str, Any]:
+        """Thread-safe structured ``telemetry.inline_proposal`` summary for ``GET /health``."""
+        return build_inline_proposal_telemetry(self.proposal_telemetry())
 
     def _build_turn_proposal_context_locked(
         self,
@@ -1214,7 +1288,7 @@ class TrueSpanV41Service:
         include_insp = bool(payload.get("include_inspiration_piggyback", False))
         as_of_raw = payload.get("as_of")
         as_of = str(as_of_raw).strip() if as_of_raw is not None and str(as_of_raw).strip() else None
-        with self._lock:
+        with self._state_lock:
             return self._build_turn_proposal_context_locked(
                 user_id=user_id,
                 session_id=session_id,
@@ -1283,246 +1357,280 @@ class TrueSpanV41Service:
             )
             win_sha = hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
-        with self._lock:
-            self._proposal_telemetry["total_adds"] += 1
-            # Fast crash-idempotent check before advancing next_msg_idx or calling any LLM
-            conn = self.repo._connect()
-            try:
-                row = conn.execute(
-                    "SELECT window_id, touched_sb_ids_json, span_count FROM window_commits WHERE window_sha256 = ?;",
-                    (win_sha,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if row is not None:
-                self._proposal_telemetry["idempotent_hits"] += 1
-                return {
-                    "status": "duplicate_replayed",
-                    "idempotent_hit": True,
-                    "engine_mode": "truespan_v41",
-                    "admission_path": "idempotent_replay",
-                    "compiler_llm_calls": 0,
-                    "fallback_reason": None,
-                    "user_id": user_id,
-                    "session_id": session_id,
-                    "compile_profile": resolved.value,
-                    "window_id": str(row["window_id"]),
-                    "window_sha256": win_sha,
-                    "span_count": int(row["span_count"]),
-                    "touched_ids": json.loads(row["touched_sb_ids_json"]),
-                }
-
-            start_idx = self.runtime.next_msg_idx
-            spans = presegment_messages(messages, start_msg_idx=start_idx, doc_mode=doc_mode)
-            if explicit_sk:
-                adjusted: list[Span] = []
-                for sp in spans:
-                    rel_idx = sp.msg_idx - start_idx
-                    sk = explicit_sk.get(rel_idx)
-                    adjusted.append(dc_replace(sp, source_kind=sk) if sk else sp)
-                spans = adjusted
-
-            sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
-            frontier_ids_set: set[str] = set()
-            pending_spans: list[Span] = []
-            for sess_i in sessions_in_batch:
-                _, f_ids, _, _ = self.runtime._partition_frontier_blocks(sess_i)
-                frontier_ids_set.update(f_ids)
-                pending_spans.extend(self.runtime._pending_frontier_spans(sess_i))
-            frontier_ids = sorted(frontier_ids_set)
-            all_visible_prior_ids = {
-                b.global_id for b in self.runtime.store.blocks if b.lifecycle == "active"
-            }
-
+        # Serialize online compilation windows via _compile_lock while releasing _state_lock
+        # across outbound LLM requests so concurrent search() and sleep() are never blocked.
+        with self._compile_lock:
+            need_online_llm = False
+            online_prep: dict[str, Any] | None = None
+            compiled_sbs: list[CompiledSB] = []
+            noop_sids: set[str] | list[str] = []
+            raw_out = ""
             compiler_used = "deterministic"
             admission_path = ADMISSION_PATH_FALLBACK
             compiler_llm_calls = 0
             fallback_reason: str | None = None
             fallback_violations: list[str] = []
             repaired_block_ids: list[str] = []
+            spans: list[Span] = []
 
-            if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
-                compiler_used = "override"
-                admission_path = "override"
-                raw_out = raw_compiler_override
-                compiled_sbs, _ = parse_and_lock_window(
-                    raw_out,
-                    spans,
-                    prior_step_ids=all_visible_prior_ids,
-                    open_frontier_ids=frontier_ids_set,
-                    pending_frontier_spans=pending_spans,
-                    domain=eff_domain,
-                    compile_profile=engine_profile,
-                    allow_final_retry_numeric_scrub=True,
-                    max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
-                    max_spans_per_sb=self.max_spans_per_sb,
-                    auto_close_orphan_evidence=False,
-                )
-                noop_sids: set[str] | list[str] = extract_noop_span_ids(raw_out, spans)
-                compiled_sbs = close_orphan_assistant_evidence(
-                    list(pending_spans) + list(spans),
-                    compiled_sbs,
-                    noop_sids,
-                    domain=eff_domain,
-                    max_spans_per_sb=self.max_spans_per_sb,
-                )
-                self._proposal_telemetry["override"] += 1
-            else:
-                adm = admit_or_fallback(
-                    inline_proposal,
-                    spans,
-                    prior_step_ids=all_visible_prior_ids,
-                    open_frontier_ids=frontier_ids_set,
-                    pending_frontier_spans=pending_spans,
-                    existing_blocks_by_id=self.runtime.store.block_by_id,
-                    domain=eff_domain,
-                    compile_profile=engine_profile,
-                    max_spans_per_sb=self.max_spans_per_sb,
-                )
-                if adm.admitted and adm.admission_path in (
-                    ADMISSION_PATH_FAST,
-                    ADMISSION_PATH_REPAIRED,
-                ):
-                    admission_path = adm.admission_path
-                    compiler_used = "body_inline"
-                    compiled_sbs = adm.compiled_sbs
-                    noop_sids = list(adm.noop_span_ids)
-                    raw_out = adm.raw_wire_output
-                    repaired_block_ids = list(adm.repaired_block_ids)
-                    self._proposal_telemetry[admission_path] += 1
-                else:
-                    admission_path = ADMISSION_PATH_FALLBACK
-                    fallback_reason = adm.fallback_reason or "no_inline_proposal"
-                    fallback_violations = list(adm.violations)
-                    self._proposal_telemetry["compiler_fallback"] += 1
-                    self._record_fallback_reason(fallback_reason)
-                    if self.compile_fn is not None:
-                        compiler_used = "online_llm"
-                        spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
-                            self._run_online_compiler(
-                                messages=messages,
-                                start_idx=start_idx,
-                                explicit_sk=explicit_sk,
-                                doc_mode=doc_mode,
-                                engine_profile=engine_profile,
-                                eff_domain=eff_domain,
-                            )
-                        )
-                        self._proposal_telemetry["compiler_llm_calls"] += compiler_llm_calls
-                    else:
-                        compiler_used = "deterministic"
-                        compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
-                            spans,
-                            session_id=session_id,
-                            resolved_profile=resolved,
-                            frontier_ids=frontier_ids,
-                            contradicts=contradicts,
-                            occurred_at_hint=occurred_at_hint,
-                            facets=facets,
-                        )
+            with self._state_lock:
+                self._proposal_telemetry["total_adds"] += 1
+                # Fast crash-idempotent check before advancing next_msg_idx or calling any LLM
+                conn = self.repo._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT window_id, touched_sb_ids_json, span_count FROM window_commits WHERE window_sha256 = ?;",
+                        (win_sha,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row is not None:
+                    self._proposal_telemetry["idempotent_hits"] += 1
+                    return {
+                        "status": "duplicate_replayed",
+                        "idempotent_hit": True,
+                        "engine_mode": "truespan_v41",
+                        "admission_path": "idempotent_replay",
+                        "compiler_llm_calls": 0,
+                        "fallback_reason": None,
+                        "user_id": user_id,
+                        "session_id": session_id,
+                        "compile_profile": resolved.value,
+                        "window_id": str(row["window_id"]),
+                        "window_sha256": win_sha,
+                        "span_count": int(row["span_count"]),
+                        "touched_ids": json.loads(row["touched_sb_ids_json"]),
+                    }
 
-            for cb in compiled_sbs:
-                if cb.facets:
-                    normed: list[str] = []
-                    for fc in cb.facets:
-                        nf = self.runtime.normalize_facet_label(fc)
-                        if nf and nf not in normed:
-                            normed.append(nf)
-                    cb.facets = normed
-
-            safe_raw_out = redact_secrets(raw_out)
-            if self.privacy.ingest_mode == "strict_pii":
-                safe_raw_out = redact_pii_text(safe_raw_out)
-
-            commit_res = self.repo.commit_window(
-                self.runtime.store,
-                spans,
-                compiled_sbs,
-                noop_span_ids=noop_sids,
-                window_sha256=win_sha,
-                mode="dynamic",
-                compile_profile=engine_profile,
-                raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=self.max_spans_per_sb,
-                encode_fn=self.encode_fn,
-            )
-            if spans:
-                with self.repo.write_transaction() as scope_conn:
-                    s_idx = self.repo.read_scope_index(scope_conn)
+                start_idx = self.runtime.next_msg_idx
+                spans = presegment_messages(messages, start_msg_idx=start_idx, doc_mode=doc_mode)
+                if explicit_sk:
+                    adjusted: list[Span] = []
                     for sp in spans:
-                        s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
-                    self.repo.write_scope_index(scope_conn, s_idx)
-                self.runtime.next_msg_idx = max(
-                    self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
-                )
-                for sp in spans:
-                    self.runtime._session_last_msg_idx[sp.session_id] = max(
-                        self.runtime._session_last_msg_idx.get(sp.session_id, 0), sp.msg_idx
-                    )
-            self.repo.save_runtime_state(self.runtime)
+                        rel_idx = sp.msg_idx - start_idx
+                        sk = explicit_sk.get(rel_idx)
+                        adjusted.append(dc_replace(sp, source_kind=sk) if sk else sp)
+                    spans = adjusted
 
-            consumed_insp_ids, dismissed_insp_ids = self._extract_inspiration_settlement_ids(
-                inline_proposal, payload
-            )
-            insp_settlement: dict[str, Any] | None = None
-            if consumed_insp_ids or dismissed_insp_ids:
-                insp_store = self.get_inspiration_store()
-                dismissed_set = set(dismissed_insp_ids)
-                settled_dismissed: list[dict[str, Any]] = []
-                settled_consumed: list[dict[str, Any]] = []
-                for mid in dismissed_insp_ids:
-                    settled_dismissed.append(
-                        settle_inspiration_feedback(
-                            insp_store,
-                            mid,
-                            "DISMISSED",
-                            reason="turn_proposal_dismissed",
-                            store=self.runtime.store,
-                        )
-                    )
-                for mid in consumed_insp_ids:
-                    if mid in dismissed_set:
-                        continue
-                    settled_consumed.append(
-                        settle_inspiration_feedback(
-                            insp_store,
-                            mid,
-                            "CONSUMED",
-                            reason="turn_proposal_consumed",
-                        )
-                    )
-                insp_settlement = {
-                    "consumed": settled_consumed,
-                    "dismissed": settled_dismissed,
+                sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
+                frontier_ids_set: set[str] = set()
+                pending_spans: list[Span] = []
+                for sess_i in sessions_in_batch:
+                    _, f_ids, _, _ = self.runtime._partition_frontier_blocks(sess_i)
+                    frontier_ids_set.update(f_ids)
+                    pending_spans.extend(self.runtime._pending_frontier_spans(sess_i))
+                frontier_ids = sorted(frontier_ids_set)
+                all_visible_prior_ids = {
+                    b.global_id for b in self.runtime.store.blocks if b.lifecycle == "active"
                 }
 
-            resp: dict[str, Any] = {
-                "status": "committed",
-                "idempotent_hit": bool(commit_res["idempotent_hit"]),
-                "engine_mode": "truespan_v41",
-                "compiler_used": compiler_used,
-                "admission_path": admission_path,
-                "compiler_llm_calls": compiler_llm_calls,
-                "fallback_reason": fallback_reason,
-                "user_id": user_id,
-                "session_id": session_id,
-                "compile_profile": resolved.value,
-                "window_id": commit_res["window_id"],
-                "window_sha256": commit_res["window_sha256"],
-                "span_count": len(spans),
-                "source_kinds": [sp.source_kind for sp in spans],
-                "touched_ids": commit_res["touched_ids"],
-                "active_sbs_total": sum(
-                    1 for b in self.runtime.store.blocks if b.lifecycle == "active"
-                ),
-            }
-            if repaired_block_ids:
-                resp["repaired_block_ids"] = repaired_block_ids
-            if fallback_violations:
-                resp["fallback_violations"] = fallback_violations
-            if insp_settlement is not None:
-                resp["inspiration_settlement"] = insp_settlement
-            return resp
+                if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
+                    compiler_used = "override"
+                    admission_path = "override"
+                    raw_out = raw_compiler_override
+                    compiled_sbs, _ = parse_and_lock_window(
+                        raw_out,
+                        spans,
+                        prior_step_ids=all_visible_prior_ids,
+                        open_frontier_ids=frontier_ids_set,
+                        pending_frontier_spans=pending_spans,
+                        domain=eff_domain,
+                        compile_profile=engine_profile,
+                        allow_final_retry_numeric_scrub=True,
+                        max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
+                        max_spans_per_sb=self.max_spans_per_sb,
+                        auto_close_orphan_evidence=False,
+                    )
+                    noop_sids = extract_noop_span_ids(raw_out, spans)
+                    compiled_sbs = close_orphan_assistant_evidence(
+                        list(pending_spans) + list(spans),
+                        compiled_sbs,
+                        noop_sids,
+                        domain=eff_domain,
+                        max_spans_per_sb=self.max_spans_per_sb,
+                    )
+                    self._proposal_telemetry["override"] += 1
+                else:
+                    adm = admit_or_fallback(
+                        inline_proposal,
+                        spans,
+                        prior_step_ids=all_visible_prior_ids,
+                        open_frontier_ids=frontier_ids_set,
+                        pending_frontier_spans=pending_spans,
+                        existing_blocks_by_id=self.runtime.store.block_by_id,
+                        domain=eff_domain,
+                        compile_profile=engine_profile,
+                        max_spans_per_sb=self.max_spans_per_sb,
+                    )
+                    if adm.admitted and adm.admission_path in (
+                        ADMISSION_PATH_FAST,
+                        ADMISSION_PATH_REPAIRED,
+                    ):
+                        admission_path = adm.admission_path
+                        compiler_used = "body_inline"
+                        compiled_sbs = adm.compiled_sbs
+                        noop_sids = list(adm.noop_span_ids)
+                        raw_out = adm.raw_wire_output
+                        repaired_block_ids = list(adm.repaired_block_ids)
+                        self._proposal_telemetry[admission_path] += 1
+                    else:
+                        admission_path = ADMISSION_PATH_FALLBACK
+                        fallback_reason = adm.fallback_reason or "no_inline_proposal"
+                        fallback_violations = list(adm.violations)
+                        self._proposal_telemetry["compiler_fallback"] += 1
+                        self._record_fallback_reason(fallback_reason)
+                        if self.compile_fn is not None:
+                            compiler_used = "online_llm"
+                            self.runtime.compile_profile = engine_profile
+                            self.runtime.domain = eff_domain
+                            online_prep = self.runtime.prepare_micro_window(
+                                messages, doc_mode=doc_mode
+                            )
+                            spans = list(online_prep["spans"])
+                            if explicit_sk:
+                                spans = [
+                                    dc_replace(
+                                        sp, source_kind=explicit_sk[sp.msg_idx - start_idx]
+                                    )
+                                    if (sp.msg_idx - start_idx) in explicit_sk
+                                    else sp
+                                    for sp in spans
+                                ]
+                            need_online_llm = True
+                        else:
+                            compiler_used = "deterministic"
+                            compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
+                                spans,
+                                session_id=session_id,
+                                resolved_profile=resolved,
+                                frontier_ids=frontier_ids,
+                                contradicts=contradicts,
+                                occurred_at_hint=occurred_at_hint,
+                                facets=facets,
+                            )
+
+            # Outbound LLM compilation runs completely outside self._state_lock.
+            if need_online_llm:
+                assert online_prep is not None
+                spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
+                    self._run_online_compiler_unlocked(
+                        prep=online_prep,
+                        spans=spans,
+                        engine_profile=engine_profile,
+                        eff_domain=eff_domain,
+                    )
+                )
+
+            with self._state_lock:
+                if compiler_llm_calls > 0:
+                    self._proposal_telemetry["compiler_llm_calls"] += compiler_llm_calls
+
+                for cb in compiled_sbs:
+                    if cb.facets:
+                        normed: list[str] = []
+                        for fc in cb.facets:
+                            nf = self.runtime.normalize_facet_label(fc)
+                            if nf and nf not in normed:
+                                normed.append(nf)
+                        cb.facets = normed
+
+                safe_raw_out = redact_secrets(raw_out)
+                if self.privacy.ingest_mode == "strict_pii":
+                    safe_raw_out = redact_pii_text(safe_raw_out)
+
+                commit_res = self.repo.commit_window(
+                    self.runtime.store,
+                    spans,
+                    compiled_sbs,
+                    noop_span_ids=noop_sids,
+                    window_sha256=win_sha,
+                    mode="dynamic",
+                    compile_profile=engine_profile,
+                    raw_compiler_response=safe_raw_out,
+                    max_cumulative_spans=self.max_spans_per_sb,
+                    encode_fn=self.encode_fn,
+                )
+                if spans:
+                    with self.repo.write_transaction() as scope_conn:
+                        s_idx = self.repo.read_scope_index(scope_conn)
+                        for sp in spans:
+                            s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
+                        self.repo.write_scope_index(scope_conn, s_idx)
+                    self.runtime.next_msg_idx = max(
+                        self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
+                    )
+                    for sp in spans:
+                        self.runtime._session_last_msg_idx[sp.session_id] = max(
+                            self.runtime._session_last_msg_idx.get(sp.session_id, 0), sp.msg_idx
+                        )
+                self.repo.save_runtime_state(
+                    self.runtime,
+                    sync_store=False,
+                    touched_sessions=sessions_in_batch,
+                )
+
+                consumed_insp_ids, dismissed_insp_ids = self._extract_inspiration_settlement_ids(
+                    inline_proposal, payload
+                )
+                insp_settlement: dict[str, Any] | None = None
+                if consumed_insp_ids or dismissed_insp_ids:
+                    insp_store = self.get_inspiration_store()
+                    dismissed_set = set(dismissed_insp_ids)
+                    settled_dismissed: list[dict[str, Any]] = []
+                    settled_consumed: list[dict[str, Any]] = []
+                    for mid in dismissed_insp_ids:
+                        settled_dismissed.append(
+                            settle_inspiration_feedback(
+                                insp_store,
+                                mid,
+                                "DISMISSED",
+                                reason="turn_proposal_dismissed",
+                                store=self.runtime.store,
+                            )
+                        )
+                    for mid in consumed_insp_ids:
+                        if mid in dismissed_set:
+                            continue
+                        settled_consumed.append(
+                            settle_inspiration_feedback(
+                                insp_store,
+                                mid,
+                                "CONSUMED",
+                                reason="turn_proposal_consumed",
+                            )
+                        )
+                    insp_settlement = {
+                        "consumed": settled_consumed,
+                        "dismissed": settled_dismissed,
+                    }
+
+                resp: dict[str, Any] = {
+                    "status": "committed",
+                    "idempotent_hit": bool(commit_res["idempotent_hit"]),
+                    "engine_mode": "truespan_v41",
+                    "compiler_used": compiler_used,
+                    "admission_path": admission_path,
+                    "compiler_llm_calls": compiler_llm_calls,
+                    "fallback_reason": fallback_reason,
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "compile_profile": resolved.value,
+                    "window_id": commit_res["window_id"],
+                    "window_sha256": commit_res["window_sha256"],
+                    "span_count": len(spans),
+                    "source_kinds": [sp.source_kind for sp in spans],
+                    "touched_ids": commit_res["touched_ids"],
+                    "active_sbs_total": sum(
+                        1 for b in self.runtime.store.blocks if b.lifecycle == "active"
+                    ),
+                }
+                if repaired_block_ids:
+                    resp["repaired_block_ids"] = repaired_block_ids
+                if fallback_violations:
+                    resp["fallback_violations"] = fallback_violations
+                if insp_settlement is not None:
+                    resp["inspiration_settlement"] = insp_settlement
+                return resp
 
     def _collect_standing_blocks_locked(
         self,
@@ -2024,7 +2132,7 @@ class TrueSpanV41Service:
                     )
                 req_decision_mode = cand_dm
 
-        with self._lock:
+        with self._state_lock:
             store = self.runtime.store
             if not store.blocks and not store.spans:
                 empty_res: dict[str, Any] = {
@@ -2425,7 +2533,7 @@ class TrueSpanV41Service:
                     matched_sb_ids=[s["global_id"] for s in summaries],
                 )
 
-        # Run optional Gemini Decisions 1 sidecar filter OUTSIDE self._lock so outbound I/O never blocks /add or /search.
+        # Run optional Gemini Decisions 1 sidecar filter OUTSIDE self._state_lock so outbound I/O never blocks /add or /search.
         # Skip decision pruning on explicit time-window replay. Standing blocks and macro overview are
         # included in the Decisions 1 evaluation view so implicit preference & overview queries survive,
         # while genuine abstentions cleanly clear macro_overview and non-tombstone data_items.
@@ -2605,7 +2713,7 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        with self._lock:
+        with self._compile_lock, self._state_lock:
             return purge_truespan_store(
                 self.repo,
                 self.runtime,
@@ -2650,7 +2758,7 @@ class TrueSpanV41Service:
         now_val = payload.get("now")
         as_of_raw = payload.get("as_of")
         as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
-        with self._lock:
+        with self._state_lock:
             insp_store = self.get_inspiration_store()
             mat = insp_store.reserve_next(
                 wake_id.strip(),
@@ -2670,7 +2778,7 @@ class TrueSpanV41Service:
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/consume: idempotently mark RESERVED lease as CONSUMED."""
+        """POST /v1/memory/inspirations/consume: atomically revalidate H1 support and consume RESERVED lease."""
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
@@ -2678,13 +2786,31 @@ class TrueSpanV41Service:
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
         now_val = payload.get("now")
-        with self._lock:
+        as_of_raw = payload.get("as_of")
+        as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
+        verify_only = bool(payload.get("verify_only", False))
+        with self._state_lock:
             insp_store = self.get_inspiration_store()
-            mat_id = insp_store.consume_for_wake(wake_id.strip(), now=now_val)
-            return {
+            detail = insp_store.consume_for_wake(
+                wake_id.strip(),
+                now=now_val,
+                store=self.runtime.store,
+                as_of=as_of_str,
+                verify_only=verify_only,
+                return_detail=True,
+            )
+            resp: dict[str, Any] = {
                 "ok": True,
-                "material_id": mat_id,
+                "consumed": bool(detail["consumed"]),
+                "valid": bool(detail.get("valid", detail["consumed"])),
+                "invalidated_by_support": bool(detail["invalidated_by_support"]),
+                "material_id": detail["material_id"],
+                "status": detail["status"],
+                "reason": detail["reason"],
             }
+            if detail.get("rejected_material_id"):
+                resp["rejected_material_id"] = detail["rejected_material_id"]
+            return resp
 
     def release_inspiration(
         self,
@@ -2699,7 +2825,7 @@ class TrueSpanV41Service:
         wake_id = payload.get("wake_id")
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
-        with self._lock:
+        with self._state_lock:
             insp_store = self.get_inspiration_store()
             mat_id = insp_store.release_for_wake(wake_id.strip())
             return {
@@ -2727,7 +2853,7 @@ class TrueSpanV41Service:
             else "user_dismissed"
         )
         now_val = payload.get("now")
-        with self._lock:
+        with self._state_lock:
             insp_store = self.get_inspiration_store()
             res = settle_inspiration_feedback(
                 insp_store,
@@ -2745,7 +2871,7 @@ class TrueSpanV41Service:
             }
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """POST /v1/memory/sleep & MCP memory_sleep: zero-LLM consolidation + WAL state + SQL integrity."""
+        """POST /v1/memory/sleep & MCP memory_sleep: unlocked slow-path consolidation + optimistic revalidated WAL commit."""
         req = payload if isinstance(payload, Mapping) else {}
         explicit_as_of = req.get("as_of")
         as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
@@ -2757,41 +2883,197 @@ class TrueSpanV41Service:
                 f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
             )
 
-        with self._lock:
-            consol = self.runtime.consolidate_sleep(
-                known_cutoff=as_of,
-                auto_wire_high_conf_after=auto_wire,
-            )
-            self.repo.save_store(
-                self.runtime.store,
-                window_id="W_SLEEP_CONSOLIDATE",
-                mode="sleep_patch",
-                compile_profile=self.runtime.compile_profile,
-                encode_fn=self.encode_fn,
-                stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
-            )
-            self.repo.save_runtime_state(self.runtime)
-            integrity = self.repo.verify_integrity()
-            healthy = all(v == 0 for v in integrity.values())
-            store = self.runtime.store
-            body: dict[str, Any] = {
-                "status": "ok" if healthy else "degraded",
-                "healthy": healthy,
-                "engine_mode": "truespan_v41",
-                "schema_version": SCHEMA_VERSION,
-                "sqlite_path": str(self.sqlite_path),
-                "integrity": integrity,
-                "consolidation": consol,
-                "store_stats": {
-                    "spans": len(store.spans),
-                    "blocks": len(store.blocks),
-                    "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
-                    "sealed_spans": len(store.sealed_span_ids),
-                    "noop_spans": len(store.noop_span_ids),
-                },
-            }
+        from collections import defaultdict
+
+        from mr_mem_aml.truespan.bitemporal_a4r import BitemporalA4RRuntime, BitemporalBlock
+        from mr_mem_aml.truespan.runtime_modes import _normalize_iso_timestamp
+
+        # Serialize overlapping sleep() jobs via _sleep_lock without blocking search() or add().
+        with self._sleep_lock:
+            # Phase 1A: Brief read-only snapshot under _state_lock
+            with self._state_lock:
+                ro = self.runtime.readout() if self.runtime.store.blocks else None
+                store_snap = _snapshot_truespan_store(self.runtime.store)
+                last_cons_idx = int(self.runtime._last_consolidated_sb_idx)
+                cached_vec_by_text: dict[str, np.ndarray] = {}
+                if ro is not None and len(ro.v_sbs) == len(self.runtime.store.blocks):
+                    for bi, b in enumerate(self.runtime.store.blocks):
+                        if b.text not in cached_vec_by_text:
+                            cached_vec_by_text[b.text] = ro.v_sbs[bi].copy()
+
+            # Phase 1B: Heavy BitemporalA4R trajectory computation outside _state_lock
+            b_blocks: list[BitemporalBlock] = []
+            off_diagonal_count = 0
+            for b in store_snap.blocks:
+                if b.lifecycle != "active":
+                    continue
+                known_ts = _normalize_iso_timestamp(b.timestamp)
+                if b.occurred_at_hint:
+                    occ_ts = _normalize_iso_timestamp(b.occurred_at_hint, fallback=known_ts)
+                    if occ_ts != known_ts:
+                        off_diagonal_count += 1
+                else:
+                    occ_ts = known_ts
+                b_blocks.append(
+                    BitemporalBlock(
+                        block_id=b.global_id,
+                        text=b.text,
+                        domain="work",
+                        session_id=b.session_id,
+                        raw_span_ids=tuple(b.spans),
+                        occurred_start=occ_ts,
+                        occurred_end=occ_ts,
+                        known_at=known_ts,
+                        explicit_after=tuple(b.after),
+                        updates=tuple(b.updates),
+                        forgets=tuple(b.forgets),
+                        facets=tuple(b.facets),
+                        standing=b.standing,
+                    )
+                )
+
+            mature_lines_ids: list[tuple[str, tuple[str, ...]]] = []
+            if len(b_blocks) >= 2:
+                def _cached_encode_matter(texts: list[str]) -> np.ndarray:
+                    if not texts:
+                        return np.zeros((0, self.vector_dim), dtype=np.float32)
+                    missing = [t for t in texts if t not in cached_vec_by_text]
+                    if missing:
+                        enc = self.encode_fn(missing)
+                        for t, v in zip(missing, enc, strict=True):
+                            cached_vec_by_text[t] = v
+                    return np.vstack([cached_vec_by_text[t] for t in texts]).astype(np.float32)
+
+                rt_a4r = BitemporalA4RRuntime(encode_matter_fn=_cached_encode_matter)
+                rt_a4r.add_blocks(b_blocks)
+                snap_a4r = rt_a4r.snapshot_at(as_of)
+                mature_lines_ids = [
+                    (ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines
+                ]
+
+            # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
+            with self._state_lock:
+                store = self.runtime.store
+                facets_snapped = 0
+                mutated_sb_ids: list[str] = []
+                for b in store.blocks:
+                    if b.lifecycle != "active" or not b.facets:
+                        continue
+                    new_fcs: list[str] = []
+                    changed_fc = False
+                    for fc in b.facets:
+                        nf = self.runtime.normalize_facet_label(fc)
+                        if nf != fc:
+                            facets_snapped += 1
+                            changed_fc = True
+                        if nf and nf not in new_fcs:
+                            new_fcs.append(nf)
+                    if changed_fc or new_fcs != b.facets:
+                        b.facets = new_fcs
+                        mutated_sb_ids.append(b.global_id)
+
+                id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+                sibs: dict[int, set[int]] = defaultdict(set)
+                uncovered_drift_pairs: list[dict[str, Any]] = []
+                existing_edges = {
+                    tuple(sorted((b.global_id, r)))
+                    for b in store.blocks
+                    for r in (b.after + b.updates + b.forgets + b.contradicts)
+                }
+                seen_pairs = set(existing_edges)
+                for line_id, block_ids in mature_lines_ids:
+                    live_block_ids = [
+                        nid
+                        for nid in block_ids
+                        if nid in id_to_bi and store.blocks[id_to_bi[nid]].lifecycle == "active"
+                    ]
+                    bis = [id_to_bi[nid] for nid in live_block_ids]
+                    for bi in bis:
+                        sibs[bi].update(bis)
+                        sibs[bi].discard(bi)
+                    for idx_b in range(len(live_block_ids) - 1):
+                        u_id, v_id = live_block_ids[idx_b], live_block_ids[idx_b + 1]
+                        u_bi, v_bi = id_to_bi[u_id], id_to_bi[v_id]
+                        if max(u_bi, v_bi) < last_cons_idx:
+                            continue
+                        bu, bv = store.blocks[u_bi], store.blocks[v_bi]
+                        if bu.session_id == bv.session_id:
+                            continue
+                        key = tuple(sorted((u_id, v_id)))
+                        if key not in seen_pairs:
+                            seen_pairs.add(key)
+                            uncovered_drift_pairs.append(
+                                {
+                                    "earlier_id": u_id,
+                                    "earlier_session": bu.session_id,
+                                    "earlier_text": bu.text,
+                                    "later_id": v_id,
+                                    "later_session": bv.session_id,
+                                    "later_text": bv.text,
+                                    "line_id": line_id,
+                                }
+                            )
+                            if (
+                                auto_wire
+                                and u_id not in bv.after
+                                and u_id not in bv.updates
+                            ):
+                                bv.after.append(u_id)
+                                if v_id not in bu.continued_by:
+                                    bu.continued_by.append(v_id)
+                                if bv.global_id not in mutated_sb_ids:
+                                    mutated_sb_ids.append(bv.global_id)
+
+                self.runtime._cached_stage_d_siblings = dict(sibs)
+                prev_idx = self.runtime._last_consolidated_sb_idx
+                self.runtime._last_consolidated_sb_idx = len(store.blocks)
+                if self.runtime._readout_cache is not None and mutated_sb_ids:
+                    self.runtime._last_sync_telemetry = (
+                        self.runtime._readout_cache.sync_incremental()
+                    )
+                consol = {
+                    "consolidated_from_sb_idx": prev_idx,
+                    "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
+                    "facets_snapped": facets_snapped,
+                    "off_diagonal_bitemporal_blocks": off_diagonal_count,
+                    "mature_lines": len(mature_lines_ids),
+                    "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
+                }
+                self.repo.save_sleep_patch(
+                    store,
+                    window_id="W_SLEEP_CONSOLIDATE",
+                    compile_profile=self.runtime.compile_profile or "companion",
+                    mutated_sb_ids=mutated_sb_ids,
+                    encode_fn=self.encode_fn,
+                    stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
+                )
+                self.repo.save_runtime_state(
+                    self.runtime,
+                    sync_store=False,
+                    touched_sessions=(),
+                )
+                integrity = self.repo.verify_integrity()
+                healthy = all(v == 0 for v in integrity.values())
+                body: dict[str, Any] = {
+                    "status": "ok" if healthy else "degraded",
+                    "healthy": healthy,
+                    "engine_mode": "truespan_v41",
+                    "schema_version": SCHEMA_VERSION,
+                    "sqlite_path": str(self.sqlite_path),
+                    "integrity": integrity,
+                    "consolidation": consol,
+                    "store_stats": {
+                        "spans": len(store.spans),
+                        "blocks": len(store.blocks),
+                        "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
+                        "sealed_spans": len(store.sealed_span_ids),
+                        "noop_spans": len(store.noop_span_ids),
+                    },
+                }
+
+            # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
             if discover_insp:
-                body["inspiration_report"] = self._run_incremental_inspiration_discovery_locked(
+                body["inspiration_report"] = self._run_incremental_inspiration_discovery_unlocked(
                     mode=insp_mode_raw,
                     as_of=(
                         str(explicit_as_of).strip()
@@ -2802,36 +3084,53 @@ class TrueSpanV41Service:
                 )
             return body
 
-    def _run_incremental_inspiration_discovery_locked(
+    def _run_incremental_inspiration_discovery_unlocked(
         self,
         *,
         mode: str,
         as_of: str | None = None,
         now: Any = None,
     ) -> dict[str, Any]:
-        """Watermark-gated sleep inspiration discovery (0 LLM calls when no new active SBs)."""
-        store = self.runtime.store
-        insp_store = self.get_inspiration_store()
-        active_sb_ids = sorted(b.global_id for b in store.blocks if b.lifecycle == "active")
-        prev_watermark = insp_store.get_discovery_watermark_sb_ids()
-        new_active_sbs = [gid for gid in active_sb_ids if gid not in prev_watermark]
+        """Watermark-gated sleep inspiration discovery with unlocked LLM I/O and optimistic H1 commit."""
         eff_now = now if now is not None else datetime.now(UTC)
+        as_of_ep = _parse_iso_epoch(as_of)
 
-        if not new_active_sbs:
-            revalidate_pending_inspirations(
-                insp_store,
-                store,
-                now=eff_now,
-                as_of=as_of,
+        # Step 1: Brief read-only snapshot under _state_lock
+        with self._state_lock:
+            store_live = self.runtime.store
+            insp_store = self.get_inspiration_store()
+            active_sb_ids_snap = sorted(
+                b.global_id for b in store_live.blocks if b.lifecycle == "active"
             )
-            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
-            return {
-                "mode": mode,
-                "new_active_sbs": 0,
-                "discovered_materials": 0,
-                "pending_materials": pending_count,
-            }
+            prev_watermark = insp_store.get_discovery_watermark_sb_ids()
+            new_active_sbs = [gid for gid in active_sb_ids_snap if gid not in prev_watermark]
+            if not new_active_sbs:
+                revalidate_pending_inspirations(
+                    insp_store,
+                    store_live,
+                    now=eff_now,
+                    as_of=as_of,
+                )
+                pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+                return {
+                    "mode": mode,
+                    "new_active_sbs": 0,
+                    "discovered_materials": 0,
+                    "pending_materials": pending_count,
+                    "stale_support_dropped": 0,
+                    "stale_stretches_dropped": 0,
+                }
+            store_snap = _snapshot_truespan_store(store_live)
+            pre_vecs: dict[str, np.ndarray] = {}
+            if store_live.blocks:
+                ro = self.runtime.readout()
+                pre_vecs = {
+                    b.global_id: ro.v_sbs[bi].copy()
+                    for bi, b in enumerate(store_live.blocks)
+                    if bi < len(ro.v_sbs)
+                }
 
+        # Step 2: Stretch extraction, ProjectTree discovery, and external LLM calls outside _state_lock
         from mr_mem_aml.truespan.stretch import (
             SQLiteStretchStore,
             build_stretches_from_store,
@@ -2844,12 +3143,12 @@ class TrueSpanV41Service:
         live_stored = [
             st
             for st in stored_stretches
-            if st.member_sb_ids and all(mid in store.block_by_id for mid in st.member_sb_ids)
+            if st.member_sb_ids and all(mid in store_snap.block_by_id for mid in st.member_sb_ids)
         ]
         covered_shas = {st.stretch_sha256 for st in live_stored}
         covered_member_sets = {frozenset(st.member_sb_ids) for st in live_stored}
 
-        built = build_stretches_from_store(store, as_of=as_of)
+        built = build_stretches_from_store(store_snap, as_of=as_of)
         fresh = [
             st
             for st in built
@@ -2857,27 +3156,21 @@ class TrueSpanV41Service:
             and frozenset(st.member_sb_ids) not in covered_member_sets
         ]
         if fresh:
-            extract_stretch_cards(store, fresh, llm_fn=None)
+            extract_stretch_cards(store_snap, fresh, llm_fn=None)
             effective_stretches = [*live_stored, *fresh]
         else:
             effective_stretches = live_stored
 
         project_forest = None
-        if store.blocks:
-            ro = self.runtime.readout()
-            pre_vecs = {
-                b.global_id: ro.v_sbs[bi]
-                for bi, b in enumerate(store.blocks)
-                if bi < len(ro.v_sbs)
-            }
+        if store_snap.blocks:
             project_forest = build_emergent_project_trees(
-                store,
+                store_snap,
                 self.encode_fn,
                 precomputed_sb_vecs=pre_vecs,
             )
 
         disc = discover_sleep_inspirations(
-            store,
+            store_snap,
             effective_stretches,
             inspiration_store=insp_store,
             stretch_links=stored_links,
@@ -2888,21 +3181,52 @@ class TrueSpanV41Service:
             mode=mode.upper(),
             as_of=as_of,
             now=eff_now,
+            revalidation_lock=self._state_lock,
+            live_store_fn=lambda: self.runtime.store,
+            skip_initial_revalidation=True,
         )
-        insp_store.set_discovery_watermark_sb_ids(active_sb_ids, now=eff_now)
-        pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+
+        # Step 3: Optimistic H1 revalidation for fresh stretches + pending sweep + watermark update
+        stale_stretches_dropped = 0
+        with self._state_lock:
+            live_store_now = self.runtime.store
+            if fresh:
+                validated_fresh = []
+                for st in fresh:
+                    if st.member_sb_ids and all(
+                        _is_sb_live_canonical(mid, live_store_now, as_of_ep=as_of_ep)[0]
+                        for mid in st.member_sb_ids
+                    ):
+                        validated_fresh.append(st)
+                    else:
+                        stale_stretches_dropped += 1
+                if validated_fresh:
+                    stretch_repo.upsert_stretches(validated_fresh)
+            revalidate_pending_inspirations(
+                insp_store,
+                live_store_now,
+                now=eff_now,
+                as_of=as_of,
+            )
+            insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
+            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+
+        funnel = disc.get("funnel") or {}
         return {
             "mode": mode,
             "new_active_sbs": len(new_active_sbs),
             "discovered_materials": len(disc["materials"]),
             "pending_materials": pending_count,
+            "stale_support_dropped": int(funnel.get("stale_support_dropped", 0)),
+            "stale_stretches_dropped": stale_stretches_dropped,
         }
 
     def health(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
             store = self.runtime.store
+            prop_telem = self.proposal_telemetry()
             body: dict[str, Any] = {
                 "status": "ok" if healthy else "degraded",
                 "healthy": healthy,
@@ -2922,7 +3246,10 @@ class TrueSpanV41Service:
                 "blocks": len(store.blocks),
                 "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
                 "integrity": integrity,
-                "proposal_telemetry": self.proposal_telemetry(),
+                "proposal_telemetry": prop_telem,
+                "telemetry": {
+                    "inline_proposal": build_inline_proposal_telemetry(prop_telem),
+                },
                 "decision": (
                     self.decision_filter.health()
                     if self.decision_filter is not None
@@ -2934,7 +3261,7 @@ class TrueSpanV41Service:
             return body
 
     def close(self) -> None:
-        with self._lock:
+        with self._state_lock:
             if (
                 self._dirty
                 and self.sqlite_path.exists()
