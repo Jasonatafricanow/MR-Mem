@@ -1,5 +1,5 @@
 FROM python:3.12-slim
-LABEL io.modelcontextprotocol.server.name="io.github.jasonatafricanow/mr-mem"
+LABEL io.modelcontextprotocol.server.name="io.github.Jasonatafricanow/mr-mem"
 LABEL org.opencontainers.image.source="https://github.com/Jasonatafricanow/MR-Mem"
 LABEL org.opencontainers.image.licenses="MIT"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1

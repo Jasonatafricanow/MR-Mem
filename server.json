@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.jasonatafricanow/mr-mem",
+  "name": "io.github.Jasonatafricanow/mr-mem",
   "title": "MR-Mem MCP",
   "description": "Source-backed semantic memory MCP server with traceable blocks, dual subspaces, and SQLite WAL.",
   "version": "0.2.1",

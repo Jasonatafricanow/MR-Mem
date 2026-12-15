@@ -8,7 +8,7 @@
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 
-<!-- mcp-name: io.github.jasonatafricanow/mr-mem -->
+<!-- mcp-name: io.github.Jasonatafricanow/mr-mem -->
 
 **A memory system that keeps what was said as the authority and what it understood as a
 traceable projection.** MR-Mem stores every message as raw evidence, compiles conversations
