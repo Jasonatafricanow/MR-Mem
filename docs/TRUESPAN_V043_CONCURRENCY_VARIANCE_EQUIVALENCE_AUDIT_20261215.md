@@ -1,8 +1,8 @@
 # MR-Mem v0.4.3 并发拆锁、投递竞态修复与三组核心实证审计报告（2026-12-15）
 
-**版本基线**：`MR-Mem v0.4.3`（`TrueSpan v4.1.1+` 统一引擎）与 `Mind-Runtime v0.3.3`  
+**版本基线**：`MR-Mem v0.4.3 / v0.4.4`（`TrueSpan v4.1.1+` 统一引擎）与 `Mind-Runtime v0.3.3`  
 **审计日期**：`2026-12-15`  
-**核心范围**：`TrueSpanV41Service` 细粒度三锁拆分、`reserve_next -> consume_for_wake` Check-Then-Act 封存竞态原子闭锁、`GET /health` 内联提案可观测性补齐，以及三组可开源复现定量实验（并发锁争用与投递竞态压测、`SLQ-60` 跨运行编译结构稳定性与方差分解、模式 A 宿主内联提案 vs. 模式 B 全托管微窗编译等价性与委婉隐式改口持久化审计）。
+**核心范围**：`TrueSpanV41Service` 细粒度三锁拆分、`reserve_next -> consume_for_wake` Check-Then-Act 封存竞态原子闭锁、`GET /health` 内联提案可观测性补齐、`v0.4.4` 共置切片被遗忘实体读出期局部遮罩（`colocated_redaction.py`），以及三组可开源复现定量实验（并发锁争用与投递竞态压测、`SLQ-60` 跨运行编译结构稳定性与方差分解、模式 A 宿主内联提案 vs. 模式 B 全托管微窗编译等价性与委婉隐式改口持久化审计）。
 
 > **不变量与隐私声明**
 > 1. `MR-Mem/docs/LCE_FROZEN.md`、`Mind-Runtime/docs/architecture/MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md` 与 `docs/CONFIG_GUIDE_V41.md` §5.2 五条调优禁区全程保持 `0 diff`。
@@ -142,8 +142,8 @@
 
 | 指标项 | 模式 A（Body 内联提案 + `admit_or_fallback`） | 模式 B（全托管微窗编译） |
 | :- | -: | -: |
-| 终态活跃 `SB` 数 / 总 `SB` 数 | `65 / 77` | `65 / 77` |
-| 活跃 `SB` 粒度（`mean spans/SB`） | `1.523` | `1.523` |
+| 终态活跃 `SB` 数 / 总 `SB` 数（`v0.4.3` -> `v0.4.4` 复跑） | `65 / 77` -> `63 / 75` | `65 / 77` -> `65 / 77` |
+| 活跃 `SB` 粒度（`mean spans/SB`，`v0.4.4`） | `1.524` | `1.538` |
 | 显式更新提交召回率 / `updates` 边召回率 | **`100.0%` (`12/12`) / `100.0%` (`12/12`)** | **`100.0%` (`12/12`) / `100.0%` (`12/12`)** |
 | 显式更新 `+1/+3/+6` 下游探针通过率 | **`100.0%` (`36/36`)** | **`100.0%` (`36/36`)** |
 | **委婉隐式改口召回率 vs. 漏判 `NOOP` 率** | **`100.0%` (`12/12`) vs. `0.0%` (`0/12`)** | **`100.0%` (`12/12`) vs. `0.0%` (`0/12`)** |
@@ -151,7 +151,8 @@
 | 单主体未决矛盾双活保留率 / `contradicts` 边 | **`100.0%` (`18/18`) / `6/6`** | **`100.0%` (`18/18`) / `6/6`** |
 | 显式/隐式 `forgets` 目标物理封存率（`is_sealed=1`） | **`3/3` 显式 + `3/3` 隐式 (`100.0%`)** | **`3/3` 显式 + `3/3` 隐式 (`100.0%`)** |
 | 终态 6 主题 `forgets` 零原话泄漏复核 | **`6/6` (`100.0%`，`0` 封存切片回流)** | **`6/6` (`100.0%`，`0` 封存切片回流)** |
-| 中间态 `+1/+3/+6` 探针零关键词出现率（含共置助手确认句） | `55.56%`（`10/18`，说明见 §4.3） | `55.56%`（`10/18`，与模式 A 完全一致） |
+| **中间态 `+1/+3/+6` 遗忘探针零关键词出现率（`v0.4.3` -> `v0.4.4`）** | `55.56%` (`10/18`) -> **`100.0%` (`18/18`)** | `55.56%` (`10/18`) -> **`100.0%` (`18/18`)** |
+| 全部 108 次下游探针总通过率（`v0.4.3` -> `v0.4.4`） | `92.59%` -> **`100.0%` (`108/108`)** | `92.59%` -> **`100.0%` (`108/108`)** |
 | 例行巡检/寒暄 `NOOP` 路由精确率 | **`100.0%` (`12/12`)** | **`100.0%` (`12/12`)** |
 | **模式 A vs. 模式 B 下游探针逐题一致率（108 次）** | **`108 / 108` (`100.0%`)** | 基线 |
 | Body 响应 `<mr_mem_proposal>` 标签剥离零泄漏 | **`0` 泄漏 (`0/48`)** | N/A |
@@ -171,14 +172,36 @@
 | 跟进重申前平均错误存活轮数 | **`6.0` 轮（满观测窗）** | 与 `CONFIG_GUIDE_V41.md` §6.1 边界契约定量一致 |
 | 追加 1 轮自然跟进/重申后的自愈率（`F01..F06`） | **`100.0%` (`6/6`)** | 后续自然重申触发 `updates` 边并立即完成前向折叠覆盖旧状态 |
 
-### 4.3 共置助手确认句的中间态观测说明
+### 4.3 共置切片中间态回流根因与 `v0.4.4` 读出期局部遮罩收口
 
-在 48 轮夹具的 18 轮公共基线中，第 16–18 条基线轮将两两成对的临时备忘（如 `N35` 翠竹苑东区与 `N36` 疾风计划）写入了同一条助手确认切片（`M36.1`：“已暂存翠竹苑东区与旧活动口号疾风计划”）。当 `T35` 遗忘 `N35` 时，`N35` 及其绑定切片 `M35.1` 立即完成物理封存（`is_sealed = 1`），但同轮助手确认句 `M36.1` 仍被尚未遗忘的 `N36` 绑定，因此在 `T35 +1/+3/+6` 探针中可检出 `M36.1`（直至 `T43` 遗忘 `N36` 后全部 12 条相关切片 `100%` 封存，终态 6/6 主题零泄漏）。该现象在模式 A 与模式 B 上呈现 `100%` 逐题等价（均为 `10/18`），从实证侧面印证了多实体敏感信息应独立成轮或依赖精准单句切分，避免单句助手复述跨实体耦合。
+在 48 轮夹具的 18 轮公共基线中，第 16–18 条基线轮将两两成对的临时备忘（如 `N31` 与 `N32`、`N33` 与 `N34`、`N35` 翠竹苑东区与 `N36` 疾风计划）写入了同一轮用户原话或紧邻助手确认切片（`M31.1`、`M33.1`、`M35.1`、`M36.1`）。在 `v0.4.3` 中，由于 `TrueSpanStore._recompute_sealed_spans()` 保留仍被活跃兄弟块（`N32` / `N34` / `N36`）绑定的共享切片为 `is_sealed = 0`，当只遗忘首个实体而尚未遗忘第二个实体时，`+1/+3/+6` 中间态探针可从共享切片中检出已遗忘实体词（`10/18`, `55.56%`）。
+
+`MR-Mem v0.4.4` 在不触碰 `segmenter.py` 切分边界（`Span` 身份 Jaccard 恒为 `1.0000`）且不改写底层原文存储的前提下，于读出组装层新增 `src/mr_mem_aml/truespan/colocated_redaction.py`：仅当库内存在已归档的 `forgets` 目标块，且某条未封存切片（`is_sealed == 0`）被活跃兄弟块绑定并与该被遗忘目标共享切片或紧邻同会话轮次时，提取仅属于被遗忘目标（且按字符区间与 ASCII 词边界保护排除全部活跃兄弟块 `text / facets` 内容）的特异短语，在读出副本中局部替换为 `[REDACTED]`。重跑实验三（聚合产物见 `docs/eval_artifacts/v044_exp3_mode_ab_equivalence_aggregate.json`）实测：
+- 模式 A 与模式 B 的中间态 `+1/+3/+6` 遗忘探针零关键词出现率均由 `55.56% (10/18)` 提升至 **`100.0% (18/18)`**，全部 `108` 次探针总通过率达 **`100.0% (108/108)`**，两模式逐题一致率维持 **`100.0% (108/108)`**；
+- 活跃兄弟实体（如 `debug-old.qingchuan.invalid`、`legacy_check_rule`、`疾风计划` 以及超串边界测试 `api_v1` vs. `api_v10`）均保持 100% 完整可读无误伤；
+- 在封存 `SLQ-60`（`N = 1,061`）上实测 `v0.4.4` 相对 `v0.4.2` 维持 **60/60 题逐题比特级零漂移**（`SpRec = 0.7480`, `FullQ = 30/60`, `Reg41 = 0`, `MeanTok = 30,061.05`）。
 
 ---
 
-## 五、质量门禁、双仓发版与现网交付锚点
+## 五、质量门禁、双仓发版、飞牛 NAS 现网遥测与云端归档锚点
 
-- **`MR-Mem v0.4.3` 本地门禁**：全仓 `pytest`（含新增 7 项 `v0.4.3` 并发拆锁/投递竞态/内联遥测/倒排 BM25/Stretch Upsert 回归单测）全绿；`ruff check` 零告警；`scripts/smoke_offline.py` 通过；`sdk/js` `node --test` 5/5 通过；`gitleaks detect --log-opts="--all"` `430+` commits 零泄漏；`SLQ-60`（`N = 1,061`）60/60 比特级零漂移验证通过；冻结文件 0 diff。
-- **`Mind-Runtime v0.3.3` 本地门禁**：`pytest` `3,588 passed, 0 failed`（含新增 2 项 `test_truespan_v043_race_interlock.py` 跨仓竞态闭锁测试）；`check_ruff_baseline.py` 与 `check_mypy_baseline.py` 均通过且历史债下降；`MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md` 0 diff。
-- **飞牛 NAS 滚动升级与 Google Drive 同步**：待双仓发布后统一补录镜像标签、健康核验及 Google Doc ID。
+### 5.1 双仓发版与 CI 核验锚点
+
+- **`MR-Mem v0.4.3`**：`main == dev == d54979f799a61954e62111fb3eccdee3169b609c`，Release `https://github.com/Jasonatafricanow/MR-Mem/releases/tag/v0.4.3`，远端 6/6 CI（`quality #49635480371`、`privacy #49635480624`、`Publish to MCP Registry #49635479265` 及 `dev` 轨道）全绿；`MR-Mem v0.4.4` 在此基础上合入 `colocated_redaction.py` 局部遮罩与专项单测（`tests/test_truespan_v044_colocated_redaction.py`），本地全量 `pytest` 0 失败、`ruff` 0 告警、`smoke_offline` 通过、`sdk/js` `5/5` 通过、`gitleaks --all` 零泄漏、`LCE_FROZEN.md` / `segmenter.py` / `CONFIG_GUIDE_V41.md` §5.2 保持 `0 diff`、`SLQ-60` `60/60` 比特级零漂移。
+- **`Mind-Runtime v0.3.3`**：`main == 201ab9d0ed0b8ab3085e5b7ec21a7a894863c856`，Release `https://github.com/Jasonatafricanow/Mind-Runtime/releases/tag/v0.3.3`，本地 `pytest` `3,588 passed, 0 failed`（配对 `mrmem-core` `54 passed`），`check_ruff_baseline.py` / `check_mypy_baseline.py` 通过，`MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md` 0 diff；远端 7/7 CI（`quality #49635999189`、`semantic-delta-host #49635999187`、`historical-tools #49635999300` 及 `v0.3.3` 标签轨道）全绿，随后将 `quality.yml` 锁版本同步升级至 `MR-Mem v0.4.4`。
+
+### 5.2 飞牛 NAS（`nas.local`）现网聚合遥测快照（脱敏纯计数，2026-12-15）
+
+以下为飞牛 NAS 现网升级 `v0.4.3` 后运行约 1 小时的脱敏聚合计数快照（升级 `v0.4.4` 前采集；不含任何对话原文或实体；`:8881` 保持 `MR_TRUESPAN_INSPIRATION_ENABLED` 未开启原状）：
+
+| 服务与镜像锚点 | 健康 / 活跃块 / 总切片 | 5 项 SQL 不变量 / 审计链 | `telemetry.inline_proposal` 实测聚合 | `decision` (`uncertain` / `gemini-decision-1`) | 派生表行数（`stretches / links / insp / rejected`） |
+| :- | :- | :- | :- | :- | :- |
+| `:8882` `mrmem-truespan-v41` (`mrmem-truespan:v0.4.3` `82b426a60e97` -> 滚动至 `v0.4.4`) | `healthy=true` / `1,622` 活跃块 / `30,879` 切片 | 全 `0` / `entries=1,123, chain_ok=true` | `fast_path = 825`, `auto_repair = 0`, `fallback = 43`（**命中率 `95.05%`**；`state_mutation_guard=23`, `user_cov=7`, `unknown_span=5`, `no_prop=4`, `noop_guard=3`, `rolled_frontier=1`） | `req=7, trig=5, short=0, abstain=1, pruned=35, fail=0, timeout=0, tok=21,209` | `137 / 0 / 10 (PENDING=10) / 12` |
+| `:8883` `mrmem-xiyue` (`mrmem-truespan:v0.4.3` `82b426a60e97` -> 滚动至 `v0.4.4`) | `healthy=true` / `3,126` 活跃块 / `46,453` 切片 | 全 `0` / `entries=643, chain_ok=true` | `fast_path = 0`, `fallback = 9`（`no_inline_proposal = 9`，全托管侧车路径） | `req=5, trig=3, short=0, abstain=1, pruned=59, fail=0, timeout=0, tok=17,447` | `2,048 / 0 / 4 (PENDING=4) / 13` |
+| `:8881` `mind-runtime` (`mind-runtime:v0.3.3` `529a0c9b1799`) | `status=ok`, `body_semantic_ir=true`, `memory_mode=http` | `pending_memory_sync_count=0` | `MR_TRUESPAN_INSPIRATION_ENABLED=unset (off)` | 旁路 `:8880 / :8790 / xiyue-pi` 全部健康在线 | N/A |
+
+### 5.3 Google Drive `LCE-LongBench`（`REDACTED_GDRIVE_ID_08`）权威文档矩阵
+
+- 本审计报告（Google Doc 无分页版）：`REDACTED_GDRIVE_ID_11`（同步保留原始 Markdown `_RAW.md`：`REDACTED_GDRIVE_ID_12`）
+- 滚动 `DEVLOG.md`（Google Doc）：`REDACTED_GDRIVE_ID_01`（同步保留原始 Markdown：`REDACTED_GDRIVE_ID_07`）
+- 生产配置规范 `CONFIG_GUIDE_V41.md`（原位权威版 Google Doc）：`REDACTED_GDRIVE_ID_09`（此前临时冗余副本 `REDACTED_GDRIVE_ID_03` 已移入回收站清理）

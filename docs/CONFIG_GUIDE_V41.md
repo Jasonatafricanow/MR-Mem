@@ -252,3 +252,5 @@ sleep_min_new_sbs = 25
    - `SQLiteInspirationStore.consume_for_wake(..., store=..., as_of=..., verify_only=...)` 在 `BEGIN IMMEDIATE` 写事务内二次校验全部支撑块仍满足活跃、未封存、未被取代条件；若租约期间并发发生 `forgets` 或 `updates`，原子翻转记录为 `INVALIDATED_BY_SUPPORT` 并返回 `consumed=False, invalidated_by_support=True`，宿主侧（`Mind-Runtime v0.3.3`）据此 100% 中止外发或提示词捎带。
 3. **`GET /health` 内联提案降级可观测性**：
    - `GET /health` 的 `telemetry.inline_proposal` 固定输出 `admitted_fast_path`、`admitted_auto_repair`、`fallback_total`、`fast_path_rate` 以及规范原因分类 `by_reason`（`no_inline_proposal`、`invalid_proposal_schema`、`noop_forbidden_commit_violation`、`contract_bijection_violation`），用于持续监控模式 A 快路径命中率与降级原因分布。完整压测与三组实证数据见 [TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md](TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md)。
+4. **共置切片被遗忘实体读出期局部遮罩（`v0.4.4`，`colocated_redaction.py`）**：
+   - 当同一轮用户原话或紧邻助手确认切片同时覆盖被 `forgets` 封存的目标实体与仍活跃的兄弟实体时，底层切片保持 `is_sealed = 0` 且不改写 `segmenter.py` 切分边界与原始存储；读出文本组装层自动识别仅属于被遗忘目标且未出现在活跃兄弟块 `text / facets` 中的特异短语与边界精确 ASCII 标识，在读出副本中局部替换为 `[REDACTED]`，兼顾遗忘零回流与活跃兄弟完整可读。
