@@ -109,6 +109,20 @@
 | `readout.sync_incremental()` | 自动触发 | 当微窗仅包含新增切片、`new / extend` 块且未触发任何 `forgets` 墓碑封存时，以 $O(\Delta)$ 增量编码新切片与新 `SB` 并原地更新 BM25 DF 与中心化均值向量，省去全库重编码 |
 | `consolidate_sleep()` | 会话空闲 `>= 15 min` 或累计新增 `>= 25` 个 `SB` | 零 LLM 调用慢路径：对齐漂移 `facets` 至规范词表，重跑 `BitemporalA4RRuntime` 刷新双时间轴轨迹兄弟缓存，并输出跨会话未覆盖漂移候选对 |
 
+### 3.3 `v0.4.2` 全托管检索扩展（小库自适应、常驻通道、时间窗回放与宏观综述）
+
+为覆盖冷启动小库（`< 150` 活跃块）、跨查询零词面重叠的常驻偏好/格式约束、纯时间区间情节回放及全局综述/事件排序场景，`v0.4.2` 在保持 `N >= 150` 大库（`SLQ 60` 等）检索行为比特级不变的前提下，向 `POST /v1/memory/search` 与 MCP `memory_search` 补齐四项正交机制：
+
+| 参数 / 机制 | 默认值 / 环境变量 | 行为与安全边界 |
+| :--- | :--- | :--- |
+| 小库白化方差底自适应 | 触发阈值 `150` 活跃块（`SMALL_CORPUS_N_THRESHOLD`） | 当有效活跃块 `n_valid < 150` 时，`compute_whitened_null_z` 按 `max(1.0, b_floor * ln(N) / ln(1000))` 平滑缩放 BM25 方差底，且 `24 <= n_active < 150` 触发 `fallback_argmax` 时返回前 `3` 块而非单块；`n_valid >= 150` 时严格保持 `b_floor = 4.0` 零漂移 |
+| 小库禁 Gate 0 本地盲拒 | `MR_MEM_TRUESPAN_DECISION_SMALL_CORPUS_MAX_BLOCKS=150` | 当 `active_block_count < 150` 且 `fallback_argmax_used = True` 时，禁止在本地 0ms 短路拒答，改为交由 `gemini-decision-1` 审阅候选后再决定保留或拒答（`>= 150` 块大库仍保留 Gate 0 本地短路） |
+| `include_standing` / `standing_max_chars` | `true` / `1200` | 在独立低预算通道 `standing_blocks` 中置顶返回未废止、非遗忘的活跃 `standing=True` 偏好与格式规则块（及截断用户原话引用），不受查询词面零重叠及 `decision_filter` 裁剪影响 |
+| `forget_tombstones`（按需第三人称墓碑） | 自动按需触发（最多 `2` 条） | 仅当查询经语料中心化余弦/词法门控命中已物理封存的 `forgets` 块时，输出 `spans: []` 的第三人称 `[FORGET]` 墓碑声明，严禁读出任何 `is_sealed = 1` 原话切片，且对无关查询保持零粉红大象泄漏 |
+| `include_spans` | `true` | 控制是否下发原始 `spans` 切片；在 `abstract_only` 读级强制覆写为 `false` |
+| `time_from` / `time_to` / `filter_session_id` / `max_window_spans` | `None` / `None` / `None` / `200` | 传入任一时间端点时切换为 `retrieval_mode="time_window"`，允许 `query=""`，直接按时间正序回放 `[time_from, min(time_to, as_of)]` 区间内所有 `is_sealed = 0` 且 `is_noop = 0` 的原始切片及关联摘要，绕过 Null-Z 与 `decision_filter` 裁剪 |
+| `overview_mode` / `overview_max_chars` | `"auto"` / `12000` | 支持 `"auto" | "always" | "off"`；对全局总结与事件排序类查询自动构建零 LLM 宏观视图 `macro_overview`（`ProjectTree` + `Stretch` + 按全时间跨度保尾编排的活跃终态里程碑时间线），免受 Gate 0 拒答清空 |
+
 ## 四、模型路由、门控解耦与隐私合规红线
 
 ### 4.1 编码器与编译器推荐配型

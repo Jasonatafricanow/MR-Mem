@@ -116,6 +116,7 @@ class GeminiDecisionConfig:
     max_eval_candidates: int = 28
     abstain_threshold: float = 0.35
     prune_threshold: float = 0.20
+    small_corpus_block_threshold: int = 150
     timeout: float = 5.0
     proxy_url: str = ""
     trust_zone: str | None = None
@@ -145,6 +146,11 @@ class GeminiDecisionConfig:
         )
         object.__setattr__(
             self, "prune_threshold", _clamp_float(self.prune_threshold, 0.20, 0.01, 0.99)
+        )
+        object.__setattr__(
+            self,
+            "small_corpus_block_threshold",
+            _clamp_int(self.small_corpus_block_threshold, 150, 0, 10000),
         )
         object.__setattr__(self, "timeout", _clamp_float(self.timeout, 5.0, 0.5, 60.0))
 
@@ -221,6 +227,9 @@ class GeminiDecisionConfig:
             ),
             prune_threshold=_clamp_float(
                 src.get("MR_MEM_TRUESPAN_DECISION_PRUNE_THRESHOLD"), 0.20, 0.01, 0.99
+            ),
+            small_corpus_block_threshold=_clamp_int(
+                src.get("MR_MEM_TRUESPAN_DECISION_SMALL_CORPUS_MAX_BLOCKS"), 150, 0, 10000
             ),
             timeout=_clamp_float(src.get("MR_MEM_TRUESPAN_DECISION_TIMEOUT"), 5.0, 0.5, 60.0),
             proxy_url=proxy_url,
@@ -406,6 +415,7 @@ class GeminiDecisionFilter:
         conflict_pairs: Sequence[list[str]],
         dag_neighbors: Mapping[str, set[str]] | None = None,
         fallback_argmax_used: bool = False,
+        active_block_count: int | None = None,
         as_of: str | None = None,
         mode_override: str | None = None,
     ) -> dict[str, Any]:
@@ -428,6 +438,11 @@ class GeminiDecisionFilter:
         with self._lock:
             self._stats["requests"] += 1
 
+        is_small_corpus = (
+            active_block_count is not None
+            and self.config.small_corpus_block_threshold > 0
+            and int(active_block_count) < self.config.small_corpus_block_threshold
+        )
         base_meta: dict[str, Any] = {
             "mode": eff_mode,
             "model": self.config.model,
@@ -442,6 +457,8 @@ class GeminiDecisionFilter:
             "input_tokens": 0,
             "elapsed_ms": 0,
             "fallback_argmax_used": bool(fallback_argmax_used),
+            "active_block_count": active_block_count,
+            "small_corpus_guard": is_small_corpus,
             "max_z_score": round(max_z, 4),
             "outcome": "skipped",
         }
@@ -457,7 +474,9 @@ class GeminiDecisionFilter:
 
         # Gate 0: Local zero-cost short-circuit abstain when TrueSpan fell back to argmax
         # (zero blocks crossed z_sig / z_span_or / z_dir_or).
-        if fallback_argmax_used:
+        # On small corpora (< 150 active blocks), NEVER blind-abstain locally because low IDF
+        # compresses null-Z scores; forward candidates to Decisions 1 for actual semantic review.
+        if fallback_argmax_used and not is_small_corpus:
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["short_circuited"] = True
             base_meta["trigger_reason"] = "fallback_argmax_short_circuit"
@@ -478,12 +497,15 @@ class GeminiDecisionFilter:
                 "meta": base_meta,
             }
 
-        reason = self._trigger_reason(
-            effective_mode=eff_mode,
-            query=query,
-            summaries=summaries,
-            max_z=max_z,
-        )
+        if fallback_argmax_used and is_small_corpus:
+            reason: str | None = "small_corpus_fallback_argmax"
+        else:
+            reason = self._trigger_reason(
+                effective_mode=eff_mode,
+                query=query,
+                summaries=summaries,
+                max_z=max_z,
+            )
         base_meta["trigger_reason"] = reason
         if reason is None:
             return {
