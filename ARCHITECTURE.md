@@ -5,7 +5,7 @@ code relies on, and the mistakes this repository has already made once. The full
 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ADR-0001](docs/ADR-0001-SIDECAR-MEMORY-BOUNDARY.md);
 this file does not repeat it.
 
-Checked against `main` on 2026-12-05.
+Checked against `main` (`v0.4.2`) on 2026-12-15.
 
 ## 1. Core module dependencies
 
@@ -44,9 +44,7 @@ flowchart TB
 | [`mr_mem_aml/`](src/mr_mem_aml) | AML service: raw store, window compiler (SBs, stretches), Line tree, readout, HTTP server | all of the above |
 
 Package extras in [`pyproject.toml`](pyproject.toml): the core has **no** required dependencies;
-`[vector]` adds Qdrant + FastEmbed, `[aml]` adds numpy + Qdrant, `[lce]` adds `lce-core` pinned to LCE
-commit `5228475`. MR-Mem still depends on standalone LCE through that optional extra; removing it is
-step 1 of Mind-Runtime [ADR-0036](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0036-memory-authority-consolidates-on-mr-mem.md).
+`[vector]` adds Qdrant + FastEmbed, `[aml]` adds numpy + Qdrant, and `[lce]` is an empty compatibility extra (standalone `lce-core` is no longer a runtime dependency). See Mind-Runtime [ADR-0036](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/adr/0036-memory-authority-consolidates-on-mr-mem.md) for the consolidation plan.
 
 ## 2. Interface contracts
 
@@ -67,7 +65,8 @@ step 1 of Mind-Runtime [ADR-0036](https://github.com/Jasonatafricanow/Mind-Runti
 | `GET /health` | Liveness and config report; no auth |
 | `POST /add` | Write messages for one `user_id` |
 | `POST /search` | Readout for one question; optional header `X-MRMem-Search-Mode` |
-| `POST /admin/flush` | Compile what is still open |
+| `POST /v1/memory/add`, `/v1/memory/search`, `/v1/memory/sleep`, `/v1/memory/purge` | Gen-2 `TrueSpan v0.4.2` full-managed & inline `<mr_mem_proposal>` routes (plus `/v1/memory/inspirations/{reserve,consume,release,dismiss}`) |
+| `POST /admin/flush` | Compile what is still open (legacy AML route) |
 
 Auth: `Authorization: Bearer <t>`, `Authorization: Token <t>` or `X-Api-Key: <t>` (constant-time
 compare). Status codes are part of the contract: `400` bad request, `401` unauthorized, `422` a replay
@@ -84,7 +83,7 @@ whose payload conflicts with what was stored (deliberately **not** 409, which AM
 | Invalidated records had no time, so an as-of replay could not tell what was valid when. | [#17](https://github.com/Jasonatafricanow/MR-Mem/pull/17): first-wins `lifecycle_transitions`; rows invalidated before this stay unknown and readers fail closed. | 3 tests that fail without the change |
 | A semantic fragment or a revision of one event could look like independent support and mature a Thread early. | Support is counted by native event identity (namespace/session/record), Semantic Delta V1 [#7](https://github.com/Jasonatafricanow/MR-Mem/pull/7)–[#11](https://github.com/Jasonatafricanow/MR-Mem/pull/11). | `tests/test_threading.py`, `tests/test_native_semantics.py` |
 | AML score reading: the source-attachment fix landed on `main` **after** the submitted run. 59.78 is the platform's re-score of the same submission, not the effect of that fix. | Stated in the README "Known limits". | Do not cite the fix as the cause of 59.78. |
-| Known weak areas, not fixed: implicit preferences and health context live in gist-only SBs; forget requests are split out by keyword at readout and are **not** filtered from retrieval. Explicit standing instructions *are* structured and pinned (`standing` in [`line_read.py`](src/mr_mem_aml/line_read.py)). | Open. | — |
+| Historical AML (`feat/aml-20261013`) weak areas: implicit preferences and health context lived in gist-only SBs, and forget requests were split out by keyword without retrieval hard-filtering. | Addressed in `TrueSpan v0.4.2`: `forgets` sets `is_sealed = 1` physical hard filtering + on-demand `[FORGET]` tombstones; `standing=True` blocks use an independent `<= 1,200c` slot evaluated in `decision_filter`. Unmarked implicit preferences and unflagged forget turns still depend on upstream compilation coverage. | `tests/test_truespan_v411_batches.py`, `docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md` |
 
 ## 4. Rules a change must keep
 

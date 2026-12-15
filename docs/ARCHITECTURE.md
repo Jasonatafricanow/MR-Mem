@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-The authority boundary of MR-Mem as a sidecar memory runtime: what it owns, what stays with the host, and how sources, semantics and projections relate. The frozen decision record is [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md); the LCE definitions are in [LCE_FROZEN.md](LCE_FROZEN.md).
+The authority boundary of MR-Mem as a sidecar memory runtime (`v0.4.2`): what it owns, what stays with the host, how dual integration modalities (Stage 5 host-inline admission vs. full-managed `TrueSpan` engine) map onto the same authority rules, and how system dynamics, three-signal decoupling, and multi-agent boundaries are formalized. The frozen decision record is [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md); the LCE definitions are in [LCE_FROZEN.md](LCE_FROZEN.md).
 
 ## Overview
 
@@ -143,6 +143,42 @@ These remain host/integration concerns:
 - concrete SourceAdapter implementations
 - host-specific context assembly
 - AML HTTP/benchmark protocol
+
+## System Dynamics Assumptions, Three-Signal Decoupling & Multi-Agent Boundary Contract (v0.4.2) / 系统动力学假设、三信号解耦与多主体边界契约（v0.4.2）
+
+To make the operational limits of `MR-Mem v0.4.2` explicit for architecture reviewers, this section formalizes the three structural boundaries separating **architecture design choices**, **verified runtime invariants**, and **unverified or explicitly unsupported open boundaries**.
+
+### 1. Maintenance Timing & Temporal Poisoning Boundary（维护时序与防时间投毒边界）
+
+- **Synchronous Path A admission settlement vs. sleep-time Path B derivation (design choice & implemented contract)**:
+  - **Path A admission-time synchronous state settlement**: State-mutating edges do **not** wait for nightly batch jobs. In host-inline mode (`<mr_mem_proposal>`), `updates` forward-folding, `contradicts` dual-active tagging, `forgets` physical sealing (`is_sealed = 1` on user source spans and adjacent assistant echoes), and `O(Δ)` incremental vector/BM25 indexing execute synchronously within the committing turn (`τ_settle ≈ 0`). In full-managed `DynamicSessionRuntime` mode, settlement executes on each micro-window (`1–3` turns) or on explicit pre-compaction `flush` (`compile_before_search=true` or host compactor handshake).
+  - **Path B sleep-time derivation**: `consolidate_sleep()` runs offline with zero LLM calls for canonical facet alignment, `BitemporalA4RRuntime` trajectory refresh, `Stretch` four-slot card derivation, and `Inspiration` discovery. Before any `Path B` inspiration can be delivered to a host, it must pass real-time **`H1` Live Canonical Support revalidation** (`lifecycle == 'active'`, unsealed, not superseded, `known_at <= as_of`).
+- **Stability assumption against temporal poisoning**:
+  - Let `λ_correction` be the arrival rate of state-superseding corrections and `τ_settle` be the settlement delay from message arrival to committed `updates` / `forgets` admission. Freshness without temporal poisoning relies on the regime **`λ_correction · τ_settle << 1`**.
+- **Residual open boundaries (`v0.4.2` known limits)**:
+  - During the uncommitted micro-window buffer in non-inline `DynamicSessionRuntime` mode (`τ_settle > 0` until window close or explicit `flush`), uncompiled raw turns have not yet emitted `updates` or `forgets` edges.
+  - Long-range cross-session implicit conflicts whose historical counterpart falls below the micro-window wakeup threshold (`wakeup_z_sig = 2.80`) are not resolved synchronously at turn admission and remain bounded by periodic `consolidate_sleep()` drift reconciliation.
+
+### 2. Single-Agent Dual-Active Conflicts vs. Multi-Agent False Consensus Boundary（单主体双活冲突 vs 多 Agent 伪共识边界）
+
+- **Single-agent / single-tenant reconciliation scope (design choice)**:
+  - `contradicts` dual-active reconciliation (`[CONFLICT_WITH: N<k>]`, keeping both sides `active` and surfacing both raw span sets to downstream reasoning) is scoped strictly to **unresolved factual disagreement within a single agent or single tenant**.
+  - `Span.source_kind` enforces write-authority provenance: `pasted_external` quotes and `tool_log` diagnostics are blocked from independently triggering `updates` state overrides (downgraded to `after` unless accompanied by `user_authored` confirmation), preventing unverified external text from poisoning canonical state.
+- **Explicit non-goal for shared writable multi-agent pools (`v0.4.2` boundary)**:
+  - `MR-Mem v0.4.2` does **not** implement independent-observation quorum voting, Byzantine consensus, or a machine-enforced `GLOBAL_UNRESOLVED` consumer lock over a shared writable memory pool written concurrently by multiple autonomous agents.
+  - **Mandatory multi-agent deployment constraint**: Multi-agent deployments must isolate write domains per agent (`agent:<id>:*` namespace scoping or physically disjoint `per_user` SQLite files via `TenantTrueSpanPool`). Any cross-agent memory sharing must traverse a **read-only** grant or `read_tier="abstract_only"` projection so one agent cannot silently overwrite or manufacture consensus inside another agent's canonical store.
+
+### 3. Salience / Ranking / Metabolism Three-Signal Decoupling & Residual Boundaries（三信号解耦与残余边界）
+
+- **Zero read-count positive feedback loop (design choice & invariant)**:
+  - MR-Mem intentionally contains **no access-frequency / hit-count reinforcement counter**. Repeatedly retrieving a memory never boosts its future rank or survival probability, preventing runaway popularity bias and self-reinforcing hallucination loops.
+- **Orthogonal lifecycle of the three signals**:
+  1. **Salience (`standing`, `source_kind`)**: Determined and frozen at compile/admission time; never mutated by retrieval counts.
+  2. **Ranking (`compute_whitened_null_z` + Star-Union DAG closure)**: A pure, stateless query-time function of corpus-centered cosine similarity, high-DF-filtered linear BM25, and `< 150`-block continuous variance-floor scaling (`max(1.0, b_floor * ln(max(N, 2)) / ln(150))`).
+  3. **Metabolism (`updated_by`, `is_sealed`, `is_noop`)**: Driven strictly by explicit event edges and admission provenance, not by wall-clock hit statistics.
+  - `standing_blocks` are served in a dedicated low-budget slot (`standing_max_chars = 1200`) rather than competing in query-similarity ranking, and are passed into `decision_filter` (`rel_standing`) for query-time verification; when `abstained = True`, non-tombstone items including `standing_blocks` are cleared.
+- **Residual open boundary (`v0.4.2` known limit)**:
+  - Stale `standing=True` blocks that have never been explicitly superseded by `updates` or revoked by `forgets` currently have **no independent passive wall-clock decay / retirement schedule**. When accumulated active `standing=True` blocks exceed the `1,200c` slot budget, truncation relies on recency ordering and query-time `decision_filter` pruning.
 
 ## Extraction provenance
 
