@@ -115,13 +115,14 @@
 
 | 参数 / 机制 | 默认值 / 环境变量 | 行为与安全边界 |
 | :--- | :--- | :--- |
-| 小库白化方差底自适应 | 触发阈值 `150` 活跃块（`SMALL_CORPUS_N_THRESHOLD`） | 当有效活跃块 `n_valid < 150` 时，`compute_whitened_null_z` 按 `max(1.0, b_floor * ln(N) / ln(1000))` 平滑缩放 BM25 方差底，且 `24 <= n_active < 150` 触发 `fallback_argmax` 时返回前 `3` 块而非单块；`n_valid >= 150` 时严格保持 `b_floor = 4.0` 零漂移 |
+| 小库白化方差底自适应 | 触发阈值 `150` 活跃块（`SMALL_CORPUS_N_THRESHOLD`） | 当有效活跃块 `n_valid < 150` 时，`compute_whitened_null_z` 按 `max(1.0, b_floor * ln(N) / ln(150))` 连续平滑缩放 BM25 方差底（`N = 149 -> 150` 无跳变），且 `1 <= n_active < 150` 触发 `fallback_argmax` 时返回前 `3` 块而非单块；`n_valid >= 150` 时严格保持 `b_floor = 4.0` 零漂移 |
 | 小库禁 Gate 0 本地盲拒 | `MR_MEM_TRUESPAN_DECISION_SMALL_CORPUS_MAX_BLOCKS=150` | 当 `active_block_count < 150` 且 `fallback_argmax_used = True` 时，禁止在本地 0ms 短路拒答，改为交由 `gemini-decision-1` 审阅候选后再决定保留或拒答（`>= 150` 块大库仍保留 Gate 0 本地短路） |
-| `include_standing` / `standing_max_chars` | `true` / `1200` | 在独立低预算通道 `standing_blocks` 中置顶返回未废止、非遗忘的活跃 `standing=True` 偏好与格式规则块（及截断用户原话引用），不受查询词面零重叠及 `decision_filter` 裁剪影响 |
+| `include_standing` / `standing_max_chars` | `true` / `1200` | 在独立低预算通道 `standing_blocks` 中置顶返回未废止、非遗忘的活跃 `standing=True` 偏好与格式规则块，并纳入 `decision_filter` 评估视野避免隐式偏好题被误拒；若最终裁定 `abstained = True`，则清空 `standing_blocks` 与非墓碑 `data_items` |
 | `forget_tombstones`（按需第三人称墓碑） | 自动按需触发（最多 `2` 条） | 仅当查询经语料中心化余弦/词法门控命中已物理封存的 `forgets` 块时，输出 `spans: []` 的第三人称 `[FORGET]` 墓碑声明，严禁读出任何 `is_sealed = 1` 原话切片，且对无关查询保持零粉红大象泄漏 |
 | `include_spans` | `true` | 控制是否下发原始 `spans` 切片；在 `abstract_only` 读级强制覆写为 `false` |
-| `time_from` / `time_to` / `filter_session_id` / `max_window_spans` | `None` / `None` / `None` / `200` | 传入任一时间端点时切换为 `retrieval_mode="time_window"`，允许 `query=""`，直接按时间正序回放 `[time_from, min(time_to, as_of)]` 区间内所有 `is_sealed = 0` 且 `is_noop = 0` 的原始切片及关联摘要，绕过 Null-Z 与 `decision_filter` 裁剪 |
-| `overview_mode` / `overview_max_chars` | `"auto"` / `12000` | 支持 `"auto" | "always" | "off"`；对全局总结与事件排序类查询自动构建零 LLM 宏观视图 `macro_overview`（`ProjectTree` + `Stretch` + 按全时间跨度保尾编排的活跃终态里程碑时间线），免受 Gate 0 拒答清空 |
+| `time_from` / `time_to` / `include_noop` / `filter_session_id` / `max_window_spans` | `None` / `None` / `false` / `None` / `200` | 传入任一时间端点（支持 `YYYY-MM-DD` 对称解析至 `00:00:00Z` / `23:59:59.999999Z`）时切换为 `retrieval_mode="time_window"`，允许 `query=""` 直读 `[time_from, min(time_to, as_of)]` 区间内 `is_sealed = 0` 原始切片；仅在时间窗模式下允许显式传入 `include_noop=true` 读取日常 noop 对白切片，常态检索与 `is_sealed = 1` 物理屏蔽绝对不动 |
+| `overview_mode` / `overview_max_chars` | `"auto"` / `12000` | 支持 `"auto" | "always" | "off"`；仅对含明确全局范围或时序限定词的总结/排序查询自动构建零 LLM 宏观视图 `macro_overview` 并纳入 `decision_filter` 评估，严禁覆写 `abstained = True`（假题仍干净拒答并清空 `macro_overview`） |
+| 离线向量重算工具（`scripts/reembed_truespan_sqlite.py`） | 零 LLM 调用（`SQLiteTrueSpanRepository.reembed_vectors`） | 针对存量 SQLite 库切换编码器（如切换多语种 `BAAI/bge-m3` ONNX）时，单事务重算全部 `embed_vectors` 与 `corpus_mean_f32` 并校验 5 项 SQL 不变量归零，配合长度分桶批处理规避 CPU ONNX 填充开销 |
 
 ## 四、模型路由、门控解耦与隐私合规红线
 

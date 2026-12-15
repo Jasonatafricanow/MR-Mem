@@ -849,6 +849,108 @@ class SQLiteTrueSpanRepository:
         finally:
             conn.close()
 
+    def reembed_vectors(
+        self,
+        encode_fn: Callable[[list[str]], np.ndarray],
+        *,
+        encoder_id: str,
+        batch_size: int = 512,
+    ) -> dict[str, Any]:
+        """Offline zero-LLM vector recomputation for switching embedding encoders on an existing store.
+
+        Recomputes all `embed_vectors` rows (`span` and `sb`), updates `corpus_mean_f32`, `vector_dim`,
+        and `encoder_id` in `schema_meta` inside a single `BEGIN IMMEDIATE` transaction, then verifies
+        all 5 SQL integrity invariants. Never modifies spans, semantic blocks, or governance edges.
+        """
+        import time as _time
+
+        t0 = _time.monotonic()
+        store, _ = self.load_store()
+        bs = max(1, int(batch_size))
+
+        def _batched_encode(texts: list[str]) -> np.ndarray:
+            if not texts:
+                return np.zeros((0, 0), dtype="<f4")
+            parts: list[np.ndarray] = []
+            for start in range(0, len(texts), bs):
+                chunk = texts[start : start + bs]
+                parts.append(np.asarray(encode_fn(chunk), dtype="<f4"))
+            return np.vstack(parts)
+
+        sp_texts = [TrueSpanReadout._format_span_text(sp) for sp in store.spans]
+        sb_texts = [TrueSpanReadout._format_sb_index_text(b) for b in store.blocks]
+
+        v_sp = _batched_encode(sp_texts)
+        v_sb = _batched_encode(sb_texts)
+
+        dim = (
+            int(v_sp.shape[1])
+            if len(sp_texts) > 0
+            else (int(v_sb.shape[1]) if len(sb_texts) > 0 else 0)
+        )
+        if len(sp_texts) > 0 and len(sb_texts) > 0 and int(v_sp.shape[1]) != int(v_sb.shape[1]):
+            raise ValueError(
+                f"Encoder dimension mismatch between spans ({v_sp.shape[1]}) and blocks ({v_sb.shape[1]})"
+            )
+
+        now = _utc_now_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute("DELETE FROM embed_vectors;")
+                for ord_i, (sp, fmt_t, vec) in enumerate(zip(store.spans, sp_texts, v_sp, strict=True)):
+                    conn.execute(
+                        "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                        "VALUES ('span', ?, ?, ?, ?, ?);",
+                        (sp.span_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
+                    )
+                for ord_i, (b, fmt_t, vec) in enumerate(zip(store.blocks, sb_texts, v_sb, strict=True)):
+                    conn.execute(
+                        "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                        "VALUES ('sb', ?, ?, ?, ?, ?);",
+                        (b.global_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                    "VALUES ('encoder_id', ?, NULL, ?);",
+                    (str(encoder_id), now),
+                )
+                if dim > 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                        "VALUES ('vector_dim', ?, NULL, ?);",
+                        (str(dim), now),
+                    )
+                if len(sp_texts) > 0:
+                    mean_vec = np.mean(v_sp, axis=0, keepdims=True).astype("<f4")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                        "VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
+                        (mean_vec.tobytes(), now),
+                    )
+                else:
+                    conn.execute("DELETE FROM schema_meta WHERE meta_key = 'corpus_mean_f32';")
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+        integrity = self.verify_integrity()
+        return {
+            "sqlite_path": str(self.db_path),
+            "encoder_id": str(encoder_id),
+            "vector_dim": dim,
+            "spans_reembedded": len(sp_texts),
+            "sbs_reembedded": len(sb_texts),
+            "llm_calls": 0,
+            "integrity": integrity,
+            "integrity_ok": sum(integrity.values()) == 0,
+            "elapsed_ms": round((_time.monotonic() - t0) * 1000.0, 1),
+        }
+
     def save_runtime_state(
         self, runtime: DynamicSessionRuntime, *, persist_vectors: bool = True
     ) -> None:

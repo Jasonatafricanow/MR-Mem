@@ -60,7 +60,7 @@ _QUESTION_OR_ANCHOR_RE = re.compile(
     r"\d{4}\s*[-/年]\s*\d{1,2}"
     r"|\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?"
     r"|去年|前年|上个月|上月|昨天|昨晚|昨夜|今天|今早|今晚"
-    r"|吗|有没有|是否|是不是|对不对|在哪|哪儿|哪里|什么时候|哪天|哪个月"
+    r"|吗|有没有|是否|是不是|对不对|在哪|哪儿|哪里|哪些|什么时候|哪天|哪个月"
     r"|[?？]"
     r"|\b(?:did|does|do|was|were|have|has|had|when|where|which|january|february|march|"
     r"april|may|june|july|august|september|october|november|december|20\d{2}|yesterday|"
@@ -416,6 +416,8 @@ class GeminiDecisionFilter:
         dag_neighbors: Mapping[str, set[str]] | None = None,
         fallback_argmax_used: bool = False,
         active_block_count: int | None = None,
+        standing_blocks: Sequence[Mapping[str, Any]] | None = None,
+        macro_overview_text: str | None = None,
         as_of: str | None = None,
         mode_override: str | None = None,
     ) -> dict[str, Any]:
@@ -463,7 +465,8 @@ class GeminiDecisionFilter:
             "outcome": "skipped",
         }
 
-        if eff_mode == "off" or not summaries:
+        has_extra_ctx = bool(standing_blocks) or bool((macro_overview_text or "").strip())
+        if eff_mode == "off" or (not summaries and not has_extra_ctx):
             return {
                 "summaries": list(summaries),
                 "spans": list(spans),
@@ -476,7 +479,7 @@ class GeminiDecisionFilter:
         # (zero blocks crossed z_sig / z_span_or / z_dir_or).
         # On small corpora (< 150 active blocks), NEVER blind-abstain locally because low IDF
         # compresses null-Z scores; forward candidates to Decisions 1 for actual semantic review.
-        if fallback_argmax_used and not is_small_corpus:
+        if fallback_argmax_used and not is_small_corpus and not (macro_overview_text or "").strip():
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["short_circuited"] = True
             base_meta["trigger_reason"] = "fallback_argmax_short_circuit"
@@ -497,8 +500,10 @@ class GeminiDecisionFilter:
                 "meta": base_meta,
             }
 
-        if fallback_argmax_used and is_small_corpus:
-            reason: str | None = "small_corpus_fallback_argmax"
+        if fallback_argmax_used and (is_small_corpus or bool((macro_overview_text or "").strip())):
+            reason: str | None = "small_corpus_fallback_argmax" if is_small_corpus else "macro_overview_verify"
+        elif not summaries and has_extra_ctx:
+            reason = "standing_or_macro_only"
         else:
             reason = self._trigger_reason(
                 effective_mode=eff_mode,
@@ -570,6 +575,44 @@ class GeminiDecisionFilter:
                 ),
             }
 
+        has_standing_ctx = bool(standing_blocks)
+        if has_standing_ctx:
+            lines.append("")
+            lines.append("常驻偏好与长期约束 (STANDING):")
+            for sb_st in standing_blocks or ():
+                st_gid = str(sb_st.get("global_id") or "")
+                st_txt = str(sb_st.get("text") or "").replace("\n", " ")[:240]
+                q_suffix = ""
+                if sb_st.get("spans"):
+                    qs = " | ".join(
+                        str(qsp.get("full_text") or "").replace("\n", " ")[:120]
+                        for qsp in sb_st["spans"][:2]
+                    )
+                    if qs:
+                        q_suffix = f" ({qs})"
+                lines.append(f"[STANDING:{st_gid}]: {st_txt}{q_suffix}")
+            questions["rel_standing"] = {
+                "type": "noul",
+                "instructions": (
+                    "常驻偏好与长期约束 (STANDING) 中是否包含可直接回答、约束或影响当前用户查询的实质依据？"
+                    "若与当前查询主题完全无关（例如虚构或未发生过的事件），必须判否。"
+                ),
+            }
+
+        macro_snippet = (macro_overview_text or "").strip()
+        has_macro_ctx = bool(macro_snippet)
+        if has_macro_ctx:
+            lines.append("")
+            lines.append("全局记忆时间线概览 (MACRO_OVERVIEW):")
+            lines.append(macro_snippet[:2400])
+            questions["rel_macro"] = {
+                "type": "noul",
+                "instructions": (
+                    "全局记忆时间线概览 (MACRO_OVERVIEW) 中是否包含与用户查询直接对应的真实历史事件或可总结的实质脉络？"
+                    "若查询询问库中根本不存在的虚构话题或未发生过的事件，必须判否。"
+                ),
+            }
+
         t0 = time.monotonic()
         with self._lock:
             self._stats["triggered"] += 1
@@ -610,13 +653,29 @@ class GeminiDecisionFilter:
             )
             for s in eval_cands
         }
+        standing_prob = (
+            self._extract_noul_prob(answers, "rel_standing", default=0.0)
+            if has_standing_ctx
+            else 0.0
+        )
+        macro_prob = (
+            self._extract_noul_prob(answers, "rel_macro", default=0.0)
+            if has_macro_ctx
+            else 0.0
+        )
 
         base_meta["has_evidence_prob"] = round(has_ev_prob, 4)
+        if has_standing_ctx:
+            base_meta["standing_prob"] = round(standing_prob, 4)
+        if has_macro_ctx:
+            base_meta["macro_prob"] = round(macro_prob, 4)
         base_meta["input_tokens"] = input_tokens
         base_meta["elapsed_ms"] = elapsed_ms
         base_meta["outcome"] = "ok"
 
-        # Gate 1: Full abstain when overall evidence probability is below threshold
+        # Gate 1: Full abstain when overall evidence probability is below threshold.
+        # Note: standing_blocks and macro_overview are already included inside shared_input
+        # above, so Decisions 1 directly accounts for them when scoring has_relevant_evidence.
         if has_ev_prob < self.config.abstain_threshold:
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["abstained"] = True
@@ -639,7 +698,11 @@ class GeminiDecisionFilter:
         seed_kept: set[str] = {
             gid for gid, prob in rel_probs.items() if prob >= self.config.prune_threshold
         }
-        if not seed_kept and rel_probs:
+        extra_ev_kept = (
+            (has_standing_ctx and standing_prob >= self.config.prune_threshold)
+            or (has_macro_ctx and macro_prob >= self.config.prune_threshold)
+        )
+        if not seed_kept and rel_probs and not extra_ev_kept:
             best_gid, best_prob = max(rel_probs.items(), key=lambda kv: kv[1])
             if best_prob >= 0.15:
                 seed_kept.add(best_gid)
