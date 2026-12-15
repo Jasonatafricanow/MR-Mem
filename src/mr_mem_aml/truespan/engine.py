@@ -56,6 +56,8 @@ class SimpleBM25:
         self.doc_tfs: list[Counter[str]] = []
         self.doc_lens: list[int] = []
         self.df: Counter[str] = Counter()
+        self._postings: dict[str, dict[int, int]] = {}
+        self._denom_base: list[float] = []
         self._total_len = 0
         self.avgdl = 0.0
         self.idf: dict[str, float] = {}
@@ -64,6 +66,10 @@ class SimpleBM25:
 
     def _recompute_idf(self) -> None:
         self.avgdl = self._total_len / max(self.n, 1)
+        eff_avgdl = max(self.avgdl, 1e-6)
+        k1 = self.k1
+        b = self.b
+        self._denom_base = [k1 * (1.0 - b + b * dl / eff_avgdl) for dl in self.doc_lens]
         self.idf = {
             w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
             for w, freq in self.df.items()
@@ -74,6 +80,7 @@ class SimpleBM25:
         if not new_docs:
             return
         for d in new_docs:
+            idx = self.n
             toks = tokenize_mixed(d)
             tf = Counter(toks)
             self.doc_tfs.append(tf)
@@ -81,8 +88,13 @@ class SimpleBM25:
             self.doc_lens.append(dl)
             self._total_len += dl
             self.n += 1
-            for w in tf:
+            for w, freq in tf.items():
                 self.df[w] += 1
+                post = self._postings.get(w)
+                if post is None:
+                    self._postings[w] = {idx: freq}
+                else:
+                    post[idx] = freq
         self._recompute_idf()
 
     def replace_doc(self, idx: int, new_doc: str) -> None:
@@ -92,14 +104,24 @@ class SimpleBM25:
             self.df[w] -= 1
             if self.df[w] <= 0:
                 del self.df[w]
+            post = self._postings.get(w)
+            if post is not None:
+                post.pop(idx, None)
+                if not post:
+                    del self._postings[w]
         toks = tokenize_mixed(new_doc)
         new_tf = Counter(toks)
         new_dl = len(toks)
         self.doc_tfs[idx] = new_tf
         self.doc_lens[idx] = new_dl
         self._total_len += new_dl - old_dl
-        for w in new_tf:
+        for w, freq in new_tf.items():
             self.df[w] += 1
+            post = self._postings.get(w)
+            if post is None:
+                self._postings[w] = {idx: freq}
+            else:
+                post[idx] = freq
         self._recompute_idf()
 
     def score(self, query: str) -> np.ndarray:
@@ -109,15 +131,22 @@ class SimpleBM25:
         q_toks = tokenize_mixed(query)
         if not q_toks:
             return scores
-        for idx, tf_map in enumerate(self.doc_tfs):
-            dl = self.doc_lens[idx]
-            denom_base = self.k1 * (1.0 - self.b + self.b * dl / max(self.avgdl, 1e-6))
-            s = 0.0
-            for tok in q_toks:
-                freq = tf_map.get(tok, 0)
-                if freq:
-                    s += self.idf.get(tok, 0.0) * (freq * (self.k1 + 1.0)) / (freq + denom_base)
-            scores[idx] = s
+        acc: dict[int, float] = {}
+        k1_plus_1 = self.k1 + 1.0
+        denom_base = self._denom_base
+        postings = self._postings
+        idf = self.idf
+        for tok in q_toks:
+            post = postings.get(tok)
+            if not post:
+                continue
+            idf_t = idf.get(tok, 0.0)
+            if idf_t == 0.0:
+                continue
+            for idx, freq in post.items():
+                acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+        for idx, val in acc.items():
+            scores[idx] = val
         return scores
 
 
@@ -144,6 +173,8 @@ class SaturatedBM25:
         self.doc_tfs: list[Counter[str]] = []
         self.doc_lens: list[int] = []
         self.df: Counter[str] = Counter()
+        self._postings: dict[str, dict[int, int]] = {}
+        self._denom_base: list[float] = []
         self._total_len = 0
         self.avgdl = 0.0
         self.idf: dict[str, float] = {}
@@ -152,6 +183,10 @@ class SaturatedBM25:
 
     def _recompute_idf(self) -> None:
         self.avgdl = self._total_len / max(self.n, 1)
+        eff_avgdl = max(self.avgdl, 1e-6)
+        k1 = self.k1
+        b = self.b
+        self._denom_base = [k1 * (1.0 - b + b * dl / eff_avgdl) for dl in self.doc_lens]
         max_df = max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
         self.idf = {
             w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
@@ -163,6 +198,7 @@ class SaturatedBM25:
         if not new_docs:
             return
         for d in new_docs:
+            idx = self.n
             toks = [t for t in tokenize_mixed(d) if len(t) >= 2]
             tf = Counter(toks)
             self.doc_tfs.append(tf)
@@ -170,8 +206,13 @@ class SaturatedBM25:
             self.doc_lens.append(dl)
             self._total_len += dl
             self.n += 1
-            for w in tf:
+            for w, freq in tf.items():
                 self.df[w] += 1
+                post = self._postings.get(w)
+                if post is None:
+                    self._postings[w] = {idx: freq}
+                else:
+                    post[idx] = freq
         self._recompute_idf()
 
     def replace_doc(self, idx: int, new_doc: str) -> None:
@@ -181,14 +222,24 @@ class SaturatedBM25:
             self.df[w] -= 1
             if self.df[w] <= 0:
                 del self.df[w]
+            post = self._postings.get(w)
+            if post is not None:
+                post.pop(idx, None)
+                if not post:
+                    del self._postings[w]
         toks = [t for t in tokenize_mixed(new_doc) if len(t) >= 2]
         new_tf = Counter(toks)
         new_dl = len(toks)
         self.doc_tfs[idx] = new_tf
         self.doc_lens[idx] = new_dl
         self._total_len += new_dl - old_dl
-        for w in new_tf:
+        for w, freq in new_tf.items():
             self.df[w] += 1
+            post = self._postings.get(w)
+            if post is None:
+                self._postings[w] = {idx: freq}
+            else:
+                post[idx] = freq
         self._recompute_idf()
 
     def raw_score(self, query: str) -> np.ndarray:
@@ -199,15 +250,20 @@ class SaturatedBM25:
         if not q_toks:
             return raw
         q_set = list(dict.fromkeys(q_toks))
-        for idx, tf_map in enumerate(self.doc_tfs):
-            dl = self.doc_lens[idx]
-            denom_base = self.k1 * (1.0 - self.b + self.b * dl / max(self.avgdl, 1e-6))
-            s = 0.0
-            for tok in q_set:
-                freq = tf_map.get(tok, 0)
-                if freq:
-                    s += self.idf[tok] * (freq * (self.k1 + 1.0)) / (freq + denom_base)
-            raw[idx] = s
+        acc: dict[int, float] = {}
+        k1_plus_1 = self.k1 + 1.0
+        denom_base = self._denom_base
+        postings = self._postings
+        idf = self.idf
+        for tok in q_set:
+            post = postings.get(tok)
+            if not post:
+                continue
+            idf_t = idf[tok]
+            for idx, freq in post.items():
+                acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+        for idx, val in acc.items():
+            raw[idx] = val
         return raw
 
     def score(self, query: str) -> np.ndarray:
@@ -787,16 +843,13 @@ class TrueSpanReadout:
         """
         O(Delta) Hot-Start Incremental Vector & BM25 Synchronization:
         - Encodes ONLY newly appended spans and newly appended / in-place-extended SBs (`text` or `facets` mutated).
-        - Falls back cleanly to `_full_build()` if `sealed_span_ids` changed (e.g. a `forgets` tombstone fired) or store shrank.
+        - Updates `sealed_span_ids` masks and Surface 3 cohorts in-place without re-encoding or rebuilding BM25.
+        - Falls back cleanly to `_full_build()` only if the store shrank (e.g. physical purge).
         """
         store = self.store
         old_n_sp = getattr(self, "_synced_span_count", 0)
         old_n_sb = getattr(self, "_synced_sb_count", 0)
-        if (
-            len(store.spans) < old_n_sp
-            or len(store.blocks) < old_n_sb
-            or store.sealed_span_ids != getattr(self, "_synced_sealed_ids", set())
-        ):
+        if len(store.spans) < old_n_sp or len(store.blocks) < old_n_sb:
             self._full_build()
             return {
                 "mode": "full_rebuild",
@@ -847,11 +900,12 @@ class TrueSpanReadout:
                 tail_vecs = enc_sb_vecs[len(dirty_existing_bis) :]
                 self.v_sbs = tail_vecs if old_n_sb == 0 else np.vstack([self.v_sbs, tail_vecs])
 
+        sealed_changed = store.sealed_span_ids != getattr(self, "_synced_sealed_ids", set())
         if delta_sp > 0 or to_encode_sb_texts:
             self._recompute_isotropic_projections()
         self._refresh_masks_and_bindings(rebuild_surface3=False)
         return {
-            "mode": "incremental",
+            "mode": "full_rebuild" if sealed_changed else "incremental",
             "encoded_spans": delta_sp,
             "encoded_sbs": len(to_encode_sb_texts),
         }

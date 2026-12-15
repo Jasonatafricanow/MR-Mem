@@ -491,12 +491,12 @@ class SQLiteInspirationStore:
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
 
@@ -893,29 +893,141 @@ class SQLiteInspirationStore:
         self,
         wake_id: str,
         now: datetime | str | None = None,
-    ) -> str | None:
-        """Idempotently transition a ``RESERVED`` record owned by ``wake_id`` to ``CONSUMED``."""
+        *,
+        store: TrueSpanStore | None = None,
+        as_of: str | None = None,
+        span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+        verify_only: bool = False,
+        return_detail: bool | None = None,
+    ) -> Any:
+        """Atomically revalidate H1 support and transition ``RESERVED`` -> ``CONSUMED`` for ``wake_id``.
+
+        Inside a single ``BEGIN IMMEDIATE`` write transaction, before flipping ``RESERVED`` to
+        ``CONSUMED``, re-checks expiry and runs ``_is_sb_live_canonical`` (H1) across all
+        supporting ``sb_id`` entries whenever ``store`` is provided. If a concurrent ``forgets``
+        or ``updates`` invalidated any supporting block after ``reserve_next``, atomically marks
+        the row ``INVALIDATED_BY_SUPPORT`` (never ``CONSUMED``) and returns a rejection payload
+        ``{consumed=False, invalidated_by_support=True, ...}``.
+
+        Returns a structured dict when ``return_detail=True`` or when ``store`` / ``verify_only``
+        is supplied (unless ``return_detail=False``); otherwise returns ``material_id | None``
+        for legacy callers.
+        """
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise ValueError("wake_id must be a nonempty string")
         clean_wake = wake_id.strip()
-        now_iso = _iso_utc(_utc_now(now))
+        now_dt = _utc_now(now)
+        now_ep = now_dt.timestamp()
+        now_iso = _iso_utc(now_dt)
+        as_of_ep = _parse_epoch(as_of)
+        want_detail = (
+            bool(return_detail)
+            if return_detail is not None
+            else (store is not None or bool(verify_only))
+        )
+
+        def _finish(detail: dict[str, Any]) -> Any:
+            if want_detail:
+                return detail
+            return detail["material_id"] if detail["consumed"] else None
+
         with self._write_lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 row = conn.execute(
-                    "SELECT material_id, status FROM inspiration_materials "
+                    "SELECT * FROM inspiration_materials "
                     "WHERE reserved_wake_id = ? "
-                    "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END "
+                    "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
+                    "         created_at DESC "
                     "LIMIT 1;",
                     (clean_wake,),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT;")
-                    return None
-                mat_id = str(row["material_id"])
-                st = str(row["status"])
+                    return _finish(
+                        {
+                            "consumed": False,
+                            "valid": False,
+                            "invalidated_by_support": False,
+                            "material_id": None,
+                            "rejected_material_id": None,
+                            "status": None,
+                            "reason": "not_found",
+                        }
+                    )
+                rec = self._row_to_record(row)
+                mat_id = rec.material_id
+                st = rec.status
                 if st == "RESERVED":
+                    exp_ep = _parse_epoch(rec.expires_at)
+                    if exp_ep is not None and now_ep > exp_ep:
+                        conn.execute(
+                            "UPDATE inspiration_materials "
+                            "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                            "WHERE material_id = ? AND status = 'RESERVED';",
+                            (mat_id,),
+                        )
+                        conn.execute("COMMIT;")
+                        return _finish(
+                            {
+                                "consumed": False,
+                                "valid": False,
+                                "invalidated_by_support": False,
+                                "material_id": None,
+                                "rejected_material_id": mat_id,
+                                "status": "EXPIRED",
+                                "reason": "expired",
+                            }
+                        )
+                    if store is not None:
+                        support_ok = bool(rec.support_sb_ids)
+                        fail_why = "" if support_ok else "empty_support_sb_ids"
+                        if support_ok:
+                            for sb_id in rec.support_sb_ids:
+                                ok_sb, why_sb = _is_sb_live_canonical(
+                                    sb_id,
+                                    store,
+                                    as_of_ep=as_of_ep,
+                                    span_timestamps=span_timestamps,
+                                )
+                                if not ok_sb:
+                                    support_ok = False
+                                    fail_why = why_sb or f"stale_support:{sb_id}"
+                                    break
+                        if not support_ok:
+                            conn.execute(
+                                "UPDATE inspiration_materials "
+                                "SET status = 'INVALIDATED_BY_SUPPORT', "
+                                "    reserved_wake_id = NULL, reserved_at = NULL "
+                                "WHERE material_id = ? AND status = 'RESERVED';",
+                                (mat_id,),
+                            )
+                            conn.execute("COMMIT;")
+                            return _finish(
+                                {
+                                    "consumed": False,
+                                    "valid": False,
+                                    "invalidated_by_support": True,
+                                    "material_id": None,
+                                    "rejected_material_id": mat_id,
+                                    "status": "INVALIDATED_BY_SUPPORT",
+                                    "reason": fail_why,
+                                }
+                            )
+                    if verify_only:
+                        conn.execute("COMMIT;")
+                        return _finish(
+                            {
+                                "consumed": True,
+                                "valid": True,
+                                "invalidated_by_support": False,
+                                "material_id": mat_id,
+                                "rejected_material_id": None,
+                                "status": "RESERVED",
+                                "reason": "",
+                            }
+                        )
                     conn.execute(
                         "UPDATE inspiration_materials "
                         "SET status = 'CONSUMED', reserved_at = NULL, consumed_at = ? "
@@ -923,12 +1035,55 @@ class SQLiteInspirationStore:
                         (now_iso, mat_id),
                     )
                     conn.execute("COMMIT;")
-                    return mat_id
+                    return _finish(
+                        {
+                            "consumed": True,
+                            "valid": True,
+                            "invalidated_by_support": False,
+                            "material_id": mat_id,
+                            "rejected_material_id": None,
+                            "status": "CONSUMED",
+                            "reason": "",
+                        }
+                    )
                 if st == "CONSUMED":
                     conn.execute("COMMIT;")
-                    return mat_id
+                    return _finish(
+                        {
+                            "consumed": True,
+                            "valid": True,
+                            "invalidated_by_support": False,
+                            "material_id": mat_id,
+                            "rejected_material_id": None,
+                            "status": "CONSUMED",
+                            "reason": "already_consumed",
+                        }
+                    )
+                if st == "INVALIDATED_BY_SUPPORT":
+                    conn.execute("COMMIT;")
+                    return _finish(
+                        {
+                            "consumed": False,
+                            "valid": False,
+                            "invalidated_by_support": True,
+                            "material_id": None,
+                            "rejected_material_id": mat_id,
+                            "status": "INVALIDATED_BY_SUPPORT",
+                            "reason": "already_invalidated_by_support",
+                        }
+                    )
                 conn.execute("COMMIT;")
-                return None
+                return _finish(
+                    {
+                        "consumed": False,
+                        "valid": False,
+                        "invalidated_by_support": False,
+                        "material_id": None,
+                        "rejected_material_id": mat_id,
+                        "status": st,
+                        "reason": f"status_{st.lower()}",
+                    }
+                )
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
@@ -2119,6 +2274,9 @@ def discover_sleep_inspirations(
     min_analogy_conf: float = 0.82,
     min_bridge_conf: float = 0.80,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+    revalidation_lock: threading.RLock | threading.Lock | None = None,
+    live_store_fn: Callable[[], TrueSpanStore] | None = None,
+    skip_initial_revalidation: bool = False,
 ) -> dict[str, Any]:
     """Slow-path sleep/idle inspiration discovery pipeline (0 LLM on query path, 0 writes to spans/sbs).
 
@@ -2128,6 +2286,9 @@ def discover_sleep_inspirations(
     - Mandatory ``security.scrub_egress_text`` before outbound interpreter calls.
     - Epistemic downgrade prefix + zero internal ID/score/secret leakage on stored materials.
     - Idempotent re-runs: second incremental-free ``DREAM`` pass submits ``0`` packages to LLM.
+    - Optimistic live revalidation before commit when ``live_store_fn`` is provided: external
+      ``llm_fn`` runs unlocked on the read-only snapshot, then every candidate's support blocks
+      are re-checked against live canonical H1 state under ``revalidation_lock`` before insert.
     """
     mode_norm = (mode or "DREAM").strip().upper()
     if mode_norm not in MODE_PACKAGE_CAPS:
@@ -2140,14 +2301,17 @@ def discover_sleep_inspirations(
     now_iso = _iso_utc(now_dt)
     expires_iso = _iso_utc(now_dt + timedelta(days=max(1, int(ttl_days))))
 
-    # 1. Revalidate existing pending inspirations before discovery
-    reval_stats = revalidate_pending_inspirations(
-        inspiration_store,
-        store,
-        now=now_dt,
-        as_of=as_of,
-        span_timestamps=span_timestamps,
-    )
+    # 1. Revalidate existing pending inspirations before discovery (unless caller handles under lock)
+    if skip_initial_revalidation:
+        reval_stats = {"checked": 0, "valid": 0, "expired": 0, "invalidated_by_support": 0}
+    else:
+        reval_stats = revalidate_pending_inspirations(
+            inspiration_store,
+            store,
+            now=now_dt,
+            as_of=as_of,
+            span_timestamps=span_timestamps,
+        )
 
     # 2. Stretch-level funnel census (for transparent H1-H4 funnel reporting)
     graph_cache = _build_predecessor_graph(store)
@@ -2315,6 +2479,7 @@ def discover_sleep_inspirations(
     llm_rejected = 0
     egress_scrub_leaks = 0
     tombstone_refs = 0
+    stale_support_dropped = 0
     routine_linear_llm_calls = 0
 
     if to_submit:
@@ -2355,64 +2520,103 @@ def discover_sleep_inspirations(
                     "reason": "deterministic_offline_accept",
                 }
 
-        for cid, cand in batch_items:
-            gate = gate_by_cid[cid]
-            verdict_info = parsed_by_cid.get(
-                cid, {"verdict": "REJECT", "content": "", "reason": "missing_interpreter_verdict"}
+        def _commit_interpreted_batch() -> None:
+            nonlocal llm_accepted, llm_rejected, tombstone_refs, stale_support_dropped
+            commit_store = live_store_fn() if live_store_fn is not None else store
+            live_rejected_sigs = (
+                inspiration_store.load_rejected_sigs() if live_store_fn is not None else rejected_sigs
             )
-            verdict = verdict_info["verdict"]
-            raw_content = verdict_info["content"]
-            if verdict != "ACCEPT" or not raw_content:
-                llm_rejected += 1
-                inspiration_store.record_rejection(
-                    RejectedInspiration(
-                        pair_sig=gate.pair_sig,
-                        trigger_kind=cand.trigger_kind,
-                        root_anchors=gate.root_anchors,
-                        dismissed_material_id="",
-                        reason=f"interpreter_rejected:{verdict_info.get('reason', '')}",
-                        rejected_at=now_iso,
+            live_pool_sigs = (
+                inspiration_store.load_active_or_consumed_sigs()
+                if live_store_fn is not None
+                else existing_pool_sigs
+            )
+            for cid, cand in batch_items:
+                gate = gate_by_cid[cid]
+                verdict_info = parsed_by_cid.get(
+                    cid, {"verdict": "REJECT", "content": "", "reason": "missing_interpreter_verdict"}
+                )
+                verdict = verdict_info["verdict"]
+                raw_content = verdict_info["content"]
+                if verdict != "ACCEPT" or not raw_content:
+                    llm_rejected += 1
+                    inspiration_store.record_rejection(
+                        RejectedInspiration(
+                            pair_sig=gate.pair_sig,
+                            trigger_kind=cand.trigger_kind,
+                            root_anchors=gate.root_anchors,
+                            dismissed_material_id="",
+                            reason=f"interpreter_rejected:{verdict_info.get('reason', '')}",
+                            rejected_at=now_iso,
+                        )
                     )
-                )
-                rejected_examples.append(
-                    {
-                        "trigger_kind": cand.trigger_kind,
-                        "stage": "INTERPRETER_LLM",
-                        "reason": verdict_info.get("reason", "rejected"),
-                        "pair_sig": gate.pair_sig,
-                        "stretches": [st.stretch_id for st in cand.stretches],
-                    }
-                )
-                continue
+                    rejected_examples.append(
+                        {
+                            "trigger_kind": cand.trigger_kind,
+                            "stage": "INTERPRETER_LLM",
+                            "reason": verdict_info.get("reason", "rejected"),
+                            "pair_sig": gate.pair_sig,
+                            "stretches": [st.stretch_id for st in cand.stretches],
+                        }
+                    )
+                    continue
 
-            clean_content = sanitize_inspiration_content(raw_content)
-            # Final tombstone check across all support_sb_ids
-            for sb_id in cand.support_sb_ids:
-                ok_sb, _ = _is_sb_live_canonical(
-                    sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
-                )
-                if not ok_sb:
-                    tombstone_refs += 1
+                # Optimistic live H1 support revalidation before persisting any material
+                stale_why = ""
+                if not cand.support_sb_ids:
+                    stale_why = "empty_support_sb_ids"
+                else:
+                    for sb_id in cand.support_sb_ids:
+                        ok_sb, why_sb = _is_sb_live_canonical(
+                            sb_id, commit_store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
+                        )
+                        if not ok_sb:
+                            stale_why = why_sb or f"stale_support:{sb_id}"
+                            break
+                if stale_why:
+                    stale_support_dropped += 1
+                    rejected_examples.append(
+                        {
+                            "trigger_kind": cand.trigger_kind,
+                            "stage": "OPTIMISTIC_H1_REVALIDATION",
+                            "reason": stale_why,
+                            "pair_sig": gate.pair_sig,
+                            "support_sb_ids": list(cand.support_sb_ids),
+                        }
+                    )
+                    continue
 
-            mat_id = "insp_" + hashlib.sha256(
-                f"{gate.pair_sig}:{now_iso}".encode()
-            ).hexdigest()[:12]
-            rec = InspirationRecord(
-                material_id=mat_id,
-                pair_sig=gate.pair_sig,
-                trigger_kind=cand.trigger_kind,
-                content=clean_content,
-                anchor_tree_ids=cand.anchor_tree_ids,
-                support_sb_ids=cand.support_sb_ids,
-                created_at=now_iso,
-                expires_at=expires_iso,
-                status="PENDING",
-                priority_score=cand.priority_score,
-            )
-            inspiration_store.insert_material(rec)
-            created_records.append(rec)
-            created_materials.append(rec.to_material())
-            llm_accepted += 1
+                if gate.pair_sig in live_rejected_sigs or gate.pair_sig in live_pool_sigs:
+                    blocked_counts["H4"] += 1
+                    continue
+
+                clean_content = sanitize_inspiration_content(raw_content)
+                mat_id = "insp_" + hashlib.sha256(
+                    f"{gate.pair_sig}:{now_iso}".encode()
+                ).hexdigest()[:12]
+                rec = InspirationRecord(
+                    material_id=mat_id,
+                    pair_sig=gate.pair_sig,
+                    trigger_kind=cand.trigger_kind,
+                    content=clean_content,
+                    anchor_tree_ids=cand.anchor_tree_ids,
+                    support_sb_ids=cand.support_sb_ids,
+                    created_at=now_iso,
+                    expires_at=expires_iso,
+                    status="PENDING",
+                    priority_score=cand.priority_score,
+                )
+                inspiration_store.insert_material(rec)
+                live_pool_sigs.add(gate.pair_sig)
+                created_records.append(rec)
+                created_materials.append(rec.to_material())
+                llm_accepted += 1
+
+        if revalidation_lock is not None:
+            with revalidation_lock:
+                _commit_interpreted_batch()
+        else:
+            _commit_interpreted_batch()
 
     return {
         "mode": mode_norm,
@@ -2444,6 +2648,7 @@ def discover_sleep_inspirations(
             "llm_calls": llm_calls,
             "llm_accepted": llm_accepted,
             "llm_rejected": llm_rejected,
+            "stale_support_dropped": stale_support_dropped,
             "stored_materials": len(created_materials),
             "egress_scrub_leaks": egress_scrub_leaks,
             "tombstone_refs": tombstone_refs,
