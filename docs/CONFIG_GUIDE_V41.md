@@ -241,3 +241,14 @@ sleep_min_new_sbs = 25
    - **`Ranking`（白化零分布 + 星型 DAG 闭包）**：纯查询期无状态显著性函数（`< 150` 块叠加 `ln(max(N, 2)) / ln(150)` 连续方差底缩放）；
    - **`Metabolism`（`updated_by`、`is_sealed`、`is_noop`）**：显式退役仅由事件边与入库权属驱动。写入期显著性冻结、查询期无状态排序与显式事件驱动退役已解耦，`standing_blocks` 经独立低预算槽（默认 `standing_max_chars = 1200`）输出。
 3. **残余耦合边界（`v0.4.2` 限制）**：无显式 `updates` / `forgets` 事件推翻的自然衰老目前尚无独立被动时间衰减退休表；当活跃 `standing=True` 块累计超过 `1,200c` 预算时，仍依赖查询期近期序与 `decision_filter`（`rel_standing`）被动裁剪（确认拒答时清空非墓碑项）。
+
+### 6.4 并发锁隔离、投递竞态闭锁与内联提案可观测性（`v0.4.3`）
+
+1. **三锁正交并发契约（`TrueSpanV41Service`）**：
+   - `self._state_lock`（`RLock`）严格限定于内存态 `store / readout / telemetry` 读写与本地 SQLite WAL 短事务落盘，严禁持锁发起任何外部网络或云端 LLM 请求；
+   - `self._compile_lock`（`Lock`）仅串行化同一实例的 `add()` 窗口提交，不阻塞并发 `search()`；
+   - `self._sleep_lock`（`Lock`）仅串行化后台 `sleep()` 任务，不阻塞并发 `search()` 与 `add()`，睡眠发现结果落盘前按乐观锁实时复核全部支撑 `sb_id` 仍满足 `H1`。
+2. **`reserve_next -> consume_for_wake` 原子 `H1` 闭锁**：
+   - `SQLiteInspirationStore.consume_for_wake(..., store=..., as_of=..., verify_only=...)` 在 `BEGIN IMMEDIATE` 写事务内二次校验全部支撑块仍满足活跃、未封存、未被取代条件；若租约期间并发发生 `forgets` 或 `updates`，原子翻转记录为 `INVALIDATED_BY_SUPPORT` 并返回 `consumed=False, invalidated_by_support=True`，宿主侧（`Mind-Runtime v0.3.3`）据此 100% 中止外发或提示词捎带。
+3. **`GET /health` 内联提案降级可观测性**：
+   - `GET /health` 的 `telemetry.inline_proposal` 固定输出 `admitted_fast_path`、`admitted_auto_repair`、`fallback_total`、`fast_path_rate` 以及规范原因分类 `by_reason`（`no_inline_proposal`、`invalid_proposal_schema`、`noop_forbidden_commit_violation`、`contract_bijection_violation`），用于持续监控模式 A 快路径命中率与降级原因分布。完整压测与三组实证数据见 [TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md](TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md)。

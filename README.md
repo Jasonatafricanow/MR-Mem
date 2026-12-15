@@ -52,24 +52,24 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 | | |
 |---|---|
 | **Where it was tested** | AML 2026 Round 2, Full track (official leaderboard 2026-11-19: overall **59.78**, rank 26; memory governance D1 and D2 both tied 4th; see [below](#aml-2026-results-and-cost)); `Synthetic-Life-Quant v1.1.1` (`n = 60`, 120-pack double-blind); frozen Gen-1 `BEAM-100K` (`n = 60`) + `PM2-32K` (`n = 62`) 2-Pass same-ruler audit; `Real-30` (`n = 3` time-cutoff directional compression check); and `Companion-18` (`n = 18` production adversarial regression probe) |
-| **What is on `main` / `dev` (`v0.4.2`)** | Unified `TrueSpan v0.4.2` engine (`main == dev` at release `v0.4.2`): dual-mode host-inline `<mr_mem_proposal>` and full-managed `Stage 1–7` HTTP/MCP service, `source_kind` slicing, `forgets -> is_sealed = 1` physical sealing + on-demand `[FORGET]` tombstones, `contradicts` dual-active reconciliation, whitened null-distribution retrieval with `< 150`-block continuous scaling, independent `standing_blocks` (`<= 1,200c`) slot, `time_from / time_to / include_noop` episodic replay, optional `gemini-decision-1` zero-output abstention bypass (default `off`), `per_user` SQLite WAL isolation, and offline `reembed_truespan_sqlite.py` |
+| **What is on `main` / `dev` (`v0.4.3`)** | Unified `TrueSpan v0.4.3` engine (`main == dev` at release `v0.4.3`): three-lock concurrency split (`_state_lock / _compile_lock / _sleep_lock`, zero network/LLM I/O under `_state_lock`), bit-exact inverted-index BM25, `O(Δ)` incremental WAL commits, atomic `BEGIN IMMEDIATE` H1 revalidation on `consume_for_wake` (`100/100` race interception), structured `GET /health` `telemetry.inline_proposal`, dual-mode host-inline `<mr_mem_proposal>` and full-managed `Stage 1–7` HTTP/MCP service, `source_kind` slicing, `forgets -> is_sealed = 1` physical sealing + on-demand `[FORGET]` tombstones, `contradicts` dual-active reconciliation, whitened null-distribution retrieval with `< 150`-block continuous scaling, independent `standing_blocks` (`<= 1,200c`) slot, `time_from / time_to / include_noop` episodic replay, optional `gemini-decision-1` zero-output abstention bypass (default `off`), `per_user` SQLite WAL isolation, and offline `reembed_truespan_sqlite.py` |
 | **How it got here** | [Research log](docs/DEVLOG.md) — what was built, what was dropped and why |
-| **Design & Audits** | [Frozen definitions](docs/LCE_FROZEN.md) · [Architecture & boundaries](docs/ARCHITECTURE.md) · [Gen-2 config guide (v0.4.2)](docs/CONFIG_GUIDE_V41.md) · [v0.4.1 sealed handover & audit](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122Q same-ruler audit](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [Technical report](docs/TECHNICAL_REPORT.md) |
+| **Design & Audits** | [Frozen definitions](docs/LCE_FROZEN.md) · [Architecture & boundaries](docs/ARCHITECTURE.md) · [Gen-2 config guide (v0.4.3)](docs/CONFIG_GUIDE_V41.md) · [v0.4.3 concurrency, variance & Mode A/B audit](docs/TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md) · [v0.4.1 sealed handover & audit](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122Q same-ruler audit](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [Technical report](docs/TECHNICAL_REPORT.md) |
 
 | Branch | What it holds |
 |---|---|
-| `main` | Current measured release trunk (`v0.4.2`), aligned with `dev` at release |
-| `dev` | Active integration trunk (synced with `main` at `v0.4.2`; experimental switches default off) |
+| `main` | Current measured release trunk (`v0.4.3`), aligned with `dev` at release |
+| `dev` | Active integration trunk (synced with `main` at `v0.4.3`; experimental switches default off) |
 | `feat/aml-20261013` | Frozen AML 2026 Round 2 submission snapshot (historical baseline) |
 
 Scores are development measurements on public data and one official run, not independent
 validation.
 
-## Product Quickstart (v0.4.2)
+## Product Quickstart (v0.4.3)
 
 ### Installation & optional extras
 
-MR-Mem `v0.4.2` installs cleanly with zero git dependencies on Python 3.12+:
+MR-Mem `v0.4.3` installs cleanly with zero git dependencies on Python 3.12+:
 
 ```bash
 pip install .                # core package + MrMemClient + mr-mem-mcp
@@ -82,7 +82,7 @@ pip install ".[dev,aml]"     # development & test tooling (pytest + ruff)
 
 MR-Mem exposes two explicit integration modalities so hosts do not have to choose between an inline semantic authority and a standalone sidecar engine:
 
-- **Mode A — Host-Driven Inline / Stage 5 Canonical Admission (architecture design choice)**: When a host already runs an online reasoning model (for example Mind-Runtime Body emitting `<mr_mem_proposal>` alongside its turn reply, or a host calling `SemanticAdmissionService.admit` with verified `SourceRef` metadata), the host supplies semantic proposals and MR-Mem executes deterministic `contract.py` set-bijection validation, lifecycle state settlement (`updates`, `contradicts`, `forgets`), and durable admission with zero extra compilation LLM calls on the fast path. Failed or malformed inline proposals degrade cleanly to the incremental compiler fallback.
+- **Mode A — Host-Driven Inline / Stage 5 Canonical Admission (architecture design choice)**: When a host already runs an online reasoning model (for example Mind-Runtime Body emitting `<mr_mem_proposal>` alongside its turn reply, or a host calling `SemanticAdmissionService.admit` with verified `SourceRef` metadata), the host supplies semantic proposals and MR-Mem executes deterministic `contract.py` set-bijection validation, lifecycle state settlement (`updates`, `contradicts`, `forgets`), and durable admission with zero extra compilation LLM calls on the fast path (`96.3%` fast-path hit rate and `108/108` `100%` downstream probe equivalence against Mode B on the open 48-turn fixture, with `GET /health` `telemetry.inline_proposal` reporting `admitted_fast_path / admitted_auto_repair / fallback_total / by_reason`). Failed or malformed inline proposals degrade cleanly to the incremental compiler fallback.
 - **Mode B — Full-Managed TrueSpan Engine (HTTP `/v1/memory/{add,search,sleep}` & `mr-mem-mcp`)**: When mounted as a standalone sidecar service or MCP server, MR-Mem internally executes `Stage 1–7`: `segmenter.py` `source_kind` slicing (`user_authored`, `pasted_external`, `tool_log`, `longform_essay`) -> cold/hot window compilation and `close_orphan_assistant_evidence` -> SQLite WAL admission (`SQLiteTrueSpanRepository`) -> whitened null-distribution retrieval, independent `standing_blocks` (`<= 1,200c`), on-demand `[FORGET]` tombstones, and episodic time-window replay (`time_from`, `time_to`, `include_spans`, `include_noop`).
 - **Upstream compilation dependency boundary (known limit)**: In Mode B, `raw_fallback_z = 5.30` provides a verbatim safety net for unsealed isolated facts that were not bound to an active SB, but broad zero-lexical-overlap user-profile coverage (such as implicit preference multiple-choice benchmarks) and implicit forget tagging remain bounded by upstream compilation contract quality.
 
@@ -116,7 +116,7 @@ const hits = await client.search("When is the release window?", { topK: 5 });
 Build and run the standalone HTTP memory service with the root `Dockerfile` (entrypoint `scripts/container_entrypoint.py`, persistent data volume `/var/lib/mrmem`, port `8765`, built-in `GET /health` healthcheck):
 
 ```bash
-docker build -t mrmem-truespan:v0.4.2 .
+docker build -t mrmem-truespan:v0.4.3 .
 docker run -d --name mrmem-truespan \
   -p 127.0.0.1:8882:8765 \
   -v mrmem-data:/var/lib/mrmem \
@@ -128,13 +128,13 @@ docker run -d --name mrmem-truespan \
   -e MR_MEM_TRUESPAN_DECISION_MODE="off" \
   -e HF_HUB_OFFLINE="1" \
   -e MR_MEM_TZ_MINUTES="480" \
-  mrmem-truespan:v0.4.2
+  mrmem-truespan:v0.4.3
 ```
 
 | Environment variable | Default / Example | Purpose |
 |---|---|---|
 | `MRMEM_AML_TOKEN` | *(required)* | Bearer token for HTTP API authentication |
-| `MR_MEM_ENGINE_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.2` SQLite WAL engine or legacy AML server |
+| `MR_MEM_ENGINE_MODE` | `legacy` (`truespan_v41` for Gen-2) | Selects Gen-2 `TrueSpan v0.4.3` SQLite WAL engine or legacy AML server |
 | `MR_MEM_SQLITE_PATH` | `/var/lib/mrmem/truespan_v41.sqlite` | SQLite WAL store path for `truespan_v41` mode |
 | `MR_MEM_SCOPE_MODE` | `per_user` | Tenant isolation mode applied at startup before key checks (`per_user` isolates SQLite files and whitening baselines) |
 | `MR_MEM_COMPILE_PROFILE` | `legacy` (`work` / `companion` / `legacy`) | Default compile profile (`work` and `companion` enforce `raw_base=true`; overridable per scope via `MR_MEM_SCOPE_PROFILES_JSON` or `X-MRMem-Compile-Profile`) |
@@ -274,7 +274,7 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 | `tests/` | Contract and regression tests for the above |
 | `docs/` | Design, decisions, reports — start from the [documentation map](docs/README.md) |
 
-## Production Security Dataflow, Economics, Empirical Scope & Open Boundaries (Gen-2 / TrueSpan v0.4.2)
+## Production Security Dataflow, Economics, Empirical Scope & Open Boundaries (Gen-2 / TrueSpan v0.4.3)
 
 ### Local vs. cloud trust boundary
 
@@ -309,7 +309,7 @@ For development: `pip install -e ".[dev,aml,lce]"`, then `ruff check src tests`,
 
 ### Path A vs. Path B maturity status
 
-- **Path A (trusted long-horizon evidence retrieval, bitemporal state governance & abstention gate)**: sealed and production-verified through `MR-Mem v0.4.2`.
+- **Path A (trusted long-horizon evidence retrieval, bitemporal state governance & abstention gate)**: sealed and production-verified through `MR-Mem v0.4.3` (including `60/60` bit-exact `SLQ-60` zero drift, `17.8x` / `12.5x` concurrent `search` P50 speedup under slow `sleep()` LLM load, `100/100` atomic `consume_for_wake` race interception, `K=3 T=0.0` + `T=0.2` cross-run compiler variance decomposition, and `108/108` Mode A vs. Mode B probe equivalence with `96.3%` compiler LLM savings).
 - **Path B (sleep-time cross-session cognitive growth, `Stretch` projection & active inspiration)**: hard-gated skeleton (`H1–H4` zero-LLM filters, atomic lease state machine) landed and currently in live natural-traffic silent observation.
 - Formal system dynamics, temporal-poisoning assumptions, single-agent dual-active conflicts vs. multi-agent false-consensus isolation, and salience/ranking/metabolism partial decoupling (without read-count self-reinforcement) are specified in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

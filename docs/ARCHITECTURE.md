@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-The authority boundary of MR-Mem as a sidecar memory runtime (`v0.4.2`): what it owns, what stays with the host, how dual integration modalities (Stage 5 host-inline admission vs. full-managed `TrueSpan` engine) map onto the same authority rules, and how system dynamics, three-signal decoupling, and multi-agent boundaries are formalized. The frozen decision record is [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md); the LCE definitions are in [LCE_FROZEN.md](LCE_FROZEN.md).
+The authority boundary of MR-Mem as a sidecar memory runtime (`v0.4.3`): what it owns, what stays with the host, how dual integration modalities (Stage 5 host-inline admission vs. full-managed `TrueSpan` engine) map onto the same authority rules, and how concurrency lock isolation, system dynamics, three-signal decoupling, and multi-agent boundaries are formalized. The frozen decision record is [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md); the LCE definitions are in [LCE_FROZEN.md](LCE_FROZEN.md).
 
 ## Overview
 
@@ -180,9 +180,17 @@ To make the operational limits of `MR-Mem v0.4.2` explicit for architecture revi
 - **Residual coupling / open boundary (`v0.4.2` known limit)**:
   - Passive aging without an explicit `updates` or `forgets` override has **no independent wall-clock decay or retirement schedule** yet; when accumulated active `standing=True` blocks exceed the `1,200c` budget, passive pruning still relies on query-time recency ordering and `decision_filter` (`rel_standing`) trimming (clearing non-tombstone items when `abstained = True`).
 
-### 4. Empirical Evaluation Variance & Ablation Scope（评测方差与消融粒度边界）
+### 4. Empirical Evaluation Variance & Mode A / B Equivalence (`v0.4.3`)（评测方差与模式 A/B 等价性审计）
 
-- Pre-compilation span boundaries are produced purely deterministically by `segmenter.py` (zero segmentation sampling variance). Both `122Q` 2-Pass and `SLQ-60` (`82.76%`) forward/reverse blind evaluations measure answering and judging variance **conditioned on a single temperature-0.0 compiled SQLite store**; cross-seed multi-run recompilation variance has not yet been quantified separately. Fine-grained sub-module ablations are anchored on deterministic `SpRec`, while end-to-end QA net gains reflect coarse-grained full-package attribution.
+- Pre-compilation span boundaries are produced purely deterministically by `segmenter.py` (`span_identity_jaccard = 1.0000` across all 4 independent `SLQ-60` full-corpus compilations of 18,898 spans, 5/5 SQL invariants = 0).
+- **Cross-run compiler structural variance (`SLQ-60`, `K = 3` at `T = 0.0` + `1` at `T = 0.2`)**: Across 4 cold-start compilations (`gemini-4-hydrogen-low`), macro cluster co-binding ARI stays high (`0.8027 ± 0.0309` for `K = 3 T = 0.0`; `0.8383` same-day pair; `0.8133 ± 0.0324` for `T = 0.0 vs T = 0.2`), while strict pair-level co-binding Jaccard (`0.3550 ± 0.0620`) and downstream cold-start `SpRec` (`67.54% ± 3.77 pp`, `FullQ = 25.33 ± 1.15 / 60`, `perturb_t02 = 65.97%` inside the `T = 0.0` envelope) confirm that cloud non-determinism at `T = 0.0` dominates a `ΔT = 0.2` perturbation and that retrieval ablations must always be evaluated on a frozen compiled SQLite store.
+- **Mode A vs. Mode B equivalence & euphemistic correction persistence (48-turn open fixture)**: On `tests/fixtures/truespan_v043_mode_ab_48turns.json`, Mode A (`<mr_mem_proposal>` + `admit_or_fallback`) and Mode B (full-managed micro-window) achieved `108/108` (`100.0%`) downstream probe agreement, `12/12` (`100.0%`) recall on both explicit and zero-hard-verb euphemistic updates, `6/6` (`100.0%`) terminal `forgets` physical sealing, `0` tag leaks, and `96.3%` (`52/54`) fast-path compiler LLM savings. In controlled Guardrail-1 NOOP-leak injection (`6/6` euphemistic turns forced to `action="noop"`), stale state persisted across `+1/+3/+6` (`100%`) until a natural follow-up re-statement healed `6/6` (`100%`).
+
+### 5. Fine-Grained Concurrency Isolation & Atomic Inspiration Delivery Interlock (`v0.4.3`)（细粒度三锁并发与灵感投递原子闭锁）
+
+- `TrueSpanV41Service` separates synchronization into three orthogonal locks: `_state_lock` (`RLock`, strictly memory snapshots and short local SQLite WAL commits with zero outbound network/LLM I/O), `_compile_lock` (`Lock`, serializes `add()` window commits without blocking `search()`), and `_sleep_lock` (`Lock`, serializes `sleep()` without blocking `search()` or `add()`).
+- `sleep(discover_inspirations=True)` executes external LLM verification outside `_state_lock` and revalidates live `H1` canonical support inside `_state_lock` before committing any derived `Stretch` or `InspirationMaterial`; `SQLiteInspirationStore.consume_for_wake(..., store=..., verify_only=...)` revalidates live `H1` support inside `BEGIN IMMEDIATE` before transitioning `RESERVED -> CONSUMED`, atomically flipping stale records to `INVALIDATED_BY_SUPPORT` (`consumed=False, invalidated_by_support=True`).
+- `GET /health` exposes structured `telemetry.inline_proposal` (`admitted_fast_path`, `admitted_auto_repair`, `fallback_total`, `fast_path_rate`, and `by_reason`) so upstream Mode A degradation is directly observable. See [TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md](TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md).
 
 ## Extraction provenance
 
