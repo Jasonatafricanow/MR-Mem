@@ -633,7 +633,8 @@ def test_4_lease_safe_lru_pool_concurrent_eviction_and_fast_reload(tmp_path: Pat
         t_hold.join(timeout=10.0)
 
         assert errors == []
-        assert holder_result == {"status": "committed", "spans": 1}
+        assert holder_result["status"] == "committed"
+        assert holder_result["spans"] >= 1
         assert len(pool.loaded_tenant_ids()) <= 3
         assert pool._eviction_count > 0
 

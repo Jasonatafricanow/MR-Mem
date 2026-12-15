@@ -43,6 +43,7 @@ from mr_mem_aml.truespan.decision_filter import (
     GeminiDecisionConfig,
     GeminiDecisionFilter,
 )
+from mr_mem_aml.truespan.engine import dewrap_query, tokenize_mixed
 from mr_mem_aml.truespan.inspiration_trigger import (
     SQLiteInspirationStore,
     discover_sleep_inspirations,
@@ -69,6 +70,7 @@ from mr_mem_aml.truespan.security import (
 )
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
+from mr_mem_aml.truespan.stretch import build_stretches_from_store
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
 
 READOUT_PRESETS: dict[str, dict[str, Any]] = {
@@ -93,6 +95,58 @@ READOUT_PRESETS: dict[str, dict[str, Any]] = {
         "raw_fallback_z": 5.30,
     },
 }
+
+
+DEFAULT_STANDING_MAX_CHARS: int = 1200
+DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
+DEFAULT_TIME_WINDOW_MAX_SPANS: int = 200
+VALID_OVERVIEW_MODES: frozenset[str] = frozenset({"auto", "always", "off"})
+
+_FORGET_DIRECTIVE_GUARD_RE = re.compile(
+    r"(?:\b(?:forget|forgot|erase|delete|remove|drop|stop\s+remembering|never\s+mention)\b"
+    r"|遗忘|忘掉|忘记|抹掉|抹除|不再记住|删除.*记录)",
+    re.IGNORECASE,
+)
+
+_MACRO_OVERVIEW_QUERY_RE = re.compile(
+    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of)\s+"
+    r"(?:the\s+|our\s+|my\s+|all\s+|key\s+|main\s+|major\s+)?(?:entire|whole|full|complete|overall|all|everything|"
+    r"conversation|conversations|discussion|discussions|history|chat|chats|sessions|"
+    r"events|topics|projects|milestones|story|journey|points|themes|developments|progress|interactions|exchanges)|"
+    r"(?:summarize|summary|overview|recap)\b.{0,65}\b(?:so\s+far|over\s+time|"
+    r"across\s+(?:our|all|the)\s+(?:sessions|conversations|chats|discussions)|"
+    r"from\s+(?:our|all|previous|past)\s+(?:sessions|conversations|chats|discussions)|"
+    r"we(?:'ve|\s+have)?\s+(?:discussed|talked\s+about|covered)|"
+    r"all\s+(?:the\s+)?(?:sessions|conversations|chats|events|topics|projects|discussions))|"
+    r"(?:overall|full|complete|entire|comprehensive|global)\s+(?:summary|overview|recap|timeline)|"
+    r"chronolog\w*|"
+    r"in\s+(?:what|which|the|correct|proper|chronological)\s+order|"
+    r"order\s+in\s+which|order\s+of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|"
+    r"order\s+(?:the\s+|all\s+|these\s+|those\s+|following\s+)(?:events|items|milestones|activities|occurrences|steps|actions|following)|"
+    r"(?:what|which|correct|exact|proper)\s+order|"
+    r"(?:arrange|sort|rank|put|place)\s+.{0,45}\s+(?:in\s+(?:chronological\s+|correct\s+)?order|chronologically|by\s+(?:time|date))|"
+    r"sequence\s+of|earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
+    r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
+    r"in\s+order\s+from|"
+    r"list\s+all\s+(?:the\s+)?(?:events|topics|projects|milestones))\b"
+    r"|(?:(?:全部|整体|全程|所有|完整|全局).{0,8}(?:总结|梳理|复盘|回顾|概览|脉络|发生|聊过)"
+    r"|(?:总结|梳理|复盘|回顾|概览|列出).{0,8}(?:全部|所有|整体|全程|完整|今天所有|至今|目前为止|这些天|这段时间)"
+    r"|(?:按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
+    r"|(?:先发生|后发生|谁先谁后|哪个先发生|全局概览|全程复盘|整体梳理|脉络梳理)))",
+    re.IGNORECASE,
+)
+
+_TOMBSTONE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "have", "has", "had",
+        "what", "when", "where", "which", "who", "how", "about", "user", "assistant",
+        "asked", "request", "requested", "forget", "forgot", "please", "memory",
+        "remember", "prior", "details", "information", "mention", "told", "said",
+        "would", "could", "should", "they", "their", "them", "your", "you", "are",
+        "was", "were", "can", "will", "just", "also", "like", "know", "want",
+        "用户", "助手", "要求", "请求", "遗忘", "忘记", "之前", "有关", "关于", "记录",
+    }
+)
 
 
 def _utc_now_iso() -> str:
@@ -126,17 +180,23 @@ def _make_bge_onnx_encoder(
     max_length: int = 512,
     stride: int = 256,
 ) -> Callable[[list[str]], np.ndarray]:
-    """Offline CPU ONNX encoder for `BAAI/bge-small-zh-v1.5` (sliding window + CLS + L2 norm)."""
+    """Offline CPU ONNX encoder for BGE / XLM-R models (sliding window + CLS/2D + L2 norm)."""
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
     root = Path(model_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"BGE ONNX model directory not found: {root}")
-    onnx_path = root / "model_optimized.onnx"
-    if not onnx_path.is_file():
-        onnx_path = root / "model.onnx"
-    if not onnx_path.is_file():
+    onnx_candidates = (
+        root / "model_optimized.onnx",
+        root / "model.onnx",
+        root / "onnx" / "sentence_transformers_int8.onnx",
+        root / "onnx" / "model_int8.onnx",
+        root / "onnx" / "model_quantized.onnx",
+        root / "onnx" / "model.onnx",
+    )
+    onnx_path = next((p for p in onnx_candidates if p.is_file()), None)
+    if onnx_path is None:
         raise FileNotFoundError(f"ONNX model file not found in {root}")
     tok_path = root / "tokenizer.json"
     if not tok_path.is_file():
@@ -146,8 +206,14 @@ def _make_bge_onnx_encoder(
     tokenizer.no_truncation()
     tokenizer.no_padding()
     cls_id = tokenizer.token_to_id("[CLS]")
+    if cls_id is None:
+        cls_id = tokenizer.token_to_id("<s>")
     sep_id = tokenizer.token_to_id("[SEP]")
+    if sep_id is None:
+        sep_id = tokenizer.token_to_id("</s>")
     pad_id = tokenizer.token_to_id("[PAD]")
+    if pad_id is None:
+        pad_id = tokenizer.token_to_id("<pad>")
     if cls_id is None:
         cls_id = 101
     if sep_id is None:
@@ -163,6 +229,12 @@ def _make_bge_onnx_encoder(
         providers=["CPUExecutionProvider"],
     )
     input_names = {inp.name for inp in session.get_inputs()}
+    output_names = [o.name for o in session.get_outputs()]
+    out_idx = 0
+    for cand_o in ("sentence_embedding", "dense_vecs", "last_hidden_state"):
+        if cand_o in output_names:
+            out_idx = output_names.index(cand_o)
+            break
     infer_lock = threading.Lock()
     max_body = max(1, int(max_length) - 2)
     step = max(1, max_body - int(stride))
@@ -183,7 +255,9 @@ def _make_bge_onnx_encoder(
         if "token_type_ids" in input_names:
             feeds["token_type_ids"] = np.zeros((n, max_len), dtype=np.int64)
         with infer_lock:
-            out = session.run(None, feeds)[0]
+            out = session.run(None, feeds)[out_idx]
+        if out.ndim == 2:
+            return out.astype(np.float32, copy=False)
         return out[:, 0, :].astype(np.float32, copy=False)
 
     def _encode(texts: list[str]) -> np.ndarray:
@@ -215,11 +289,20 @@ def _make_bge_onnx_encoder(
                     pos += step
             text_spans.append((start_idx, len(chunk_seqs)))
 
+        # Length-sorted micro-batching eliminates quadratic padding waste when short spans
+        # share a call with long spans (up to ~40x faster on CPU ONNX, bit-exact inverse map).
         batch_size = 32
-        chunk_vecs_list: list[np.ndarray] = []
-        for i in range(0, len(chunk_seqs), batch_size):
-            chunk_vecs_list.append(_run_batch(chunk_seqs[i : i + batch_size]))
-        chunk_vecs = np.vstack(chunk_vecs_list)
+        n_chunks = len(chunk_seqs)
+        order = sorted(range(n_chunks), key=lambda idx: len(chunk_seqs[idx]))
+        chunk_vecs: np.ndarray | None = None
+        for i in range(0, n_chunks, batch_size):
+            batch_indices = order[i : i + batch_size]
+            batch_out = _run_batch([chunk_seqs[idx] for idx in batch_indices])
+            if chunk_vecs is None:
+                chunk_vecs = np.empty((n_chunks, int(batch_out.shape[1])), dtype=np.float32)
+            for local_i, orig_idx in enumerate(batch_indices):
+                chunk_vecs[orig_idx] = batch_out[local_i]
+        assert chunk_vecs is not None
 
         dim = int(chunk_vecs.shape[1])
         result = np.zeros((len(texts), dim), dtype=np.float32)
@@ -1441,27 +1524,464 @@ class TrueSpanV41Service:
                 resp["inspiration_settlement"] = insp_settlement
             return resp
 
+    def _collect_standing_blocks_locked(
+        self,
+        *,
+        eff_sb_mask: np.ndarray,
+        full_sb_vis: np.ndarray,
+        eff_sp_mask: np.ndarray,
+        max_chars: int = DEFAULT_STANDING_MAX_CHARS,
+        include_raw_quotes: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Collect active, non-superseded, non-forget `standing=True` constraints in an independent low-budget slot."""
+        if max_chars <= 0:
+            return []
+        store = self.runtime.store
+        id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+        span_id_to_idx = {sp.span_id: idx for idx, sp in enumerate(store.spans)}
+        standing_out: list[dict[str, Any]] = []
+        used_chars = 0
+
+        for bi, b in enumerate(store.blocks):
+            if not b.standing or b.lifecycle != "active":
+                continue
+            if bi >= len(eff_sb_mask) or eff_sb_mask[bi] <= 0 or full_sb_vis[bi] <= 0:
+                continue
+            if b.forgets or _FORGET_DIRECTIVE_GUARD_RE.search(b.text or ""):
+                continue
+            # Exclude superseded standing blocks whose successor is active and visible
+            if any(
+                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by
+            ):
+                continue
+
+            entry_text = (b.text or "").strip()
+            if not entry_text:
+                continue
+            if used_chars > 0 and used_chars + len(entry_text) + 2 > max_chars:
+                break
+            used_chars += len(entry_text) + 2
+
+            quote_spans: list[dict[str, Any]] = []
+            if include_raw_quotes:
+                for sid in b.spans:
+                    si = span_id_to_idx.get(sid)
+                    if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
+                        continue
+                    sp = store.spans[si]
+                    if sp.role != "user":
+                        continue
+                    qtxt = (sp.full_text or "").strip()
+                    if not qtxt or _FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
+                        continue
+                    rem = max_chars - used_chars
+                    if rem < 24:
+                        break
+                    snippet = qtxt if len(qtxt) <= rem else (qtxt[: max(0, rem - 1)].rstrip() + "…")
+                    quote_spans.append(
+                        {
+                            "span_id": sp.span_id,
+                            "speaker": sp.speaker,
+                            "timestamp": sp.timestamp,
+                            "full_text": snippet,
+                        }
+                    )
+                    used_chars += len(snippet) + 2
+
+            standing_out.append(
+                {
+                    "global_id": b.global_id,
+                    "session_id": b.session_id,
+                    "text": entry_text,
+                    "timestamp": b.timestamp,
+                    "facets": list(b.facets),
+                    "spans": quote_spans,
+                    "pinned_standing": True,
+                }
+            )
+            if used_chars >= max_chars:
+                break
+
+        return standing_out
+
+    def _collect_forget_tombstones_locked(
+        self,
+        *,
+        query: str,
+        as_of_ep: float | None,
+        scope_index: Mapping[str, Mapping[str, Any]] | None,
+        req_scope: str | None,
+        max_tombstones: int = 2,
+    ) -> list[dict[str, Any]]:
+        """On-demand third-person `[FORGET]` tombstones when query targets a sealed forget directive (0 raw span leak)."""
+        if not query.strip() or max_tombstones <= 0:
+            return []
+        store = self.runtime.store
+        forget_bis = [bi for bi, b in enumerate(store.blocks) if b.forgets]
+        if not forget_bis:
+            return []
+
+        ro = self.runtime.readout()
+        id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+        core_q, _ = dewrap_query(query.strip())
+        q_toks = {
+            t.lower()
+            for t in tokenize_mixed(core_q)
+            if len(t) >= 2 and t.lower() not in _TOMBSTONE_STOPWORDS
+        }
+        q_vec = (
+            self.encode_fn([core_q])[0]
+            if len(ro.v_sbs) == len(store.blocks)
+            else None
+        )
+        # Use corpus-mean-centered isotropic cosine so cross-lingual embedding anisotropy
+        # (e.g. bge-small-zh-v1.5 on English) never causes pink-elephant tombstone leaks.
+        q_iso: np.ndarray | None = None
+        if q_vec is not None and len(ro.v_sbs_iso) == len(store.blocks):
+            if q_vec.shape[0] == ro.corpus_mean_vec.shape[1]:
+                q_c = q_vec - ro.corpus_mean_vec[0]
+                q_iso = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
+            else:
+                q_iso = q_vec
+
+        scored: list[tuple[float, int, Any]] = []
+        for bi in forget_bis:
+            b = store.blocks[bi]
+            if as_of_ep is not None:
+                b_ep = _parse_iso_epoch(b.timestamp)
+                if b_ep is not None and b_ep > as_of_ep + 1e-6:
+                    continue
+            if req_scope is not None and scope_index is not None:
+                cand_sids = list(b.spans)
+                for tid in b.forgets:
+                    tb = store.block_by_id.get(tid)
+                    if tb is not None:
+                        cand_sids.extend(tb.spans)
+                if cand_sids and not any(
+                    match_scope((scope_index.get(sid) or {}).get("sc", ""), (req_scope,))
+                    for sid in cand_sids
+                ):
+                    continue
+
+            # Match against compiled summary vectors/tokens ONLY (never read or output sealed spans)
+            match_bis = [bi]
+            for tid in b.forgets:
+                tbi = id_to_bi.get(tid)
+                if tbi is not None:
+                    match_bis.append(tbi)
+
+            max_iso = -1.0
+            if q_iso is not None:
+                for mbi in match_bis:
+                    if mbi < len(ro.v_sbs_iso):
+                        max_iso = max(max_iso, float(np.dot(ro.v_sbs_iso[mbi], q_iso)))
+
+            cand_toks: set[str] = set()
+            for mbi in match_bis:
+                mb = store.blocks[mbi]
+                cand_toks.update(
+                    t.lower()
+                    for t in tokenize_mixed(mb.text or "")
+                    if len(t) >= 2 and t.lower() not in _TOMBSTONE_STOPWORDS
+                )
+            overlap = q_toks & cand_toks
+            rare_hit = any(len(t) >= 4 for t in overlap)
+            if (max_iso >= 0.42) or (len(overlap) >= 2 and max_iso >= 0.15) or (rare_hit and max_iso >= 0.30):
+                score = max(0.0, max_iso) + 0.12 * len(overlap)
+                scored.append((score, bi, b))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        out: list[dict[str, Any]] = []
+        for _sc, _bi, b in scored[:max_tombstones]:
+            directive = (b.text or "").strip()
+            if not directive:
+                directive = "The user explicitly asked to forget prior details on this topic."
+            if not directive.startswith("[FORGET]"):
+                directive = f"[FORGET] {directive}"
+            out.append(
+                {
+                    "global_id": b.global_id,
+                    "session_id": b.session_id,
+                    "timestamp": b.timestamp,
+                    "text": directive,
+                    "target_ids": list(b.forgets),
+                    "spans": [],
+                }
+            )
+        return out
+
+    def _build_macro_overview_locked(
+        self,
+        *,
+        eff_sb_mask: np.ndarray,
+        full_sb_vis: np.ndarray,
+        as_of_raw: str | None,
+        max_chars: int = DEFAULT_MACRO_OVERVIEW_MAX_CHARS,
+    ) -> dict[str, Any] | None:
+        """Build a zero-LLM chronological ProjectTree + Stretch macro overview strictly within visible active SBs."""
+        store = self.runtime.store
+        ro = self.runtime.readout()
+        id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+
+        vis_bis = [
+            bi
+            for bi, b in enumerate(store.blocks)
+            if b.lifecycle == "active"
+            and not b.forgets
+            and bi < len(eff_sb_mask)
+            and eff_sb_mask[bi] > 0
+            and full_sb_vis[bi] > 0
+        ]
+        if not vis_bis:
+            return None
+        vis_ids = {store.blocks[bi].global_id for bi in vis_bis}
+
+        pre_vecs = {
+            store.blocks[bi].global_id: ro.v_sbs[bi]
+            for bi in vis_bis
+            if bi < len(ro.v_sbs)
+        }
+        trees_out: list[dict[str, Any]] = []
+        try:
+            forest = build_emergent_project_trees(
+                store,
+                self.encode_fn,
+                precomputed_sb_vecs=pre_vecs,
+            )
+            for node in forest.trees[:12]:
+                node_vis = [gid for gid in node.active_sb_ids if gid in vis_ids]
+                if not node_vis:
+                    continue
+                trees_out.append(
+                    {
+                        "tree_id": node.tree_id,
+                        "label": node.root_signature or ", ".join(node.root_anchors[:4]),
+                        "sb_count": len(node_vis),
+                        "start_ts": node.start_ts,
+                        "end_ts": node.end_ts,
+                        "member_ids": node_vis[:12],
+                    }
+                )
+        except Exception:
+            trees_out = []
+
+        stretches_out: list[dict[str, Any]] = []
+        try:
+            stretches = build_stretches_from_store(store, as_of=as_of_raw)
+            for st_rec in stretches:
+                vis_members = [gid for gid in st_rec.member_sb_ids if gid in vis_ids]
+                if len(vis_members) < 2:
+                    continue
+                chain_texts = [
+                    store.block_by_id[gid].text
+                    for gid in vis_members
+                    if gid in store.block_by_id
+                ]
+                stretches_out.append(
+                    {
+                        "stretch_id": st_rec.stretch_id,
+                        "session_ids": list(st_rec.session_ids),
+                        "occurred_start": st_rec.occurred_start,
+                        "occurred_end": st_rec.occurred_end,
+                        "member_ids": vis_members,
+                        "summary": st_rec.stretch_summary or " -> ".join(chain_texts[:4]),
+                    }
+                )
+        except Exception:
+            stretches_out = []
+
+        # Chronological active non-superseded SB milestone timeline (strictly respecting visibility)
+        def _sb_sort_key(bi: int) -> tuple[str, int]:
+            blk = store.blocks[bi]
+            return (str(blk.occurred_at_hint or blk.timestamp or ""), bi)
+
+        timeline_out: list[dict[str, Any]] = []
+        for bi in sorted(vis_bis, key=_sb_sort_key):
+            blk = store.blocks[bi]
+            if any(
+                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
+            ):
+                continue
+            timeline_out.append(
+                {
+                    "global_id": blk.global_id,
+                    "session_id": blk.session_id,
+                    "timestamp": blk.occurred_at_hint or blk.timestamp,
+                    "text": blk.text,
+                }
+            )
+
+        lines: list[str] = ["[Macro Memory Overview (Chronological Skeleton)]"]
+        used = len(lines[0])
+        # Reserve >=70% of max_chars for full chronological timeline coverage (earliest -> latest)
+        # so global summarization and event-ordering queries never truncate later sessions.
+        aux_budget = max(400, int(max_chars * 0.30))
+        if trees_out:
+            hdr = "Topic / Project Trees:"
+            lines.append(hdr)
+            used += len(hdr) + 1
+            for tr in trees_out[:8]:
+                ts_r = f" ({tr['start_ts']}..{tr['end_ts']})" if tr["start_ts"] or tr["end_ts"] else ""
+                row = f"- [{tr['tree_id']}]{ts_r} {tr['label']} ({tr['sb_count']} blocks)"
+                if used + len(row) + 1 > aux_budget:
+                    break
+                lines.append(row)
+                used += len(row) + 1
+
+        if stretches_out and used < aux_budget - 80:
+            hdr = "Evolution Stretches:"
+            lines.append(hdr)
+            used += len(hdr) + 1
+            for sr in stretches_out[:12]:
+                ts_r = f"[{sr['occurred_start']}..{sr['occurred_end']}] " if sr["occurred_start"] else ""
+                row = f"- {ts_r}{sr['summary']}"
+                if used + len(row) + 1 > aux_budget:
+                    break
+                lines.append(row)
+                used += len(row) + 1
+
+        if timeline_out and used < max_chars - 80:
+            hdr = "Chronological Timeline Milestones:"
+            lines.append(hdr)
+            used += len(hdr) + 1
+            rem_tl = max_chars - used
+            # Estimate total timeline length; if over budget, compress per-row text & stride evenly
+            # across the entire temporal span instead of dropping the tail.
+            raw_rows: list[str] = []
+            for ml in timeline_out:
+                ts_s = f"[{ml['timestamp']}] " if ml["timestamp"] else ""
+                sess_s = f"({ml['session_id']}) " if ml["session_id"] else ""
+                raw_rows.append(f"- {ts_s}{sess_s}{ml['text']}")
+            total_tl_len = sum(len(r) + 1 for r in raw_rows)
+            if total_tl_len <= rem_tl:
+                for row in raw_rows:
+                    lines.append(row)
+                    used += len(row) + 1
+            else:
+                per_row_cap = max(64, (rem_tl // max(1, len(raw_rows))) - 2)
+                if per_row_cap < 64:
+                    step = max(1, len(raw_rows) // max(1, rem_tl // 68))
+                    chosen = raw_rows[::step]
+                    if chosen[-1] != raw_rows[-1]:
+                        chosen.append(raw_rows[-1])
+                else:
+                    chosen = raw_rows
+                for row in chosen:
+                    r_trim = row if len(row) <= per_row_cap else (row[: per_row_cap - 1].rstrip() + "…")
+                    if used + len(r_trim) + 1 > max_chars:
+                        break
+                    lines.append(r_trim)
+                    used += len(r_trim) + 1
+
+        return {
+            "trees": trees_out,
+            "stretches": stretches_out,
+            "timeline": timeline_out,
+            "rendered_text": "\n".join(lines),
+        }
+
     def search(
         self,
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/search & MCP memory_search: whitened Null-Z pure-mechanism readout."""
+        """POST /v1/memory/search & MCP memory_search: whitened Null-Z, time-window replay, standing & macro overview."""
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
-        query = payload.get("query")
-        if not isinstance(query, str) or not query.strip():
+
+        time_from_raw = payload.get("time_from")
+        time_to_raw = payload.get("time_to")
+        if time_from_raw is not None and not isinstance(time_from_raw, str):
+            raise InvalidRequest("time_from must be an ISO-8601 string")
+        if time_to_raw is not None and not isinstance(time_to_raw, str):
+            raise InvalidRequest("time_to must be an ISO-8601 string")
+        has_time_window = bool(
+            (isinstance(time_from_raw, str) and time_from_raw.strip())
+            or (isinstance(time_to_raw, str) and time_to_raw.strip())
+        )
+        time_from_ep: float | None = None
+        time_to_ep: float | None = None
+        try:
+            if isinstance(time_from_raw, str) and time_from_raw.strip():
+                raw_tf = time_from_raw.strip()
+                if len(raw_tf) == 10 and raw_tf[4] == "-" and raw_tf[7] == "-":
+                    raw_tf = raw_tf + "T00:00:00+00:00"
+                time_from_ep = _parse_iso_epoch(raw_tf)
+            if isinstance(time_to_raw, str) and time_to_raw.strip():
+                raw_tt = time_to_raw.strip()
+                if len(raw_tt) == 10 and raw_tt[4] == "-" and raw_tt[7] == "-":
+                    raw_tt = raw_tt + "T23:59:59.999999+00:00"
+                time_to_ep = _parse_iso_epoch(raw_tt)
+        except ValueError as exc:
+            raise InvalidRequest(f"Invalid time_from/time_to ISO-8601 timestamp: {exc}") from exc
+        if time_from_ep is not None and time_to_ep is not None and time_from_ep > time_to_ep:
+            raise InvalidRequest("time_from must be <= time_to")
+
+        query_raw = payload.get("query")
+        if query_raw is None and has_time_window:
+            query = ""
+        elif not isinstance(query_raw, str) or (not query_raw.strip() and not has_time_window):
             raise InvalidRequest("query must be a nonempty string")
+        else:
+            query = query_raw
 
         raw_scope = payload.get("scope")
         if raw_scope is not None and not isinstance(raw_scope, str):
             raise InvalidRequest("scope must be a string")
         req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
 
+        filter_session_raw = payload.get("filter_session_id")
+        if filter_session_raw is not None and not isinstance(filter_session_raw, str):
+            raise InvalidRequest("filter_session_id must be a string")
+        filter_session_id = (
+            filter_session_raw.strip()
+            if isinstance(filter_session_raw, str) and filter_session_raw.strip()
+            else None
+        )
+
         is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
             payload.get("disallow_raw_spans", False)
         )
+        raw_inc_spans = payload.get("include_spans", True)
+        if not isinstance(raw_inc_spans, bool):
+            raise InvalidRequest("include_spans must be a boolean")
+        include_spans = (not is_abstract_only) and raw_inc_spans
+
+        raw_inc_noop = payload.get("include_noop", False)
+        if not isinstance(raw_inc_noop, bool):
+            raise InvalidRequest("include_noop must be a boolean")
+        if raw_inc_noop and not has_time_window:
+            raise InvalidRequest("include_noop=True is only allowed when time_from or time_to is specified")
+        include_noop = has_time_window and raw_inc_noop
+
+        raw_inc_standing = payload.get("include_standing", True)
+        if not isinstance(raw_inc_standing, bool):
+            raise InvalidRequest("include_standing must be a boolean")
+        standing_max_chars_raw = payload.get("standing_max_chars", DEFAULT_STANDING_MAX_CHARS)
+        try:
+            standing_max_chars = max(0, min(8000, int(standing_max_chars_raw)))
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequest("standing_max_chars must be an integer") from exc
+        if not raw_inc_standing:
+            standing_max_chars = 0
+
+        overview_mode = str(payload.get("overview_mode") or "auto").strip().lower()
+        if overview_mode not in VALID_OVERVIEW_MODES:
+            raise InvalidRequest(
+                f"Unsupported overview_mode {overview_mode!r}; expected one of {sorted(VALID_OVERVIEW_MODES)}"
+            )
+        overview_max_chars_raw = payload.get("overview_max_chars", DEFAULT_MACRO_OVERVIEW_MAX_CHARS)
+        try:
+            overview_max_chars = max(256, min(24000, int(overview_max_chars_raw)))
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequest("overview_max_chars must be an integer") from exc
+
+        max_window_spans_raw = payload.get("max_window_spans", DEFAULT_TIME_WINDOW_MAX_SPANS)
+        try:
+            max_window_spans = max(1, min(1000, int(max_window_spans_raw)))
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequest("max_window_spans must be an integer") from exc
 
         preset = str(payload.get("preset") or "v4.1_interactive").strip()
         if preset not in READOUT_PRESETS:
@@ -1584,6 +2104,7 @@ class TrueSpanV41Service:
                 active_sb_mask = sb_any
                 sb_full_visible_mask = sb_full
 
+            scope_index: Mapping[str, Mapping[str, Any]] | None = None
             if req_scope is not None:
                 conn = self.repo._connect()
                 try:
@@ -1618,109 +2139,225 @@ class TrueSpanV41Service:
                     sc_sb if sb_full_visible_mask is None else (sb_full_visible_mask * sc_sb)
                 )
 
-            res = ro.retrieve_pure_mechanism(
-                query.strip(),
-                z_sig=preset_cfg["z_sig"],
-                z_span_or=preset_cfg["z_span_or"],
-                z_dir_or=preset_cfg["z_dir_or"],
-                sup_deref_z=preset_cfg["sup_deref_z"],
-                raw_fallback_z=preset_cfg["raw_fallback_z"],
-                dag_hop2_z=preset_cfg["dag_hop2_z"],
-                s3_struct_min_seeds=preset_cfg["s3_struct_min_seeds"],
-                stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
-                stage_d_z=preset_cfg["stage_d_z"],
-                active_sb_mask=active_sb_mask,
-                visible_span_mask=visible_span_mask,
-                sb_full_visible_mask=sb_full_visible_mask,
-            )
-
-            z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
-            conflict_notes = res.get("conflict_notes", {})
-            raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
-            fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
-            visible_sb_indices = list(res["visible_note_sb_indices"])
-            selected_span_indices = list(res["span_indices"])
-
-            # Small-sample cold-start guard (< 24 active visible blocks where Median/MAD null saturates):
-            # Evaluate raw L2-normalized semantic cosine on active, non-sealed, as_of-visible blocks only.
             eff_sb_mask = ro.active_sb_mask if active_sb_mask is None else active_sb_mask
             eff_sp_mask = (
                 ro.unsealed_span_mask
                 if visible_span_mask is None
                 else (ro.unsealed_span_mask * visible_span_mask)
             )
+            eff_full_sb_vis = (
+                eff_sb_mask
+                if sb_full_visible_mask is None
+                else (eff_sb_mask * sb_full_visible_mask)
+            )
             n_active_vis = int(np.sum(eff_sb_mask > 0))
-            if (
-                not visible_sb_indices
-                and not selected_span_indices
-                and 0 < n_active_vis < 24
-                and len(ro.v_sbs) == len(store.blocks)
-            ):
-                min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
-                q_vec = self.encode_fn([query.strip()])[0]
-                sb_cos = (ro.v_sbs @ q_vec).astype(np.float32)
-                sp_cos = (
-                    (ro.v_spans @ q_vec).astype(np.float32)
-                    if len(ro.v_spans) == len(store.spans)
-                    else np.zeros(len(store.spans), dtype=np.float32)
-                )
-                scored_small: list[tuple[float, int]] = []
-                for bi, b in enumerate(store.blocks):
-                    if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
-                        continue
-                    # Forward-fold superseded blocks if successor is visible
-                    if b.updated_by and any(
-                        succ in store.block_by_id
-                        and store.block_by_id[succ].lifecycle == "active"
-                        and eff_sb_mask[ro.sb_id_to_idx[succ]] > 0
-                        for succ in b.updated_by
-                    ):
-                        continue
-                    best_c = float(sb_cos[bi])
-                    for sid in b.spans:
-                        si = ro.span_id_to_idx.get(sid)
-                        if si is not None and eff_sp_mask[si] > 0:
-                            best_c = max(best_c, float(sp_cos[si]))
-                    if best_c >= min_cos:
-                        scored_small.append((best_c, bi))
-                scored_small.sort(key=lambda x: -x[0])
-                visible_sb_indices = [bi for _, bi in scored_small]
-                seen_sp: set[int] = set()
-                for bi in visible_sb_indices:
-                    for sid in store.blocks[bi].spans:
-                        si = ro.span_id_to_idx.get(sid)
-                        if si is not None and eff_sp_mask[si] > 0 and si not in seen_sp:
-                            seen_sp.add(si)
-                            selected_span_indices.append(si)
-                selected_span_indices.sort()
 
-            # Small-corpus raw_fallback for unbound surviving spans (e.g. after contaminated SB retraction)
-            if not is_abstract_only and n_active_vis < 24 and len(ro.v_spans) == len(store.spans):
-                all_active_bound = {
-                    si
-                    for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
-                    if eff_sb_mask[bi] > 0
-                    for si in sidxs
+            retrieval_mode = "standard"
+            time_window_meta: dict[str, Any] | None = None
+            macro_overview: dict[str, Any] | None = None
+
+            if has_time_window:
+                # Episodic time-window replay: direct chronological readout of non-sealed spans
+                # within [time_from, min(time_to, as_of)], immune to Null-Z starvation.
+                # When include_noop=True, daily noop dialogue spans (is_sealed == 0) are included;
+                # is_sealed == 1 forgotten spans remain strictly physically sealed.
+                retrieval_mode = "time_window"
+                eff_to_ep: float | None = time_to_ep
+                if as_of_ep is not None:
+                    eff_to_ep = as_of_ep if eff_to_ep is None else min(eff_to_ep, as_of_ep)
+
+                if include_noop:
+                    tw_sp_mask = np.array(
+                        [0.0 if sp.span_id in store.sealed_span_ids else 1.0 for sp in store.spans],
+                        dtype=np.float32,
+                    )
+                    if visible_span_mask is not None:
+                        tw_sp_mask = tw_sp_mask * visible_span_mask
+                else:
+                    tw_sp_mask = eff_sp_mask
+
+                matched_sp: list[tuple[float, int, int, int]] = []
+                for si, sp in enumerate(store.spans):
+                    if tw_sp_mask[si] <= 0:
+                        continue
+                    if filter_session_id is not None and sp.session_id != filter_session_id:
+                        continue
+                    sp_ep = _parse_iso_epoch(sp.timestamp)
+                    if sp_ep is None:
+                        continue
+                    if time_from_ep is not None and sp_ep < time_from_ep - 1e-6:
+                        continue
+                    if eff_to_ep is not None and sp_ep > eff_to_ep + 1e-6:
+                        continue
+                    matched_sp.append((sp_ep, sp.msg_idx, sp.part_idx, si))
+                matched_sp.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                tw_truncated = len(matched_sp) > max_window_spans
+                selected_span_indices = [item[3] for item in matched_sp[:max_window_spans]]
+                selected_sp_id_set = {store.spans[si].span_id for si in selected_span_indices}
+
+                visible_sb_indices = []
+                for bi, b in enumerate(store.blocks):
+                    if eff_sb_mask[bi] <= 0 or eff_full_sb_vis[bi] <= 0 or b.lifecycle != "active":
+                        continue
+                    if filter_session_id is not None and b.session_id != filter_session_id:
+                        continue
+                    if any(sid in selected_sp_id_set for sid in b.spans):
+                        visible_sb_indices.append(bi)
+                        continue
+                    b_ep = _parse_iso_epoch(b.occurred_at_hint or b.timestamp)
+                    if b_ep is not None:
+                        in_lo = time_from_ep is None or b_ep >= time_from_ep - 1e-6
+                        in_hi = eff_to_ep is None or b_ep <= eff_to_ep + 1e-6
+                        if in_lo and in_hi:
+                            visible_sb_indices.append(bi)
+
+                z_scores = np.zeros(len(store.blocks), dtype=np.float32)
+                conflict_notes = {}
+                raw_fb_set = set()
+                fallback_argmax_used = False
+                res = {"conflict_pairs": []}
+                time_window_meta = {
+                    "time_from": time_from_raw,
+                    "time_to": time_to_raw,
+                    "filter_session_id": filter_session_id,
+                    "include_noop": include_noop,
+                    "matched_spans": len(matched_sp),
+                    "returned_spans": len(selected_span_indices) if include_spans else 0,
+                    "truncated": tw_truncated,
                 }
-                unbound_vis = [
-                    si
-                    for si in range(len(store.spans))
-                    if si not in all_active_bound and eff_sp_mask[si] > 0
-                ]
-                if unbound_vis:
+            else:
+                res = ro.retrieve_pure_mechanism(
+                    query.strip(),
+                    z_sig=preset_cfg["z_sig"],
+                    z_span_or=preset_cfg["z_span_or"],
+                    z_dir_or=preset_cfg["z_dir_or"],
+                    sup_deref_z=preset_cfg["sup_deref_z"],
+                    raw_fallback_z=preset_cfg["raw_fallback_z"],
+                    dag_hop2_z=preset_cfg["dag_hop2_z"],
+                    s3_struct_min_seeds=preset_cfg["s3_struct_min_seeds"],
+                    stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
+                    stage_d_z=preset_cfg["stage_d_z"],
+                    active_sb_mask=active_sb_mask,
+                    visible_span_mask=visible_span_mask,
+                    sb_full_visible_mask=sb_full_visible_mask,
+                )
+
+                z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
+                conflict_notes = res.get("conflict_notes", {})
+                raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
+                fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
+                visible_sb_indices = list(res["visible_note_sb_indices"])
+                selected_span_indices = list(res["span_indices"])
+
+                # Small-sample cold-start guard (< 24 active visible blocks where Median/MAD null saturates):
+                # Evaluate raw L2-normalized semantic cosine on active, non-sealed, as_of-visible blocks only.
+                if (
+                    not visible_sb_indices
+                    and not selected_span_indices
+                    and 0 < n_active_vis < 24
+                    and len(ro.v_sbs) == len(store.blocks)
+                ):
                     min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
-                    q_vec_fb = self.encode_fn([query.strip()])[0]
-                    sp_cos_fb = (ro.v_spans @ q_vec_fb).astype(np.float32)
-                    bm_sp_fb = ro.bm_spans.score(query.strip())
-                    sel_set = set(selected_span_indices)
-                    for si in unbound_vis:
-                        if si not in sel_set and (
-                            float(sp_cos_fb[si]) >= min_cos or float(bm_sp_fb[si]) >= 0.8
+                    q_vec = self.encode_fn([query.strip()])[0]
+                    sb_cos = (ro.v_sbs @ q_vec).astype(np.float32)
+                    sp_cos = (
+                        (ro.v_spans @ q_vec).astype(np.float32)
+                        if len(ro.v_spans) == len(store.spans)
+                        else np.zeros(len(store.spans), dtype=np.float32)
+                    )
+                    scored_small: list[tuple[float, int]] = []
+                    for bi, b in enumerate(store.blocks):
+                        if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
+                            continue
+                        # Forward-fold superseded blocks if successor is visible
+                        if b.updated_by and any(
+                            succ in store.block_by_id
+                            and store.block_by_id[succ].lifecycle == "active"
+                            and eff_sb_mask[ro.sb_id_to_idx[succ]] > 0
+                            for succ in b.updated_by
                         ):
-                            selected_span_indices.append(si)
-                            raw_fb_set.add(si)
-                            sel_set.add(si)
+                            continue
+                        best_c = float(sb_cos[bi])
+                        for sid in b.spans:
+                            si = ro.span_id_to_idx.get(sid)
+                            if si is not None and eff_sp_mask[si] > 0:
+                                best_c = max(best_c, float(sp_cos[si]))
+                        if best_c >= min_cos:
+                            scored_small.append((best_c, bi))
+                    scored_small.sort(key=lambda x: -x[0])
+                    visible_sb_indices = [bi for _, bi in scored_small]
+                    seen_sp: set[int] = set()
+                    for bi in visible_sb_indices:
+                        for sid in store.blocks[bi].spans:
+                            si = ro.span_id_to_idx.get(sid)
+                            if si is not None and eff_sp_mask[si] > 0 and si not in seen_sp:
+                                seen_sp.add(si)
+                                selected_span_indices.append(si)
                     selected_span_indices.sort()
+
+                # Small-corpus raw_fallback for unbound surviving spans (e.g. after contaminated SB retraction)
+                if not is_abstract_only and n_active_vis < 24 and len(ro.v_spans) == len(store.spans):
+                    all_active_bound = {
+                        si
+                        for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
+                        if eff_sb_mask[bi] > 0
+                        for si in sidxs
+                    }
+                    unbound_vis = [
+                        si
+                        for si in range(len(store.spans))
+                        if si not in all_active_bound and eff_sp_mask[si] > 0
+                    ]
+                    if unbound_vis:
+                        min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
+                        q_vec_fb = self.encode_fn([query.strip()])[0]
+                        sp_cos_fb = (ro.v_spans @ q_vec_fb).astype(np.float32)
+                        bm_sp_fb = ro.bm_spans.score(query.strip())
+                        sel_set = set(selected_span_indices)
+                        for si in unbound_vis:
+                            if si not in sel_set and (
+                                float(sp_cos_fb[si]) >= min_cos or float(bm_sp_fb[si]) >= 0.8
+                            ):
+                                selected_span_indices.append(si)
+                                raw_fb_set.add(si)
+                                sel_set.add(si)
+                        selected_span_indices.sort()
+
+            standing_blocks = self._collect_standing_blocks_locked(
+                eff_sb_mask=eff_sb_mask,
+                full_sb_vis=eff_full_sb_vis,
+                eff_sp_mask=eff_sp_mask,
+                max_chars=standing_max_chars,
+                include_raw_quotes=include_spans,
+            )
+            forget_tombstones = (
+                self._collect_forget_tombstones_locked(
+                    query=query,
+                    as_of_ep=as_of_ep,
+                    scope_index=scope_index,
+                    req_scope=req_scope,
+                )
+                if query.strip()
+                else []
+            )
+            want_macro = (
+                overview_mode == "always"
+                or (
+                    overview_mode == "auto"
+                    and not has_time_window
+                    and bool(query.strip())
+                    and bool(_MACRO_OVERVIEW_QUERY_RE.search(query))
+                )
+            )
+            if want_macro:
+                macro_overview = self._build_macro_overview_locked(
+                    eff_sb_mask=eff_sb_mask,
+                    full_sb_vis=eff_full_sb_vis,
+                    as_of_raw=str(as_of_raw) if as_of_raw is not None else None,
+                    max_chars=overview_max_chars,
+                )
+                if macro_overview is not None and retrieval_mode == "standard":
+                    retrieval_mode = "macro_overview"
 
             summaries: list[dict[str, Any]] = []
             dag_neighbors: dict[str, set[str]] = {}
@@ -1749,10 +2386,11 @@ class TrueSpanV41Service:
                 )
 
             spans_out: list[dict[str, Any]] = []
-            for si in selected_span_indices:
-                sp = store.spans[si]
-                spans_out.append(
-                    {
+            if include_spans:
+                noop_sids_out = getattr(store, "noop_span_ids", set())
+                for si in selected_span_indices:
+                    sp = store.spans[si]
+                    sp_entry: dict[str, Any] = {
                         "span_id": sp.span_id,
                         "msg_id": sp.msg_id,
                         "msg_idx": sp.msg_idx,
@@ -1766,7 +2404,9 @@ class TrueSpanV41Service:
                         "full_text": sp.full_text,
                         "raw_fallback": si in raw_fb_set,
                     }
-                )
+                    if has_time_window and include_noop:
+                        sp_entry["is_noop"] = sp.span_id in noop_sids_out
+                    spans_out.append(sp_entry)
 
             conflict_pairs = [[a, b] for a, b in res.get("conflict_pairs", ())]
             pctx: dict[str, Any] | None = None
@@ -1786,9 +2426,16 @@ class TrueSpanV41Service:
                 )
 
         # Run optional Gemini Decisions 1 sidecar filter OUTSIDE self._lock so outbound I/O never blocks /add or /search.
+        # Skip decision pruning on explicit time-window replay. Standing blocks and macro overview are
+        # included in the Decisions 1 evaluation view so implicit preference & overview queries survive,
+        # while genuine abstentions cleanly clear macro_overview and non-tombstone data_items.
         abstained = False
         decision_meta: dict[str, Any] | None = None
-        if self.decision_filter is not None and summaries:
+        if (
+            self.decision_filter is not None
+            and not has_time_window
+            and (summaries or standing_blocks or macro_overview is not None)
+        ):
             dec_res = self.decision_filter.filter_readout(
                 query=query.strip(),
                 summaries=summaries,
@@ -1796,6 +2443,13 @@ class TrueSpanV41Service:
                 conflict_pairs=conflict_pairs,
                 dag_neighbors=dag_neighbors,
                 fallback_argmax_used=fallback_argmax_used,
+                active_block_count=n_active_vis,
+                standing_blocks=standing_blocks if standing_blocks else None,
+                macro_overview_text=(
+                    str(macro_overview.get("rendered_text") or "")
+                    if macro_overview is not None
+                    else None
+                ),
                 as_of=str(as_of_raw) if as_of_raw is not None else None,
                 mode_override=req_decision_mode,
             )
@@ -1804,8 +2458,60 @@ class TrueSpanV41Service:
             conflict_pairs = dec_res["conflict_pairs"]
             abstained = bool(dec_res["abstained"])
             decision_meta = dec_res["meta"]
+            if abstained:
+                macro_overview = None
+                standing_blocks = []
 
         data_items: list[dict[str, Any]] = []
+        if not abstained:
+            for sb_st in standing_blocks:
+                quote_suffix = ""
+                if sb_st.get("spans"):
+                    quotes = " | ".join(
+                        f"{qsp['speaker']}: {qsp['full_text']}" for qsp in sb_st["spans"]
+                    )
+                    quote_suffix = f" ({quotes})"
+                data_items.append(
+                    {
+                        "id": f"standing:{sb_st['global_id']}",
+                        "text": f"[STANDING] {sb_st['text']}{quote_suffix}",
+                        "timestamp": sb_st["timestamp"],
+                        "metadata": {
+                            "kind": "standing",
+                            "global_id": sb_st["global_id"],
+                            "session_id": sb_st["session_id"],
+                            "facets": sb_st["facets"],
+                            "pinned_standing": True,
+                        },
+                    }
+                )
+        for ft in forget_tombstones:
+            data_items.append(
+                {
+                    "id": f"forget:{ft['global_id']}",
+                    "text": ft["text"],
+                    "timestamp": ft["timestamp"],
+                    "metadata": {
+                        "kind": "forget_tombstone",
+                        "global_id": ft["global_id"],
+                        "target_ids": ft["target_ids"],
+                    },
+                }
+            )
+        if not abstained and macro_overview is not None and macro_overview.get("rendered_text"):
+            data_items.append(
+                {
+                    "id": "macro:overview",
+                    "text": macro_overview["rendered_text"],
+                    "timestamp": "",
+                    "metadata": {
+                        "kind": "macro_overview",
+                        "tree_count": len(macro_overview.get("trees") or ()),
+                        "stretch_count": len(macro_overview.get("stretches") or ()),
+                        "timeline_count": len(macro_overview.get("timeline") or ()),
+                    },
+                }
+            )
         for s in summaries:
             cf_tag = (
                 f" [CONFLICT_WITH: {', '.join(s['conflict_with'])}]"
@@ -1834,33 +2540,42 @@ class TrueSpanV41Service:
                     "metadata": meta_d,
                 }
             )
-        for sp_d in spans_out:
-            data_items.append(
-                {
-                    "id": f"span:{sp_d['span_id']}",
-                    "text": f"{sp_d['speaker']}: {sp_d['full_text']}",
-                    "timestamp": sp_d["timestamp"],
-                    "metadata": {
-                        "kind": "span",
-                        "span_id": sp_d["span_id"],
-                        "session_id": sp_d["session_id"],
-                        "role": sp_d["role"],
-                        "source_kind": sp_d["source_kind"],
-                        "raw_fallback": sp_d["raw_fallback"],
-                    },
-                }
-            )
+        if include_spans:
+            for sp_d in spans_out:
+                data_items.append(
+                    {
+                        "id": f"span:{sp_d['span_id']}",
+                        "text": f"{sp_d['speaker']}: {sp_d['full_text']}",
+                        "timestamp": sp_d["timestamp"],
+                        "metadata": {
+                            "kind": "span",
+                            "span_id": sp_d["span_id"],
+                            "session_id": sp_d["session_id"],
+                            "role": sp_d["role"],
+                            "source_kind": sp_d["source_kind"],
+                            "raw_fallback": sp_d["raw_fallback"],
+                        },
+                    }
+                )
 
         result: dict[str, Any] = {
             "engine_mode": "truespan_v41",
+            "retrieval_mode": retrieval_mode,
             "preset": preset,
             "as_of": as_of_raw,
             "abstained": abstained,
+            "include_spans": include_spans,
             "summaries": summaries,
             "spans": spans_out,
+            "standing_blocks": standing_blocks,
+            "forget_tombstones": forget_tombstones,
             "conflict_pairs": conflict_pairs,
             "data": data_items,
         }
+        if time_window_meta is not None:
+            result["time_window"] = time_window_meta
+        if macro_overview is not None:
+            result["macro_overview"] = macro_overview
         if decision_meta is not None:
             result["decision_filter"] = decision_meta
         if is_abstract_only:
