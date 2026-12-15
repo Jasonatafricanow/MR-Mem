@@ -109,7 +109,17 @@ _FORGET_DIRECTIVE_GUARD_RE = re.compile(
 )
 
 _MACRO_OVERVIEW_QUERY_RE = re.compile(
-    r"(?:\b(?:summarize|summary|summaries|overview|recap|chronolog\w*|"
+    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of)\s+"
+    r"(?:the\s+|our\s+|my\s+|all\s+|key\s+|main\s+|major\s+)?(?:entire|whole|full|complete|overall|all|everything|"
+    r"conversation|conversations|discussion|discussions|history|chat|chats|sessions|"
+    r"events|topics|projects|milestones|story|journey|points|themes|developments|progress|interactions|exchanges)|"
+    r"(?:summarize|summary|overview|recap)\b.{0,65}\b(?:so\s+far|over\s+time|"
+    r"across\s+(?:our|all|the)\s+(?:sessions|conversations|chats|discussions)|"
+    r"from\s+(?:our|all|previous|past)\s+(?:sessions|conversations|chats|discussions)|"
+    r"we(?:'ve|\s+have)?\s+(?:discussed|talked\s+about|covered)|"
+    r"all\s+(?:the\s+)?(?:sessions|conversations|chats|events|topics|projects|discussions))|"
+    r"(?:overall|full|complete|entire|comprehensive|global)\s+(?:summary|overview|recap|timeline)|"
+    r"chronolog\w*|"
     r"in\s+(?:what|which|the|correct|proper|chronological)\s+order|"
     r"order\s+in\s+which|order\s+of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|"
     r"order\s+(?:the\s+|all\s+|these\s+|those\s+|following\s+)(?:events|items|milestones|activities|occurrences|steps|actions|following)|"
@@ -117,9 +127,12 @@ _MACRO_OVERVIEW_QUERY_RE = re.compile(
     r"(?:arrange|sort|rank|put|place)\s+.{0,45}\s+(?:in\s+(?:chronological\s+|correct\s+)?order|chronologically|by\s+(?:time|date))|"
     r"sequence\s+of|earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
     r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
-    r"timeline|in\s+order\s+from|"
+    r"in\s+order\s+from|"
     r"list\s+all\s+(?:the\s+)?(?:events|topics|projects|milestones))\b"
-    r"|(?:总结一下|整体梳理|梳理一下|全程复盘|按时间顺序|时间线|前后顺序|先后顺序|排列顺序|先发生|后发生|发生了哪些事|聊过哪些|回顾一下|脉络梳理|全局概览))",
+    r"|(?:(?:全部|整体|全程|所有|完整|全局).{0,8}(?:总结|梳理|复盘|回顾|概览|脉络|发生|聊过)"
+    r"|(?:总结|梳理|复盘|回顾|概览|列出).{0,8}(?:全部|所有|整体|全程|完整|今天所有|至今|目前为止|这些天|这段时间)"
+    r"|(?:按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
+    r"|(?:先发生|后发生|谁先谁后|哪个先发生|全局概览|全程复盘|整体梳理|脉络梳理)))",
     re.IGNORECASE,
 )
 
@@ -167,17 +180,23 @@ def _make_bge_onnx_encoder(
     max_length: int = 512,
     stride: int = 256,
 ) -> Callable[[list[str]], np.ndarray]:
-    """Offline CPU ONNX encoder for `BAAI/bge-small-zh-v1.5` (sliding window + CLS + L2 norm)."""
+    """Offline CPU ONNX encoder for BGE / XLM-R models (sliding window + CLS/2D + L2 norm)."""
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
     root = Path(model_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"BGE ONNX model directory not found: {root}")
-    onnx_path = root / "model_optimized.onnx"
-    if not onnx_path.is_file():
-        onnx_path = root / "model.onnx"
-    if not onnx_path.is_file():
+    onnx_candidates = (
+        root / "model_optimized.onnx",
+        root / "model.onnx",
+        root / "onnx" / "sentence_transformers_int8.onnx",
+        root / "onnx" / "model_int8.onnx",
+        root / "onnx" / "model_quantized.onnx",
+        root / "onnx" / "model.onnx",
+    )
+    onnx_path = next((p for p in onnx_candidates if p.is_file()), None)
+    if onnx_path is None:
         raise FileNotFoundError(f"ONNX model file not found in {root}")
     tok_path = root / "tokenizer.json"
     if not tok_path.is_file():
@@ -187,8 +206,14 @@ def _make_bge_onnx_encoder(
     tokenizer.no_truncation()
     tokenizer.no_padding()
     cls_id = tokenizer.token_to_id("[CLS]")
+    if cls_id is None:
+        cls_id = tokenizer.token_to_id("<s>")
     sep_id = tokenizer.token_to_id("[SEP]")
+    if sep_id is None:
+        sep_id = tokenizer.token_to_id("</s>")
     pad_id = tokenizer.token_to_id("[PAD]")
+    if pad_id is None:
+        pad_id = tokenizer.token_to_id("<pad>")
     if cls_id is None:
         cls_id = 101
     if sep_id is None:
@@ -204,6 +229,12 @@ def _make_bge_onnx_encoder(
         providers=["CPUExecutionProvider"],
     )
     input_names = {inp.name for inp in session.get_inputs()}
+    output_names = [o.name for o in session.get_outputs()]
+    out_idx = 0
+    for cand_o in ("sentence_embedding", "dense_vecs", "last_hidden_state"):
+        if cand_o in output_names:
+            out_idx = output_names.index(cand_o)
+            break
     infer_lock = threading.Lock()
     max_body = max(1, int(max_length) - 2)
     step = max(1, max_body - int(stride))
@@ -224,7 +255,9 @@ def _make_bge_onnx_encoder(
         if "token_type_ids" in input_names:
             feeds["token_type_ids"] = np.zeros((n, max_len), dtype=np.int64)
         with infer_lock:
-            out = session.run(None, feeds)[0]
+            out = session.run(None, feeds)[out_idx]
+        if out.ndim == 2:
+            return out.astype(np.float32, copy=False)
         return out[:, 0, :].astype(np.float32, copy=False)
 
     def _encode(texts: list[str]) -> np.ndarray:
@@ -256,11 +289,20 @@ def _make_bge_onnx_encoder(
                     pos += step
             text_spans.append((start_idx, len(chunk_seqs)))
 
+        # Length-sorted micro-batching eliminates quadratic padding waste when short spans
+        # share a call with long spans (up to ~40x faster on CPU ONNX, bit-exact inverse map).
         batch_size = 32
-        chunk_vecs_list: list[np.ndarray] = []
-        for i in range(0, len(chunk_seqs), batch_size):
-            chunk_vecs_list.append(_run_batch(chunk_seqs[i : i + batch_size]))
-        chunk_vecs = np.vstack(chunk_vecs_list)
+        n_chunks = len(chunk_seqs)
+        order = sorted(range(n_chunks), key=lambda idx: len(chunk_seqs[idx]))
+        chunk_vecs: np.ndarray | None = None
+        for i in range(0, n_chunks, batch_size):
+            batch_indices = order[i : i + batch_size]
+            batch_out = _run_batch([chunk_seqs[idx] for idx in batch_indices])
+            if chunk_vecs is None:
+                chunk_vecs = np.empty((n_chunks, int(batch_out.shape[1])), dtype=np.float32)
+            for local_i, orig_idx in enumerate(batch_indices):
+                chunk_vecs[orig_idx] = batch_out[local_i]
+        assert chunk_vecs is not None
 
         dim = int(chunk_vecs.shape[1])
         result = np.zeros((len(texts), dim), dtype=np.float32)
@@ -1867,7 +1909,10 @@ class TrueSpanV41Service:
                     raw_tf = raw_tf + "T00:00:00+00:00"
                 time_from_ep = _parse_iso_epoch(raw_tf)
             if isinstance(time_to_raw, str) and time_to_raw.strip():
-                time_to_ep = _parse_iso_epoch(time_to_raw.strip())
+                raw_tt = time_to_raw.strip()
+                if len(raw_tt) == 10 and raw_tt[4] == "-" and raw_tt[7] == "-":
+                    raw_tt = raw_tt + "T23:59:59.999999+00:00"
+                time_to_ep = _parse_iso_epoch(raw_tt)
         except ValueError as exc:
             raise InvalidRequest(f"Invalid time_from/time_to ISO-8601 timestamp: {exc}") from exc
         if time_from_ep is not None and time_to_ep is not None and time_from_ep > time_to_ep:
@@ -1902,6 +1947,13 @@ class TrueSpanV41Service:
         if not isinstance(raw_inc_spans, bool):
             raise InvalidRequest("include_spans must be a boolean")
         include_spans = (not is_abstract_only) and raw_inc_spans
+
+        raw_inc_noop = payload.get("include_noop", False)
+        if not isinstance(raw_inc_noop, bool):
+            raise InvalidRequest("include_noop must be a boolean")
+        if raw_inc_noop and not has_time_window:
+            raise InvalidRequest("include_noop=True is only allowed when time_from or time_to is specified")
+        include_noop = has_time_window and raw_inc_noop
 
         raw_inc_standing = payload.get("include_standing", True)
         if not isinstance(raw_inc_standing, bool):
@@ -2105,16 +2157,28 @@ class TrueSpanV41Service:
             macro_overview: dict[str, Any] | None = None
 
             if has_time_window:
-                # Episodic time-window replay: direct chronological readout of non-sealed,
-                # non-noop spans within [time_from, min(time_to, as_of)], immune to Null-Z starvation.
+                # Episodic time-window replay: direct chronological readout of non-sealed spans
+                # within [time_from, min(time_to, as_of)], immune to Null-Z starvation.
+                # When include_noop=True, daily noop dialogue spans (is_sealed == 0) are included;
+                # is_sealed == 1 forgotten spans remain strictly physically sealed.
                 retrieval_mode = "time_window"
                 eff_to_ep: float | None = time_to_ep
                 if as_of_ep is not None:
                     eff_to_ep = as_of_ep if eff_to_ep is None else min(eff_to_ep, as_of_ep)
 
+                if include_noop:
+                    tw_sp_mask = np.array(
+                        [0.0 if sp.span_id in store.sealed_span_ids else 1.0 for sp in store.spans],
+                        dtype=np.float32,
+                    )
+                    if visible_span_mask is not None:
+                        tw_sp_mask = tw_sp_mask * visible_span_mask
+                else:
+                    tw_sp_mask = eff_sp_mask
+
                 matched_sp: list[tuple[float, int, int, int]] = []
                 for si, sp in enumerate(store.spans):
-                    if eff_sp_mask[si] <= 0:
+                    if tw_sp_mask[si] <= 0:
                         continue
                     if filter_session_id is not None and sp.session_id != filter_session_id:
                         continue
@@ -2156,6 +2220,7 @@ class TrueSpanV41Service:
                     "time_from": time_from_raw,
                     "time_to": time_to_raw,
                     "filter_session_id": filter_session_id,
+                    "include_noop": include_noop,
                     "matched_spans": len(matched_sp),
                     "returned_spans": len(selected_span_indices) if include_spans else 0,
                     "truncated": tw_truncated,
@@ -2322,24 +2387,26 @@ class TrueSpanV41Service:
 
             spans_out: list[dict[str, Any]] = []
             if include_spans:
+                noop_sids_out = getattr(store, "noop_span_ids", set())
                 for si in selected_span_indices:
                     sp = store.spans[si]
-                    spans_out.append(
-                        {
-                            "span_id": sp.span_id,
-                            "msg_id": sp.msg_id,
-                            "msg_idx": sp.msg_idx,
-                            "part_idx": sp.part_idx,
-                            "session_id": sp.session_id,
-                            "role": sp.role,
-                            "speaker": sp.speaker,
-                            "timestamp": sp.timestamp,
-                            "kind": sp.kind,
-                            "source_kind": sp.source_kind,
-                            "full_text": sp.full_text,
-                            "raw_fallback": si in raw_fb_set,
-                        }
-                    )
+                    sp_entry: dict[str, Any] = {
+                        "span_id": sp.span_id,
+                        "msg_id": sp.msg_id,
+                        "msg_idx": sp.msg_idx,
+                        "part_idx": sp.part_idx,
+                        "session_id": sp.session_id,
+                        "role": sp.role,
+                        "speaker": sp.speaker,
+                        "timestamp": sp.timestamp,
+                        "kind": sp.kind,
+                        "source_kind": sp.source_kind,
+                        "full_text": sp.full_text,
+                        "raw_fallback": si in raw_fb_set,
+                    }
+                    if has_time_window and include_noop:
+                        sp_entry["is_noop"] = sp.span_id in noop_sids_out
+                    spans_out.append(sp_entry)
 
             conflict_pairs = [[a, b] for a, b in res.get("conflict_pairs", ())]
             pctx: dict[str, Any] | None = None
@@ -2359,11 +2426,16 @@ class TrueSpanV41Service:
                 )
 
         # Run optional Gemini Decisions 1 sidecar filter OUTSIDE self._lock so outbound I/O never blocks /add or /search.
-        # Skip decision pruning on explicit time-window replay; standing_blocks, forget_tombstones, and macro_overview
-        # travel on independent channels and are never pruned by Decisions 1.
+        # Skip decision pruning on explicit time-window replay. Standing blocks and macro overview are
+        # included in the Decisions 1 evaluation view so implicit preference & overview queries survive,
+        # while genuine abstentions cleanly clear macro_overview and non-tombstone data_items.
         abstained = False
         decision_meta: dict[str, Any] | None = None
-        if self.decision_filter is not None and summaries and not has_time_window:
+        if (
+            self.decision_filter is not None
+            and not has_time_window
+            and (summaries or standing_blocks or macro_overview is not None)
+        ):
             dec_res = self.decision_filter.filter_readout(
                 query=query.strip(),
                 summaries=summaries,
@@ -2372,37 +2444,47 @@ class TrueSpanV41Service:
                 dag_neighbors=dag_neighbors,
                 fallback_argmax_used=fallback_argmax_used,
                 active_block_count=n_active_vis,
+                standing_blocks=standing_blocks if standing_blocks else None,
+                macro_overview_text=(
+                    str(macro_overview.get("rendered_text") or "")
+                    if macro_overview is not None
+                    else None
+                ),
                 as_of=str(as_of_raw) if as_of_raw is not None else None,
                 mode_override=req_decision_mode,
             )
             summaries = dec_res["summaries"]
             spans_out = dec_res["spans"]
             conflict_pairs = dec_res["conflict_pairs"]
-            abstained = bool(dec_res["abstained"]) and (macro_overview is None)
+            abstained = bool(dec_res["abstained"])
             decision_meta = dec_res["meta"]
+            if abstained:
+                macro_overview = None
+                standing_blocks = []
 
         data_items: list[dict[str, Any]] = []
-        for sb_st in standing_blocks:
-            quote_suffix = ""
-            if sb_st.get("spans"):
-                quotes = " | ".join(
-                    f"{qsp['speaker']}: {qsp['full_text']}" for qsp in sb_st["spans"]
+        if not abstained:
+            for sb_st in standing_blocks:
+                quote_suffix = ""
+                if sb_st.get("spans"):
+                    quotes = " | ".join(
+                        f"{qsp['speaker']}: {qsp['full_text']}" for qsp in sb_st["spans"]
+                    )
+                    quote_suffix = f" ({quotes})"
+                data_items.append(
+                    {
+                        "id": f"standing:{sb_st['global_id']}",
+                        "text": f"[STANDING] {sb_st['text']}{quote_suffix}",
+                        "timestamp": sb_st["timestamp"],
+                        "metadata": {
+                            "kind": "standing",
+                            "global_id": sb_st["global_id"],
+                            "session_id": sb_st["session_id"],
+                            "facets": sb_st["facets"],
+                            "pinned_standing": True,
+                        },
+                    }
                 )
-                quote_suffix = f" ({quotes})"
-            data_items.append(
-                {
-                    "id": f"standing:{sb_st['global_id']}",
-                    "text": f"[STANDING] {sb_st['text']}{quote_suffix}",
-                    "timestamp": sb_st["timestamp"],
-                    "metadata": {
-                        "kind": "standing",
-                        "global_id": sb_st["global_id"],
-                        "session_id": sb_st["session_id"],
-                        "facets": sb_st["facets"],
-                        "pinned_standing": True,
-                    },
-                }
-            )
         for ft in forget_tombstones:
             data_items.append(
                 {
@@ -2416,7 +2498,7 @@ class TrueSpanV41Service:
                     },
                 }
             )
-        if macro_overview is not None and macro_overview.get("rendered_text"):
+        if not abstained and macro_overview is not None and macro_overview.get("rendered_text"):
             data_items.append(
                 {
                     "id": "macro:overview",

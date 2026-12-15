@@ -231,8 +231,9 @@ def compute_whitened_null_z(
     Stouffer's Whitened Two-Channel Corpus-Null Z-Score:
     - Standardizes continuous centered cosine `c_iso` via robust Gaussian `Median / (1.4826 * MAD)`.
     - Standardizes zero-inflated Okapi BM25 `b_raw` via `Mean / max(SD, eff_b_floor)` (preventing zero-point-mass MAD collapse).
-      For small corpora (`n_valid < 150`), scales `b_floor` smoothly with `ln(N) / ln(1000)` (min 1.0) so low-IDF
-      small stores aren't starved; for `n_valid >= 150`, keeps `b_floor` strictly unchanged (`4.0`).
+      For small corpora (`n_valid < 150`), scales `b_floor` smoothly with `ln(N) / ln(150)` (min 1.0) so low-IDF
+      small stores aren't starved while remaining continuous at `N = 150`; for `n_valid >= 150`, keeps `b_floor`
+      strictly unchanged (`4.0`).
     - Combines channels accounting for empirical cross-channel correlation `rho` so the joint null has unit scale `N(0, 1)`.
     """
     valid = valid_mask > 0
@@ -249,7 +250,10 @@ def compute_whitened_null_z(
     mu_b = float(np.mean(bv))
     eff_b_floor = float(b_floor)
     if eff_b_floor > 0.0 and n_valid < SMALL_CORPUS_N_THRESHOLD:
-        eff_b_floor = max(1.0, eff_b_floor * (math.log(max(n_valid, 2)) / math.log(1000.0)))
+        eff_b_floor = max(
+            1.0,
+            eff_b_floor * (math.log(max(n_valid, 2)) / math.log(float(SMALL_CORPUS_N_THRESHOLD))),
+        )
     sd_b = max(float(np.std(bv)), eff_b_floor)
     zb = (b_raw - mu_b) / sd_b
 
@@ -1479,8 +1483,8 @@ class TrueSpanReadout:
         fallback_argmax_used = False
         n_active_sbs = int(np.sum(eff_sb_mask > 0))
         if not base_set:
-            if 24 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
-                # In the 24..149 small-corpus regime (above tiny <24 cosine guard, below large-corpus
+            if 1 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
+                # In the 1..149 small-corpus regime (from day-1 cold-start stores up to the large-corpus
                 # IDF plateau), surface up to top-3 highest-z active blocks so downstream readers /
                 # Decisions 1 can inspect real candidates instead of a single blind argmax block.
                 ranked_active = sorted(

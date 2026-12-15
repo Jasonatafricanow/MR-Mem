@@ -420,6 +420,7 @@ class _TrueSpanV41EmbeddedBackend:
         as_of: str | None = None,
         preset: str = "v4.1_interactive",
         include_spans: bool = True,
+        include_noop: bool = False,
         time_from: str | None = None,
         time_to: str | None = None,
         filter_session_id: str | None = None,
@@ -432,6 +433,7 @@ class _TrueSpanV41EmbeddedBackend:
             "query": query,
             "preset": preset,
             "include_spans": include_spans,
+            "include_noop": include_noop,
             "include_standing": include_standing,
         }
         if as_of is not None:
@@ -541,6 +543,7 @@ class _TrueSpanV41RemoteBackend:
         as_of: str | None = None,
         preset: str = "v4.1_interactive",
         include_spans: bool = True,
+        include_noop: bool = False,
         time_from: str | None = None,
         time_to: str | None = None,
         filter_session_id: str | None = None,
@@ -553,6 +556,7 @@ class _TrueSpanV41RemoteBackend:
             "query": query,
             "preset": preset,
             "include_spans": include_spans,
+            "include_noop": include_noop,
             "include_standing": include_standing,
         }
         if as_of is not None:
@@ -696,6 +700,7 @@ class MrMemMcpServer:
                                 },
                                 "as_of": {"type": "string"},
                                 "include_spans": {"type": "boolean", "default": True},
+                                "include_noop": {"type": "boolean", "default": False},
                                 "time_from": {"type": "string"},
                                 "time_to": {"type": "string"},
                                 "filter_session_id": {"type": "string"},
@@ -936,6 +941,7 @@ class MrMemMcpServer:
                     as_of=as_of,
                     preset=str(preset),
                     include_spans=bool(arguments.get("include_spans", True)),
+                    include_noop=bool(arguments.get("include_noop", False)),
                     time_from=str(time_from) if time_from is not None else None,
                     time_to=str(time_to) if time_to is not None else None,
                     filter_session_id=(

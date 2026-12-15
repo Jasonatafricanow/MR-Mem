@@ -78,7 +78,7 @@ def test_adaptive_b_floor_boosts_small_corpus_and_preserves_large_corpus_invaria
     med_j = float(np.median(zj_f))
     mad_j = max(float(np.median(np.abs(zj_f - med_j))) * 1.4826, 0.5 * float(np.std(zj_f)), 1e-4)
     z_fixed_0 = float((zj_f[0] - med_j) / mad_j)
-    assert float(z_small_adapt[0]) > z_fixed_0 + 0.3
+    assert float(z_small_adapt[0]) > z_fixed_0 + 0.15
 
     # Large corpus (N = SMALL_CORPUS_N_THRESHOLD = 150): strictly unchanged b_floor=4.0
     n_big = SMALL_CORPUS_N_THRESHOLD
@@ -185,10 +185,17 @@ def test_standing_pinned_slot_survives_zero_overlap_and_decision_pruning(tmp_pat
             },
         ]
     )
-    # Decision filter aggressively prunes episodic summaries
+    # Decision filter prunes episodic summaries (0.05) while recognizing standing preference (0.90)
+    def _standing_decide(inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        ans = {k: {"noul": 0.05} for k in qs}
+        if "乳糖不耐" in inp and "rel_standing" in qs:
+            ans["has_relevant_evidence"] = {"noul": 0.88}
+            ans["rel_standing"] = {"noul": 0.90}
+        return {"answers": ans}
+
     flt = GeminiDecisionFilter(
         GeminiDecisionConfig(mode="always"),
-        decide_fn=lambda _inp, _qs: {"answers": {"has_relevant_evidence": {"noul": 0.05}}},
+        decide_fn=_standing_decide,
     )
     svc = TrueSpanV41Service(
         sqlite_path=tmp_path / "standing.sqlite",
@@ -382,10 +389,22 @@ def test_time_window_replay_include_spans_and_macro_overview_routing(tmp_path: P
             },
         ]
     )
-    # Aggressive decision filter always returns 0.01; time_window & macro_overview survive.
+    # Decision filter:
+    # - returns 0.01 for fabricated queries ("直升机驾照"),
+    # - returns high rel_macro (0.90) when MACRO_OVERVIEW holds real timeline milestones.
+    def _tw_decide(inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        if "直升机" in inp:
+            ans = {k: {"noul": 0.01} for k in qs}
+            return {"answers": ans}
+        ans = {k: {"noul": 0.01} for k in qs}
+        if "MACRO_OVERVIEW" in inp and "rel_macro" in qs:
+            ans["has_relevant_evidence"] = {"noul": 0.88}
+            ans["rel_macro"] = {"noul": 0.90}
+        return {"answers": ans}
+
     flt = GeminiDecisionFilter(
         GeminiDecisionConfig(mode="always"),
-        decide_fn=lambda _inp, _qs: {"answers": {"has_relevant_evidence": {"noul": 0.01}}},
+        decide_fn=_tw_decide,
     )
     svc = TrueSpanV41Service(
         sqlite_path=tmp_path / "tw.sqlite",
@@ -512,3 +531,273 @@ def test_time_window_replay_include_spans_and_macro_overview_routing(tmp_path: P
     assert mcp_res["retrieval_mode"] == "time_window"
     assert len(mcp_res["spans"]) == 2
     backend.close()
+
+
+def test_v042_audit_fixes_continuity_abstain_standing_and_include_noop(tmp_path: Path) -> None:
+    """Verify all 4 post-audit fixes:
+    1. Smooth N=149->150 b_floor continuity + 1<=N<150 day-1 top-3 fallback;
+    2. Tightened macro regex & abstained=True clears macro_overview + non-tombstone data_items;
+    3. standing_blocks visible to decision_filter; abstains emit zero residual standing;
+    4. Time-window include_noop=True reads daily noop spans (sealing is_sealed=1) & YYYY-MM-DD.
+    """
+    import json as _json
+
+    # 1. Smooth continuity at N=149 -> N=150 (no +38% jump!)
+    c_149 = np.zeros(149, dtype=np.float32)
+    b_149 = np.zeros(149, dtype=np.float32)
+    b_149[0] = 8.0
+    z_149 = compute_whitened_null_z(c_149, b_149, np.ones(149, dtype=np.float32))
+
+    c_150 = np.zeros(150, dtype=np.float32)
+    b_150 = np.zeros(150, dtype=np.float32)
+    b_150[0] = 8.0
+    z_150 = compute_whitened_null_z(c_150, b_150, np.ones(150, dtype=np.float32))
+    assert abs(float(z_149[0]) - float(z_150[0])) / max(abs(float(z_150[0])), 1.0) < 0.01
+
+    # 2 & 3 & 4. Integrated service test with standing, noop, forget, and Decisions 1
+    captured_inputs: list[str] = []
+
+    def _audit_decide(inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        captured_inputs.append(inp)
+        ans = {k: {"noul": 0.02} for k in qs}
+        if "周末推荐喝什么" in inp and "常驻偏好与长期约束" in inp and "乳糖不耐" in inp:
+            ans["has_relevant_evidence"] = {"noul": 0.85}
+            ans["rel_standing"] = {"noul": 0.92}
+        return {"answers": ans}
+
+    flt = GeminiDecisionFilter(GeminiDecisionConfig(mode="always"), decide_fn=_audit_decide)
+    def _scripted_compile(prompt: str) -> str:
+        w_part = prompt.split("## WINDOW_SPANS", 1)[-1]
+        sids = list(dict.fromkeys(re.findall(r"\bM\d+\.\d+\b", w_part)))
+        if "晚安宝宝" in w_part:
+            analysis = "\n".join(f"- {sid} -> NOOP" for sid in sids)
+            return f"ANALYSIS:\n{analysis}\nJSON:\n[]"
+        analysis = "\n".join(f"- {sid} -> B1" for sid in sids)
+        if "乳糖不耐" in w_part:
+            sb = {
+                "id": "B1",
+                "text": "用户严重乳糖不耐且长期要求回复不要使用表格",
+                "standing": True,
+                "facets": ["饮食偏好"],
+                "after": [],
+                "updates": [],
+                "forgets": [],
+            }
+        elif "私密暗号" in w_part:
+            sb = {
+                "id": "B1",
+                "text": "用户在对话中提及私密暗号翡翠钥匙的具体口令",
+                "standing": False,
+                "facets": ["隐私"],
+                "after": [],
+                "updates": [],
+                "forgets": [],
+            }
+        else:
+            sb = {
+                "id": "B1",
+                "text": "用户明确要求永久遗忘关于翡翠钥匙的全部历史记录",
+                "standing": False,
+                "facets": ["隐私"],
+                "after": [],
+                "updates": [],
+                "forgets": ["N2"],
+            }
+        return f"ANALYSIS:\n{analysis}\nJSON:\n{_json.dumps([sb], ensure_ascii=False)}"
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "audit4.sqlite",
+        compile_profile="companion",
+        encode_fn=local_ngram_encode,
+        encoder_id="test-ngram",
+        vector_dim=512,
+        compile_fn=_scripted_compile,
+        compiler_model="mock",
+        decision_filter=flt,
+    )
+    try:
+        svc.add(
+            {
+                "request_id": "a1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "记住我严重乳糖不耐，绝对不喝牛奶。",
+                        "timestamp": "2026-12-15T01:00:00Z",
+                    },
+                ],
+            }
+        )
+        svc.add(
+            {
+                "request_id": "a2",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "晚安宝宝，晚安宝宝。",
+                        "timestamp": "2026-12-15T02:15:00Z",
+                    },
+                ],
+            }
+        )
+        svc.add(
+            {
+                "request_id": "a3",
+                "user_id": "u1",
+                "session_id": "s3",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "私密暗号是翡翠钥匙778899。",
+                        "timestamp": "2026-12-15T03:00:00Z",
+                    },
+                ],
+            }
+        )
+        svc.add(
+            {
+                "request_id": "a4",
+                "user_id": "u1",
+                "session_id": "s4",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "忘掉我说的翡翠钥匙，不要再提。",
+                        "timestamp": "2026-12-15T03:30:00Z",
+                    },
+                ],
+            }
+        )
+
+        # (2a) Unqualified Chinese phrase must NOT trigger macro_overview & MUST abstain cleanly
+        res_fake1 = svc.search({"user_id": "u1", "query": "聊过哪些考直升机驾照的事"})
+        assert res_fake1["abstained"] is True
+        assert "macro_overview" not in res_fake1
+        assert res_fake1["standing_blocks"] == []
+        assert res_fake1["data"] == []
+
+        # (2b) Even WITH global scope words, Decisions 1 abstention MUST NOT be overridden
+        res_fake2 = svc.search(
+            {"user_id": "u1", "query": "按时间顺序总结全部考直升机驾照的事"}
+        )
+        assert res_fake2["abstained"] is True
+        assert "macro_overview" not in res_fake2
+        assert res_fake2["standing_blocks"] == []
+        assert all(d["metadata"].get("kind") == "forget_tombstone" for d in res_fake2["data"])
+
+        # (3a) Implicit preference query answered solely by standing_blocks survives Decisions 1
+        res_pref = svc.search({"user_id": "u1", "query": "周末推荐喝什么热饮？"})
+        assert res_pref["abstained"] is False
+        assert len(res_pref["standing_blocks"]) == 1
+        assert any(d["metadata"].get("kind") == "standing" for d in res_pref["data"])
+        assert any("常驻偏好与长期约束" in ci for ci in captured_inputs)
+
+        # (3b) Abstained forget query preserves ONLY forget_tombstone, zero residual standing
+        res_fg = svc.search({"user_id": "u1", "query": "我之前说的翡翠钥匙是什么？"})
+        assert res_fg["abstained"] is True
+        assert res_fg["standing_blocks"] == []
+        assert len(res_fg["forget_tombstones"]) == 1
+        assert [d["metadata"]["kind"] for d in res_fg["data"]] == ["forget_tombstone"]
+        assert "778899" not in str(res_fg)
+
+        # (4a) include_noop=True without time_from/time_to rejected cleanly
+        with pytest.raises(InvalidRequest):
+            svc.search({"user_id": "u1", "query": "晚安", "include_noop": True})
+
+        # (4b) Default time_window omits noop & sealed spans; YYYY-MM-DD time_to covers full day
+        res_tw_default = svc.search(
+            {"user_id": "u1", "time_from": "2026-12-15", "time_to": "2026-12-15"}
+        )
+        assert res_tw_default["retrieval_mode"] == "time_window"
+        assert res_tw_default["time_window"]["include_noop"] is False
+        assert all("晚安宝宝" not in sp["full_text"] for sp in res_tw_default["spans"])
+        assert "778899" not in str(res_tw_default)
+
+        # (4c) time_window with include_noop=True returns noop dialogue spans; is_sealed=1 sealed
+        res_tw_noop = svc.search(
+            {
+                "user_id": "u1",
+                "time_from": "2026-12-15",
+                "time_to": "2026-12-15",
+                "include_noop": True,
+            }
+        )
+        assert res_tw_noop["time_window"]["include_noop"] is True
+        assert any(
+            "晚安宝宝" in sp["full_text"] and sp.get("is_noop") is True
+            for sp in res_tw_noop["spans"]
+        )
+        assert "778899" not in str(res_tw_noop)
+    finally:
+        svc.close()
+
+
+def test_offline_reembed_vectors_zero_llm_and_invariants_zero(tmp_path: Path) -> None:
+    """Offline reembed_vectors switches encoder dim (128->256) with 0 LLM calls and 0 invariants."""
+    db_path = tmp_path / "reembed.sqlite"
+    compiler = _make_scripted_compiler(
+        [
+            {"text": "讨论多语种向量编码器迁移与零重编译重算流程", "facets": ["检索"]},
+        ]
+    )
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=lambda texts: local_ngram_encode(texts, dim=128),
+        encoder_id="ngram-128",
+        vector_dim=128,
+        compile_fn=compiler,
+        compiler_model="mock",
+    )
+    try:
+        svc.add(
+            {
+                "request_id": "re1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "我们准备测试离线重算向量并切换 256 维编码器。",
+                        "timestamp": "2026-12-15T05:00:00Z",
+                    }
+                ],
+            }
+        )
+    finally:
+        svc.close()
+
+    from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
+
+    repo = SQLiteTrueSpanRepository(db_path)
+    stats = repo.reembed_vectors(
+        lambda texts: local_ngram_encode(texts, dim=256),
+        encoder_id="ngram-256-multilingual",
+        batch_size=16,
+    )
+    assert stats["llm_calls"] == 0
+    assert stats["vector_dim"] == 256
+    assert stats["spans_reembedded"] == 1
+    assert stats["sbs_reembedded"] == 1
+    assert stats["integrity_ok"] is True
+    assert sum(stats["integrity"].values()) == 0
+
+    # Reload with new 256-dim encoder and confirm zero startup re-encoding & clean search!
+    svc2 = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
+        encoder_id="ngram-256-multilingual",
+        vector_dim=256,
+    )
+    try:
+        assert svc2.startup_encode_calls == 0
+        res = svc2.search({"user_id": "u1", "query": "离线重算向量"})
+        assert len(res["summaries"]) == 1
+        assert svc2.runtime.readout().v_sbs.shape[1] == 256
+    finally:
+        svc2.close()
