@@ -1,8 +1,8 @@
-# MR-Mem Gen-2（TrueSpan v4.1.1）生产配置与运行参数规范
+# MR-Mem Gen-2（TrueSpan v4.1.1 / v0.4.2 兼容）生产配置与运行参数规范
 
-**文档版本**：`v4.1.1`  
-**适用内核**：`truespan_engine`、`stage_d_engine`、`mrmem_dual_profile_dispatch`  
-**对标基线**：`MR-Mem v0.1.0-gen1` 零回归兼容 + `Synthetic-Life-Quant v1.1.1` 120 包双盲评测基线（`82.76%` 准确率，`0 / 60` 过时污染错误）
+**文档版本**：`v4.1.1`（兼容 `MR-Mem v0.4.2` 全托管扩展与边界契约）  
+**适用内核**：`truespan_engine`、`stage_d_engine`、`mrmem_dual_profile_dispatch`、`decision_filter`  
+**对标基线**：`MR-Mem v0.1.0-gen1` 零回归兼容 + `Synthetic-Life-Quant v1.1.1` 120 包双盲评测基线（`82.76%` 准确率，`0 / 60` 过时污染错误；`v0.4.2` 在 `N >= 150` 库上 60/60 比特级零漂移）
 
 ## 一、编译偏好路由与作用域优先级契约（CompileProfile Routing）
 
@@ -122,7 +122,22 @@
 | `include_spans` | `true` | 控制是否下发原始 `spans` 切片；在 `abstract_only` 读级强制覆写为 `false` |
 | `time_from` / `time_to` / `include_noop` / `filter_session_id` / `max_window_spans` | `None` / `None` / `false` / `None` / `200` | 传入任一时间端点（支持 `YYYY-MM-DD` 对称解析至 `00:00:00Z` / `23:59:59.999999Z`）时切换为 `retrieval_mode="time_window"`，允许 `query=""` 直读 `[time_from, min(time_to, as_of)]` 区间内 `is_sealed = 0` 原始切片；仅在时间窗模式下允许显式传入 `include_noop=true` 读取日常 noop 对白切片，常态检索与 `is_sealed = 1` 物理屏蔽绝对不动 |
 | `overview_mode` / `overview_max_chars` | `"auto"` / `12000` | 支持 `"auto" | "always" | "off"`；仅对含明确全局范围或时序限定词的总结/排序查询自动构建零 LLM 宏观视图 `macro_overview` 并纳入 `decision_filter` 评估，严禁覆写 `abstained = True`（假题仍干净拒答并清空 `macro_overview`） |
-| 离线向量重算工具（`scripts/reembed_truespan_sqlite.py`） | 零 LLM 调用（`SQLiteTrueSpanRepository.reembed_vectors`） | 针对存量 SQLite 库切换编码器（如切换多语种 `BAAI/bge-m3` ONNX）时，单事务重算全部 `embed_vectors` 与 `corpus_mean_f32` 并校验 5 项 SQL 不变量归零，配合长度分桶批处理规避 CPU ONNX 填充开销 |
+| `MR_MEM_TRUESPAN_DECISION_MODE`（`gemini-decision-1` 零输出拒答门） | 默认 `"off"`（可选 `"uncertain"` / `"always"`）；`MR_MEM_TRUESPAN_DECISION_UNCERTAIN_MAX_Z=6.5` | 默认 `"off"` 保持 100% 本地零外发；`"uncertain"` 在 `max_z >= 6.5` 且无时空锚点/问句线索时走 Gate 1 本地零云端直出。计费遵循 API 原生零输出 Token 属性（`$0.10 / 1M` 输入 Token，**不支持 Context Caching 与 Batch 折扣**）；实测 `SLQ-60` 总账单 `$0.0228 / 60` 题（均约 `3,800` 输入 tok = `$0.00038`/题，每题压降下游读出 `6,437` tok，`19,919 -> 13,482`），`122Q` 实测 `$0.01574 / 122` 题，下游主模型未缓存输入单价 `> $0.06 / 1M` 时具备财务净收益 |
+| 离线向量重算工具（`scripts/reembed_truespan_sqlite.py`） | 零 LLM 调用（`SQLiteTrueSpanRepository.reembed_vectors`） | 针对存量 SQLite 库切换编码器（如切换多语种 `BAAI/bge-m3` ONNX）时，单事务重算全部 `embed_vectors` 与 `corpus_mean_f32` 并校验 5 项 SQL 不变量归零，配合长度分桶批处理规避 CPU ONNX 填充开销；仅允许单库单编码器，严禁跨编码器混算余弦 |
+
+离线向量重算 CLI 标准用法（`--out` 先复制源库再重算，保留原库只读安全；原地改写须显式传 `--in-place`）：
+
+```bash
+python scripts/reembed_truespan_sqlite.py \
+  --sqlite /var/lib/mrmem/truespan_v41.sqlite \
+  --out /var/lib/mrmem/truespan_v41_bge_m3.sqlite \
+  --encoder bge_onnx \
+  --model-path /models/bge-m3-onnx \
+  --encoder-id BAAI/bge-m3 \
+  --max-length 512 --stride 256 --batch-size 512
+```
+
+> 实证边界说明：`v0.4.2` 的 `< 150` 块 `ln(max(N, 2)) / ln(150)` 平滑缩放与 `reembed_truespan_sqlite.py`（`BAAI/bge-m3`）目前仅在 5 个百块级（`89–111` 块）纯英文库（`BEAM-100K` / `PM2-32K`）完成零重编译验证；中英跨语言互检衰减、`50 -> 1,000` 块过渡区单调性及其他多语种编码器泛化尚未进行网格扫描验证。
 
 ## 四、模型路由、门控解耦与隐私合规红线
 
@@ -199,3 +214,30 @@ sleep_min_new_sbs = 25
 3. **严禁在 `TrueSpan` 读出路径上加回 `±1` 邻轮盲扩或固定 `Top-K` 槽位上限**：证据完整性由编译层 `<= 16` 原子自包含规则与 `close_orphan_assistant_evidence` 负责，读出层只做 `1:1` 外键精确解引用。
 4. **严禁向静态系统指令前缀拼入动态字段**：任何新增动态提示信息（如新增规范标签、会话元数据或参考日期）一律追加至末尾动态上下文区，违者会导致 KV Prefix Cache 命中率归零。
 5. **严禁放宽 `forgets` 墓碑与 `NOOP` 的物理屏蔽掩码**：无论 `raw_fallback_z` 调至何值，`is_sealed = 1` 与 `is_noop = 1` 的切片在任何相似度下均不得进入读出结果。
+
+## 六、系统动力学假设、三信号解耦与多主体边界契约（v0.4.2）
+
+为便于架构评审与生产运维明确区分“设计选择”“已验证不变量”与“`v0.4.2` 已知非目标/未验证边界”，本节形式化约定三项系统边界契约：
+
+### 6.1 维护时序与防时间投毒（Temporal Poisoning）边界
+
+1. **`Path A` 准入期同步状态结算 vs. `Path B` 睡眠期衍生（设计选择）**：
+   - **`Path A` 同步结算**：状态变更无需等待夜间批处理任务。宿主内联提案模式（`<mr_mem_proposal>`）在当轮提交期（`τ_settle ≈ 0`）同步执行 `updates` 前向折叠、`contradicts` 双活标注、`forgets` 物理封存（用户原话与紧邻助手回声统一置 `is_sealed = 1`）与 `O(Δ)` 增量向量/BM25 同步；全托管 `DynamicSessionRuntime` 模式在每 `1–3` 轮微窗或上下文折叠前显式 `flush` 时执行同步结算。
+   - **`Path B` 睡眠期衍生**：`consolidate_sleep()` 在空闲/夜间执行零 LLM 规范标签对齐、双时间轴轨迹刷新、`Stretch` 四槽卡片生成与 `Inspiration` 灵感挖掘；所有主动灵感在投递前必须实时通过 `H1` 活跃未封存复核（`lifecycle == 'active'`、未封存、未被取代且 `known_at <= as_of`）。
+2. **稳定性假设**：记状态修正到达率为 `λ_correction`、入库至结算生效延迟为 `τ_settle`，防时间投毒依赖 **`λ_correction · τ_settle << 1`** 的工作区间。
+3. **已知残余边界（`v0.4.2` 限制）**：非内联微窗尚未封口/未触发 `flush` 的缓冲窗口内，新消息尚未产出 `updates` / `forgets` 边；历史对应块显著性低于热唤醒门槛（`wakeup_z_sig = 2.80`）的远期跨会话隐性冲突，仍受 `consolidate_sleep()` 周期对账约束。
+
+### 6.2 单主体双活冲突 vs. 多 Agent 伪共识（False Consensus）边界
+
+1. **单主体双活对账定位（设计选择）**：`contradicts` 双活对账（`[CONFLICT_WITH: N<k>]`）仅定位于**单主体/单租户内的未决事实保留**，配合 `Span.source_kind` 权属约束（禁止 `pasted_external` 与 `tool_log` 单独触发 `updates` 状态覆盖），阻断外部粘贴或工具回显篡改主状态。
+2. **多 Agent 共享可写池非目标声明（`v0.4.2` 明确不支持）**：`v0.4.2` 不提供多 Agent 共享可写记忆池下的独立观测法定人数结算，也不提供机器强制的 `GLOBAL_UNRESOLVED` 消费锁。
+3. **多 Agent 生产部署红线**：多 Agent 系统必须按 `agent:<id>:*` 命名空间或 `per_user` 独立 SQLite 分库隔离写入；跨 Agent 记忆共享必须走只读授权或 `read_tier="abstract_only"` 投影，严禁多主体向同一可写库交叉写入导致伪共识污染。
+
+### 6.3 Salience / Ranking / Metabolism 三信号解耦与残余边界
+
+1. **零读取频次正反馈（设计选择与不变量）**：系统不存在任何基于读取/命中次数的加权计分器，高频读取不会抬高记忆块排名或存活权重，从机制上阻断热块马太效应与幻觉自强化。
+2. **三信号正交职责**：
+   - **`Salience`（`standing`、`source_kind`）**：在编译准入期确定并冻结，不随查询频次漂移；
+   - **`Ranking`（白化零分布 + 星型 DAG 闭包）**：纯查询期无状态显著性函数（`< 150` 块叠加 `ln(max(N, 2)) / ln(150)` 连续方差底缩放）；
+   - **`Metabolism`（`updated_by`、`is_sealed`、`is_noop`）**：仅由显式事件边与入库权属驱动。`standing_blocks` 经独立低预算槽（默认 `standing_max_chars = 1200`）输出并纳入 `decision_filter`（`rel_standing`）查询期审验，确认拒答时清空非墓碑项。
+3. **已知残余边界（`v0.4.2` 限制）**：未经显式 `updates` / `forgets` 推翻的陈旧 `standing=True` 块目前尚无独立被动时间衰减退休表；当活跃 `standing=True` 块累计超过 `1,200c` 预算时，仍依赖近期序与查询期 `decision_filter` 门控裁剪。

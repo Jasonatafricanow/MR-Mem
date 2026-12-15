@@ -4,6 +4,9 @@
 
 [![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
 [![privacy](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
+![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 
 **一个以原话为权威、把理解当作可追溯投影的记忆系统。** MR-Mem 把每条消息作为原文证据保存，
 将对话编译成**最小的完整语义理解单元**（**SB**：既不断章取义，也不把多步转折捏成段摘要；只写理解主干，具体数字、代码、时间细节留在原文），
@@ -36,19 +39,72 @@ D2     读出开头加一条：【记忆检索的说明：……人自己的说�
 
 | | |
 |---|---|
-| **在哪里测过** | AML 2026 第二轮 Full（11-19 正式榜单：综合 **59.78**，第 26 名；记忆治理 D1、D2 均并列第 4；见[下文](#aml-2026-成绩与成本)），以及本地公开的 BEAM、PersonaMem-v2、CLBench、CLBench-Life |
-| **`main` 上是什么** | 参赛版本，加上赛后首批确认增益的改动：SB 顺着连线带出原话、读出写入消息年份时间、精准读出（开发集 37.1 → 43.1，两遍稳定） |
-| **`dev` 上是什么** | 统一 LCE 与双向精准读出：SB 最小理解单元校准与 `V_matter` / `V_logic` 双子空间点云、`/discover` 跨领域逻辑发现、自然断点门控与多人交错对话、两尺度空间骨架（Path B），以及双向指针补齐与助手信息降权（四套异构开发集零重编：金标原文送达 **100%**，长对话助手噪声 −72%，固定轻量模型端到端 **53.45** / 清洗集 **60.00**，对比 P1 基线 36.21 / 42.00） |
+| **在哪里测过** | AML 2026 第二轮 Full（11-19 正式榜单：综合 **59.78**，第 26 名；记忆治理 D1、D2 均并列第 4；见[下文](#aml-2026-成绩与成本)）；`Synthetic-Life-Quant v1.1.1`（`n = 60`，120 包双盲）；冻结 Gen-1 `BEAM-100K`（`n = 60`）+ `PM2-32K`（`n = 62`）双遍同尺审计；`Real-30`（`n = 3` 时间切点定性/方向性压缩核验）；以及 `Companion-18`（`n = 18` 现网确定性对抗回归探针） |
+| **`main` / `dev` 基线（`v0.4.2`）** | 统一 `TrueSpan v0.4.2` 内核（发版时 `main == dev`）：支持宿主内联 `<mr_mem_proposal>` 与全托管 `Stage 1–7` HTTP/MCP 双接入模态、`source_kind` 切分、`forgets -> is_sealed = 1` 物理硬屏蔽 + 按需零原话 `[FORGET]` 墓碑、`contradicts` 双活对账、`< 150` 块平滑缩放白化零分布检索、独立 `standing_blocks`（`<= 1,200c`）常驻槽、`time_from / time_to / include_noop` 时间窗情节回放、可选 `gemini-decision-1` 零输出拒答旁路（默认 `off`）、`per_user` SQLite WAL 分库与离线 `reembed_truespan_sqlite.py` |
 | **怎么走到这里的** | [研究开发日志](docs/DEVLOG.md)：做过什么、放弃了什么、为什么 |
-| **设计** | [冻结定义](docs/LCE_FROZEN.md) · [LCE 设计稿](docs/LCE_DESIGN.md) · [技术报告](docs/TECHNICAL_REPORT.md) · [v0.4.1 封版交接与评审总档](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [Gen-2 配置规范](docs/CONFIG_GUIDE_V41.md) |
+| **设计与审计文档** | [冻结定义](docs/LCE_FROZEN.md) · [架构与边界](docs/ARCHITECTURE.md) · [Gen-2 配置规范（v0.4.2）](docs/CONFIG_GUIDE_V41.md) · [v0.4.1 封版交接与评审总档](docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md) · [122 题同尺回测审计](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md) · [技术报告](docs/TECHNICAL_REPORT.md) |
 
 | 分支 | 内容 |
 |---|---|
-| `main` | 参赛版与赛后首批合并基线 |
-| `feat/aml-20261013` | AML 参赛版本，冻结 |
-| `dev` | 现行开发主干（双子空间点云、双向精准读出、助手降权与空间收拢；试验开关默认关闭） |
+| `main` | 现行已验证发版主干（`v0.4.2`），发版时与 `dev` 对齐 |
+| `dev` | 活跃开发主干（`v0.4.2` 与 `main` 对齐；试验开关默认关闭） |
+| `feat/aml-20261013` | AML 2026 第二轮参赛版本，只读冻结 |
 
 成绩来自公开数据上的开发测量和一次正式评测，不是独立验证。
+
+## 产品快速启动与双接入模态（`v0.4.2`）
+
+### 安装与可选依赖
+
+MR-Mem `v0.4.2` 在 Python 3.12+ 环境下零 Git 依赖安装：
+
+```bash
+pip install .                # 核心包 + MrMemClient + mr-mem-mcp
+pip install ".[aml]"         # HTTP 记忆服务（numpy + qdrant-client）
+pip install ".[vector]"      # 可选本地向量适配器（qdrant-client + fastembed）
+pip install ".[dev,aml]"     # 开发与测试工具链（pytest + ruff）
+```
+
+### 双接入模态契约（Stage 5 宿主内联 vs. 全托管 TrueSpan）
+
+为清晰回应“宿主语义权威与侧车全托管引擎”的职责分工，MR-Mem 显式提供两种接入模态：
+
+- **模式 A（Host-Driven Inline / Stage 5 Canonical Admission，架构设计选择）**：当宿主（如 Mind-Runtime Body 随回合回复输出 `<mr_mem_proposal>`，或宿主经 `SourceRefReader` 调用 `SemanticAdmissionService.admit`）负责在线语义提案时，`MR-Mem` 执行 `contract.py` 确定性集合双射校验、生命周期状态结算（`updates`、`contradicts`、`forgets`）与持久化准入，快路径零额外编译 LLM 调用；内联提案缺失或校验失败时自动降级增量编译器。
+- **模式 B（Full-Managed TrueSpan Engine，HTTP `/v1/memory/{add,search,sleep}` 与 `mr-mem-mcp`）**：作为独立 HTTP 侧车或 MCP 服务运行时，`MR-Mem` 内部完整托管 `Stage 1–7`：`segmenter.py` `source_kind` 切分（`user_authored`、`pasted_external`、`tool_log`、`longform_essay`）→ 冷热窗口编译与 `close_orphan_assistant_evidence` → SQLite WAL 准入（`SQLiteTrueSpanRepository`）→ 白化零分布检索、独立 `standing_blocks`（`<= 1,200c`）常驻槽、按需 `[FORGET]` 墓碑与时间窗回放（`time_from / time_to / include_spans / include_noop`）。
+- **上游编译依赖边界（已知非目标/限制）**：模式 B 中 `raw_fallback_z = 5.30` 可为未封存的孤立字面事实提供兜底直出，但零词面重叠的宽画像覆盖（如隐式偏好选择题）与隐式遗忘标记仍取决于上游编译契约的覆盖质量。
+
+### CLI 入口、Python/JS SDK 与 Docker 部署
+
+- **`mr-mem-aml`**：独立 HTTP 记忆服务（容器监听 `:8765`），同时提供 Gen-2 `truespan_v41` 路由（`POST /v1/memory/{add,search,sleep,purge}`、`/v1/memory/inspirations/{reserve,consume,release,dismiss}`、`GET /health`）与向后兼容的旧版路由（`POST /add`、`POST /search`、`POST /discover`、`POST /admin/{flush,purge}` 以及供 [Atlas](https://github.com/Jasonatafricanow/Atlas) 与 [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) 消费的只读导出接口 `POST /v1/export/{memories,segments,evidence}`）。
+- **`mr-mem-mcp`**：标准 stdio MCP 服务（`mr_mem.mcp_server:main`），支持嵌入式 SQLite 与远端 HTTP `truespan_v41` 双模式（暴露 `memory_add`、带 `time_from / time_to / include_spans / include_noop / overview_mode` 的 `memory_search` 及 `memory_sleep`）。
+- **零依赖官方 SDK**：`src/mr_mem/client.py`（Python）与 `sdk/js/index.mjs`（`@mr-mem/client`，Node.js 20+）。
+
+```bash
+docker build -t mrmem-truespan:v0.4.2 .
+docker run -d --name mrmem-truespan \
+  -p 127.0.0.1:8882:8765 \
+  -v mrmem-data:/var/lib/mrmem \
+  -e MRMEM_AML_TOKEN="<token>" \
+  -e MR_MEM_ENGINE_MODE="truespan_v41" \
+  -e MR_MEM_SQLITE_PATH="/var/lib/mrmem/truespan_v41.sqlite" \
+  -e MR_MEM_SCOPE_MODE="per_user" \
+  -e MR_MEM_COMPILE_PROFILE="companion" \
+  -e MR_MEM_TRUESPAN_DECISION_MODE="off" \
+  -e HF_HUB_OFFLINE="1" \
+  -e MR_MEM_TZ_MINUTES="480" \
+  mrmem-truespan:v0.4.2
+```
+
+| 环境变量 | 默认值 / 示例 | 作用 |
+|---|---|---|
+| `MRMEM_AML_TOKEN` | *(必填)* | HTTP API Bearer 鉴权令牌 |
+| `MR_MEM_ENGINE_MODE` | `legacy`（Gen-2 设为 `truespan_v41`） | 选择 `TrueSpan v0.4.2` SQLite WAL 内核或旧版 AML 服务 |
+| `MR_MEM_SQLITE_PATH` | `/var/lib/mrmem/truespan_v41.sqlite` | `truespan_v41` 持久化 SQLite WAL 路径 |
+| `MR_MEM_SCOPE_MODE` | `per_user` | 租户隔离模式（`per_user` 按用户物理隔离 SQLite 文件与白化基线） |
+| `MR_MEM_COMPILE_PROFILE` | `legacy`（`work` / `companion` / `legacy`） | 默认编译偏好（可由 `MR_MEM_SCOPE_PROFILES_JSON` 或请求头 `X-MRMem-Compile-Profile` 覆写） |
+| `MR_MEM_TRUESPAN_DECISION_MODE` | `off`（`off` / `uncertain` / `always`） | 可选 `gemini-decision-1` 零输出拒答门（默认 `off`，保持 100% 本地零外发） |
+| `MR_MEM_TRUESPAN_DECISION_SMALL_CORPUS_MAX_BLOCKS` | `150` | 活跃块数低于该阈值时关闭 Gate 0 本地盲拒，改由 `gemini-decision-1` 实审候选 |
+| `MR_MEM_TRUESPAN_COMPILER_API_KEY` | *(可选 Paid Tier 密钥)* | 仅在显式开启云端编译或 `decision_mode=uncertain|always` 时使用的零留存 Paid Tier 密钥 |
 
 ## AML 2026 成绩与成本
 
@@ -94,10 +150,7 @@ AML 只比记忆系统本身：平台通过 Add 写入对话、按题调用 Sear
    - **结构与空间层：** 校准 SB 为最小完整理解单元，拆出 `V_matter`（消除句式外壳造成的向量各向异性）与稀疏 `V_logic`（支持 `/discover` 跨段发现不同事件背后的同一因果／博弈结构），配合零模型调用的两尺度空间几何（Path B）收拢跨会话同事项段，并原生支持多人／群聊交错对话。
    - **双向精准读出与助手降权：** 修复通用角色标签把助手误判为群聊真人的漏洞，在检索池截断前预过滤助手长文，接通贴入文档（`pasted` 连续切块自动合并）与常驻偏好（`standing`）的向下指针，并禁止前序残缺的助手回复污染文档型人类 SB。在四套异构开发集（BEAM 500K、PM2 128K、CLBench、CLBench-Life，零重编、固定轻量答题模型 `gemini-4-hydrogen-low`）上，确定性金标原文送达率达 **33/33（100%）**（P1@10 为 63.6%、P1@30 为 81.8%），长对话助手原文噪声压降 **72%**，全部 29 题端到端得分 **53.45**（P1@10 为 36.21、P1@30 为 37.93；剔除 4 道题库自身错标／单话题随机抽样题后 **60.00** vs P1 **42.00**）。
 
-**已知限制。** 59.78 是平台对参赛那次运行的复评分数；上面的赛后改动都不在这个分数里，
-它们对答题分数的作用要等下一轮 AML 验证。初步子项里最弱的是个性化与关怀（E 类 47.21：偏好遵循 48.42、
-背景与健康 46.28）和删除与遗忘（D3 20.00；榜单没有公布全部子项）：显式长期指令虽有 standing 置顶，但健康背景与隐性偏好
-仍混在普通主干 SB 中（参赛版未附原话），且遗忘请求仅靠关键词拆分提示、未在检索侧做硬过滤。详见[技术报告 §4.1、§6.4](docs/TECHNICAL_REPORT.md)。
+**已知限制（早期 `feat/aml-20261013` 参赛版历史局限 vs. 现行 `TrueSpan v0.4.2`）。** 59.78 是平台对冻结分支 `feat/aml-20261013` 参赛运行的复评分数，赛后演进均未计入该分值。在早期 `feat/aml-20261013` 参赛版中，初步子项最弱的是个性化与关怀（E 类 47.21：偏好遵循 48.42、背景与健康 46.28）与删除遗忘（D3 20.00），原因在于该早期版本中遗忘请求仅靠关键词拆分提示、未在检索侧执行硬过滤（详见[技术报告 §4.1、§6.4](docs/TECHNICAL_REPORT.md)）。在现行 **`TrueSpan v0.4.2`** 中，`forgets` 已落地物理硬屏蔽（对用户原话与紧邻助手回声统一置 `is_sealed = 1`，在常规检索、`raw_fallback_z` 与时间窗回放中全部物理屏蔽），并按需输出零原话第三人称 `[FORGET]` 墓碑；显式 `standing=True` 块经独立 `<= 1,200c` 槽位输出并纳入 `decision_filter` 评估视野。未被编译期标注的隐式偏好与漏标遗忘轮仍受上游编译契约覆盖率约束（详见[122 题同尺回测审计 §5](docs/GEN2_ON_GEN1_122Q_SAME_RULER_AUDIT_20261214.md)）。
 
 **怎么看这个成绩。** AML Full 59.78 和第 5 名差 2.5 分，记忆治理两项进了前列；花费是一个公开、可复现的数字（¥135 跑完 Full，代码和配置在 [`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)）。这里不宣称成本-效果的最优，只给出一个可以对照的基点，欢迎复测。
 
@@ -158,7 +211,7 @@ python scripts/smoke_offline.py
 | `tests/` | 上面各部分的契约与回归测试 |
 | `docs/` | 设计、决策、报告，从[文档地图](docs/README.md)开始读 |
 
-## 生产安全数据流、语种边界与架构成熟度（Gen-2 / TrueSpan v0.4.1）
+## 生产安全数据流、门控账本、实证范围与开放边界（Gen-2 / TrueSpan v0.4.2）
 
 ### 本地与云端信任边界
 
@@ -170,15 +223,45 @@ python scripts/smoke_offline.py
    - **`AuditLedger`**：零明文 SHA-256 哈希链审计账本；
    - **Paid Tier 数据零留存红线**：凡涉及私有对话与日志的云端编译或拒答裁决，必须绑定已启用数据零留存的 Paid Tier 计费密钥。
 
-### 语种与换模边界
+### `Gemini Decision 1`（`gemini-decision-1`）计费属性、无缓存边界与净省钱阈值
 
-- 默认 `BAAI/bge-small-zh-v1.5` 编码器与混合分词 BM25（`tokenize_mixed`）针对中文及中英混排代码、研发与日常对话语料优化。
-- 纯英文或多语种语料部署时，需切换为对应英文/多语种编码器并全量重算 `embed_vectors` 与 `corpus_mean_blob`，严禁跨编码器混算余弦空间。
+- **API 原生计费与无缓存属性（设计事实）**：“零输出 Token（`$0.10 / 1M` 输入 Token）”系 Gemini Decisions API 的原生计费属性，单次前向同步输出全局 `has_relevant_evidence` 与逐块 `rel_<global_id>` 概率，且该接口**不支持 Context Caching 与 Batch 折扣**。
+- **Gate 1 本地高显著性分流**：`uncertain` 模式下，当 `max_z >= 6.5` 且查询不含显式时间/地点锚点或验证性问句线索时，本地直接放行（`0` 次云端调用、`0 ms` 云端延迟）。在 `active_block_count >= 150` 的大库上，`fallback_argmax_used == True` 亦在 Gate 0 本地零调用短路拒答；在 `< 150` 块的小库上，`v0.4.2` 禁用 Gate 0 盲拒并交由 `gemini-decision-1` 实审候选。
+- **实测账单与财务净省钱阈值（已有实证）**：
+  - 封存 `SLQ-60`（`n = 60`，`1,061` 块，单遍确定性读出）：`uncertain` 保持 `60/60 (100%)` 可答零误拒（`SpRec = 0.7425` vs `off 0.7480`，`FullQ = 30/60`），门控总账单 **`$0.0228 / 60` 题**（均约 `3,800` 输入 tok = **`$0.00038`/题**），每题压降下游读出 **`6,437` tok**（`19,919 -> 13,482`，`-32.3%`，734 条 DAG 边受保护，`0` 报错）。
+  - 冻结 `122Q`（`n = 122`，`v0.4.2 bge-m3` `uncertain`）：门控总账单 **`$0.01574 / 122` 题**（`157,369` 输入 tok，`0` 报错）。
+  - **净省钱阈值**：按 `SLQ-60` 实测（每花 `$0.00038` 门控费压降 `6,437` 下游输入 tok），当下游主模型未缓存输入单价 **`> $0.06 / 1M` Token** 时，开启 `uncertain` 具备财务净收益。
+
+### 已有实证范围标注与 `v0.4.2` 未验证开放边界
+
+- **已有实证结论（严标样本量与运行遍数）**：
+  - **`SLQ-60`（`n = 60`，`1,061` 块，中文/双语）**：120 包双盲独立裁判 `82.76%` vs `P1+ 69.64%`（配对 `+13.12 ± 4.19 pp, t = +3.13`），`0/60` 过时污染错；`v0.4.2` 在 `N >= 150` 库上保持 60/60 比特级零漂移。
+  - **`Companion-18`（`n = 18`，现网 2,702 块伴侣库）**：明确定位为**现网确定性对抗回归探针**（非大规模统计基准）——`v0.4.2` `uncertain` 达 `Abstain F1 = 0.957`（可答 `6/6`、越界 `6/6`、时空错位对抗 `5/6`，较 `v0.4.1` 的 `0.909` 提升）。
+  - **`Real-30`（`n = 3` 时间切点）**：明确定位为**定性/方向性压缩核验**（`K3` 节省 `93.36%` 上下文，`28,433` vs `428,437` tok，反幻觉得分 `12.5 vs 12.0` 不输全量原文硬塞）。私人原始历史对话语料不公开，公开仓仅发布脱敏聚合指标与机制代码。
+  - **冻结 Gen-1 `122Q × 2-Pass` 同尺审计（`BEAM-100K n = 60` + `PM2-32K n = 62`，`gemini-4-hydrogen-low`）**：零重编译三级归因（`v0.4.1 ZH -> v0.4.2 ZH -> v0.4.2 BAAI/bge-m3`）将总分由 `33.00 / 30.07` 拉升至 `42.49 / 41.07`（`+9.49 ± 3.56, t = +2.66` / `+11.00 ± 3.57, t = +3.08`）与 `43.99 / 44.34`（`+10.99 ± 4.62, t = +2.38` / `+14.27 ± 4.38, t = +3.25`）；换算 `BAAI/bge-m3` 后 `BEAM-100K` 达 `49.44 / 48.49`，在 2-Pass 噪声带内持平 `Gen-1 P1 (49.26)`（`|t| <= 0.17`），相对 `Arm 10b (63.02)` 剩余 `-18.68 ~ -19.03` 分差距（`t = -4.16 ~ -4.82`）隔离于 `PM2-32K` 宽画像编译覆盖缺口。
+- **语种、小库与跨尺度开放边界（`v0.4.2` 尚未验证）**：
+  - 默认 `BAAI/bge-small-zh-v1.5` 编码器与混合分词 BM25（`tokenize_mixed`）针对中文及中英混排代码、研发与日常对话语料优化；纯英文或多语种语料部署需切换对应编码器并用 `scripts/reembed_truespan_sqlite.py` 全量重算 `embed_vectors` 与 `corpus_mean_blob`，严禁跨编码器混算余弦空间。
+  - `v0.4.2` 的 `< 150` 块 `ln(max(N, 2)) / ln(150)` 连续缩放与 `BAAI/bge-m3` 离线零 LLM 向量重算，目前**仅在 5 个百块级（`89–111` 块）纯英文库**上验证了 `BEAM-100K` 的同语言基线可比性并隔离出 `PM2-32K` 宽画像缺口；**中英跨语言互检衰减、`50 -> 1,000` 块过渡区间单调性及其他多语种编码器泛化尚未做网格扫描验证**。
 
 ### Path A 与 Path B 演进成熟度
 
-- **`Path A`（可信长程证据检索、双时态状态治理与拒答门控底座）**：已随 `MR-Mem v0.4.1` 封版定型并稳定运行于现网。
-- **`Path B`（睡眠期跨时间认知生长、`Stretch` 投影与主动灵感）**：已完成四道防打扰硬门控与原子租约骨架落地，当前处于现网自然流量静默观察期。
+- **`Path A`（可信长程证据检索、双时态状态治理与拒答门控底座）**：已随 `MR-Mem v0.4.2` 封版定型并稳定运行于现网。
+- **`Path B`（睡眠期跨时间认知生长、`Stretch` 投影与主动灵感）**：已完成 `H1–H4` 四道零 LLM 防打扰硬门控与原子租约骨架落地，当前处于现网自然流量静默观察期。
+- 维护时序防时间投毒、单主体双活冲突 vs. 多 Agent 伪共识隔离、以及 Salience / Ranking / Metabolism 三信号解耦的形式化边界契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/CONFIG_GUIDE_V41.md](docs/CONFIG_GUIDE_V41.md)。
+
+## 双仓分工与 WorkBench / Mind-Runtime 集成
+
+- [设计推导与整体框架：为什么 Sidecar 不拥有任务或 Agent Run](docs/WORKBENCH_DESIGN_RATIONALE.md) · [Host 用户与 SourceRef 接入契约](docs/WORKBENCH_HOST_CONTRACT.md) · [WorkBench 总体业务蓝图](https://github.com/Jasonatafricanow/Agent-WorkBench/blob/main/docs/PROJECT_BLUEPRINT.md)
+- **三仓职责边界**：[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) 负责业务任务 SQL 权威、看板与分发；[Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) 负责轻量宿主状态、意图与主动投递账本（默认零向量库强依赖，“检索结果仅为候选上下文、不具备写入权威”），经 `MrMemClient`（`api_mode="truespan_v41"`）与 `TrueSpanInspirationPort` 对接本仓（见 Mind-Runtime 的 [docs/mr-mem-core.md](https://github.com/Jasonatafricanow/Mind-Runtime/blob/main/docs/mr-mem-core.md)）；**MR-Mem** 负责语义记忆编译、状态治理与检索。
+- **多 Agent 写隔离红线**：多 Agent 场景必须按 `agent:<id>:*` 或 `per_user` 独立 SQLite 分库隔离写入，跨 Agent 共享必须走只读权限或 `read_tier="abstract_only"`，防止多主体共享可写池引发伪共识污染。
+
+## 配套全栈套件（Companion Suite）
+
+本仓库属于 7 仓模块化个人 Agent 套件之一，各组件既可独立运行，也可通过 [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) 中的 `deploy/compose.stack.yaml` 联合编排：
+
+- **核心栈**：[Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench)（任务 SQL 权威、看板、Outbox 分发器与伴侣守护进程） · [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime)（唤醒意图与主动投递账本） · **[MR-Mem](https://github.com/Jasonatafricanow/MR-Mem)**（语义记忆引擎与 MCP 服务）
+- **洞察扩展（`--profile insights`）**：[facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · [Atlas](https://github.com/Jasonatafricanow/Atlas)
+- **健康扩展（`--profile health`）**：[Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
 
 ## 架构与边界
 
