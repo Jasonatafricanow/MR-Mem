@@ -595,9 +595,15 @@ class TenantTrueSpanPool:
             return self._shared_service.search(payload, enforced_read_tier=enforced_read_tier)
 
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        has_time_window = bool(
+            (isinstance(payload.get("time_from"), str) and payload["time_from"].strip())
+            or (isinstance(payload.get("time_to"), str) and payload["time_to"].strip())
+        )
         query = payload.get("query")
-        if not isinstance(query, str) or not query.strip():
+        if not has_time_window and (not isinstance(query, str) or not query.strip()):
             raise InvalidRequest("query must be a nonempty string")
+        if has_time_window and query is not None and not isinstance(query, str):
+            raise InvalidRequest("query must be a string")
 
         if not self._tenant_exists(uid):
             preset = str(payload.get("preset") or "v4.1_interactive").strip()
