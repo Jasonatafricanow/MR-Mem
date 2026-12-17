@@ -164,6 +164,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "mr_mem_aml.truespan.inspiration_trigger",
         "settle_inspiration_feedback",
     ),
+    "AgySubscriptionCompilerBackend": (
+        "mr_mem_aml.truespan.compiler_backends",
+        "AgySubscriptionCompilerBackend",
+    ),
+    "GeminiBatchCompilerBackend": (
+        "mr_mem_aml.truespan.compiler_backends",
+        "GeminiBatchCompilerBackend",
+    ),
+    "StatelessAPICompilerBackend": (
+        "mr_mem_aml.truespan.compiler_backends",
+        "StatelessAPICompilerBackend",
+    ),
+    "build_compiler_backend": (
+        "mr_mem_aml.truespan.compiler_backends",
+        "build_compiler_backend",
+    ),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
