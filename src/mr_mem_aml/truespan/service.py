@@ -397,6 +397,12 @@ def _make_online_compiler(
     if not model_spec:
         return None, None
 
+    provider = (src.get("MR_MEM_TRUESPAN_COMPILER_PROVIDER") or "").strip().lower()
+    if provider in {"agy_sub", "agy", "agy_cli", "gemini_batch"}:
+        from .compiler_backends import build_compiler_backend
+
+        return build_compiler_backend(src)
+
     key_env_name = (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV") or "").strip()
     api_key = (
         (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY") or "").strip()
@@ -408,7 +414,6 @@ def _make_online_compiler(
             "(set MR_MEM_TRUESPAN_COMPILER_API_KEY or MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV)"
         )
 
-    provider = (src.get("MR_MEM_TRUESPAN_COMPILER_PROVIDER") or "").strip().lower()
     if not provider:
         provider = "gemini" if model_spec.lower().startswith("gemini") else "openai"
 

@@ -287,6 +287,22 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - **暂停原因**：主人在编译层定位到待修复 bug，决定暂停剩余全量开发历史编译（Codex 剩余 `541` 窗与 Batch 3 AGY Desktop 主历史），待编译层改进落地后再恢复或重编。
    - **现场保全**：Batch 1（Claude Code）已全量入库 NAS `:8882` 稳定服役；Batch 2 已编完的 `178` 个 Codex 窗口保留在本地断点 staging（按 `window_sha256` 幂等去重），尚未推送至 NAS `:8882`。
 
+### 12-17 双轨编译器后端落地（直连/Gemini Batch 无状态大单窗 + 订阅制 AGY B+A 并存）
+
+与编译层算法（提示词/契约/切片/检索内核 `0 diff`）完全解耦，在 `src/mr_mem_aml/truespan/compiler_backends.py`、`service.py` 与 `runtime_modes.py` 正式落地**双轨并存**的编译器后端层，并在此记下本次架构转向的成本依据与取舍逻辑：
+
+1. **为什么做这次取舍（前期实测成本与转向动因）**：
+   - **前期实测成本账单**：Batch 1（Claude Code `372.1 万字` / `1,075` 个 4.4K 小窗，`agy -p` 单轮 + `neon-low`）因每次注入唯一 `Conversation ID` 导致缓存命中率仅 `7.68%`，耗费 `34.17M` token，等效成本 **`$139.32`（`$0.3744`/万字）**；Batch 2（Codex 深度清洗后 `323.7 万字` / `719` 个 9K 大窗）切到 `agy --conversation` B+A 会话复用后，单并发缓存命中率升至 `84.57%`，10 并发下受后端多副本抖动回落至 `56.86%–58.15%`，单位成本压至 **`$0.2766`/万字（`neon-low`）** 与 **`$0.1150`/万字（`hydrogen-low`）**。
+   - **为什么转向直连 / Batch API**：排查到底后确认，`agy` 本质是交互式 Agent 订阅外壳（自带约 `15K` 系统提示、多轮上下文必然线性滚雪球、高并发受副本粘性影响），`B+A` 只是在订阅壳内尽可能止血；而全量历史回填、编译层改版后重编、多臂 Benchmark 等批处理任务，走直连无状态 API 尤其是 **Gemini Batch API** 时，可以彻底甩掉外壳与上下文滚雪球，以**“大单窗 + 固定前缀 + 编完即丢”**同时吃满前缀缓存与 **Batch API 50% 离线折扣**及高吞吐异步队列。
+   - **为什么同时保留订阅制 AGY 能力**：按量 API 毕竟产生直接现金账单，而在日常中小批量增量补编、本机顺手跑实验或不动现金预算时，订阅制 `agy` 具有**零额外现金支出**的独特优势。因此定案为**双轨并存、各取所需**：两条轨道共享同一套清洗/切窗/断点/推送管线，仅按场景切换底层编译适配器。
+2. **轨道 A：直连 API / Gemini Batch API 无状态大单窗模式（固定前缀 + 编完即丢）**：
+   - **`StatelessAPICompilerBackend`（`provider="gemini" | "openai"`）**：沿 `<!-- STATIC_SYSTEM_PREFIX_END -->` 将静态编译规则字节级无损放入 `systemInstruction` / `role="system"`（支持可选 `MR_MEM_TRUESPAN_GEMINI_CACHED_CONTENT` 显式缓存），仅将脱敏后的当前单窗内容作为独立 user turn 发送，产出后立即丢弃前文不进上下文，零上下文滚雪球并最大化前缀缓存命中。
+   - **`GeminiBatchCompilerBackend`（`provider="gemini_batch"`）**：面向全量离线回填与大规模重编，将多窗封装为 `:batchGenerateContent` `inlinedRequests` 异步批量提交（每条请求携带一致的 `systemInstruction`，吃满 Gemini Batch API 50% 离线折扣与服务端高吞吐），按 `metadata.key` 确定性回填顺序并汇总缓存与 token 遥测。
+   - **`FastLibraryBuilder.run_coldstart_pipeline` 批处理接线**：新增可选 `compile_batch_fn` 参数，Stage 2 一次性批量编译全部分片，仅对偶发触发 `ContractViolation` 的分片回退单次 `compile_llm_fn` 修复重试（对既有调用方零行为改动）。
+3. **轨道 B：订阅制 AGY CLI 复用模式（`AgySubscriptionCompilerBackend`，`provider="agy_sub"`）**：
+   - 将前一日三臂实测收敛出的甜点参数固化为默认配置（`max_workers=4`、`max_turns=6`、`MR_MEM_TRUESPAN_AGY_MAX_WORKERS` / `MAX_TURNS` 可配），在独立空目录与禁工具 `--settings` 隔离环境下维护线程安全会话池：Turn 0 发送完整规则，Turns 1..5 仅发当前窗增量，满轮或报错自动轮换新会话，零额外 API 现金支出（无需配置 API Key）即可稳在 `75%–85%` 前缀缓存命中率。
+4. **质量门禁**：新增 `tests/test_truespan_compiler_backends.py` 覆盖 Track A1/A2/B 及 `FastLibraryBuilder` 批处理与修复回退链路，全量 TrueSpan 测试 `62/62` 全绿、`ruff check` `0` 告警。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
