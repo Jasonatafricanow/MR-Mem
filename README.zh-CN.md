@@ -3,14 +3,34 @@
 [English](README.md)
 
 [![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
-[![privacy](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
 
-**一个以原话为权威、把理解当作可追溯投影的记忆系统。** MR-Mem 把每条消息作为原文证据保存，
+**本地优先、以原话为权威的 AI Agent 长期记忆引擎——原始对话留在本地 SQLite，编译记忆始终是可回溯的投影。**
+
+### 10 秒本地试跑（Python 3.12+，零云依赖）
+
+```bash
+git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
+pip install .
+mr-mem-mcp                          # 启动标准 stdio MCP 服务（嵌入式 SQLite WAL，原文检索无需 API Key）
+```
+
+### 核心特性与实测基线一览
+
+| 维度 | 常见云端 / 摘要式记忆方案 | **MR-Mem（`v0.4.4`, TrueSpan）** |
+| --- | --- | --- |
+| **部署与隐私** | 依赖外部云服务或独立向量库 | **100% 本地 SQLite WAL**（`per_user` 物理隔离），外部模型完全可选 |
+| **事实权威性** | 摘要覆盖原文，数字、日期、代码易失真 | **原话始终是权威**，`SB ↔ 原文切块`双向索引召回精确原句 |
+| **冲突与遗忘** | 静默覆盖旧值，或同段残留已遗忘实体 | **显式并列呈现前后矛盾原话**；物理封存（`is_sealed=1`）+ 同段 `[REDACTED]` 脱敏（`18/18` 零泄露） |
+| **公开实测与成本** | 成本不透明或每轮重度调模型 | **AML 2026 Full 赛道公开榜 `59.78`（第 26 名，D1/D2 治理并列第 4），全赛道仅耗 `¥135`**；`Real-30` 压缩 `93.36%` 上下文 |
+| **坦诚边界** | 少见明确声明 | 默认向量器面向**中文及中英混合语料**（纯英文需切换 `BAAI/bge-m3` 重算）；Path B 主动灵感仍在静默观测期 |
+
+---
+
+**核心机制**：MR-Mem 把每条消息作为原文证据保存，
 将对话编译成**最小的完整语义理解单元**（**SB**：既不断章取义，也不把多步转折捏成段摘要；只写理解主干，具体数字、代码、时间细节留在原文），
 同时把每个 SB 投影到双子空间点云——具体事理子空间（`V_matter`，剥离对话转述外壳定位事项）与严格稀疏的底层结构子空间（`V_logic`，剥离具体领域捕捉因果、契约、博弈等可迁移关系模式）。
 窗口在自然断点收口，把推进过程切成**段**并写一次"前因 → 谁 → 何时 → 做了什么 → 后果"摘要；跨会话则由细层 SB 互近邻与粗层段质心自然聚出项目级骨架（Tree / Path B，零模型调用）。
@@ -279,3 +299,7 @@ MR-Mem 是 sidecar：宿主已经保存会话时，原文的权威留在宿主�
 
 个人研究项目，公开开发。`main` 是测过的版本；`dev` 是进行中的工作，新功能都在默认关闭的开关后面。
 做过什么、留下什么、放弃了什么，见[研究开发日志](docs/DEVLOG.md)。以 [MIT 许可证](LICENSE) 发布。
+
+---
+
+*如果 MR-Mem 帮到了你的 Agent 记忆工作流，欢迎点个 ⭐ 让更多开发者看到。*
