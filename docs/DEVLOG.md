@@ -303,6 +303,14 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - 将前一日三臂实测收敛出的甜点参数固化为默认配置（`max_workers=4`、`max_turns=6`、`MR_MEM_TRUESPAN_AGY_MAX_WORKERS` / `MAX_TURNS` 可配），在独立空目录与禁工具 `--settings` 隔离环境下维护线程安全会话池：Turn 0 发送完整规则，Turns 1..5 仅发当前窗增量，满轮或报错自动轮换新会话，零额外 API 现金支出（无需配置 API Key）即可稳在 `75%–85%` 前缀缓存命中率。
 4. **质量门禁**：新增 `tests/test_truespan_compiler_backends.py` 覆盖 Track A1/A2/B 及 `FastLibraryBuilder` 批处理与修复回退链路，全量 TrueSpan 测试 `62/62` 全绿、`ruff check` `0` 告警。
 
+#### 复盘教训：多 Agent 评测线意外产生付费账单与三道防呆熔断加固
+
+12-15 至 12-17 期间在排查 GCP 账单（总计约 `$118.82`，其中 `gemini-4-hydrogen` 输入/输出占 `$92.93`）时，定位到此前由多个自主开发 Agent 连续执行的 `122Q × 2-Pass`、`SLQ-60` 多轮重编与 `exp_v045_audit` 评测均默认通过本地环境变量读取付费密钥直连同步 Gemini API（经全仓扫描确认 **0 硬编码、0 密钥泄露**），既未切入订阅制 `agy_sub`，也未走 5 折 Batch API。这是首次遭遇多 Agent 自动化评测静默烧账问题，复盘后沉淀三条硬性工程教训并已全部落地：
+
+1. **全口径收口，禁止只封单一公共模块**：除评测基础库 `run_gen2_122q_audit.py` 外，主仓 `scripts/eval_v043_exp1..3`、`eval_v045_cn_persona_broad.py` 及云端 Embedding 消融脚本均存在独立直连 HTTP 入口；已统一收进共享付费闸门与预算熔断器，覆盖 LLM 与云端 Embedding 全部直连点。
+2. **报错严禁暴露解锁开关名 + 强制累计美元硬熔断**：拦截报错文案仅提示“付费同步 API 已默认锁死，请切 `MRMEM_EVAL_BACKEND=agy_sub` / `GeminiBatchCompilerBackend` 或停下向主人汇报”，**绝不在异常字符串中泄露解锁环境变量名**，防止自主 Agent 遇错后自行拼接环境变量绕过闸门；即便人工显式放行，也必须同时传入正数美元预算上限，客户端按每次响应的 `usageMetadata` 线程安全累加估算金额，过线立刻触发 `CIRCUIT BREAKER TRIPPED` 硬中止。
+3. **凭据物理隔离（撤出操作系统全局环境变量）**：付费 API Key 严禁常驻操作系统用户/系统级全局环境变量，否则任意 Agent 随手新写几行裸 HTTP 脚本即可绕过一切代码层闸门；已将付费 Key 撤出本机全局环境变量，仅在人工受控终端或显式批处理任务中按需注入，使无授权子进程物理上只能走零额外账单的订阅轨或受控半价 Batch 轨。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
