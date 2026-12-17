@@ -4,8 +4,8 @@ that opened them: each runtime answers only there. The tools are async on purpos
 plain function on a worker thread, an async one on the event loop's thread, which is the one that
 opened them.
 
-Every call is logged to usage.jsonl beside the written SBs (what was asked, how big the answer
-was, errors), to see how agents actually use the tools.
+Every write call is logged to usage.jsonl beside the written SBs (what was written, timing,
+errors); read-only search calls emit timing telemetry to stderr without writing files.
 
 usage: mcp_search.py [port]     (default 8771, path /mcp)
 Environment: MRMEM_WORK_DIR, MRMEM_LIVE_DIR, MRMEM_USER and the embedding key of runtime.json."""
@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 import search as history
 import write_sb
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8771
 USAGE = write_sb.STORE.parent / "usage.jsonl"
@@ -25,8 +26,23 @@ h = history.History()
 mcp = MCPServer("mr-mem")
 
 
-def logged(tool: str, args: dict, call):
-    """Run the call, append one usage line, and pass on its result or its error."""
+def _run_readonly(tool: str, args: dict, call):
+    """Run a strictly read-only call and emit timing telemetry to stderr."""
+    started, row = time.time(), {"at": datetime.now(UTC).isoformat(), "tool": tool, **args}
+    try:
+        result, facts = call()
+        row.update(facts)
+        return result
+    except Exception as exc:
+        row["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        raise
+    finally:
+        row["ms"] = round((time.time() - started) * 1000)
+        print(json.dumps(row, ensure_ascii=False), file=sys.stderr)
+
+
+def _run_logged_write(tool: str, args: dict, call):
+    """Run a write call, append one usage line, and pass on its result or its error."""
     started, row = time.time(), {"at": datetime.now(UTC).isoformat(), "tool": tool, **args}
     try:
         result, facts = call()
@@ -41,7 +57,14 @@ def logged(tool: str, args: dict, call):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 async def search(query: str, tokens: int = history.TOKENS) -> str:
     """Search the person's past work sessions with their agents (decisions, corrections, what was
     tried and why). Returns the matters found, each with the original words under it. A place reads
@@ -57,10 +80,17 @@ async def search(query: str, tokens: int = history.TOKENS) -> str:
             "sessions": len(got["files"]),
         }
 
-    return logged("search", {"query": query, "tokens": tokens}, call)
+    return _run_readonly("search", {"query": query, "tokens": tokens}, call)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
 async def write(sbs: list[dict]) -> str:
     """Record what this conversation has been about, from what you already understand; no need to
     re-read anything. One item per matter being talked about, in order: {"from": the opening words
@@ -85,7 +115,7 @@ async def write(sbs: list[dict]) -> str:
             },
         )
 
-    return logged("write", {"sbs": len(sbs)}, call)
+    return _run_logged_write("write", {"sbs": len(sbs)}, call)
 
 
 if __name__ == "__main__":
