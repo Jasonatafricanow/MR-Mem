@@ -337,6 +337,215 @@ def _make_fastembed_encoder(model_name: str = "BAAI/bge-small-zh-v1.5") -> Calla
     return _encode
 
 
+def _make_cloud_embedding_encoder(
+    *,
+    provider: str = "dashscope",
+    model: str = "qwen3.7-text-embedding-flash",
+    dimension: int = 1024,
+    base_url: str = "",
+    api_key: str = "",
+    api_key_env: str = "",
+    cache_path: str | Path | None = None,
+    batch_size: int = 10,
+    workers: int = 8,
+    timeout: float = 60.0,
+    scrub_egress: bool = True,
+    redact_pii: bool = False,
+) -> tuple[Callable[[list[str]], np.ndarray], int]:
+    """Optional cloud embedding adapter (DashScope/OpenAI-compatible or Gemini) with SQLite disk cache."""
+    import urllib.error
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mr_mem_aml.embedding import OpenAICompatibleEmbedding, _VectorCache
+    from mr_mem_aml.redaction import infer_trust_zone, scrub_egress_text
+
+    prov = (provider or "dashscope").strip().lower()
+    dim = max(1, int(dimension))
+
+    if prov in ("dashscope", "openai", "openai_compatible"):
+        eff_base = (
+            base_url.strip()
+            or (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                if prov == "dashscope"
+                else "https://api.openai.com/v1"
+            )
+        )
+        headers: dict[str, str] = {}
+        eff_key_env: str | None = api_key_env.strip() or None
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+            eff_key_env = None
+        elif eff_key_env is None:
+            eff_key_env = "DASHSCOPE_API_KEY" if prov == "dashscope" else "OPENAI_API_KEY"
+        client = OpenAICompatibleEmbedding(
+            base_url=eff_base,
+            model=model,
+            dimension=dim,
+            api_key_env=eff_key_env,
+            send_dimensions=True,
+            headers=headers or None,
+            timeout=timeout,
+            attempts=6,
+            cache_path=cache_path,
+            batch=max(1, min(int(batch_size), 10 if prov == "dashscope" else 64)),
+            workers=max(1, int(workers)),
+            redact_credentials=bool(scrub_egress),
+            redact_pii=bool(redact_pii),
+        )
+
+        def _encode_openai(texts: list[str]) -> np.ndarray:
+            if not texts:
+                return np.zeros((0, dim), dtype=np.float32)
+            # Protect against empty/whitespace-only texts rejected by hosted endpoints
+            safe_texts = [t if (t and t.strip()) else "." for t in texts]
+            rows = client.embed_many(safe_texts)
+            arr = np.asarray(rows, dtype=np.float32)
+            if arr.ndim != 2 or int(arr.shape[1]) != dim:
+                raise ValueError(
+                    f"Cloud embedding dim mismatch for {model}: expected {dim}, got {arr.shape}"
+                )
+            norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
+            return (arr / norms).astype(np.float32)
+
+        return _encode_openai, dim
+
+    if prov == "gemini":
+        eff_base = (
+            base_url.strip().rstrip("/") or "https://generativelanguage.googleapis.com/v1beta"
+        )
+        keys: list[str] = []
+        if api_key.strip():
+            keys.extend(k.strip() for k in re.split(r"[\s,;]+", api_key.strip()) if k.strip())
+        elif api_key_env.strip() and os.environ.get(api_key_env.strip()):
+            keys.extend(
+                k.strip()
+                for k in re.split(r"[\s,;]+", os.environ[api_key_env.strip()].strip())
+                if k.strip()
+            )
+        elif os.environ.get("GEMINI_API_KEY"):
+            keys.extend(
+                k.strip()
+                for k in re.split(r"[\s,;]+", os.environ["GEMINI_API_KEY"].strip())
+                if k.strip()
+            )
+        if not keys:
+            raise RuntimeError(
+                "Gemini embedding API key not configured (set GEMINI_API_KEY or pass api_key)"
+            )
+
+        trust_zone = infer_trust_zone(eff_base, None)
+        cache = _VectorCache(cache_path, model, dim) if cache_path else None
+        key_lock = threading.Lock()
+        dead_keys: set[str] = set()
+        key_pos = [0]
+
+        def _next_gkey() -> str:
+            with key_lock:
+                for _ in range(len(keys)):
+                    k = keys[key_pos[0] % len(keys)]
+                    key_pos[0] += 1
+                    if k not in dead_keys:
+                        return k
+                raise RuntimeError("All Gemini embedding API keys are depleted")
+
+        def _mark_gdead(k: str) -> None:
+            with key_lock:
+                dead_keys.add(k)
+
+        def _req_batch(chunk: list[str]) -> list[tuple[float, ...]]:
+            url = f"{eff_base}/models/{model}:batchEmbedContents"
+            body = {
+                "requests": [
+                    {
+                        "model": f"models/{model}",
+                        "content": {"parts": [{"text": t}]},
+                        "outputDimensionality": dim,
+                    }
+                    for t in chunk
+                ]
+            }
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            last_err = ""
+            for attempt in range(8):
+                k = _next_gkey()
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": k},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    embs = data.get("embeddings") or []
+                    if len(embs) != len(chunk):
+                        raise RuntimeError(f"Gemini batchEmbed returned {len(embs)} for {len(chunk)}")
+                    vecs = [tuple(float(v) for v in e["values"]) for e in embs]
+                    if any(len(v) != dim for v in vecs):
+                        raise ValueError(f"Gemini embedding dim mismatch (expected {dim})")
+                    return vecs
+                except urllib.error.HTTPError as exc:
+                    detail = sanitize_log_text(exc.read().decode("utf-8", "replace"), limit=300)
+                    last_err = f"HTTP {exc.code}: {detail}"
+                    dlow = detail.lower()
+                    if exc.code in (401, 402, 403) or (
+                        exc.code == 429 and ("limit: 0" in dlow or "billing" in dlow and "retry" not in dlow)
+                    ):
+                        _mark_gdead(k)
+                        continue
+                    if exc.code not in (429, 500, 502, 503, 504):
+                        raise RuntimeError(last_err) from exc
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"{type(exc).__name__}: {sanitize_log_text(str(exc), limit=200)}"
+                import time as _time
+
+                _time.sleep(min(45.0, 3.0 * (1.7**attempt)))
+            raise RuntimeError(f"Gemini embedding batch failed: {last_err}")
+
+        g_bs = max(1, min(int(batch_size), 64))
+        g_workers = max(1, int(workers))
+
+        def _encode_gemini(texts: list[str]) -> np.ndarray:
+            if not texts:
+                return np.zeros((0, dim), dtype=np.float32)
+            scrubbed = [
+                scrub_egress_text(
+                    t if (t and t.strip()) else ".",
+                    trust_zone=trust_zone,
+                    redact_credentials=bool(scrub_egress),
+                    redact_pii=bool(redact_pii),
+                )
+                for t in texts
+            ]
+            out_map: dict[str, tuple[float, ...]] = {}
+            missing: list[str] = []
+            for t in dict.fromkeys(scrubbed):
+                hit = cache.get(t) if cache is not None else None
+                if hit is not None:
+                    out_map[t] = hit
+                else:
+                    missing.append(t)
+            if missing:
+                chunks = [missing[i : i + g_bs] for i in range(0, len(missing), g_bs)]
+                with ThreadPoolExecutor(max_workers=min(g_workers, len(chunks))) as pool:
+                    for ch, vecs in zip(chunks, pool.map(_req_batch, chunks), strict=True):
+                        batch_items: list[tuple[str, tuple[float, ...]]] = []
+                        for t_item, vec in zip(ch, vecs, strict=True):
+                            out_map[t_item] = vec
+                            batch_items.append((t_item, vec))
+                        if cache is not None:
+                            cache.put_many(batch_items)
+            arr = np.asarray([out_map[t] for t in scrubbed], dtype=np.float32)
+            norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
+            return (arr / norms).astype(np.float32)
+
+        return _encode_gemini, dim
+
+    raise ValueError(f"Unsupported cloud embedding provider: {provider!r}")
+
+
 def _resolve_encoder(
     env: Mapping[str, str] | None = None,
 ) -> tuple[Callable[[list[str]], np.ndarray], str, int]:
@@ -348,6 +557,26 @@ def _resolve_encoder(
     if kind == "fastembed":
         model_name = (src.get("MR_MEM_TRUESPAN_EMBED_MODEL") or "BAAI/bge-small-zh-v1.5").strip()
         return _make_fastembed_encoder(model_name), model_name, 512
+    if kind in ("dashscope", "openai", "openai_compatible", "gemini"):
+        default_model = (
+            "gemini-embedding-001" if kind == "gemini" else "qwen3.7-text-embedding-flash"
+        )
+        model_name = (src.get("MR_MEM_TRUESPAN_EMBED_MODEL") or default_model).strip()
+        dim = int((src.get("MR_MEM_TRUESPAN_EMBED_DIM") or "1024").strip())
+        cache_p = (src.get("MR_MEM_TRUESPAN_EMBED_CACHE") or "").strip() or None
+        base_url = (src.get("MR_MEM_TRUESPAN_EMBED_URL") or "").strip()
+        api_key = (src.get("MR_MEM_TRUESPAN_EMBED_API_KEY") or "").strip()
+        api_key_env = (src.get("MR_MEM_TRUESPAN_EMBED_API_KEY_ENV") or "").strip()
+        fn, eff_dim = _make_cloud_embedding_encoder(
+            provider=kind,
+            model=model_name,
+            dimension=dim,
+            base_url=base_url,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            cache_path=cache_p,
+        )
+        return fn, model_name, eff_dim
     return (lambda texts: local_ngram_encode(texts, dim=512)), "local-ngram-512", 512
 
 
@@ -693,7 +922,10 @@ class TrueSpanV41Service:
         self.max_spans_per_sb = int(max_spans_per_sb)
 
         self.repo = SQLiteTrueSpanRepository(self.sqlite_path, encoder_id=self.encoder_id)
-        self.runtime = self.repo.restore_runtime(self.encode_fn)
+        self.runtime = self.repo.restore_runtime(
+            self.encode_fn,
+            expected_dim=self.vector_dim if encode_fn is None else None,
+        )
         self.startup_encode_calls: int = self._encode_calls
         self.runtime.max_open_frontier_spans = self.max_open_frontier_spans
         self.runtime.max_spans_per_sb = self.max_spans_per_sb
@@ -2329,6 +2561,7 @@ class TrueSpanV41Service:
                 z_scores = np.zeros(len(store.blocks), dtype=np.float32)
                 conflict_notes = {}
                 raw_fb_set = set()
+                standing_woken_set: set[int] = set()
                 fallback_argmax_used = False
                 res = {"conflict_pairs": []}
                 time_window_meta = {
@@ -2360,6 +2593,7 @@ class TrueSpanV41Service:
                 z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
                 conflict_notes = res.get("conflict_notes", {})
                 raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
+                standing_woken_set = set(res.get("standing_woken_sb_indices", ()))
                 fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
                 visible_sb_indices = list(res["visible_note_sb_indices"])
                 selected_span_indices = list(res["span_indices"])
@@ -2482,23 +2716,24 @@ class TrueSpanV41Service:
                 nbs = set(b.updates) | set(b.updated_by) | set(b.after) | set(b.continued_by) | set(cf_peers)
                 if nbs:
                     dag_neighbors[b.global_id] = nbs
-                summaries.append(
-                    {
-                        "global_id": b.global_id,
-                        "session_id": b.session_id,
-                        "text": b.text,
-                        "timestamp": b.timestamp,
-                        "occurred_at_hint": b.occurred_at_hint,
-                        "facets": list(b.facets),
-                        "spans": list(b.spans),
-                        "updates": list(b.updates),
-                        "updated_by": list(b.updated_by),
-                        "after": list(b.after),
-                        "continued_by": list(b.continued_by),
-                        "conflict_with": cf_peers,
-                        "z_score": round(float(z_scores[bi]), 4) if bi < len(z_scores) else 0.0,
-                    }
-                )
+                sum_item: dict[str, Any] = {
+                    "global_id": b.global_id,
+                    "session_id": b.session_id,
+                    "text": b.text,
+                    "timestamp": b.timestamp,
+                    "occurred_at_hint": b.occurred_at_hint,
+                    "facets": list(b.facets),
+                    "spans": list(b.spans),
+                    "updates": list(b.updates),
+                    "updated_by": list(b.updated_by),
+                    "after": list(b.after),
+                    "continued_by": list(b.continued_by),
+                    "conflict_with": cf_peers,
+                    "z_score": round(float(z_scores[bi]), 4) if bi < len(z_scores) else 0.0,
+                }
+                if bi in standing_woken_set:
+                    sum_item["standing_semantic_hit"] = True
+                summaries.append(sum_item)
 
             spans_out: list[dict[str, Any]] = []
             if include_spans:
@@ -2561,6 +2796,7 @@ class TrueSpanV41Service:
                 fallback_argmax_used=fallback_argmax_used,
                 active_block_count=n_active_vis,
                 standing_blocks=standing_blocks if standing_blocks else None,
+                has_semantic_standing_hits=bool(standing_woken_set),
                 macro_overview_text=(
                     str(macro_overview.get("rendered_text") or "")
                     if macro_overview is not None

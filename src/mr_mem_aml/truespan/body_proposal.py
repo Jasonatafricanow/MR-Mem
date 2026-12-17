@@ -143,7 +143,9 @@ def build_body_piggyback_static_prefix(compile_profile: str | None = None) -> st
         f"{PROPOSAL_CLOSE_TAG}\n"
         "Optional keys: spans, facets, after, updates, contradicts, forgets, standing, occurred_at_hint(YYYY-MM-DD).\n"
         f"Rules: user lang; keep entities/files/symbols; {num_rule} in text; "
-        "extend=OPEN_FRONTIER N<k>; updates!=contradicts; forgets=N<k>|SELF; "
+        "extend=OPEN_FRONTIER N<k>; updates!=contradicts; "
+        "forgets=prior N<k> (SELF only if same-turn); "
+        "standing=true only for durable health/diet/boundary/work rules (false=episodic); "
         "noop=all-green/ack only (never state commits).\n"
         f"{PIGGYBACK_STATIC_PREFIX_END}"
     )
