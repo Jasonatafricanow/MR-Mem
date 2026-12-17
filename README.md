@@ -3,29 +3,51 @@
 [中文说明](README.zh-CN.md)
 
 [![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
-[![privacy](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/privacy.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-%E2%89%A53.12-3776AB?logo=python&logoColor=white)
 ![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20rank%2026-555)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
 
 <!-- mcp-name: io.github.Jasonatafricanow/mr-mem -->
 
-**A memory system that keeps what was said as the authority and what it understood as a
-traceable projection.** MR-Mem stores every message as raw evidence, compiles conversations
-into **minimal complete semantic blocks** (**SB**s — enough context to avoid taking words out
-of context without collapsing distinct turns of an argument into a stretch summary; secondary
-numbers, code and dates stay in the raw text), and projects each SB into a dual-subspace
-point cloud: `V_matter` (proposition stripped of conversational framing) and sparse `V_logic`
-(domain-agnostic causal, contractual or strategic relational patterns). Windows close at
-natural breakpoints, cutting progression into **stretches** summarized once as
-cause → who → when → what → outcome, while two-scale spatial geometry (fine SB mutual-kNN +
-closed stretch centroids, zero LLM calls) gathers cross-session threads. Questions are
-answered through **SB ↔ raw bidirectional pointers**: raw piece hits resolve upward to their
-SBs, hit SBs pull back exact source spans (`own`, `pasted` attachments and `standing`
-preferences), assistant verbosity is down-weighted before retrieval pool truncation, and
-named human peers in group chats stay intact.
+**Local-first, source-backed long-term memory for AI agents — raw messages stay the authority, compiled memory stays a traceable projection.**
+
+### Try it in 15 lines (Python 3.12+, zero cloud required)
+
+```bash
+git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
+pip install .
+mr-mem-mcp                          # stdio MCP server (embedded SQLite WAL, zero API keys needed for raw search)
+```
+
+Or wire directly into any MCP client (`Claude Desktop`, `Cursor`, `Claude Code`, `Antigravity`):
+
+```json
+{
+  "mcpServers": {
+    "mr-mem": {
+      "command": "mr-mem-mcp",
+      "env": { "MR_MEM_DATA_DIR": "~/.mr-mem" }
+    }
+  }
+}
+```
+
+### Why MR-Mem? (Design & Measured Baseline)
+
+| Dimension | Typical Cloud / Summary-Only Memory | **MR-Mem (`v0.4.4`, TrueSpan)** |
+| --- | --- | --- |
+| **Deployment & Privacy** | Hosted API or vector DB required | **100% local SQLite WAL** (`per_user` isolation); cloud LLM optional |
+| **Source Authority** | Summaries overwrite raw context; numbers & dates drift | **Raw text stays authoritative**; bidirectional `SB ↔ raw span` pointers pull exact quotes back |
+| **Conflict & Forgetting** | Silently overwrites or leaks forgotten facts in adjacent chunks | **Surfaces contradictions with both quotes**; physical sealing (`is_sealed=1`) + co-located `[REDACTED]` (`18/18` zero-leak probes) |
+| **Public Benchmark & Cost** | Often opaque or per-turn heavy LLM pipelines | **AML 2026 Full track: `59.78` overall (rank 26; D1 & D2 governance tied 4th) at `¥135` total spend**; `Real-30` saves `93.36%` context tokens |
+| **Honest Boundaries** | Rarely documented | Default encoder tuned for **Chinese & mixed ZH/EN** (pure-EN requires `BAAI/bge-m3` re-embed); Path B active inspiration still in silent observation |
+
+---
+
+### How it works
+
+MR-Mem stores every message as raw evidence, compiles conversations into **minimal complete semantic blocks** (**SB**s — enough context to avoid taking words out of context without collapsing distinct turns of an argument into a stretch summary; secondary numbers, code and dates stay in the raw text), and projects each SB into a dual-subspace point cloud: `V_matter` (proposition stripped of conversational framing) and sparse `V_logic` (domain-agnostic causal, contractual or strategic relational patterns). Windows close at natural breakpoints, cutting progression into **stretches** summarized once as cause → who → when → what → outcome, while two-scale spatial geometry (fine SB mutual-kNN + closed stretch centroids, zero LLM calls) gathers cross-session threads. Questions are answered through **SB ↔ raw bidirectional pointers**: raw piece hits resolve upward to their SBs, hit SBs pull back exact source spans (`own`, `pasted` attachments and `standing` preferences), assistant verbosity is down-weighted before retrieval pool truncation, and named human peers in group chats stay intact.
 
 ```text
 raw messages (human / named peers / down-weighted AI) ──BM25 + vectors (RRF)──▶ raw evidence (P1)
@@ -347,3 +369,7 @@ This repository is part of a modular 7-repository personal agent suite. Each com
 Research code by one author, developed in the open. `main` holds the measured version;
 `dev` carries work in progress behind switches that default off. What was tried, kept and
 dropped is in the [research log](docs/DEVLOG.md). Released under the [MIT License](LICENSE).
+
+---
+
+*If MR-Mem helps your agent stay grounded without cloud lock-in, consider giving the repo a ⭐ so more builders can find it.*
