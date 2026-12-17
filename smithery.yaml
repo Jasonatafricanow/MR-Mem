@@ -1,0 +1,37 @@
+# Smithery configuration file: https://smithery.ai/docs/config#smitheryyaml
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      MR_MEM_DATA_DIR:
+        type: string
+        title: "Embedded Data Directory"
+        description: "Local SQLite WAL data directory for embedded mode (default: ~/.mr-mem)."
+      MR_MEM_URL:
+        type: string
+        title: "Remote HTTP Server URL"
+        description: "Optional remote mr-mem-aml HTTP URL for proxy mode."
+      MR_MEM_TOKEN:
+        type: string
+        title: "Remote Bearer Token"
+        description: "Optional bearer token when connecting to a remote MR-Mem server."
+      MR_MEM_ENGINE_MODE:
+        type: string
+        enum: ["legacy", "truespan_v41"]
+        default: "legacy"
+        title: "Engine Mode"
+        description: "Select embedded TrueSpan v4.1 SQLite WAL engine or legacy Path A engine."
+  commandFunction: |-
+    (config) => ({
+      command: "uvx",
+      args: ["--from", "mr-mem", "mr-mem-mcp"],
+      env: {
+        ...(config.MR_MEM_DATA_DIR ? { MR_MEM_DATA_DIR: config.MR_MEM_DATA_DIR } : {}),
+        ...(config.MR_MEM_URL ? { MR_MEM_URL: config.MR_MEM_URL } : {}),
+        ...(config.MR_MEM_TOKEN ? { MR_MEM_TOKEN: config.MR_MEM_TOKEN } : {}),
+        ...(config.MR_MEM_ENGINE_MODE ? { MR_MEM_ENGINE_MODE: config.MR_MEM_ENGINE_MODE } : {})
+      }
+    })
+exampleConfig:
+  MR_MEM_ENGINE_MODE: "truespan_v41"

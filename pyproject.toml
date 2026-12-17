@@ -11,7 +11,21 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [{name = "Jasonatafricanow"}]
+keywords = ["mcp", "mcp-server", "model-context-protocol", "agent-memory", "semantic-memory", "local-first", "sqlite", "rag"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Jasonatafricanow/MR-Mem"
+Repository = "https://github.com/Jasonatafricanow/MR-Mem"
+Issues = "https://github.com/Jasonatafricanow/MR-Mem/issues"
 
 [project.optional-dependencies]
 aml = ["numpy>=1.26,<3", "qdrant-client==1.19.0"]
