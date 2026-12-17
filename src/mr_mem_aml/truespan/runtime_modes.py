@@ -472,6 +472,7 @@ class FastLibraryBuilder:
         encode_fn: Callable[[list[str]], np.ndarray],
         plan_llm_fn: Callable[[str], str] | None = None,
         gate2_llm_fn: Callable[[str], str] | None = None,
+        compile_batch_fn: Callable[[Sequence[str]], list[str]] | None = None,
         default_profile: str = "work",
         target_shard_chars: int = 32000,
         isolate_sessions: bool = True,
@@ -509,9 +510,7 @@ class FastLibraryBuilder:
                 return alias_map[s]
             return s
 
-        def _compile_one_shard(
-            w_spans: list[Span],
-        ) -> tuple[list[Span], list[CompiledSB], list[str], str]:
+        def _prepare_shard(w_spans: list[Span]) -> tuple[list[Span], str, str]:
             sid0 = w_spans[0].session_id if w_spans else "S1"
             prof = sess_profiles.get(sid0, resolve_compile_profile(default_profile))
             ref_ts = next((sp.timestamp for sp in reversed(w_spans) if sp.timestamp), "")
@@ -522,10 +521,23 @@ class FastLibraryBuilder:
                 compile_profile=prof,
                 atomic_truespan=True,
             )
+            return w_spans, prof, base_prompt
+
+        def _compile_one_shard(
+            w_spans: list[Span],
+            *,
+            prepared: tuple[list[Span], str, str] | None = None,
+            initial_raw: str | None = None,
+        ) -> tuple[list[Span], list[CompiledSB], list[str], str]:
+            _, prof, base_prompt = prepared if prepared is not None else _prepare_shard(w_spans)
             cur_prompt = base_prompt
             last_errs: list[str] = []
             for attempt in range(max_compile_retries + 1):
-                raw_out = compile_llm_fn(cur_prompt)
+                raw_out = (
+                    initial_raw
+                    if (attempt == 0 and initial_raw is not None)
+                    else compile_llm_fn(cur_prompt)
+                )
                 try:
                     c_sbs, _ = parse_and_lock_window(
                         raw_out,
@@ -547,7 +559,19 @@ class FastLibraryBuilder:
                     cur_prompt = base_prompt + "\n\n" + build_repair_prompt(last_errs)
             raise ContractViolation(last_errs)
 
-        if max_workers > 1 and len(shards) > 1:
+        if compile_batch_fn is not None and shards:
+            prepared_shards = [_prepare_shard(sh) for sh in shards]
+            initial_outputs = list(compile_batch_fn([bp for _, _, bp in prepared_shards]))
+            if len(initial_outputs) != len(prepared_shards):
+                raise RuntimeError(
+                    f"compile_batch_fn returned {len(initial_outputs)} outputs for "
+                    f"{len(prepared_shards)} shards"
+                )
+            compiled_shards = [
+                _compile_one_shard(sh, prepared=prep, initial_raw=raw_out)
+                for sh, prep, raw_out in zip(shards, prepared_shards, initial_outputs, strict=True)
+            ]
+        elif max_workers > 1 and len(shards) > 1:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 compiled_shards = list(pool.map(_compile_one_shard, shards))
         else:
