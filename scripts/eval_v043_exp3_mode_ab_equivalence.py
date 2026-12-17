@@ -65,9 +65,16 @@ def _make_fastembed_bge() -> Any:
 
 
 def _make_gemini_callable(api_key: str, *, temperature: float = 0.0, max_tokens: int = 4096) -> Any:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from _paid_api_guard import PaidApiBudgetGuard
+
+    guard = PaidApiBudgetGuard(label="eval_v043_exp3:gemini-4-hydrogen")
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
 
     def _call(prompt: str, *, system_instruction: str | None = None) -> str:
+        guard.before_call()
         body: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -95,6 +102,7 @@ def _make_gemini_callable(api_key: str, *, temperature: float = 0.0, max_tokens:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
                 data = resp.json()
+                guard.record_usage_metadata("gemini-4-hydrogen", data.get("usageMetadata"))
                 parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
                 out = "".join(
                     str(p["text"])
