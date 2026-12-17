@@ -260,12 +260,19 @@ def _load_slq_queries(handover_ws: Path) -> list[str]:
 def _make_real_gemini_fn() -> Any:
     import httpx
 
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from _paid_api_guard import PaidApiBudgetGuard
+
+    guard = PaidApiBudgetGuard(label="eval_v043_exp1:gemini-4-hydrogen")
     api_key = (os.environ.get("GOOGLE_API_KEY_1") or os.environ.get("GOOGLE_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError("GOOGLE_API_KEY_1 is required for real_cloud_llm arm")
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
 
     def _call(prompt: str) -> str:
+        guard.before_call()
         body = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -282,6 +289,7 @@ def _make_real_gemini_fn() -> Any:
             )
             resp.raise_for_status()
             data = resp.json()
+        guard.record_usage_metadata("gemini-4-hydrogen", data.get("usageMetadata"))
         parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
         return "".join(
             str(p["text"]) for p in parts if isinstance(p, dict) and "text" in p and not p.get("thought")

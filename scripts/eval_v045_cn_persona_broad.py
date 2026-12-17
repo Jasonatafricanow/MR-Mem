@@ -106,6 +106,12 @@ class GeminiPoolClient:
         thinking: str = "LOW",
         temperature: float = 0.0,
     ) -> None:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _paid_api_guard import PaidApiBudgetGuard
+
+        self._budget_guard = PaidApiBudgetGuard(label=f"eval_v045_cn24:{model}")
         self._keys = list(keys)
         self._dead: set[str] = set()
         self._cycle = itertools.cycle(self._keys)
@@ -159,6 +165,7 @@ class GeminiPoolClient:
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         )
 
+        self._budget_guard.before_call()
         last_err = ""
         for attempt in range(8):
             key = self._next_key()
@@ -176,6 +183,7 @@ class GeminiPoolClient:
                     self.calls += 1
                     self.input_tokens += int(um.get("promptTokenCount") or 0)
                     self.output_tokens += int(um.get("candidatesTokenCount") or 0)
+                self._budget_guard.record_usage_metadata(self.model, um)
                 cands = data.get("candidates") or []
                 parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
                 text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))

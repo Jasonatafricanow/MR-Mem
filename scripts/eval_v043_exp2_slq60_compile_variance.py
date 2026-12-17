@@ -71,7 +71,24 @@ DEFAULT_EXP_DIR = Path(
 )
 
 
+_EXP2_BUDGET_GUARD: Any = None
+
+
+def _get_exp2_budget_guard() -> Any:
+    global _EXP2_BUDGET_GUARD
+    if _EXP2_BUDGET_GUARD is None:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _paid_api_guard import PaidApiBudgetGuard
+
+        _EXP2_BUDGET_GUARD = PaidApiBudgetGuard(label="eval_v043_exp2:gemini-4-hydrogen")
+    return _EXP2_BUDGET_GUARD
+
+
 def _call_gemini_hydrogen(prompt: str, *, temperature: float, api_key: str) -> str:
+    guard = _get_exp2_budget_guard()
+    guard.before_call()
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
     body = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -98,6 +115,7 @@ def _call_gemini_hydrogen(prompt: str, *, temperature: float, api_key: str) -> s
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
             data = resp.json()
+            guard.record_usage_metadata("gemini-4-hydrogen", data.get("usageMetadata"))
             parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
             chunks = [
                 str(p["text"])
