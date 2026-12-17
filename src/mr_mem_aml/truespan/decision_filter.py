@@ -77,9 +77,12 @@ _HAS_EVIDENCE_INSTRUCTIONS = (
     "判断候选记忆中是否包含能回应用户查询的真实线索。请严格按以下优先级裁定：\n"
     "1.【一票否决·错位与无关】若用户只是泛泛寒暄、问的是无关/虚构事件（例如问用户本人却只召回虚构角色），"
     "或用户明确限定了具体时间锚点（某年某月/具体日期）或具体地点（某国家/城市/商圈），"
-    "而候选记忆里只有明显不同月份/年份或明显不同地点的相似事件——即便事件本身或菜名/话题相似，也必须判否！\n"
+    "而候选记忆里只有明显不同月份/年份或明显不同地点的相似事件——即便事件本身或菜名/话题相似，也必须判否。\n"
     "2.【多维综合放行】在不存在上述时间/地点矛盾的前提下，若用户提出的是长问题、多跳追问、多领域对比或枚举汇总，"
-    "只要至少有一条候选记忆覆盖了其中任意真实子问题或前置演化线索，即判是。"
+    "只要至少有一条候选记忆覆盖了其中任意真实子问题或前置演化线索，即判是。\n"
+    "3.【隐式画像与常驻约束放行】在不存在上述时间/地点矛盾或虚构越界的前提下，若用户提出的是方案选择、建议咨询或偏好决策，"
+    "而候选记忆或常驻约束中记录了该用户的真实健康禁忌、饮食/作息偏好、家庭人际边界或长期协作规矩，"
+    "即使与查询字面关键词零重合，只要能实质影响决策或排除选项，即判是。"
 )
 
 
@@ -417,6 +420,7 @@ class GeminiDecisionFilter:
         fallback_argmax_used: bool = False,
         active_block_count: int | None = None,
         standing_blocks: Sequence[Mapping[str, Any]] | None = None,
+        has_semantic_standing_hits: bool = False,
         macro_overview_text: str | None = None,
         as_of: str | None = None,
         mode_override: str | None = None,
@@ -477,9 +481,15 @@ class GeminiDecisionFilter:
 
         # Gate 0: Local zero-cost short-circuit abstain when TrueSpan fell back to argmax
         # (zero blocks crossed z_sig / z_span_or / z_dir_or).
-        # On small corpora (< 150 active blocks), NEVER blind-abstain locally because low IDF
-        # compresses null-Z scores; forward candidates to Decisions 1 for actual semantic review.
-        if fallback_argmax_used and not is_small_corpus and not (macro_overview_text or "").strip():
+        # On small corpora (< 150 active blocks) or when Tier-2 semantic standing hits exist,
+        # never blind-abstain locally; forward candidates to Decisions 1 for semantic review.
+        has_macro_text = bool((macro_overview_text or "").strip())
+        if (
+            fallback_argmax_used
+            and not is_small_corpus
+            and not has_semantic_standing_hits
+            and not has_macro_text
+        ):
             pruned_all = [str(s["global_id"]) for s in summaries]
             base_meta["short_circuited"] = True
             base_meta["trigger_reason"] = "fallback_argmax_short_circuit"
@@ -500,8 +510,15 @@ class GeminiDecisionFilter:
                 "meta": base_meta,
             }
 
-        if fallback_argmax_used and (is_small_corpus or bool((macro_overview_text or "").strip())):
-            reason: str | None = "small_corpus_fallback_argmax" if is_small_corpus else "macro_overview_verify"
+        if fallback_argmax_used and (
+            is_small_corpus or has_semantic_standing_hits or has_macro_text
+        ):
+            if is_small_corpus:
+                reason: str | None = "small_corpus_fallback_argmax"
+            elif has_semantic_standing_hits:
+                reason = "standing_semantic_verify"
+            else:
+                reason = "macro_overview_verify"
         elif not summaries and has_extra_ctx:
             reason = "standing_or_macro_only"
         else:
@@ -535,13 +552,19 @@ class GeminiDecisionFilter:
         # buried behind older lexical matches.
         ranked = sorted(summaries, key=lambda s: -float(s.get("z_score", 0.0)))
         eval_cands = list(ranked[: self.config.max_eval_candidates])
+        seen_eval = {str(s["global_id"]) for s in eval_cands}
+        for st_hit in summaries:
+            if st_hit.get("standing_semantic_hit"):
+                gid_st = str(st_hit["global_id"])
+                if gid_st not in seen_eval:
+                    eval_cands.append(st_hit)
+                    seen_eval.add(gid_st)
         if _RECENCY_EVAL_RE.search(query) and len(summaries) > len(eval_cands):
             newest = sorted(
                 summaries,
                 key=lambda s: str(s.get("occurred_at_hint") or s.get("timestamp") or ""),
                 reverse=True,
             )[:8]
-            seen_eval = {str(s["global_id"]) for s in eval_cands}
             for nb in newest:
                 gid_nb = str(nb["global_id"])
                 if gid_nb not in seen_eval:
@@ -569,9 +592,10 @@ class GeminiDecisionFilter:
             questions[f"rel_{gid}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"记忆 [{gid}] 是否与用户查询实质相关（包含直接答案、同主题事实或任一子问题的前置演化线索），"
+                    f"记忆 [{gid}] 是否与用户查询实质相关（包含直接答案、同主题事实、任一子问题的前置演化线索，"
+                    "或能实质约束/影响当前方案选择的个人健康禁忌、饮食生活偏好与长期协作规矩），"
                     "且未与查询明确限定的月份/年份或国家/城市地点发生矛盾？"
-                    "无关噪音或时间/地点错位必须判否。"
+                    "无关噪音、虚构越界或时间/地点错位必须判否。"
                 ),
             }
 

@@ -1263,10 +1263,21 @@ class SQLiteTrueSpanRepository:
         finally:
             conn.close()
 
-    def load_precomputed_vectors(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+    def load_precomputed_vectors(
+        self, *, expected_dim: int | None = None
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Hydrate `(v_spans, v_sbs)` directly from compact little-endian `float32` SQLite BLOBs via `np.frombuffer`."""
         conn = self._connect()
         try:
+            meta_rows = {
+                str(r["meta_key"]): str(r["meta_value"] or "")
+                for r in conn.execute(
+                    "SELECT meta_key, meta_value FROM schema_meta "
+                    "WHERE meta_key IN ('vector_dim', 'encoder_id');"
+                ).fetchall()
+            }
+            stored_dim = int(meta_rows["vector_dim"]) if meta_rows.get("vector_dim", "").isdigit() else 0
+            stored_enc = meta_rows.get("encoder_id", "")
             n_sp = int(conn.execute("SELECT COUNT(*) AS c FROM spans;").fetchone()["c"])
             n_sb = int(conn.execute("SELECT COUNT(*) AS c FROM semantic_blocks;").fetchone()["c"])
             sp_rows = conn.execute(
@@ -1285,6 +1296,24 @@ class SQLiteTrueSpanRepository:
                 if (n_sb > 0 and len(sb_rows) == n_sb)
                 else None
             )
+            actual_dim = (
+                int(v_sp.shape[1])
+                if v_sp is not None and v_sp.ndim == 2
+                else (int(v_sb.shape[1]) if v_sb is not None and v_sb.ndim == 2 else stored_dim)
+            )
+            if v_sp is not None and v_sb is not None and int(v_sp.shape[1]) != int(v_sb.shape[1]):
+                raise ValueError(
+                    f"Corrupt SQLite embed_vectors dim mismatch: spans={v_sp.shape[1]}d vs sbs={v_sb.shape[1]}d"
+                )
+            if stored_dim > 0 and actual_dim > 0 and stored_dim != actual_dim:
+                raise ValueError(
+                    f"SQLite schema_meta vector_dim ({stored_dim}d) disagrees with stored blobs ({actual_dim}d)"
+                )
+            if expected_dim is not None and actual_dim > 0 and int(expected_dim) != actual_dim:
+                raise ValueError(
+                    f"SQLite vector_dim metadata mismatch: store has {actual_dim}d (encoder={stored_enc or 'unknown'}), "
+                    f"but active encoder expects {expected_dim}d; run scripts/reembed_truespan_sqlite.py first"
+                )
             return v_sp, v_sb
         finally:
             conn.close()
@@ -1471,11 +1500,14 @@ class SQLiteTrueSpanRepository:
                 conn.close()
 
     def restore_runtime(
-        self, encode_fn: Callable[[list[str]], np.ndarray]
+        self,
+        encode_fn: Callable[[list[str]], np.ndarray],
+        *,
+        expected_dim: int | None = None,
     ) -> DynamicSessionRuntime:
         """Restore `DynamicSessionRuntime` from SQLite WAL, hydrating precomputed float32 vectors with zero redundant encoding."""
         store, stage_d_sibs = self.load_store()
-        v_sp, v_sb = self.load_precomputed_vectors()
+        v_sp, v_sb = self.load_precomputed_vectors(expected_dim=expected_dim)
         conn = self._connect()
         try:
             row = conn.execute(

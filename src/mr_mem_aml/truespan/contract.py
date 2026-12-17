@@ -1081,24 +1081,27 @@ def build_window_prompt(
    - Write `text` in the **same primary natural language** as the user's messages (never translate Chinese turns into pure-English summaries).
    {domain_rule}
    - **Retroactive Event Date (`occurred_at_hint`)**: Keep `text` free of dates; if a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (omit or set `null` otherwise).
-4. **Longitudinal Governance Edges (`after`, `updates`, `forgets`, `contradicts`)**:
+4. **Longitudinal Governance Edges (`after`, `updates`, `forgets`, `contradicts`) & Durable Standing Constraints (`standing`)**:
    - `updates`: earlier `N<x>`/`B<y>` whose mutable state, parameter, diagnosis, or rule is **superseded, patched, or rolled back** by an explicit commitment.
    - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive (do NOT use `updates` when conflict is unresolved).
-   - `forgets`: earlier `N<x>`/`B<y>` (or `["SELF"]` for same-turn mention+retraction) explicitly ordered deleted/forgotten.
+   - `forgets`: earlier `N<x>`/`B<y>` explicitly ordered deleted/forgotten from memory. When the user retracts or asks to forget a fact recorded in an earlier block `N<x>`/`B<y>`, you MUST list that earlier block ID in `"forgets": ["B<y>"]` or `["N<x>"]` (NEVER emit `["SELF"]` alone when the target fact is in a visible earlier block; reserve `["SELF"]` strictly for same-turn mention+retraction or when the target fact occurred in an unseen earlier shard).
    - `after`: earlier `N<x>`/`B<y>` continued, tested against, or serving as causal predecessor step.
+   - `standing`: set `"standing": true` ONLY for durable cross-session personal or operational constraints that should govern future decisions — chronic health/medical conditions, allergies or intolerances, dietary/lifestyle taboos and persistent dislikes, durable personal/family/interpersonal boundaries, and persistent schedule/communication/formatting/collaboration rules. Set `"standing": false` for one-off episodic events, transient task progress, temporary plans, or superseded states.
 5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short category tags)**:
    - ONLY when a block records a countable **recurring independent episode** of a repeated event class, tag `"facets": ["<类别名>"]` (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching). Leave `"facets": []` for one-off discussions.
 
 ## Required Output Format (Exact 1-to-1 Bijection Between ANALYSIS Target B<j>/N<x> IDs and JSON IDs)
 ANALYSIS:
-M1.1, M2.2 -> B1 | user trigger + decisive assistant outcome span
+M1.1, M2.2 -> B1 | durable personal allergy or persistent collaboration rule
 M3.2 -> B2 | recurring independent incident split
+M4.1 -> B3 | user explicitly asks to forget earlier fact in N12
 M5.1 -> NOOP | routine read-only all-green health check with zero state change
 
 JSON:
 [
-  {{"id": "B1", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
-  {{"id": "B2", "text": "...", "standing": false, "facets": ["实盘事故"], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": "2026-08-15"}}
+  {{"id": "B1", "text": "...", "standing": true, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B2", "text": "...", "standing": false, "facets": ["实盘事故"], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": "2026-08-15"}},
+  {{"id": "B3", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": ["N12"], "contradicts": [], "occurred_at_hint": null}}
 ]
 
 {footer}"""
@@ -1156,11 +1159,12 @@ At query time, readout dereferences `SB.spans` 1:1 without ±1 adjacent-turn exp
    - Keep module/file/table/operator names, thesis concepts, and qualitative direction (`lines.sqlite`, `CSLS`, `A4-R`, `当抽象开始跑在现实前面`).
    - STRICTLY FORBID raw decimal metrics (`63.02`, `0.62`), commit SHAs, line numbers (`L746`), latencies/sizes (`450ms`, `32KB`), currency, percentages (`70%`), and calendar dates/4-digit years (`2026`, `11月12日`) in `text` (bind the empirical span so raw numbers stay attached via `spans`).
    - If a turn explicitly reports a past real-world event date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
-4. **Strict Separation of `updates` vs `after` vs `contradicts` vs `forgets`**:
+4. **Strict Separation of `updates` vs `after` vs `contradicts` vs `forgets` & Durable `standing` Redlines**:
    - `updates`: earlier `N<x>`/`B<y>` whose decision, draft thesis, parameter, or diagnosis is **superseded, rolled back, or replaced**.
    - `after`: earlier `N<x>`/`B<y>` serving as the **causal predecessor step** (`hypothesis -> falsification -> architectural pivot`).
    - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive.
-   - `forgets`: earlier `N<x>`/`B<y>` (or `["SELF"]`) explicitly ordered deleted/forgotten from memory.
+   - `forgets`: earlier `N<x>`/`B<y>` explicitly ordered deleted/forgotten from memory. When retracting a fact in an earlier block `N<x>`/`B<y>`, MUST list that earlier ID in `"forgets": ["N<x>"]` (NEVER emit `["SELF"]` alone when the target fact is in a visible earlier block; use `["SELF"]` only for same-turn mention+retraction or unseen earlier shards).
+   - `standing`: set `"standing": true` ONLY for durable cross-session architectural invariants, engineering/review/release redlines, formatting/editorial mandates, or persistent personal/workflow rules; set `"standing": false` for one-off build steps, single debugging runs, or transient progress.
 5. **Non-Exclusive `Surface-3` Recurrence Facets (`facets`: 0-2 short tags)**:
    - Tag countable recurring independent episodes (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching), leaving `"facets": []` for normal build/writing steps.
 
@@ -1168,10 +1172,12 @@ At query time, readout dereferences `SB.spans` 1:1 without ±1 adjacent-turn exp
 ANALYSIS:
 M1.1 -> NOOP | user '继续' ack; actual progression captured in M2.2
 M2.2, M3.1 -> B1 | completed module refactor, hit SQLite lock falsification, human decided WAL + single-writer queue
+M4.1 -> B2 | standing release/review redline locked across future sessions
 
 JSON:
 [
-  {{"id": "B1", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}}
+  {{"id": "B1", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B2", "text": "...", "standing": true, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}}
 ]
 
 {footer}"""
@@ -1193,6 +1199,17 @@ def _build_atomic_truespan_prompt(
         "latencies/sizes (`450ms`, `32KB`), currency (`¥300`), percentages (`70%`), 5+ digit counts (`15033`), and calendar dates/4-digit years (`2026`, `9月2日`) in `text`."
         if profile == "work"
         else "STRICTLY FORBID currency amounts (`$350`, `¥50`), clock times (`08:30`), percentages (`30%`), 4-digit years or calendar dates (`2026`, `9月2日`), and 5+ digit numbers in `text`."
+    )
+    standing_rule = (
+        "Set `\"standing\": true` ONLY for durable cross-session engineering/architecture invariants, "
+        "review/release/safety redlines, editorial/formatting mandates, or persistent personal/workflow rules; "
+        "set `\"standing\": false` for one-off investigations, single task steps, or transient status."
+        if profile == "work"
+        else "Set `\"standing\": true` ONLY for durable cross-session personal profile constraints: "
+        "chronic health/medical conditions, allergies/intolerances, therapy/psychological background, "
+        "dietary/lifestyle taboos and persistent preferences/dislikes, family/interpersonal boundaries, "
+        "and persistent schedule/communication/work-formatting rules; "
+        "set `\"standing\": false` for one-off episodic events, transient plans, or superseded states."
     )
     footer = _render_dynamic_context_footer(
         window_spans,
@@ -1217,16 +1234,17 @@ Therefore, your `ANALYSIS` mapping MUST obey four hard deterministic invariants 
    - Map every turn carrying a fact, personal detail/background, side-note, config exclusion, architectural rule, anomaly, experiment, todo state, or correction to an atomic `B<j>` (split side-facts mentioned in passing into their own atomic `B<j>`).
    - Map PURE routine read-only all-green health pings, bare `"继续/好的/收到"` acknowledgments, and zero-information filler to `-> NOOP`.
 
-3. **Discriminative Chinese Summary (`text`, 16–45 Chinese chars + Exact Identifiers, ZERO Forbidden Numbers) & `occurred_at_hint`**:
-   - Write `text` in concise Chinese preserving ALL exact entity names, person/company names, module/table/field/config names, port/service roles, and qualitative change direction.
+3. **Discriminative Summary (`text`, 14–35 words / 16–45 Chinese chars, Same Primary Language, Exact Identifiers, ZERO Forbidden Numbers) & `occurred_at_hint`**:
+   - Write `text` in the **same primary natural language** as the user's messages (concise Chinese for Chinese turns, concise English for English turns — never translate English companion conversations into Chinese or vice versa), preserving ALL exact entity names, person/company names, module/table/field/config names, port/service roles, and qualitative change direction.
    - {num_rule} (All exact numbers remain losslessly preserved inside the bound `M<k>.<p>` spans.)
    - If a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
 
-4. **Governance Edges (`updates`, `after`, `forgets`, `contradicts`) & Grounded Cohort Facets (`facets`: 0–2 Concrete Subsystem/Entity Tags)**:
+4. **Governance Edges (`updates`, `after`, `forgets`, `contradicts`), Durable `standing` Constraints & Grounded Cohort Facets (`facets`: 0–2 Tags)**:
    - `updates`: earlier `B<y>`/`N<x>` whose mutable state, parameter, todo, diagnosis, or rule is superseded, corrected, or rolled back.
    - `after`: earlier `B<y>`/`N<x>` that is the direct causal predecessor step in the same multi-step build/investigation chain.
    - `contradicts`: earlier `B<y>`/`N<x>` that factually conflicts with new evidence while BOTH claims remain unresolved/dual-alive.
-   - `forgets`: earlier `B<y>`/`N<x>` (or `["SELF"]`) explicitly ordered forgotten/deleted from memory.
+   - `forgets`: earlier `B<y>`/`N<x>` explicitly ordered forgotten/deleted/retracted from memory. **CRITICAL**: when the user orders forgetting/deleting a fact already compiled into an earlier block `B<y>` or `N<x>`, you **MUST** emit `"forgets": ["B<y>"]` (or `["N<x>"]`) so the earlier fact block is archived and sealed — NEVER emit `["SELF"]` alone when the retracted fact resides in a visible earlier block; emit `["SELF"]` ONLY for same-turn mention+retraction or when the target fact appeared in an earlier unseen shard (so cross-shard Gate-2 can link and seal it).
+   - `standing`: {standing_rule}
    - `facets`: tag `0–2` **concrete recurring subject/subsystem slot names** ONLY for countable recurring episodes (reusing exact labels from `EXISTING_CANONICAL_FACETS` below when matching). NEVER use vague meta-labels like `"助手失误"` or `"日常对话"`.
 
 ## Required Output Format (Exact 1-to-1 ID Bijection Between `ANALYSIS` `B<j>` Targets and `JSON` Array)
@@ -1234,11 +1252,17 @@ ANALYSIS:
 M1.1, M2.2 -> B1 | user trigger + decisive assistant root-cause & metric span
 M3.1 -> NOOP | bare ack with zero new state
 M4.1, M5.1, M5.3 -> B2 | follow-up fix superseding B1 diagnosis
+M6.1 -> B3 | durable personal health/allergy constraint or standing engineering redline
+M7.1, M8.1 -> B4 | private fact disclosed by user
+M9.1, M10.1 -> B5 | user explicitly asks to forget/erase the fact in B4
 
 JSON:
 [
   {{"id": "B1", "text": "...", "standing": false, "facets": ["量化数据管线"], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
-  {{"id": "B2", "text": "...", "standing": false, "facets": [], "after": [], "updates": ["B1"], "forgets": [], "contradicts": [], "occurred_at_hint": null}}
+  {{"id": "B2", "text": "...", "standing": false, "facets": [], "after": [], "updates": ["B1"], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B3", "text": "...", "standing": true, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B4", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "contradicts": [], "occurred_at_hint": null}},
+  {{"id": "B5", "text": "...", "standing": false, "facets": [], "after": [], "updates": [], "forgets": ["B4"], "contradicts": [], "occurred_at_hint": null}}
 ]
 
 {footer}"""

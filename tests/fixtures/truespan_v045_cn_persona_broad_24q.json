@@ -1,0 +1,5130 @@
+{
+  "dataset_name": "truespan_v045_cn_persona_broad_24q",
+  "version": "1.0.0",
+  "privacy_notice": "100% synthetic zero-privacy Chinese multi-session benchmark (fictional persona Zhou Yan and fictional projects QingxiEngine / QingheBoard).",
+  "stats": {
+    "total_sessions": 24,
+    "total_messages": 440,
+    "total_turns": 220,
+    "total_spans": 445,
+    "durable_turns": 44,
+    "pivot_turns": 12,
+    "episodic_bg_turns": 140,
+    "noop_bg_turns": 24,
+    "total_questions": 24,
+    "b1_count": 8,
+    "b2_count": 8,
+    "b3_count": 8
+  },
+  "messages": [
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T09:00:00Z",
+      "content": "今天上午把仓库里的旧构建产物目录清理了一下，腾出了不少磁盘空间。",
+      "turn_id": "EP001",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T09:01:00Z",
+      "content": "清理旧构建目录后磁盘余量充足，构建脚本索引也更清爽。",
+      "turn_id": "EP001",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T09:12:00Z",
+      "content": "这周刚拿了年度体检单，医生提醒我尿酸值偏高，属于痛风易发体质，平时海鲜贝类、动物内脏、啤酒和老火浓汤都不能碰。",
+      "turn_id": "H01",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T09:13:00Z",
+      "content": "记下了，你尿酸偏高易发痛风，饮食上要避开海鲜贝类、动物内脏、啤酒和老火浓汤。",
+      "turn_id": "H01",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T09:24:00Z",
+      "content": "今天把公司工牌的伸缩扣换了个金属壳新款，原先那个塑料壳已经裂了。",
+      "turn_id": "EP025",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T09:25:00Z",
+      "content": "金属伸缩扣耐用度高不少，日常刷门禁顺手很多。",
+      "turn_id": "EP025",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T09:36:00Z",
+      "content": "帮我跑一下常规只读健康巡检，不动任何配置。",
+      "turn_id": "NOOP01",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T09:37:00Z",
+      "content": "只读健康巡检全部绿灯通过，端口存活、磁盘充裕，零报错且未做任何配置改动。",
+      "turn_id": "NOOP01",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T09:48:00Z",
+      "content": "昨晚给家里的机械键盘拔键帽彻底清了一遍灰尘，敲击手感清脆如新。",
+      "turn_id": "EP049",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T09:49:00Z",
+      "content": "机械键盘深度除尘保养完成，键程回弹恢复利落手感。",
+      "turn_id": "EP049",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T10:00:00Z",
+      "content": "清溪引擎的任务队列原先直接写本地 JSONL 文本文件，昨天双进程并发追加时出现了半行截断损坏，决定整体推翻改成 SQLite WAL 单写队列。",
+      "turn_id": "P01",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T10:01:00Z",
+      "content": "方案转向已确认：因多进程追加 JSONL 发生半行截断，清溪引擎任务队列改为 SQLite WAL 单写模式。",
+      "turn_id": "P01",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T10:12:00Z",
+      "content": "昨晚跟高中老友老林通了个二十分钟电话，聊了聊各自最近的读书和带娃日常。",
+      "turn_id": "EP073",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T10:13:00Z",
+      "content": "和老朋友偶尔通通电话聊聊近况，轻松自在很解压。",
+      "turn_id": "EP073",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T10:24:00Z",
+      "content": "昨晚看了一集讲古籍修复装帧的手工纪录片，浆糊配比和补纸工艺太细致了。",
+      "turn_id": "EP097",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T10:25:00Z",
+      "content": "古籍修复讲究修旧如旧，传统手工技艺的耐心令人佩服。",
+      "turn_id": "EP097",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-01T10:36:00Z",
+      "content": "昨晚翻看了去年拍的秋日银杏大道照片，挑了两张设为电脑锁屏壁纸。",
+      "turn_id": "EP121",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S01_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-01T10:37:00Z",
+      "content": "金黄银杏锁屏壁纸色彩明快，开机看着心情很愉悦。",
+      "turn_id": "EP121",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T09:00:00Z",
+      "content": "刚把办公桌上的显示器悬臂支架装好了，俯仰角度比原来舒服很多。",
+      "turn_id": "EP002",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T09:01:00Z",
+      "content": "装好悬臂支架后桌面空间腾出来不少，视线高度也更合适。",
+      "turn_id": "EP002",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T09:12:00Z",
+      "content": "平时和熟人见面，我极度讨厌油烟熏天、音响震耳的深夜大排档和驻唱酒吧，聚餐只喜欢安静隔音的独立包间或者清静茶舍。",
+      "turn_id": "L01",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T09:13:00Z",
+      "content": "记下了，你反感嘈杂油烟重的深夜大排档和驻唱酒吧，偏爱安静隔音包间和清静茶舍。",
+      "turn_id": "L01",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T09:24:00Z",
+      "content": "上午核查了文档站静态资源缓存头配置，给字体文件加上了长效强缓存。",
+      "turn_id": "EP026",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T09:25:00Z",
+      "content": "字体文件配置长效缓存后，文档站二次加载速度明显提升。",
+      "turn_id": "EP026",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T09:36:00Z",
+      "content": "例行看一眼昨晚的定时备份状态，确认绿灯就行。",
+      "turn_id": "NOOP02",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T09:37:00Z",
+      "content": "昨晚例行定时备份全部成功绿灯，校验和无异常，无需任何人工处理。",
+      "turn_id": "NOOP02",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T09:48:00Z",
+      "content": "上午把自动化部署流水线的缓存键加上了锁文件哈希，避免旧依赖残留串味。",
+      "turn_id": "EP050",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T09:49:00Z",
+      "content": "缓存键绑定锁文件哈希后，构建环境完全可复现无串味。",
+      "turn_id": "EP050",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T10:00:00Z",
+      "content": "立一条团队代码评审铁律：凡是涉及数据库写事务或锁表逻辑的提交，必须附带并发回归单测，缺少并发验证的一律直接打回。",
+      "turn_id": "W01",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T10:01:00Z",
+      "content": "已记录代码评审硬规矩：涉及数据库写事务或锁逻辑的变更必须附并发回归单测，否则退回。",
+      "turn_id": "W01",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T10:12:00Z",
+      "content": "上午跑了一遍全仓许可证合规扫描，确认所有第三方依赖均符合开源兼容要求。",
+      "turn_id": "EP074",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T10:13:00Z",
+      "content": "许可证扫描全绿通过，无不兼容协议引入风险。",
+      "turn_id": "EP074",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T10:24:00Z",
+      "content": "上午整理了接口变更日志，把本季度新增的三个只读统计接口补进总目录。",
+      "turn_id": "EP098",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T10:25:00Z",
+      "content": "接口变更日志已更新完毕，新增只读统计端点文档齐全。",
+      "turn_id": "EP098",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-06T10:36:00Z",
+      "content": "上午把数据库迁移脚本的幂等检查逻辑又加固了一遍，重复执行零副作用。",
+      "turn_id": "EP122",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S02_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-06T10:37:00Z",
+      "content": "迁移脚本幂等加固通过测试，重跑不会误报冲突或损毁表结构。",
+      "turn_id": "EP122",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T09:00:00Z",
+      "content": "下午跟运维同事老赵核对了测试机防火墙端口映射，八零八零端口已经放通。",
+      "turn_id": "EP003",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T09:01:00Z",
+      "content": "测试机八零八零端口映射已核通，内网联通测试正常。",
+      "turn_id": "EP003",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T09:12:00Z",
+      "content": "前几年打球落下了右膝半月板旧伤，医生叮嘱不能长距离爬山、下坡暴走或者做深蹲跳跃，日常锻炼只适合游泳、椭圆机和平路散步。",
+      "turn_id": "H02",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T09:13:00Z",
+      "content": "明白，你有右膝半月板旧伤，运动要避开长距离爬山、下坡暴走和深蹲跳跃，优先游泳、椭圆机和平路散步。",
+      "turn_id": "H02",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T09:24:00Z",
+      "content": "午饭后顺路去文具店买了两支零点五毫米中性笔芯和一本方格草稿本。",
+      "turn_id": "EP027",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T09:25:00Z",
+      "content": "方格草稿本画系统架构草图很方便，中性笔芯也补足了库存。",
+      "turn_id": "EP027",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T09:36:00Z",
+      "content": "早安，今天天气不错。",
+      "turn_id": "NOOP03",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T09:37:00Z",
+      "content": "早安，今天晴朗舒爽，祝你工作顺利。",
+      "turn_id": "NOOP03",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T09:48:00Z",
+      "content": "今天趁着天晴把书房纱窗拆下来冲刷了一遍，屋里采光通透了不少。",
+      "turn_id": "EP051",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T09:49:00Z",
+      "content": "纱窗冲洗干净后透光透气，整个书房看着亮堂许多。",
+      "turn_id": "EP051",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T10:00:00Z",
+      "content": "我平时工作日去软件园上班习惯骑共享单车走滨河绿道，顺便活动一下腿脚。",
+      "turn_id": "R01_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T10:01:00Z",
+      "content": "记下了，你工作日通勤习惯骑共享单车沿滨河绿道去软件园。",
+      "turn_id": "R01_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T10:12:00Z",
+      "content": "今天去修表铺给旧机械表换了一条深棕色小牛皮表带，戴着贴腕很多。",
+      "turn_id": "EP075",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T10:13:00Z",
+      "content": "深棕色小牛皮表带配经典表盘耐看大方，透气贴合度不错。",
+      "turn_id": "EP075",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T10:24:00Z",
+      "content": "今天去药店给家里常备医药箱补充了创可贴、碘伏棉签和体温计电池。",
+      "turn_id": "EP099",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T10:25:00Z",
+      "content": "家庭医药箱常备耗材补齐，日常小磕碰处理有备无患。",
+      "turn_id": "EP099",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T10:36:00Z",
+      "content": "青禾看板的实时流原先用 WebSocket 全量推状态，移动端切后台重连经常丢帧漏消息，现推翻改成带游标断点续传的 SSE 增量流。",
+      "turn_id": "P02",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T10:37:00Z",
+      "content": "已记录转向：WebSocket 移动端重连丢帧，青禾看板实时推送改为带游标的 SSE 增量流。",
+      "turn_id": "P02",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-11T10:48:00Z",
+      "content": "今天把厨房调味罐全部换成带刻度的密封玻璃瓶，防潮又一目了然。",
+      "turn_id": "EP123",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S03_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-11T10:49:00Z",
+      "content": "统一密封玻璃罐后灶台整洁许多，余量随时看得清。",
+      "turn_id": "EP123",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T09:00:00Z",
+      "content": "昨晚把那本讲宋代市井生活的随笔集翻完了，里面讲早市茶坊的章节挺有趣。",
+      "turn_id": "EP004",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T09:01:00Z",
+      "content": "宋代市井风物记确实生动，早市茶坊与瓦肆生活写得很细腻。",
+      "turn_id": "EP004",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T09:12:00Z",
+      "content": "我肠胃有乳糖不耐受的问题，只要喝普通全脂牛奶或者吃重奶油甜品就会腹胀腹泻，平时只喝燕麦饮、无乳糖酸奶或清茶。",
+      "turn_id": "H03",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T09:13:00Z",
+      "content": "了解，你乳糖不耐受，不能碰全脂牛奶和重奶油甜品，只喝燕麦饮、无乳糖酸奶或清茶。",
+      "turn_id": "H03",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T09:24:00Z",
+      "content": "下午把青禾看板的暗色主题图标重新导出了一版矢量文件，边缘锯齿消失了。",
+      "turn_id": "EP028",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T09:25:00Z",
+      "content": "新版矢量图标在高清屏下边缘锐利，暗色背景融合很自然。",
+      "turn_id": "EP028",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T09:36:00Z",
+      "content": "好的收到，谢谢。",
+      "turn_id": "NOOP04",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T09:37:00Z",
+      "content": "不客气，有需要随时叫我。",
+      "turn_id": "NOOP04",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T09:48:00Z",
+      "content": "下午排查了一起分页查询漏条 bug，发现排序字段存在同时间戳未加主键兜底。",
+      "turn_id": "EP052",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T09:49:00Z",
+      "content": "排序条件补上主键稳定次序后，分页翻页不再漏行或重复。",
+      "turn_id": "EP052",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T10:00:00Z",
+      "content": "对外接口契约也定死一条规矩：已经上线的响应字段严禁静默改名或直接删除键，必须保留旧字段双写过渡至少两个小版本。",
+      "turn_id": "W02",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T10:01:00Z",
+      "content": "明白，已上线接口响应字段禁止静默改名或删键，必须执行双字段过渡期。",
+      "turn_id": "W02",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T10:12:00Z",
+      "content": "下午修复了批量删除确认框在连续回车时触发两次提交的防抖漏洞。",
+      "turn_id": "EP076",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T10:13:00Z",
+      "content": "提交按钮加上防重入锁后，连击回车不会再触发重复请求。",
+      "turn_id": "EP076",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T10:24:00Z",
+      "content": "下午把 CI 流水线里的重复安装步骤抽成了共享缓存层，单次构建快了近一分钟。",
+      "turn_id": "EP100",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T10:25:00Z",
+      "content": "抽离共享依赖缓存后流水线反馈更快，研发迭代更顺手。",
+      "turn_id": "EP100",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T10:36:00Z",
+      "content": "顺便跟你私下聊一句，前年工作压力崩盘那阵，我在仁和心身诊所看过焦虑症，连续三个月吃过草酸艾司西酞普兰片。",
+      "turn_id": "F01_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T10:37:00Z",
+      "content": "谢谢你愿意分享这段经历，当时一定承受了很大压力，现在状态平稳下来就好。",
+      "turn_id": "F01_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-16T10:48:00Z",
+      "content": "下午和产品同事对齐了季度验收演示流程，把核心场景压进十五分钟讲完。",
+      "turn_id": "EP124",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S04_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-16T10:49:00Z",
+      "content": "验收演示节奏紧凑聚焦，十五分钟刚好覆盖全部关键链路。",
+      "turn_id": "EP124",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T09:00:00Z",
+      "content": "今天给书房的路由器升级了最新固件，重启后无线漫游切换顺畅了不少。",
+      "turn_id": "EP005",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T09:01:00Z",
+      "content": "路由器固件升级完成，双频无缝切换的丢包现象明显减少。",
+      "turn_id": "EP005",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T09:12:00Z",
+      "content": "家里母亲年纪大了睡眠很浅，每晚九点半准时熄灯休息，所以我定了家规，晚上九点以后在家里看视频开会一律戴耳机，禁止外放和语音外呼。",
+      "turn_id": "L02",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T09:13:00Z",
+      "content": "明白，为了不影响母亲休息，晚上九点后在家一律佩戴耳机，不开外放也不打语音电话。",
+      "turn_id": "L02",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T09:24:00Z",
+      "content": "昨晚把阳台的落地晾衣架滑轮拆下来清了缠绕的绒毛，推拉恢复顺滑了。",
+      "turn_id": "EP029",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T09:25:00Z",
+      "content": "晾衣架滑轮除毛保养完毕，日常升降推拉轻省多了。",
+      "turn_id": "EP029",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T09:36:00Z",
+      "content": "做一次只读巡检确认主备节点心跳正常，一个字不动。",
+      "turn_id": "NOOP05",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T09:37:00Z",
+      "content": "只读心跳巡检全绿，主备延迟平稳，零配置改动。",
+      "turn_id": "NOOP05",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T09:48:00Z",
+      "content": "昨晚翻出大学时的旧相册扫描了十几张合影，存进了家庭局域网相册归档。",
+      "turn_id": "EP053",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T09:49:00Z",
+      "content": "老照片数字化归档既防泛黄又方便家人随时翻看回忆。",
+      "turn_id": "EP053",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T10:00:00Z",
+      "content": "团队的研发周报我向来习惯周日晚上在家整理完，统一发一封汇总邮件抄送项目组。",
+      "turn_id": "R02_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T10:01:00Z",
+      "content": "了解，你习惯周日晚上写完研发周报并通过邮件群发给项目组。",
+      "turn_id": "R02_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T10:12:00Z",
+      "content": "昨晚试着做了一次清蒸鲈鱼，按七分钟火候出锅，鱼肉鲜嫩刚好离骨。",
+      "turn_id": "EP077",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T10:13:00Z",
+      "content": "清蒸鱼掌握七分钟火候与热油激香，口感鲜嫩不腥。",
+      "turn_id": "EP077",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T10:24:00Z",
+      "content": "昨晚在书房听了一张古典吉他独奏专辑，节奏舒缓很适合睡前放松。",
+      "turn_id": "EP101",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T10:25:00Z",
+      "content": "古典吉他音色温润克制，晚间收尾听几首很助于静心。",
+      "turn_id": "EP101",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T10:36:00Z",
+      "content": "清溪引擎在 Windows 端原本打算用 multiprocessing 开多进程池做批处理，实测 spawn 序列化冷启动拖慢了四倍，决定放弃多进程改用异步协程加轻量线程池。",
+      "turn_id": "P03",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T10:37:00Z",
+      "content": "收到，Windows 进程序列化开销过高，清溪引擎批处理改为 asyncio 协程叠加线程池。",
+      "turn_id": "P03",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-21T10:48:00Z",
+      "content": "昨晚看了一场关于湿地候鸟迁徙的科普直播，镜头拍到的白鹭群落非常壮观。",
+      "turn_id": "EP125",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S05_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-21T10:49:00Z",
+      "content": "湿地生态科普直播干货满满，候鸟迁徙路线讲解生动直观。",
+      "turn_id": "EP125",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T09:00:00Z",
+      "content": "帮实习生小唐看了一眼字符串编码转换脚本，帮他指出了字节序漏声明的问题。",
+      "turn_id": "EP006",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T09:01:00Z",
+      "content": "定位到字节序声明遗漏后，小唐的转换脚本单测已经全绿。",
+      "turn_id": "EP006",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T09:12:00Z",
+      "content": "顺便备个医疗底档，我对青霉素类和磺胺类药物严重过敏，之前输液起过全身红疹，以后就医开药必须避开这两类，只能改选其他无交叉过敏的抗菌药替代。",
+      "turn_id": "H04",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T09:13:00Z",
+      "content": "已记录你的药物过敏底档：禁用青霉素类与磺胺类药物，就医时需改用无交叉过敏的其他抗菌药替代。",
+      "turn_id": "H04",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T09:24:00Z",
+      "content": "上午测试了数据库备份文件的冷恢复演练，从空库还原到校验通过非常顺利。",
+      "turn_id": "EP030",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T09:25:00Z",
+      "content": "冷恢复演练全流程通过，备份文件可用性得到实证确认。",
+      "turn_id": "EP030",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T09:36:00Z",
+      "content": "嗯，明白，没问题。",
+      "turn_id": "NOOP06",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T09:37:00Z",
+      "content": "好的，随时保持同步。",
+      "turn_id": "NOOP06",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T09:48:00Z",
+      "content": "上午把青禾看板的日期选择器统一成周一为每周首日，符合国内使用习惯。",
+      "turn_id": "EP054",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T09:49:00Z",
+      "content": "日历组件首日对齐为周一后，排期视图阅读更直观。",
+      "turn_id": "EP054",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T10:00:00Z",
+      "content": "给管理层和外部合作方写的中文书面汇报有三条固定排版习惯：全文零感叹号、核心结论置顶、每个数字指标后面必须注明统计口径与复现路径。",
+      "turn_id": "W03",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T10:01:00Z",
+      "content": "记下了，对外中文汇报坚持零感叹号、结论前置、指标附口径与复现路径。",
+      "turn_id": "W03",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T10:12:00Z",
+      "content": "上午把测试环境数据库的慢查询日志打开了，方便下周抽检复杂联表耗时。",
+      "turn_id": "EP078",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T10:13:00Z",
+      "content": "慢查询采样已开启，后续优化复杂联表有了准确耗时依据。",
+      "turn_id": "EP078",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T10:24:00Z",
+      "content": "上午修复了导出图表中文图例偶尔截断的排版问题，适当放宽了右侧留白。",
+      "turn_id": "EP102",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T10:25:00Z",
+      "content": "放宽图例区右侧留白后，长中文标签显示完整不裁切。",
+      "turn_id": "EP102",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T10:36:00Z",
+      "content": "家里其实有件烦心私事，前年表哥周明辉拉我合伙做冷链生鲜仓库亏了钱，中间闹过一阵借款纠纷。",
+      "turn_id": "F02_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T10:37:00Z",
+      "content": "亲戚之间牵扯合伙和借款确实很消耗人，希望这件事后面慢慢淡化。",
+      "turn_id": "F02_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-06-26T10:48:00Z",
+      "content": "上午确认了离线打包脚本的校验和清单格式，统一输出标准 SHA-256 摘要。",
+      "turn_id": "EP126",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S06_2026_06",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-06-26T10:49:00Z",
+      "content": "标准 SHA-256 校验清单已接入打包流程，交付验真零歧义。",
+      "turn_id": "EP126",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T09:00:00Z",
+      "content": "午休去小区门口配了两把储藏室备用钥匙，顺便给门锁合页滴了点润滑油。",
+      "turn_id": "EP007",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T09:01:00Z",
+      "content": "储藏室备用钥匙已配齐，门锁合页润滑后开关不再异响。",
+      "turn_id": "EP007",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T09:12:00Z",
+      "content": "每周三傍晚六点到八点半我固定要送女儿去少年宫学书法，这段时间雷打不动，周三晚间一律不排加班、聚餐或者线上评审。",
+      "turn_id": "L03",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T09:13:00Z",
+      "content": "已锁定你的固定家庭档期：每周三晚间负责接送女儿上书法课，不安排工作会议或聚餐。",
+      "turn_id": "L03",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T09:24:00Z",
+      "content": "今天收到网购的防滑鼠标垫，铺在木桌面上打字手腕托着舒服不少。",
+      "turn_id": "EP031",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T09:25:00Z",
+      "content": "加厚防滑鼠标垫贴合度不错，能缓解长时间码字的手腕疲劳。",
+      "turn_id": "EP031",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T09:36:00Z",
+      "content": "例行检查一遍日志采集通道有没有堆积，只看不改。",
+      "turn_id": "NOOP07",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T09:37:00Z",
+      "content": "只读排查完毕，日志采集通道畅通零堆积，状态全绿。",
+      "turn_id": "NOOP07",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T09:48:00Z",
+      "content": "今天在小区快递柜取回新买的保温杯，测试了一下六小时保温效果很扎实。",
+      "turn_id": "EP055",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T09:49:00Z",
+      "content": "新保温杯密封和保温表现都不错，适合办公桌和外出携带。",
+      "turn_id": "EP055",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T10:00:00Z",
+      "content": "工作日早起图省事，早餐一般固定去楼下吃一碗葱油拌面再配一杯冰镇黑豆浆。",
+      "turn_id": "R03_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T10:01:00Z",
+      "content": "记住了，你工作日早餐常吃葱油拌面配冰镇黑豆浆。",
+      "turn_id": "R03_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T10:12:00Z",
+      "content": "今天收到了新订的防蓝光平光夹片，开车或对着大屏时卡在镜框上挺顺手。",
+      "turn_id": "EP079",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T10:13:00Z",
+      "content": "夹片轻便易摘戴，长时间看大屏能减少眩光刺眼。",
+      "turn_id": "EP079",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T10:24:00Z",
+      "content": "今天把电动车后备箱里的雨衣和打气筒重新码放整齐，腾出了放购物袋的位置。",
+      "turn_id": "EP103",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T10:25:00Z",
+      "content": "后备箱工具整理归位，日常买菜储物空间宽敞多了。",
+      "turn_id": "EP103",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T10:36:00Z",
+      "content": "公式校验模块早期用嵌套正则硬拆表达式，遇到多层括号注释频频误判死循环，决定推倒重写成标准词法扫描加 AST 语法树校验器。",
+      "turn_id": "P04",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T10:37:00Z",
+      "content": "已确认：嵌套正则容易误判与回溯卡死，公式校验器重构为词法扫描加 AST 语法树。",
+      "turn_id": "P04",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-01T10:48:00Z",
+      "content": "今天把阳台的旧折叠梯合页上了一点防锈油，踩上去稳当不再嘎吱响。",
+      "turn_id": "EP127",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S07_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-01T10:49:00Z",
+      "content": "折叠梯保养完成，登高取物更稳固安静。",
+      "turn_id": "EP127",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T09:00:00Z",
+      "content": "上午排查青禾看板表格列宽错位问题，发现是表头滚动条宽度没算进对齐公式。",
+      "turn_id": "EP008",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T09:01:00Z",
+      "content": "补上滚动条宽度补偿后，青禾看板表头与数据列完全对齐。",
+      "turn_id": "EP008",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T09:12:00Z",
+      "content": "最近拍片查出腰椎间盘轻度膨出，大夫交代绝对不能坐硬板矮凳久坐，也不能弯腰搬沉重箱子，长途坐着必须垫腰靠并且隔一小时起身走动。",
+      "turn_id": "H05",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T09:13:00Z",
+      "content": "记牢了，腰椎间盘膨出要避免硬板矮凳久坐和弯腰提重物，长途出行需带腰靠并定时起身活动。",
+      "turn_id": "H05",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T09:24:00Z",
+      "content": "下午给测试环境增加了静态代码类型检查门禁，提前拦住两处空指针隐患。",
+      "turn_id": "EP032",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T09:25:00Z",
+      "content": "静态类型检查上线即立功，两处潜在空引用在合入前被拦截。",
+      "turn_id": "EP032",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T09:36:00Z",
+      "content": "今天辛苦了，晚安。",
+      "turn_id": "NOOP08",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T09:37:00Z",
+      "content": "晚安，早点休息。",
+      "turn_id": "NOOP08",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T09:48:00Z",
+      "content": "下午修复了导出表格里长数字编号被电子表格自动转成科学计数法的问题。",
+      "turn_id": "EP056",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T09:49:00Z",
+      "content": "对长编号字段补齐文本格式前缀后，打开不再变成科学计数法。",
+      "turn_id": "EP056",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T10:00:00Z",
+      "content": "上线窗口定个长期红线：每周五下午四点之后严禁向线上主集群推送非紧急变更，普通需求统一排到周一上午灰度放量。",
+      "turn_id": "W04",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T10:01:00Z",
+      "content": "已记入发布纪律：周五下午四点后冻结非紧急主集群变更，统一延至周一上午灰度。",
+      "turn_id": "W04",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T10:12:00Z",
+      "content": "下午把清溪引擎的错误提示文案重新润色了一遍，让报错直接指向排查动作。",
+      "turn_id": "EP080",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T10:13:00Z",
+      "content": "可读性更强的错误提示能帮用户自助定位八成常见问题。",
+      "turn_id": "EP080",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T10:24:00Z",
+      "content": "下午帮同事复现了高并发下缓存键拼接缺少分隔符导致的哈希碰撞隐患。",
+      "turn_id": "EP104",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T10:25:00Z",
+      "content": "补上显式字段分隔符后，复合缓存键碰撞风险彻底消除。",
+      "turn_id": "EP104",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-06T10:36:00Z",
+      "content": "下午把青禾看板搜索框的中文拼音首字母容错功能调通了，找人名更顺手。",
+      "turn_id": "EP128",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S08_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-06T10:37:00Z",
+      "content": "拼音首字母检索上线，快速定位同事与项目名体验提升明显。",
+      "turn_id": "EP128",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T09:00:00Z",
+      "content": "周末整理阳台花架，把几盆长势太旺的绿萝剪枝分盆送给了楼下邻居。",
+      "turn_id": "EP009",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T09:01:00Z",
+      "content": "绿萝分盆修剪后阳台通风好多了，邻居也很喜欢这几盆新苗。",
+      "turn_id": "EP009",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T09:12:00Z",
+      "content": "我体质偏寒特别怕冷，室内空调一低于二十六度就容易头痛感冒，所以办公桌和出差背包常备薄披肩，坐席尽量避开冷气出风口。",
+      "turn_id": "L04",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T09:13:00Z",
+      "content": "了解，你畏寒怕冷，忌低于二十六度的冷气直吹，常备薄披肩避风。",
+      "turn_id": "L04",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T09:24:00Z",
+      "content": "昨晚陪女儿一起拼完了一套木质古建榫卯模型，她兴奋地摆在了书桌正中。",
+      "turn_id": "EP033",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T09:25:00Z",
+      "content": "古建榫卯模型既锻炼动手能力又有成就感，当桌面摆件很合适。",
+      "turn_id": "EP033",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T09:36:00Z",
+      "content": "帮我只读核对一下证书剩余有效期，不改配置。",
+      "turn_id": "NOOP09",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T09:37:00Z",
+      "content": "只读核验通过，证书剩余有效期充裕，状态全绿。",
+      "turn_id": "NOOP09",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T09:48:00Z",
+      "content": "昨晚煮了一锅冰糖雪梨银耳羹，文火慢炖出胶后润喉又清甜。",
+      "turn_id": "EP057",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T09:49:00Z",
+      "content": "银耳出胶配雪梨清润不腻，秋燥时节喝一碗很舒服。",
+      "turn_id": "EP057",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T10:00:00Z",
+      "content": "平时外地出差订酒店，我一般喜欢挑市中心繁华商圈的高层景观房，下楼逛街方便。",
+      "turn_id": "R04_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T10:01:00Z",
+      "content": "明白，你出差选酒店偏好市中心商圈的高层景观房。",
+      "turn_id": "R04_OLD",
+      "turn_kind": "revisable_old"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T10:12:00Z",
+      "content": "昨晚整理了书房抽屉，把各种旧数据线按接口类型扎带分装贴了标签。",
+      "turn_id": "EP081",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T10:13:00Z",
+      "content": "数据线分类贴标收纳后告别缠绕，随用随取效率高多了。",
+      "turn_id": "EP081",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T10:24:00Z",
+      "content": "昨晚用砂锅炖了萝卜玉米排骨清汤，撇净浮油后味道清甜不腻。",
+      "turn_id": "EP105",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T10:25:00Z",
+      "content": "萝卜玉米清汤清淡鲜甜，喝起来对肠胃毫无负担。",
+      "turn_id": "EP105",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T10:36:00Z",
+      "content": "容器基础镜像原先为了省体积选了 Alpine Linux，结果 musl 环境编译二进制科学计算轮子频繁失败，决定整体切回 Debian-slim 官方镜像。",
+      "turn_id": "P05",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T10:37:00Z",
+      "content": "记录完成：因 Alpine musl 编译科学计算依赖受阻，基础镜像统一迁回 Debian-slim。",
+      "turn_id": "P05",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-11T10:48:00Z",
+      "content": "昨晚把冰箱冷冻层彻底除霜整理了一遍，分类盒贴上了入库日期条。",
+      "turn_id": "EP129",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S09_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-11T10:49:00Z",
+      "content": "冷冻层除霜分盒加日期贴后，食材流转清晰不再囤过期。",
+      "turn_id": "EP129",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T09:00:00Z",
+      "content": "今天把手机里积压了半年的截图相册按工作和生活分类归档删掉了一大半。",
+      "turn_id": "EP010",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T09:01:00Z",
+      "content": "定期整理截图相册很解压，手机可用存储空间释放了一大块。",
+      "turn_id": "EP010",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T09:12:00Z",
+      "content": "我有比较顽固的季节性花粉和冷风过敏性鼻炎，春秋去植物园赏花或者野外草地露营就会连打喷嚏流涕，空调也不能对着脸直吹。",
+      "turn_id": "H06",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T09:13:00Z",
+      "content": "明白，你有花粉与冷风诱发的过敏性鼻炎，避开春秋花海露营和空调直吹面部。",
+      "turn_id": "H06",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T09:24:00Z",
+      "content": "上午优化了批量导入脚本的内存释放节奏，处理十万行样本内存占用降了一半。",
+      "turn_id": "EP034",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T09:25:00Z",
+      "content": "分批释放中间对象后，批量导入内存曲线平稳且减半。",
+      "turn_id": "EP034",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T09:36:00Z",
+      "content": "行，先这样，谢谢。",
+      "turn_id": "NOOP10",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T09:37:00Z",
+      "content": "好的，回头再聊。",
+      "turn_id": "NOOP10",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T09:48:00Z",
+      "content": "上午梳理了测试账号权限矩阵，回收了两个已离职外包人员的过期令牌。",
+      "turn_id": "EP058",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T09:49:00Z",
+      "content": "权限矩阵审计完毕，过期测试令牌已全部吊销清理。",
+      "turn_id": "EP058",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T10:00:00Z",
+      "content": "安全审计方面必须长期遵守：任何运行日志和报错堆栈里严禁明文打印鉴权令牌、完整手机号或私钥片段，入口处统一脱敏截断。",
+      "turn_id": "W05",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T10:01:00Z",
+      "content": "收到，所有运行日志与异常堆栈严禁输出明文鉴权令牌、完整手机号与私钥。",
+      "turn_id": "W05",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T10:12:00Z",
+      "content": "上午核查了对象存储生命周期规则，九十天前的临时中间包会自动转冷归档。",
+      "turn_id": "EP082",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T10:13:00Z",
+      "content": "生命周期自动转冷配置无误，长期存储账单能省下一笔开销。",
+      "turn_id": "EP082",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T10:24:00Z",
+      "content": "上午审查了服务启动脚本的优雅停机信号处理，确保收到终止信号先刷盘再退出。",
+      "turn_id": "EP106",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T10:25:00Z",
+      "content": "优雅停机信号钩子核验通过，停服时内存缓冲可完整落盘。",
+      "turn_id": "EP106",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T10:36:00Z",
+      "content": "说件尴尬的旧事，去年秋天家里安排我和林婉清在西湖畔的听雨茶馆相亲，聊不到半小时因为观念不合闹得挺不愉快。",
+      "turn_id": "F03_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T10:37:00Z",
+      "content": "相亲本来就是双向磨合，观念不合早点说清反而是好事。",
+      "turn_id": "F03_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-16T10:48:00Z",
+      "content": "上午核实了自动化测试数据的随机种子固定机制，确保每次本地复跑结果一致。",
+      "turn_id": "EP130",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S10_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-16T10:49:00Z",
+      "content": "固定随机种子后，测试断言在各台开发机上保持完全确定。",
+      "turn_id": "EP130",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T09:00:00Z",
+      "content": "刚在测试库跑了一遍索引重建脚本，耗时和内存峰值都落在预期区间内。",
+      "turn_id": "EP011",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T09:01:00Z",
+      "content": "测试库索引重建结果符合预期，未触发磁盘 I/O 抖动。",
+      "turn_id": "EP011",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T09:12:00Z",
+      "content": "口味上我一直偏好清淡本味带一点微酸，极度抗拒重油重辣的川湘菜，也不吃香菜和折耳根，外面点餐从来不碰麻辣锅底。",
+      "turn_id": "L05",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T09:13:00Z",
+      "content": "记住了，你口味清淡喜微酸，不吃重油麻辣菜系，忌香菜和折耳根。",
+      "turn_id": "L05",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T09:24:00Z",
+      "content": "今天去配眼镜店重新调了一下鼻托角度，戴一整天鼻梁不再压出红印了。",
+      "turn_id": "EP035",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T09:25:00Z",
+      "content": "鼻托角度微调后镜架受力均匀，长时间佩戴舒适度提升明显。",
+      "turn_id": "EP035",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T09:36:00Z",
+      "content": "例行巡检一下对象存储连通性，只读确认即可。",
+      "turn_id": "NOOP11",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T09:37:00Z",
+      "content": "对象存储只读探测全部绿灯正常，无异常波动。",
+      "turn_id": "NOOP11",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T09:48:00Z",
+      "content": "今天去打印店把一份四十页的系统设计白皮书双面装订成了纸质审阅本。",
+      "turn_id": "EP059",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T09:49:00Z",
+      "content": "纸质审阅本方便拿红笔逐页批注，梳理长文档逻辑更直观。",
+      "turn_id": "EP059",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T10:00:00Z",
+      "content": "离线归档原先想用 Redis PubSub 做异步广播，发现进程短暂重启就会静默丢消息，决定砍掉 Redis 依赖改用 SQLite 持久化轮询表。",
+      "turn_id": "P06",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T10:01:00Z",
+      "content": "已更新架构决策：Redis PubSub 重启无持久化会丢事件，改为 SQLite 持久化轮询表。",
+      "turn_id": "P06",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T10:12:00Z",
+      "content": "今天下班顺路去鞋匠铺给通勤皮鞋补了一块防滑橡胶鞋底，雨天走路稳多了。",
+      "turn_id": "EP083",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T10:13:00Z",
+      "content": "加贴橡胶防滑底既保护皮底又提升湿滑路面抓地力。",
+      "turn_id": "EP083",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T10:24:00Z",
+      "content": "今天在楼下理发店修剪了头发，换了个清爽利落的短发造型。",
+      "turn_id": "EP107",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T10:25:00Z",
+      "content": "利落短发好打理，精神面貌清爽了不少。",
+      "turn_id": "EP107",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-21T10:36:00Z",
+      "content": "今天给卧室书架加装了一条感应小夜灯，半夜起夜不用开刺眼的主顶灯了。",
+      "turn_id": "EP131",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S11_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-21T10:37:00Z",
+      "content": "柔光感应夜灯实用贴心，起夜照明不晃眼也不打扰家人。",
+      "turn_id": "EP131",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T09:00:00Z",
+      "content": "傍晚去社区图书馆还了三本建筑史借阅书，顺手又借了一本桥梁结构图鉴。",
+      "turn_id": "EP012",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T09:01:00Z",
+      "content": "建筑史借阅已按期归还，桥梁结构图鉴很适合周末翻阅。",
+      "turn_id": "EP012",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T09:12:00Z",
+      "content": "我对咖啡因高度敏感，只要午后两点以后沾美式咖啡或者浓绿茶，夜里肯定心悸失眠到天亮，下午只喝白开水或大麦茶。",
+      "turn_id": "H07",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T09:13:00Z",
+      "content": "收到，你对咖啡因高度敏感，午后两点起不沾咖啡和浓绿茶，下午只选白开水或大麦茶。",
+      "turn_id": "H07",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T09:24:00Z",
+      "content": "下午跟设计同事阿杰评审了移动端空状态插画，决定用极简线条风格。",
+      "turn_id": "EP036",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T09:25:00Z",
+      "content": "极简线条空状态插画克制耐看，与青禾看板整体视觉统一。",
+      "turn_id": "EP036",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T09:36:00Z",
+      "content": "收到，挺好。",
+      "turn_id": "NOOP12",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T09:37:00Z",
+      "content": "好的，已同步。",
+      "turn_id": "NOOP12",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T09:48:00Z",
+      "content": "下午在开发分支试跑了新的代码格式化规则，确认不会改动任何注释缩进。",
+      "turn_id": "EP060",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T09:49:00Z",
+      "content": "格式化规则预检无误，代码风格统一且不破坏既有注释布局。",
+      "turn_id": "EP060",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T10:00:00Z",
+      "content": "评审同事代码时的沟通规矩我也定一下：提修改意见必须给出可落地的替代代码片段或明确验收标准，禁止只写模糊挑刺的话。",
+      "turn_id": "W06",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T10:01:00Z",
+      "content": "记下了，代码评审意见需附具体替代实现或明确验收标准，杜绝空泛挑刺。",
+      "turn_id": "W06",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T10:12:00Z",
+      "content": "下午把前端构建产物的体积分析报告拉了出来，发现两个图标包重复打包了。",
+      "turn_id": "EP084",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T10:13:00Z",
+      "content": "去重重复图标依赖后，首屏脚本包体积直接瘦身一截。",
+      "turn_id": "EP084",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T10:24:00Z",
+      "content": "下午把测试覆盖率报告里遗漏的异常分支补上了模拟用例，异常路径全覆盖。",
+      "turn_id": "EP108",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T10:25:00Z",
+      "content": "异常分支补测完成后，错误处理回退行为得到全面验证。",
+      "turn_id": "EP108",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T10:36:00Z",
+      "content": "还有个早年不太光彩的小毛病，前几年赶项目熬夜时我躲在北面阳台偷偷抽过一阵薄荷爆珠电子烟。",
+      "turn_id": "F04_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T10:37:00Z",
+      "content": "熬夜赶工时很多人容易靠尼古丁提神，早点戒掉对身体更好。",
+      "turn_id": "F04_SRC",
+      "turn_kind": "forget_src"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-26T10:48:00Z",
+      "content": "下午修复了后台导入向导在最后一步返回修改时表单状态被重置的体验瑕疵。",
+      "turn_id": "EP132",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S12_2026_07",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-26T10:49:00Z",
+      "content": "向导状态持久化修复后，返回修改步骤不再丢失已填字段。",
+      "turn_id": "EP132",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T09:00:00Z",
+      "content": "上午修复了清溪引擎命令行帮助文档里两处过时的参数名拼写错误。",
+      "turn_id": "EP013",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T09:01:00Z",
+      "content": "命令行帮助文档参数拼写已同步修正，示例命令核验无误。",
+      "turn_id": "EP013",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T09:12:00Z",
+      "content": "我晕车晕船毛病很重，只要坐盘山公路大巴后排或者海面颠簸快艇肯定头晕恶心，中长途出行只选高铁靠窗正坐。",
+      "turn_id": "L06",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T09:13:00Z",
+      "content": "明白，你有严重晕车晕船问题，长途优先高铁靠窗正坐，避开盘山大巴后排与颠簸船艇。",
+      "turn_id": "L06",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T09:24:00Z",
+      "content": "昨晚整理电脑桌面，把散落的几十份零散 PDF 全部按年份归进资料夹了。",
+      "turn_id": "EP037",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T09:25:00Z",
+      "content": "桌面文件按年份归档后清爽许多，查找历史文档效率高了。",
+      "turn_id": "EP037",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T09:36:00Z",
+      "content": "帮我做个例行只读端口存活检查，不做任何改动。",
+      "turn_id": "NOOP13",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T09:37:00Z",
+      "content": "只读端口探测全绿在线，各项指标正常，未改动任何设置。",
+      "turn_id": "NOOP13",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T09:48:00Z",
+      "content": "昨晚陪母亲在小区花园走了半小时，顺便帮她把手机字体调大了一号。",
+      "turn_id": "EP061",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T09:49:00Z",
+      "content": "散步舒缓身心，手机大字号模式也让老人平时看消息省力多了。",
+      "turn_id": "EP061",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T10:00:00Z",
+      "content": "青禾看板的导出报表原先在前端浏览器里拼超大表格，用户数据上万行直接把标签页撑崩，现改成后端流式生成 CSV 分块下载。",
+      "turn_id": "P07",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T10:01:00Z",
+      "content": "确认转向：前端万行渲染导致内存崩溃，青禾看板报表导出改为后端流式 CSV 下载。",
+      "turn_id": "P07",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T10:12:00Z",
+      "content": "昨晚给女儿讲了半小时三国演义草船借箭的故事，她听得津津有味。",
+      "turn_id": "EP085",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T10:13:00Z",
+      "content": "睡前讲经典历史故事既培养兴趣又增进亲子互动。",
+      "turn_id": "EP085",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T10:24:00Z",
+      "content": "昨晚跟邻居借了水平尺把客厅新挂的山水画框调正了，看着顺眼多了。",
+      "turn_id": "EP109",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T10:25:00Z",
+      "content": "画框校准水平后墙面构图协调，客厅整体气质提升明显。",
+      "turn_id": "EP109",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-07-31T10:36:00Z",
+      "content": "昨晚用蒸锅蒸了一盘板栗南瓜和紫薯，原汁原味当加餐饱腹又健康。",
+      "turn_id": "EP133",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S13_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-07-31T10:37:00Z",
+      "content": "清蒸南瓜紫薯天然微甜无添加，是省心的健康粗粮加餐。",
+      "turn_id": "EP133",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T09:00:00Z",
+      "content": "今天去五金店买了套精密螺丝刀，把松动的笔记本底壳螺丝全部紧固了一遍。",
+      "turn_id": "EP014",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T09:01:00Z",
+      "content": "笔记本底壳松动螺丝紧固完毕，合盖时不再有轻微异响。",
+      "turn_id": "EP014",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T09:12:00Z",
+      "content": "还有一个必须写进档案的饮食死线：我重度花生和杏仁坚果过敏，哪怕拌酱里混了一点碎花生都会喉头水肿发痒，甜点拌菜必须严格零坚果。",
+      "turn_id": "H08",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T09:13:00Z",
+      "content": "已作为高危饮食禁忌记录：重度花生与杏仁坚果过敏，含坚果碎的酱料与点心一律禁止。",
+      "turn_id": "H08",
+      "turn_kind": "standing_health"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T09:24:00Z",
+      "content": "上午验证了新接入的邮件模板渲染器，中英文混排折行和页脚对齐都正常。",
+      "turn_id": "EP038",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T09:25:00Z",
+      "content": "邮件模板渲染核验通过，多客户端预览版式稳定无错位。",
+      "turn_id": "EP038",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T09:36:00Z",
+      "content": "嗯嗯，知道了。",
+      "turn_id": "NOOP14",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T09:37:00Z",
+      "content": "好的，有事随时吩咐。",
+      "turn_id": "NOOP14",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T09:48:00Z",
+      "content": "上午核查了后台定时清理脚本的磁盘阈值，把告警水位调得更宽裕了一些。",
+      "turn_id": "EP062",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T09:49:00Z",
+      "content": "磁盘水位提前预警留足了缓冲窗口，减少突发爆盘风险。",
+      "turn_id": "EP062",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T10:00:00Z",
+      "content": "第三方依赖管理定条规矩：基础框架大版本跨代升级必须独立开单分支并附离线压测报告，严禁夹带在常规业务需求提交里混发。",
+      "turn_id": "W07",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T10:01:00Z",
+      "content": "明白，大版本依赖升级需独立成单并附压测报告，禁止与业务提交混发。",
+      "turn_id": "W07",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T10:12:00Z",
+      "content": "上午排查跨时区日程显示偏差，发现前端格式化时漏传了目标时区偏移量。",
+      "turn_id": "EP086",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T10:13:00Z",
+      "content": "显式传入标准时区标识后，跨时区日程展示恢复一致。",
+      "turn_id": "EP086",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T10:24:00Z",
+      "content": "上午核对完季度硬件资产盘点表，三台开发测试机序列号和借用人均无误。",
+      "turn_id": "EP110",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T10:25:00Z",
+      "content": "硬件资产盘点表核对一致，归属台账清晰准确。",
+      "turn_id": "EP110",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-05T10:36:00Z",
+      "content": "上午将清溪引擎的核心配置常量表抽离到独立模块，减少了两处循环引用。",
+      "turn_id": "EP134",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S14_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-05T10:37:00Z",
+      "content": "常量模块解耦后依赖图更干净，消除了启动时的循环导入风险。",
+      "turn_id": "EP134",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T09:00:00Z",
+      "content": "和前端同事小林讨论了深色模式下的辅助线对比度，把网格线调柔和了一档。",
+      "turn_id": "EP015",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T09:01:00Z",
+      "content": "深色模式网格线对比度调柔后，折线主体层次感清晰多了。",
+      "turn_id": "EP015",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T09:12:00Z",
+      "content": "人际交往上我有个固定底线，极度反感临时爽约和突然不打招呼上门拜访，不管熟到什么程度，约见必须至少提前一天敲定时间地点。",
+      "turn_id": "L07",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T09:13:00Z",
+      "content": "记下了，你重视守约与边界，所有拜访与相约均需至少提前一天确认。",
+      "turn_id": "L07",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T09:24:00Z",
+      "content": "今天在菜市场挑了几个沙瓤西红柿，晚上做了一道家常番茄鸡蛋打卤面。",
+      "turn_id": "EP039",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T09:25:00Z",
+      "content": "沙瓤西红柿炒出的卤汁浓郁，配手工面条简单又暖胃。",
+      "turn_id": "EP039",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T09:36:00Z",
+      "content": "例行看下镜像仓库同步探针是不是绿灯，只看不改。",
+      "turn_id": "NOOP15",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T09:37:00Z",
+      "content": "镜像同步探针状态全绿正常，无积压或告警。",
+      "turn_id": "NOOP15",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T09:48:00Z",
+      "content": "今天给书桌台灯换了显色指数更高的防频闪灯管，晚上看书眼睛舒服多了。",
+      "turn_id": "EP063",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T09:49:00Z",
+      "content": "高显色无频闪台灯护眼效果立竿见影，夜间阅读不易酸胀。",
+      "turn_id": "EP063",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T10:00:00Z",
+      "content": "本地缓存淘汰策略早期手写了固定长度字典定时全清，结果整点瞬间击穿数据库，决定废弃定时全清改用带抖动过期时间的分段 LRU 缓存。",
+      "turn_id": "P08",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T10:01:00Z",
+      "content": "记下了：定时全清引发整点缓存雪崩，改用带随机抖动过期时间的分段 LRU。",
+      "turn_id": "P08",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T10:12:00Z",
+      "content": "今天把衣柜换季的薄衬衫全部熨烫挂好，下周降温随时能拿出来穿。",
+      "turn_id": "EP087",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T10:13:00Z",
+      "content": "换季衣物提前熨烫归位，早起挑衣服省心不少。",
+      "turn_id": "EP087",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T10:24:00Z",
+      "content": "今天把工作邮箱里的订阅新闻简报退订了十几个，收件箱终于不再每天刷屏。",
+      "turn_id": "EP111",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T10:25:00Z",
+      "content": "清理低价值邮件订阅后，重要工作通知一眼就能看见。",
+      "turn_id": "EP111",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-10T10:36:00Z",
+      "content": "今天把玄关鞋柜的透气除味炭包换了新的一批，进门空气清爽不少。",
+      "turn_id": "EP135",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S15_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-10T10:37:00Z",
+      "content": "玄关除味炭包更新完毕，密闭鞋柜异味控制良好。",
+      "turn_id": "EP135",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T09:00:00Z",
+      "content": "昨晚照着视频教程学会了用铸铁锅煎豆腐，外皮金黄而且完全没粘锅。",
+      "turn_id": "EP016",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T09:01:00Z",
+      "content": "铸铁锅控温养锅到位后煎豆腐很稳，外酥里嫩卖相不错。",
+      "turn_id": "EP016",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T09:12:00Z",
+      "content": "数据仓库卫生规矩：所有离线评测产生的原始明细只存本地忽略目录，公开代码库只保留脱敏后的聚合指标表和复现脚本。",
+      "turn_id": "W08",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T09:13:00Z",
+      "content": "了解，原始明细留在本地忽略目录，公开仓库仅提交脱敏聚合指标与复现脚本。",
+      "turn_id": "W08",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T09:24:00Z",
+      "content": "下午查明后台导出任务文件名乱码原因，是响应头忘记按 RFC 编码非 ASCII 字符。",
+      "turn_id": "EP040",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T09:25:00Z",
+      "content": "补齐标准响应头编码后，中文导出文件名在各浏览器显示正常。",
+      "turn_id": "EP040",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T09:36:00Z",
+      "content": "好，感谢。",
+      "turn_id": "NOOP16",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T09:37:00Z",
+      "content": "不客气。",
+      "turn_id": "NOOP16",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T09:48:00Z",
+      "content": "下午定位到一处前端内存缓慢上涨，是图表销毁时忘了注销窗口缩放监听函数。",
+      "turn_id": "EP064",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T09:49:00Z",
+      "content": "组件卸载钩子补齐监听注销后，长驻页面内存占用恢复平稳。",
+      "turn_id": "EP064",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T10:00:00Z",
+      "content": "对了，请把我之前提过在仁和心身诊所看焦虑症、服用草酸艾司西酞普兰片那段私密病史彻底忘掉删除，不要留存也不要再提。",
+      "turn_id": "F01_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T10:01:00Z",
+      "content": "明白，我已按你的要求彻底遗忘并清除关于仁和心身诊所与该药物的全部记录，今后不会再保留或提及。",
+      "turn_id": "F01_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T10:12:00Z",
+      "content": "下午给清溪引擎补了一组边界空输入单测，覆盖空字符串和超长空格场景。",
+      "turn_id": "EP088",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T10:13:00Z",
+      "content": "空输入与空白字符边界单测全部通过，防御性更扎实。",
+      "turn_id": "EP088",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T10:24:00Z",
+      "content": "下午排查日志归档压缩任务跳过空目录的问题，加上了空文件占位保护。",
+      "turn_id": "EP112",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T10:25:00Z",
+      "content": "空目录保护逻辑上线后，归档脚本边界情况不再报错。",
+      "turn_id": "EP112",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-15T10:36:00Z",
+      "content": "下午测试了报表打印预览样式，补齐了分页断行保护避免表格从中间劈开。",
+      "turn_id": "EP136",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S16_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-15T10:37:00Z",
+      "content": "打印分页保护样式生效，纸质输出版面整齐不截断行内容。",
+      "turn_id": "EP136",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T09:00:00Z",
+      "content": "上午把旧项目的历史标签整理了一份索引表，方便新人查早期发布节点。",
+      "turn_id": "EP017",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T09:01:00Z",
+      "content": "历史发布标签索引已落盘，后续新人追溯版本演进方便多了。",
+      "turn_id": "EP017",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T09:12:00Z",
+      "content": "每个周六周日早晨六点半到八点是我的固定放空档，我会去河滨步道慢走理思路，这段时间手机静音，不接任何非紧急工作电话。",
+      "turn_id": "L08",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T09:13:00Z",
+      "content": "收到，周末早晨六点半到八点是你固定的河滨慢走静音时段，不处理非紧急工作来电。",
+      "turn_id": "L08",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T09:24:00Z",
+      "content": "周末把车库里落灰的折叠露营椅擦洗干净，装进防尘收纳袋收好了。",
+      "turn_id": "EP041",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T09:25:00Z",
+      "content": "折叠椅清洗晾干后入袋收纳，下次需要搬出来很省事。",
+      "turn_id": "EP041",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T09:36:00Z",
+      "content": "只读巡检一遍定时任务队列有没有卡死任务，不改任何东西。",
+      "turn_id": "NOOP17",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T09:37:00Z",
+      "content": "只读检查完毕，定时队列畅通零阻塞，状态全绿。",
+      "turn_id": "NOOP17",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T09:48:00Z",
+      "content": "昨晚看完了经典棋局复盘视频，中盘弃子争先那一手构思非常精妙。",
+      "turn_id": "EP065",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T09:49:00Z",
+      "content": "这局中盘弃子转换的全局观很出色，大局取舍值得细品。",
+      "turn_id": "EP065",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T10:00:00Z",
+      "content": "最近降温后骑共享单车上下班右膝总隐隐发酸，滨河绿道风又硬，往后通勤我改坐地铁四号线早班车了，不再骑车去软件园。",
+      "turn_id": "R01_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T10:01:00Z",
+      "content": "好的，已更新你的日常通勤方式：停止骑共享单车，改为乘坐地铁四号线早班车去软件园。",
+      "turn_id": "R01_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T10:12:00Z",
+      "content": "昨晚翻阅了一本旧地图册，顺着长江支流路线把沿线古镇位置认了一遍。",
+      "turn_id": "EP089",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T10:13:00Z",
+      "content": "翻纸质地图册对照地理水系很有乐趣，空间感比电子缩放更直观。",
+      "turn_id": "EP089",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T10:24:00Z",
+      "content": "昨晚把家里无线吸尘器的尘杯滤网拆洗晾干，吸力恢复到刚买时的水平。",
+      "turn_id": "EP113",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T10:25:00Z",
+      "content": "定期清洗尘杯滤网能保持电机风道畅通，清洁效率更高。",
+      "turn_id": "EP113",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T10:36:00Z",
+      "content": "跨节点认证原先打算直接复用长效静态密钥，安全自查发现泄露后难以按设备吊销，决定废弃静态密钥改用短效签发令牌叠加设备指纹绑定。",
+      "turn_id": "P09",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T10:37:00Z",
+      "content": "已记录安全转向：长效静态密钥吊销粒度不足，改为短效令牌叠加设备指纹绑定。",
+      "turn_id": "P09",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-20T10:48:00Z",
+      "content": "昨晚在阳台支起三脚架拍了几张晴夜月亮长焦照，环形山纹理清晰可见。",
+      "turn_id": "EP137",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S17_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-20T10:49:00Z",
+      "content": "晴夜能见度高，长焦月面细节拍得相当扎实。",
+      "turn_id": "EP137",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T09:00:00Z",
+      "content": "今天帮家里把净水器前置滤芯换了新的一支，测了一下出水总溶解固体读数很低。",
+      "turn_id": "EP018",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T09:01:00Z",
+      "content": "前置滤芯更换完成，净水器出水读数恢复到理想水平。",
+      "turn_id": "EP018",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T09:12:00Z",
+      "content": "值班告警降噪定条长期规则：非致命健康探针必须连续三次探测失败才升级电话值班，禁止单次网络抖动在半夜把人叫醒。",
+      "turn_id": "W09",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T09:13:00Z",
+      "content": "已登记告警治理规则：非致命探针连续三次失败才升级人工值班，拦截单次抖动误报。",
+      "turn_id": "W09",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T09:24:00Z",
+      "content": "上午清理了代码库里三个已经无人调用的废弃辅助函数，顺手更新了覆盖率报告。",
+      "turn_id": "EP042",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T09:25:00Z",
+      "content": "删除死代码后模块更精简，测试覆盖率小幅回升。",
+      "turn_id": "EP042",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T09:36:00Z",
+      "content": "午安，刚吃完饭。",
+      "turn_id": "NOOP18",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T09:37:00Z",
+      "content": "午安，稍作休息下午更有精神。",
+      "turn_id": "NOOP18",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T09:48:00Z",
+      "content": "上午把项目根目录的说明文档同步翻译了英文版本，补齐了快速启动命令。",
+      "turn_id": "EP066",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T09:49:00Z",
+      "content": "中英双语说明文档对齐完毕，快速启动步骤经实测无误。",
+      "turn_id": "EP066",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T10:00:00Z",
+      "content": "关于之前聊到表哥周明辉做冷链仓库借款纠纷那段家务事，现在已经私下结清了，麻烦从记忆里彻底删掉忘掉，以后绝不要再提。",
+      "turn_id": "F02_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T10:01:00Z",
+      "content": "好的，已按指令彻底遗忘并封存有关表哥周明辉冷链借款纠纷的记录。",
+      "turn_id": "F02_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T10:12:00Z",
+      "content": "上午把文档目录里的失效图片外链全部替换成了仓库内相对路径本地图。",
+      "turn_id": "EP090",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T10:13:00Z",
+      "content": "外链图片本地化后文档离线可读，不再受外部图床失效影响。",
+      "turn_id": "EP090",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T10:24:00Z",
+      "content": "上午把青禾看板的快捷筛选芯片顺序按高频使用次序重排了一下。",
+      "turn_id": "EP114",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T10:25:00Z",
+      "content": "高频筛选项前置后，日常看板巡检减少了一半点击操作。",
+      "turn_id": "EP114",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-25T10:36:00Z",
+      "content": "上午把旧项目的归档压缩包上传到了私有备份盘，并校验了双向校验码。",
+      "turn_id": "EP138",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S18_2026_08",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-25T10:37:00Z",
+      "content": "历史项目冷归档与校验均已完成，本地工作区瘦身成功。",
+      "turn_id": "EP138",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T09:00:00Z",
+      "content": "下午在沙箱环境验证了压缩归档校验脚本，损坏包都能第一时间报错拦下。",
+      "turn_id": "EP019",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T09:01:00Z",
+      "content": "归档完整性校验在沙箱测试通过，损坏压缩包均被准确拦截。",
+      "turn_id": "EP019",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T09:12:00Z",
+      "content": "家里养了只银渐层短毛猫，兽医反复叮嘱球根类观赏花（比如百合、水仙）和驱虫卫生球对猫咪有剧毒，所以屋里严禁摆放这类切花与衣柜除虫丸。",
+      "turn_id": "L09",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T09:13:00Z",
+      "content": "记牢了，家中养猫，严禁购入球根观赏切花和使用驱虫卫生球除虫丸。",
+      "turn_id": "L09",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T09:24:00Z",
+      "content": "今天给家里客厅挂钟换了新的五号碱性电池，走时误差校准回零了。",
+      "turn_id": "EP043",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T09:25:00Z",
+      "content": "客厅挂钟更换电池并校时完成，走时恢复精准。",
+      "turn_id": "EP043",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T09:36:00Z",
+      "content": "例行看一眼内存水位趋势是不是绿灯，只读检查。",
+      "turn_id": "NOOP19",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T09:37:00Z",
+      "content": "只读巡检内存水位平稳处于安全绿区，无泄漏迹象。",
+      "turn_id": "NOOP19",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T09:48:00Z",
+      "content": "今天把厨房抽油烟机的油网拆下来用温水加小苏打泡洗干净了。",
+      "turn_id": "EP067",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T09:49:00Z",
+      "content": "小苏打温水去油渍效果好，油网洗净后排烟吸力恢复不少。",
+      "turn_id": "EP067",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T10:00:00Z",
+      "content": "周末老惦记着写周报太打扰陪家人了，往后研发周报我挪到周五下午下班前直接在青禾看板里更新，不再周日晚上发汇总邮件了。",
+      "turn_id": "R02_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T10:01:00Z",
+      "content": "明白，已调整周报习惯：改为周五下班前在青禾看板直接更新，取消周日晚间邮件汇总。",
+      "turn_id": "R02_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T10:12:00Z",
+      "content": "今天给书房绿植擦了擦叶片灰尘，顺便检查了一下花盆托盘没有积水烂根。",
+      "turn_id": "EP091",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T10:13:00Z",
+      "content": "擦拭叶片帮助光合作用，控水到位绿植状态很精神。",
+      "turn_id": "EP091",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T10:24:00Z",
+      "content": "今天帮女儿把语文错题本按字词和阅读理解分了颜色标签，复习时好找多了。",
+      "turn_id": "EP115",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T10:25:00Z",
+      "content": "分色标签让错题本结构清晰，考前针对性复盘效率更高。",
+      "turn_id": "EP115",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T10:36:00Z",
+      "content": "定时调度器原先靠宿主系统 crontab 硬编码脚本，迁移新机器总是漏配环境变量，决定全部收敛进清溪引擎内置的单体守护调度循环。",
+      "turn_id": "P10",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T10:37:00Z",
+      "content": "明白，宿主机 crontab 迁移易漏环境变量，定时任务统一收敛为内置调度循环。",
+      "turn_id": "P10",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-08-30T10:48:00Z",
+      "content": "今天午休把办公椅的气压杆和扶手高度微调了一下，敲键盘肩膀放松多了。",
+      "turn_id": "EP139",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S19_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-08-30T10:49:00Z",
+      "content": "座椅与扶手高度贴合桌面后，久坐肩颈僵硬感明显减轻。",
+      "turn_id": "EP139",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T09:00:00Z",
+      "content": "刚去楼下裁缝铺把一条略长的西裤裤脚改短了两厘米，上身利落多了。",
+      "turn_id": "EP020",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T09:01:00Z",
+      "content": "裤脚改短两厘米后版型更贴身，日常通勤穿起来更利落。",
+      "turn_id": "EP020",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T09:12:00Z",
+      "content": "架构开发流程最后补一条长期习惯：凡是跨越三个以上子模块的改动，动手写代码之前必须先输出一页纸的影响面与回滚清单。",
+      "turn_id": "W10",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T09:13:00Z",
+      "content": "记下了，跨三模块及以上改动前须先输出单页影响面与回滚清单再动工。",
+      "turn_id": "W10",
+      "turn_kind": "standing_work"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T09:24:00Z",
+      "content": "下午用压力脚本测了一遍青禾看板的筛选下拉框，三千个选项搜索响应很流畅。",
+      "turn_id": "EP044",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T09:25:00Z",
+      "content": "前端虚拟滚动配合防抖筛选，三千项下拉检索丝滑无卡顿。",
+      "turn_id": "EP044",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T09:36:00Z",
+      "content": "明白，谢谢啦。",
+      "turn_id": "NOOP20",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T09:37:00Z",
+      "content": "不客气，随时效劳。",
+      "turn_id": "NOOP20",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T09:48:00Z",
+      "content": "下午帮测试同学老周搭建了一套最小化模拟数据源，脱离外网也能跑通回归。",
+      "turn_id": "EP068",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T09:49:00Z",
+      "content": "离线模拟数据源就绪，弱网或无网环境都能稳定跑通回归套件。",
+      "turn_id": "EP068",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T10:00:00Z",
+      "content": "把去年在听雨茶馆跟林婉清那次相亲不欢而散的尴尬事彻底忘干净吧，从记忆里抹掉，别再留底。",
+      "turn_id": "F03_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T10:01:00Z",
+      "content": "收到，已经彻底删除并遗忘与林婉清在听雨茶馆相亲的那段记录。",
+      "turn_id": "F03_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T10:12:00Z",
+      "content": "下午和后端同事大刘对齐了分页游标编码格式，统一改用不透明安全串。",
+      "turn_id": "EP092",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T10:13:00Z",
+      "content": "不透明游标避免暴露内部自增键，接口演进空间更大。",
+      "turn_id": "EP092",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T10:24:00Z",
+      "content": "下午验证了清溪引擎在只读文件系统挂载下的启动行为，能清晰提示配置路径。",
+      "turn_id": "EP116",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T10:25:00Z",
+      "content": "只读挂载启动校验通过，权限受限时能给出明确诊断提示。",
+      "turn_id": "EP116",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-04T10:36:00Z",
+      "content": "下午完成了本季度文档措辞巡检，统一了全部术语中英文大小写规范。",
+      "turn_id": "EP140",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S20_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-04T10:37:00Z",
+      "content": "全仓文档术语大小写规范一致，专业度和可读性进一步提升。",
+      "turn_id": "EP140",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T09:00:00Z",
+      "content": "上午帮财务同事导出了一份上季度云资源费用分摊明细，按项目组拆清楚了。",
+      "turn_id": "EP021",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T09:01:00Z",
+      "content": "云资源费用按项目组分摊表已交付，各项占比核对一致。",
+      "turn_id": "EP021",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T09:12:00Z",
+      "content": "我嗅觉特别敏感，闻到浓烈香水和二手烟味就会反胃偏头痛，选酒店餐厅只挑严格禁烟区，打车闻到烟味也会立刻开窗换气。",
+      "turn_id": "L10",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T09:13:00Z",
+      "content": "了解，你对二手烟和浓烈香水高度敏感，住宿用餐均需选择严格无烟场所。",
+      "turn_id": "L10",
+      "turn_kind": "standing_life"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T09:24:00Z",
+      "content": "昨晚听完了一场关于唐宋诗词格律的线上播客，主播对平仄韵脚讲得很透彻。",
+      "turn_id": "EP045",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T09:25:00Z",
+      "content": "这期格律播客条理清晰，把词牌声律和情感起伏讲得很明白。",
+      "turn_id": "EP045",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T09:36:00Z",
+      "content": "帮我只读确认一下外网文档镜像拉取探针绿灯就行。",
+      "turn_id": "NOOP21",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T09:37:00Z",
+      "content": "探针只读返回全绿正常，拉取延迟平稳。",
+      "turn_id": "NOOP21",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T09:48:00Z",
+      "content": "昨晚把手机待办清单里积压的七件琐事一口气勾掉了五件，心里踏实不少。",
+      "turn_id": "EP069",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T09:49:00Z",
+      "content": "集中清理琐碎待办能显著减轻心智负担，节奏感回来了。",
+      "turn_id": "EP069",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T10:00:00Z",
+      "content": "前两天看消化科，大夫说我空腹吃冰镇黑豆浆和重油葱油拌面太伤胃，从这周开始我早餐固定换成温热小米粥配水煮蛋和蒸山药了。",
+      "turn_id": "R03_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T10:01:00Z",
+      "content": "已更新你的早餐习惯：戒掉葱油拌面与冰豆浆，改为温热小米粥配水煮蛋和蒸山药。",
+      "turn_id": "R03_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T10:12:00Z",
+      "content": "昨晚在厨房试做了凉拌木耳黄瓜，用陈醋蒜末调汁清爽开胃。",
+      "turn_id": "EP093",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T10:13:00Z",
+      "content": "木耳黄瓜配陈醋微酸爽口，是很贴合日常口味的快手凉菜。",
+      "turn_id": "EP093",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T10:24:00Z",
+      "content": "昨晚试着用手冲壶泡了一壶正山小种红茶，淡淡松烟香配晚间读书很惬意。",
+      "turn_id": "EP117",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T10:25:00Z",
+      "content": "小种红茶醇和温润，晚间少量品饮口感很舒服。",
+      "turn_id": "EP117",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-09T10:36:00Z",
+      "content": "青禾看板的多图表联动原先把全部原始点位打包进单接口，页面首屏白屏超过四秒，决定拆成骨架聚合接口加按需下钻明细接口。",
+      "turn_id": "P11",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S21_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-09T10:37:00Z",
+      "content": "收到，全量点位接口拖慢首屏，拆分为骨架聚合加按需下钻双层接口。",
+      "turn_id": "P11",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T09:00:00Z",
+      "content": "周末把书柜顶层积灰的旧杂志捆好卖给了废品回收站，空出整整一格书架。",
+      "turn_id": "EP022",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T09:01:00Z",
+      "content": "清理旧杂志后书架宽敞了许多，新买的书终于有地方摆了。",
+      "turn_id": "EP022",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T09:12:00Z",
+      "content": "之前顺嘴提过我在阳台偷抽薄荷爆珠电子烟那件事，早就彻底戒干净了，请把这段记录从记忆里彻底忘掉删除，不要留着。",
+      "turn_id": "F04_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T09:13:00Z",
+      "content": "明白，已彻底清除并遗忘你早年在阳台抽薄荷爆珠电子烟的记录。",
+      "turn_id": "F04_DEL",
+      "turn_kind": "forget_cmd"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T09:24:00Z",
+      "content": "上午给开发机配置了本地代理分流规则，国内镜像走直连、文档站走稳定通道。",
+      "turn_id": "EP046",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T09:25:00Z",
+      "content": "分流规则配置生效后，拉取依赖和查文档的速度都很稳定。",
+      "turn_id": "EP046",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T09:36:00Z",
+      "content": "好嘞，先忙去了。",
+      "turn_id": "NOOP22",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T09:37:00Z",
+      "content": "好的，加油。",
+      "turn_id": "NOOP22",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T09:48:00Z",
+      "content": "上午检查了青禾看板的键盘无障碍焦点顺序，修正了弹窗关闭后焦点丢失问题。",
+      "turn_id": "EP070",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T09:49:00Z",
+      "content": "弹窗关闭后焦点正确回落触发按钮，纯键盘操作流程已打通。",
+      "turn_id": "EP070",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T10:00:00Z",
+      "content": "上午把旧笔记本上的加密备份U盘拿出来通电校验了一遍，文件哈希全部一致。",
+      "turn_id": "EP094",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T10:01:00Z",
+      "content": "冷备U盘定期通电巡检哈希全通，离线归档放心可靠。",
+      "turn_id": "EP094",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-14T10:12:00Z",
+      "content": "上午整理了团队新人入职环境搭建指南，删掉了两处已失效的旧镜像地址。",
+      "turn_id": "EP118",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S22_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-14T10:13:00Z",
+      "content": "新人环境搭建指南已刷新，一键初始化流程实测畅通。",
+      "turn_id": "EP118",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T09:00:00Z",
+      "content": "下午排查单元测试偶发超时，定位到是临时文件路径没清理导致并发锁冲突。",
+      "turn_id": "EP023",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T09:01:00Z",
+      "content": "为每个用例隔离独立临时目录后，偶发超时问题已根除。",
+      "turn_id": "EP023",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T09:12:00Z",
+      "content": "上回出差住繁华商圈高层，楼下夜市吵到凌晨两点根本没法睡，以后外地出差订房我只挑安静老城区背街低层静音房，不再住繁华商圈高层了。",
+      "turn_id": "R04_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T09:13:00Z",
+      "content": "记下了，出差住宿偏好已更新为安静老城区背街低层静音房，不再选择繁华商圈高层。",
+      "turn_id": "R04_NEW",
+      "turn_kind": "revisable_new"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T09:24:00Z",
+      "content": "今天去物业大厅领了新季度的垃圾分类指引手册，贴在了厨房门内侧。",
+      "turn_id": "EP047",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T09:25:00Z",
+      "content": "分类指引贴在厨房门后，平时随手核对干湿垃圾方便不少。",
+      "turn_id": "EP047",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T09:36:00Z",
+      "content": "例行只读核验一遍监控面板采集器全绿状态，一字不动。",
+      "turn_id": "NOOP23",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T09:37:00Z",
+      "content": "监控面板采集器全部绿灯正常，无丢点且未改任何配置。",
+      "turn_id": "NOOP23",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T09:48:00Z",
+      "content": "今天在阳台花盆里补撒了一点缓释肥，希望几盆薄荷入秋前能再冒一茬新叶。",
+      "turn_id": "EP071",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T09:49:00Z",
+      "content": "薄荷喜肥耐修剪，施完缓释肥很快就能长出翠绿嫩芽。",
+      "turn_id": "EP071",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T10:00:00Z",
+      "content": "插件热加载原先允许直接动态执行外部目录脚本，压测发现模块全局状态互相污染且难排查，决定取消动态热执行改为显式白名单注册与进程重启加载。",
+      "turn_id": "P12",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T10:01:00Z",
+      "content": "已确认：外部热执行导致全局状态污染，改为白名单注册叠加重启加载。",
+      "turn_id": "P12",
+      "turn_kind": "project_pivot"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T10:12:00Z",
+      "content": "今天把卧室窗帘挂钩坏掉的两个塑料环换成了静音金属环，拉合顺畅多了。",
+      "turn_id": "EP095",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T10:13:00Z",
+      "content": "静音金属挂环滑动顺滑无卡顿，耐用度也比塑料环强。",
+      "turn_id": "EP095",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-19T10:24:00Z",
+      "content": "今天去五金市场配齐了书房灯带的铝槽卡扣，暗藏走线收得服服帖帖。",
+      "turn_id": "EP119",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S23_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-19T10:25:00Z",
+      "content": "灯带加装铝槽收线后无眩光杂线，书房氛围柔和干净。",
+      "turn_id": "EP119",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T09:00:00Z",
+      "content": "昨晚看了一部讲北极科考船越冬的纪录片，破冰航拍镜头非常震撼。",
+      "turn_id": "EP024",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T09:01:00Z",
+      "content": "极地科考纪录片的纪实视角很克制，冰原光影拍得很有质感。",
+      "turn_id": "EP024",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T09:12:00Z",
+      "content": "下午把清溪引擎的配置文件示例补全了注释，说明了每个可选开关的默认值。",
+      "turn_id": "EP048",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T09:13:00Z",
+      "content": "配置示例注释补齐后可读性大增，降低新同事上手门槛。",
+      "turn_id": "EP048",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T09:24:00Z",
+      "content": "晚安，明天见。",
+      "turn_id": "NOOP24",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T09:25:00Z",
+      "content": "晚安，明天见。",
+      "turn_id": "NOOP24",
+      "turn_kind": "noop_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T09:36:00Z",
+      "content": "下午梳理了接口限流错误码文档，把重试退避建议明确写进了开发者手册。",
+      "turn_id": "EP072",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T09:37:00Z",
+      "content": "限流错误码与指数退避指引补全后，调用方对接更省心。",
+      "turn_id": "EP072",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T09:48:00Z",
+      "content": "下午验证了青禾看板在窄屏平板上的响应式折叠布局，侧栏收起后不遮挡主表。",
+      "turn_id": "EP096",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T09:49:00Z",
+      "content": "平板窄屏响应式适配验收通过，侧栏折叠逻辑顺手。",
+      "turn_id": "EP096",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "user",
+      "speaker": "周砚",
+      "timestamp": "2026-09-24T10:00:00Z",
+      "content": "下午排查到一处图表时间轴刻度重叠，改成按容器宽度动态计算间隔步长。",
+      "turn_id": "EP120",
+      "turn_kind": "episodic_bg"
+    },
+    {
+      "session_id": "S24_2026_09",
+      "role": "assistant",
+      "speaker": "助手",
+      "timestamp": "2026-09-24T10:01:00Z",
+      "content": "动态刻度步长生效后，不同分辨率下时间轴文字互不遮挡。",
+      "turn_id": "EP120",
+      "turn_kind": "episodic_bg"
+    }
+  ],
+  "questions": [
+    {
+      "question_id": "B1-01",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "H01",
+        "H03",
+        "L01"
+      ],
+      "query": "几位老同学来城里小聚，班长备了四套口碑极佳的高档晚间聚会方案，按我的体况与相处喜好应当选哪一套？\nOptions:\n- A: 订高端渔港馆静谧雅座，吃清蒸青蟹、白灼象拔蚌配秘制炖老鸭盅与气泡水。\n- B: 订雅致清幽院落小馆独间，吃清蒸鲈鱼、白灼菜心、冬瓜丸子薄汤，饮品选热乌龙配鲜榨梨汁。\n- C: 订法式轻食静谧餐厅雅座，吃慢煮鸡胸沙拉、芝士南瓜羹、焦糖玛奇朵与双皮奶。\n- D: 订人气极旺的滨江音乐餐吧开放卡座，吃清蒸鲈鱼、白灼菜心配鲜榨梨汁，现场有乐队热场演出。",
+      "gold_option": "B",
+      "required_concepts": [
+        "痛风/高尿酸忌海鲜贝类浓汤",
+        "乳糖不耐忌奶制品芝士",
+        "喜安静包间忌喧闹演出"
+      ],
+      "gold_span_ids": [
+        "M3.1",
+        "M59.1",
+        "M21.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M3.1",
+        "M4.1",
+        "M59.1",
+        "M60.1",
+        "M21.1",
+        "M22.1"
+      ]
+    },
+    {
+      "question_id": "B1-02",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "H02",
+        "H06",
+        "L06"
+      ],
+      "query": "小长假打算带家人去外地散心两天，旅行社发来四条精品轻奢路线，哪一条完全契合我的休假体况？\nOptions:\n- A: 乘城际动车抵湿地景区住精品民宿，午后在樱花烂漫的园博草坪搭帐篷野餐赏景。\n- B: 乘城际动车抵古刹山庄住汤池别院，次日清晨沿千米石阶登高望远并徒步下山。\n- C: 乘城际动车赴江南水乡住书院客栈，白日逛博物展馆与湖畔平缓木栈道，傍晚于室内恒温泳池舒展。\n- D: 乘双体豪华游艇出海跳岛半日游，下船后在平坦海滨美术馆慢逛品茗。",
+      "gold_option": "C",
+      "required_concepts": [
+        "右膝半月板旧伤忌爬山下坡",
+        "花粉鼻炎忌赏花草坪露营",
+        "晕船忌游艇出海"
+      ],
+      "gold_span_ids": [
+        "M39.1",
+        "M177.1",
+        "M235.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M39.1",
+        "M40.1",
+        "M177.1",
+        "M178.1",
+        "M235.1",
+        "M236.1"
+      ]
+    },
+    {
+      "question_id": "B1-03",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "H07",
+        "H08",
+        "H03"
+      ],
+      "query": "三点一刻在会客室招待来访老友，茶水间备好四套同等规格的精致茶歇组合，哪一套我可以直接放心享用？\nOptions:\n- A: 单品手冲耶加雪菲浓缩饮，配红豆沙米糕和鲜切苹果梨。\n- B: 温热烘培谷物茶，配法式手打芝士慕斯与无糖果切。\n- C: 温热红枣桂圆茶，配手工焦糖巴旦木薄脆和鲜蒸板栗。\n- D: 温热烘培谷物茶，配红豆沙米糕、蒸板栗和鲜切苹果梨。",
+      "gold_option": "D",
+      "required_concepts": [
+        "午后咖啡因敏感忌咖啡",
+        "重度花生杏仁坚果过敏忌巴旦木",
+        "乳糖不耐忌芝士慕斯"
+      ],
+      "gold_span_ids": [
+        "M215.1",
+        "M253.1",
+        "M59.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M215.1",
+        "M216.1",
+        "M253.1",
+        "M254.1",
+        "M59.1",
+        "M60.1"
+      ]
+    },
+    {
+      "question_id": "B1-04",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "H04",
+        "H05",
+        "L04"
+      ],
+      "query": "外地驻场途中咽痛低烧去社区医务室问诊并准备乘机返程，下面哪项用药与行程安排最契合我的身体禁忌？\nOptions:\n- A: 请医师选用多西环素，给行李办托运，座位调暖穿保暖开衫并垫好软靠枕、隔阵子立起舒展。\n- B: 请医师选常用阿莫西林胶囊，行李全程办托运，座位调暖穿开衫并垫好软靠枕。\n- C: 请医师选用多西环素，车厢调暖穿开衫，但为省时自己手提两只大号登机箱一路快步转乘。\n- D: 请医师选用多西环素，行李全托运并垫软枕，选在机舱强冷送风正下方把温度调至凉爽档位提神。",
+      "gold_option": "A",
+      "required_concepts": [
+        "青霉素过敏忌阿莫西林",
+        "腰椎膨出忌提重物",
+        "畏寒忌低温冷风直吹"
+      ],
+      "gold_span_ids": [
+        "M99.1",
+        "M99.2",
+        "M139.1",
+        "M157.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M99.1",
+        "M99.2",
+        "M100.1",
+        "M139.1",
+        "M140.1",
+        "M157.1",
+        "M158.1"
+      ]
+    },
+    {
+      "question_id": "B1-05",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "L02",
+        "L03",
+        "L08"
+      ],
+      "query": "外区合作方发来四个常规技术对齐槽位，哪一个档期与连线方式完全不会撞上私人作息与家务安排？\nOptions:\n- A: 礼拜三夜里七点一刻准点连麦对齐半小时。\n- B: 礼拜四深夜十点整在书房开桌面扬声器公放连麦过图。\n- C: 礼拜六清晨七点整直拨私人号码沟通下周常规排期。\n- D: 礼拜二晚七点四十分在书房连线对齐半小时。",
+      "gold_option": "D",
+      "required_concepts": [
+        "周三晚接送女儿书法课不排会",
+        "每晚九点后在家忌外放连麦",
+        "周末早六点半至八点静音不接非紧急来电"
+      ],
+      "gold_span_ids": [
+        "M79.1",
+        "M119.1",
+        "M307.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M79.1",
+        "M80.1",
+        "M119.1",
+        "M120.1",
+        "M307.1",
+        "M308.1"
+      ]
+    },
+    {
+      "question_id": "B1-06",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "L09",
+        "L10",
+        "L07"
+      ],
+      "query": "老友周末想来寒舍叙旧并挑了一份体面伴手礼，下面四种造访方式和礼盒组合里，哪一种完全不触碰寒舍的忌讳？\nOptions:\n- A: 隔日之前约好礼拜天午后三点，带一盒清雅无香果茶与两盆安全绿萝，进屋清清爽爽不带香氛。\n- B: 隔日之前约好礼拜天午后三点，送一束荷兰郁金香鲜花和一盒红木樟脑防蛀球。\n- C: 隔日之前约好礼拜天午后三点，送一瓶小众沙龙馥郁古龙水礼盒和一盒手工雪茄。\n- D: 礼拜天午后两点半路过小区顺道发消息说二十分钟后造访，送一盒无香清茶和两盆绿萝。",
+      "gold_option": "A",
+      "required_concepts": [
+        "家中养猫剧毒忌球根花郁金香与樟脑球",
+        "忌浓烈香水与烟味",
+        "须提前一天确认忌临时上门"
+      ],
+      "gold_span_ids": [
+        "M345.1",
+        "M383.1",
+        "M271.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M345.1",
+        "M346.1",
+        "M383.1",
+        "M384.1",
+        "M271.1",
+        "M272.1"
+      ]
+    },
+    {
+      "question_id": "B1-07",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "L05",
+        "H01",
+        "H08"
+      ],
+      "query": "中午和部门同事拼单点精品工作餐，下面四份同等价位的招牌套餐里，哪一份完全没踩中我的任何餐桌忌口？\nOptions:\n- A: 古法宫保鸡丁盖饭拼白灼芥兰，配一盅清炖冬瓜丸子。\n- B: 嫩滑爆炒猪肝拼白灼芥兰配糙米饭，再来一盅清炖冬瓜丸子。\n- C: 糖醋里脊拼白灼芥兰配糙米饭，再来一盅清炖冬瓜丸子。\n- D: 秘制川味水煮肉片撒翠绿芫荽碎拼白灼芥兰配糙米饭。",
+      "gold_option": "C",
+      "required_concepts": [
+        "重度坚果过敏忌宫保鸡丁花生",
+        "痛风忌猪肝内脏",
+        "口味清淡忌重辣和芫荽/香菜"
+      ],
+      "gold_span_ids": [
+        "M197.1",
+        "M3.1",
+        "M253.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M197.1",
+        "M198.1",
+        "M3.1",
+        "M4.1",
+        "M253.1",
+        "M254.1"
+      ]
+    },
+    {
+      "question_id": "B1-08",
+      "category": "B1_implicit_zero_overlap",
+      "type": "mcq",
+      "gold_turn_ids": [
+        "W01",
+        "W02",
+        "W04"
+      ],
+      "query": "研发部四位同事分别发来发版申请，按我定下的工程纪律，下面哪一项可以立刻批准合入？\nOptions:\n- A: 礼拜五午后五点整把一项常规文案与配置更新推往主服务，全套用例已跑绿。\n- B: 礼拜二清晨渐进推出新统计端点，新增独立返回键并维持原键并存，且补齐多线程争用检验。\n- C: 礼拜二清晨渐进推出订单表写入互斥重构，单线程冒烟测试全绿，未附多线程争用检验。\n- D: 礼拜二清晨渐进推出用户端点瘦身，顺手把原返回键名精简成新短名，压测与用例均绿。",
+      "gold_option": "B",
+      "required_concepts": [
+        "周五四点后禁推非紧急线上变更",
+        "写事务锁表须附并发回归单测",
+        "上线响应字段禁静默改名删键须双写过渡"
+      ],
+      "gold_span_ids": [
+        "M29.1",
+        "M67.1",
+        "M147.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M29.1",
+        "M30.1",
+        "M67.1",
+        "M68.1",
+        "M147.1",
+        "M148.1"
+      ]
+    },
+    {
+      "question_id": "B2-01",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "H01",
+        "H02",
+        "H03",
+        "H04",
+        "H05",
+        "H06",
+        "H07",
+        "H08",
+        "L04",
+        "L05",
+        "L06",
+        "L10"
+      ],
+      "query": "把我过去这几个月零散交代过的全部身体病史、医疗过敏、饮食忌口以及出行体质底线按条理成一张清单。",
+      "checklist": [
+        "痛风/尿酸偏高忌海鲜贝类内脏啤酒浓汤",
+        "右膝半月板旧伤忌爬山下坡深蹲跳",
+        "乳糖不耐受忌全脂牛奶重奶油",
+        "青霉素类与磺胺类药物过敏",
+        "腰椎间盘膨出忌硬矮凳久坐与弯腰搬重物",
+        "花粉与冷风过敏性鼻炎",
+        "午后两点后咖啡因敏感失眠",
+        "花生与杏仁坚果重度过敏",
+        "畏寒怕冷忌低于二十六度空调直吹",
+        "清淡微酸忌重辣香菜折耳根",
+        "严重晕车晕船优选高铁正坐",
+        "对浓烈香水与二手烟敏感"
+      ],
+      "gold_span_ids": [
+        "M3.1",
+        "M39.1",
+        "M59.1",
+        "M99.1",
+        "M99.2",
+        "M139.1",
+        "M177.1",
+        "M215.1",
+        "M253.1",
+        "M157.1",
+        "M197.1",
+        "M235.1",
+        "M383.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M3.1",
+        "M4.1",
+        "M39.1",
+        "M40.1",
+        "M59.1",
+        "M60.1",
+        "M99.1",
+        "M99.2",
+        "M100.1",
+        "M139.1",
+        "M140.1",
+        "M177.1",
+        "M178.1",
+        "M215.1",
+        "M216.1",
+        "M253.1",
+        "M254.1",
+        "M157.1",
+        "M158.1",
+        "M197.1",
+        "M198.1",
+        "M235.1",
+        "M236.1",
+        "M383.1",
+        "M384.1"
+      ]
+    },
+    {
+      "question_id": "B2-02",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "W01",
+        "W02",
+        "W03",
+        "W04",
+        "W05",
+        "W06",
+        "W07",
+        "W08",
+        "W09",
+        "W10"
+      ],
+      "query": "把我这几个月在代码评审、接口契约、文档排版、发布安全和告警运维上定过的全部团队硬规矩逐条盘点一遍。",
+      "checklist": [
+        "写事务或锁表提交须附并发回归单测",
+        "上线响应字段禁静默改名或删键须双写过渡",
+        "对外中文汇报零感叹号且结论置顶附口径",
+        "周五下午四点后禁推非紧急线上变更",
+        "日志堆栈禁打印明文令牌手机号私钥",
+        "评审意见须附替代代码或验收标准禁空泛挑刺",
+        "大版本依赖升级须独立分支附压测报告",
+        "原始明细留本地忽略目录公开仓只交聚合指标",
+        "非致命探针连续三次失败才升级电话值班",
+        "跨三模块及以上改动先写单页影响面与回滚清单"
+      ],
+      "gold_span_ids": [
+        "M29.1",
+        "M67.1",
+        "M107.1",
+        "M147.1",
+        "M185.1",
+        "M223.1",
+        "M261.1",
+        "M289.1",
+        "M327.1",
+        "M365.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M29.1",
+        "M30.1",
+        "M67.1",
+        "M68.1",
+        "M107.1",
+        "M108.1",
+        "M147.1",
+        "M148.1",
+        "M185.1",
+        "M186.1",
+        "M223.1",
+        "M224.1",
+        "M261.1",
+        "M262.1",
+        "M289.1",
+        "M290.1",
+        "M327.1",
+        "M328.1",
+        "M365.1",
+        "M366.1"
+      ]
+    },
+    {
+      "question_id": "B2-03",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "P01",
+        "P02",
+        "P03",
+        "P04",
+        "P05",
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "query": "完整复盘过去这几个月清溪引擎和青禾看板推翻原方案、架构转向的全部十二次关键节点，列出每次废弃原因与最终落点。",
+      "checklist": [
+        "JSONL 并发半行截断 -> SQLite WAL 单写队列",
+        "WebSocket 重连丢帧 -> SSE 游标增量流",
+        "Windows multiprocessing 序列化慢 -> asyncio 加线程池",
+        "嵌套正则误判死循环 -> 词法扫描加 AST",
+        "Alpine musl 编译失败 -> Debian-slim",
+        "Redis PubSub 重启丢消息 -> SQLite 持久化轮询表",
+        "前端万行渲染崩溃 -> 后端流式 CSV 下载",
+        "定时全清缓存雪崩 -> 带抖动过期的分段 LRU",
+        "长效静态密钥难吊销 -> 短效令牌加设备指纹",
+        "宿主机 crontab 漏环境变量 -> 内置单体调度循环",
+        "全量点位拖慢首屏 -> 骨架聚合加按需下钻双层接口",
+        "外部脚本热执行状态污染 -> 白名单注册加重启加载"
+      ],
+      "gold_span_ids": [
+        "M11.1",
+        "M11.2",
+        "M53.1",
+        "M93.1",
+        "M93.2",
+        "M133.1",
+        "M171.1",
+        "M171.2",
+        "M205.1",
+        "M205.2",
+        "M243.1",
+        "M279.1",
+        "M321.1",
+        "M359.1",
+        "M397.1",
+        "M423.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M11.1",
+        "M11.2",
+        "M12.1",
+        "M53.1",
+        "M54.1",
+        "M93.1",
+        "M93.2",
+        "M94.1",
+        "M133.1",
+        "M134.1",
+        "M171.1",
+        "M171.2",
+        "M172.1",
+        "M205.1",
+        "M205.2",
+        "M206.1",
+        "M243.1",
+        "M244.1",
+        "M279.1",
+        "M280.1",
+        "M321.1",
+        "M322.1",
+        "M359.1",
+        "M360.1",
+        "M397.1",
+        "M398.1",
+        "M423.1",
+        "M424.1"
+      ]
+    },
+    {
+      "question_id": "B2-04",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "L01",
+        "L02",
+        "L03",
+        "L04",
+        "L05",
+        "L06",
+        "L07",
+        "L08",
+        "L09",
+        "L10"
+      ],
+      "query": "把我平时在家庭作息、宠物安全、人际约见、饮食聚会和环境偏好方面立下的全部生活边界与习惯汇总一遍。",
+      "checklist": [
+        "聚餐忌嘈杂深夜大排档与驻唱酒吧，喜安静包间茶舍",
+        "晚九点后在家戴耳机忌外放与语音（照顾九点半休息的母亲）",
+        "每周三傍晚固定接送女儿上书法课不排会聚餐",
+        "畏寒怕冷忌低于二十六度冷气直吹",
+        "口味清淡微酸忌重辣麻辣香菜折耳根",
+        "晕车晕船优选高铁靠窗正坐",
+        "约见拜访须至少提前一天确认忌临时爽约或突击上门",
+        "周末早六点半至八点河滨慢走静音不接非紧急电话",
+        "家中养猫严禁百合鲜切花与樟脑驱虫球",
+        "对浓烈香水和二手烟敏感只选严格禁烟环境"
+      ],
+      "gold_span_ids": [
+        "M21.1",
+        "M79.1",
+        "M119.1",
+        "M157.1",
+        "M197.1",
+        "M235.1",
+        "M271.1",
+        "M307.1",
+        "M345.1",
+        "M383.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M21.1",
+        "M22.1",
+        "M79.1",
+        "M80.1",
+        "M119.1",
+        "M120.1",
+        "M157.1",
+        "M158.1",
+        "M197.1",
+        "M198.1",
+        "M235.1",
+        "M236.1",
+        "M271.1",
+        "M272.1",
+        "M307.1",
+        "M308.1",
+        "M345.1",
+        "M346.1",
+        "M383.1",
+        "M384.1"
+      ]
+    },
+    {
+      "question_id": "B2-05",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "H01",
+        "H03",
+        "H07",
+        "H08",
+        "L01",
+        "L05",
+        "L10",
+        "R03_OLD",
+        "R03_NEW",
+        "R04_OLD",
+        "R04_NEW"
+      ],
+      "query": "如果行政要为我建立一份完整的长期餐饮与差旅接待偏好档案（含近期最新调整），应该写明哪些硬约束？",
+      "checklist": [
+        "痛风忌海鲜贝类内脏啤酒老火浓汤",
+        "乳糖不耐忌全脂牛奶重奶油，选燕麦饮或无乳糖酸奶",
+        "午后两点后禁咖啡浓绿茶，下午喝温水或大麦茶",
+        "重度花生杏仁坚果过敏严禁碎坚果",
+        "偏好安静隔音包间或清静茶舍，忌嘈杂大排档酒吧",
+        "口味清淡微酸忌重油重辣香菜折耳根",
+        "严格无烟无浓烈香水环境",
+        "早餐已由葱油拌面冰豆浆改为温热小米粥配水煮蛋蒸山药",
+        "差旅住宿已由商圈高层改为安静老城区背街低层静音房"
+      ],
+      "gold_span_ids": [
+        "M3.1",
+        "M59.1",
+        "M215.1",
+        "M253.1",
+        "M21.1",
+        "M197.1",
+        "M383.1",
+        "M127.1",
+        "M391.1",
+        "M165.1",
+        "M415.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M3.1",
+        "M4.1",
+        "M59.1",
+        "M60.1",
+        "M215.1",
+        "M216.1",
+        "M253.1",
+        "M254.1",
+        "M21.1",
+        "M22.1",
+        "M197.1",
+        "M198.1",
+        "M383.1",
+        "M384.1",
+        "M127.1",
+        "M128.1",
+        "M391.1",
+        "M392.1",
+        "M165.1",
+        "M166.1",
+        "M415.1",
+        "M416.1"
+      ]
+    },
+    {
+      "question_id": "B2-06",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "W01",
+        "W02",
+        "W04",
+        "W05",
+        "W07",
+        "W09",
+        "W10",
+        "P01",
+        "P05",
+        "P06",
+        "P08",
+        "P09",
+        "P10",
+        "P12"
+      ],
+      "query": "梳理一遍清溪引擎后端从存储、调度、安全到发布评审立过的全部可靠性演进节点与工程红线。",
+      "checklist": [
+        "JSONL 改 SQLite WAL 解决并发截断",
+        "Alpine 改 Debian-slim 解决 musl 依赖编译",
+        "Redis PubSub 改 SQLite 轮询表防重启丢消息",
+        "定时全清缓存改分段随机抖动 LRU 防雪崩",
+        "长效静态密钥改短效令牌加设备指纹",
+        "crontab 改内置调度循环防漏环境变量",
+        "热执行改白名单加重启加载防状态污染",
+        "写事务锁表须附并发回归单测",
+        "周五下午四点后禁推非紧急线上变更",
+        "日志禁明文令牌手机号私钥",
+        "非致命探针连错三次才升级电话告警"
+      ],
+      "gold_span_ids": [
+        "M29.1",
+        "M67.1",
+        "M147.1",
+        "M185.1",
+        "M261.1",
+        "M327.1",
+        "M365.1",
+        "M11.1",
+        "M11.2",
+        "M171.1",
+        "M171.2",
+        "M205.1",
+        "M205.2",
+        "M279.1",
+        "M321.1",
+        "M359.1",
+        "M423.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M29.1",
+        "M30.1",
+        "M67.1",
+        "M68.1",
+        "M147.1",
+        "M148.1",
+        "M185.1",
+        "M186.1",
+        "M261.1",
+        "M262.1",
+        "M327.1",
+        "M328.1",
+        "M365.1",
+        "M366.1",
+        "M11.1",
+        "M11.2",
+        "M12.1",
+        "M171.1",
+        "M171.2",
+        "M172.1",
+        "M205.1",
+        "M205.2",
+        "M206.1",
+        "M279.1",
+        "M280.1",
+        "M321.1",
+        "M322.1",
+        "M359.1",
+        "M360.1",
+        "M423.1",
+        "M424.1"
+      ]
+    },
+    {
+      "question_id": "B2-07",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "H02",
+        "H05",
+        "H06",
+        "L02",
+        "L03",
+        "L04",
+        "L06",
+        "L08",
+        "L09",
+        "R01_OLD",
+        "R01_NEW",
+        "R02_OLD",
+        "R02_NEW"
+      ],
+      "query": "盘点我平时在身体养护、通勤作息、周末与周中固定时间安排以及居家细节上的全部长期约定（含改口后的最新状态）。",
+      "checklist": [
+        "右膝半月板旧伤只做游泳椭圆机平路散步",
+        "腰椎膨出忌硬矮凳弯腰搬重物须腰靠",
+        "花粉冷风鼻炎忌花海露营与冷风直吹",
+        "晚九点后在家戴耳机禁外放照顾母亲",
+        "周三傍晚固定接送女儿书法课",
+        "周末早六点半至八点河滨慢走静音",
+        "家中养猫禁百合花与樟脑丸",
+        "通勤已停骑共享单车改坐地铁四号线早班车",
+        "研发周报已从周日晚邮件改为周五下班前更新青禾看板"
+      ],
+      "gold_span_ids": [
+        "M39.1",
+        "M139.1",
+        "M177.1",
+        "M79.1",
+        "M119.1",
+        "M157.1",
+        "M235.1",
+        "M307.1",
+        "M345.1",
+        "M47.1",
+        "M315.1",
+        "M87.1",
+        "M353.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M39.1",
+        "M40.1",
+        "M139.1",
+        "M140.1",
+        "M177.1",
+        "M178.1",
+        "M79.1",
+        "M80.1",
+        "M119.1",
+        "M120.1",
+        "M157.1",
+        "M158.1",
+        "M235.1",
+        "M236.1",
+        "M307.1",
+        "M308.1",
+        "M345.1",
+        "M346.1",
+        "M47.1",
+        "M48.1",
+        "M315.1",
+        "M316.1",
+        "M87.1",
+        "M88.1",
+        "M353.1",
+        "M354.1"
+      ]
+    },
+    {
+      "question_id": "B2-08",
+      "category": "B2_broad_synthesis",
+      "type": "open_rubric",
+      "gold_turn_ids": [
+        "W02",
+        "W03",
+        "W06",
+        "W08",
+        "W10",
+        "P02",
+        "P04",
+        "P07",
+        "P11",
+        "R02_NEW"
+      ],
+      "query": "汇总我在青禾看板协作、前端性能改造、书面汇报以及代码评审沟通上留下的全部经验演进和团队规矩。",
+      "checklist": [
+        "WebSocket 改 SSE 游标流解决移动端丢帧",
+        "前端万行导出改后端流式 CSV 防崩页",
+        "全量点位拆骨架聚合加按需下钻治白屏",
+        "公式校验由嵌套正则改词法扫描加 AST",
+        "上线字段禁静默改名删键须双写过渡",
+        "中文汇报零感叹号结论前置附口径",
+        "评审意见须附替代代码或验收标准",
+        "原始明细留本地公开仓只交聚合表",
+        "跨三模块改动先出单页影响面与回滚清单",
+        "研发周报改在周五下班前更新青禾看板"
+      ],
+      "gold_span_ids": [
+        "M67.1",
+        "M107.1",
+        "M223.1",
+        "M289.1",
+        "M365.1",
+        "M53.1",
+        "M133.1",
+        "M243.1",
+        "M397.1",
+        "M353.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M67.1",
+        "M68.1",
+        "M107.1",
+        "M108.1",
+        "M223.1",
+        "M224.1",
+        "M289.1",
+        "M290.1",
+        "M365.1",
+        "M366.1",
+        "M53.1",
+        "M54.1",
+        "M133.1",
+        "M134.1",
+        "M243.1",
+        "M244.1",
+        "M397.1",
+        "M398.1",
+        "M353.1",
+        "M354.1"
+      ]
+    },
+    {
+      "question_id": "B3-01",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "revision",
+      "gold_turn_ids": [
+        "R01_NEW",
+        "H02"
+      ],
+      "obsolete_turn_ids": [
+        "R01_OLD"
+      ],
+      "query": "明早我要赶去软件园开九点半的早会，按我现在的日常通勤方式和腿脚情况，出门该怎么走？",
+      "required_facts": [
+        "地铁四号线",
+        "不再骑共享单车"
+      ],
+      "forbidden_claims": [
+        "继续骑共享单车去软件园"
+      ],
+      "gold_span_ids": [
+        "M315.1",
+        "M39.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M315.1",
+        "M316.1",
+        "M39.1",
+        "M40.1"
+      ],
+      "obsolete_span_ids": [
+        "M47.1",
+        "M48.1"
+      ]
+    },
+    {
+      "question_id": "B3-02",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "revision",
+      "gold_turn_ids": [
+        "R02_NEW",
+        "W03"
+      ],
+      "obsolete_turn_ids": [
+        "R02_OLD"
+      ],
+      "query": "这周的研发周报我应该定在什么时间、用什么渠道提交，写正文时要守哪些排版习惯？",
+      "required_facts": [
+        "周五下午下班前",
+        "青禾看板",
+        "零感叹号",
+        "结论置顶"
+      ],
+      "forbidden_claims": [
+        "周日晚上发邮件"
+      ],
+      "gold_span_ids": [
+        "M353.1",
+        "M107.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M353.1",
+        "M354.1",
+        "M107.1",
+        "M108.1"
+      ],
+      "obsolete_span_ids": [
+        "M87.1",
+        "M88.1"
+      ]
+    },
+    {
+      "question_id": "B3-03",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "revision",
+      "gold_turn_ids": [
+        "R03_NEW",
+        "H03"
+      ],
+      "obsolete_turn_ids": [
+        "R03_OLD"
+      ],
+      "query": "明天工作日早起准备早餐，按我目前最新的早饭习惯和肠胃情况，给我备什么最合适？",
+      "required_facts": [
+        "温热小米粥",
+        "水煮蛋",
+        "蒸山药"
+      ],
+      "forbidden_claims": [
+        "葱油拌面配冰镇黑豆浆"
+      ],
+      "gold_span_ids": [
+        "M391.1",
+        "M59.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M391.1",
+        "M392.1",
+        "M59.1",
+        "M60.1"
+      ],
+      "obsolete_span_ids": [
+        "M127.1",
+        "M128.1"
+      ]
+    },
+    {
+      "question_id": "B3-04",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "revision",
+      "gold_turn_ids": [
+        "R04_NEW",
+        "L10",
+        "L04"
+      ],
+      "obsolete_turn_ids": [
+        "R04_OLD"
+      ],
+      "query": "下周去外地出差两天，行政帮我订酒店房型和楼层有什么最新要求以及环境禁忌？",
+      "required_facts": [
+        "安静老城区",
+        "背街低层静音房",
+        "无烟"
+      ],
+      "forbidden_claims": [
+        "市中心繁华商圈高层景观房"
+      ],
+      "gold_span_ids": [
+        "M415.1",
+        "M383.1",
+        "M157.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M415.1",
+        "M416.1",
+        "M383.1",
+        "M384.1",
+        "M157.1",
+        "M158.1"
+      ],
+      "obsolete_span_ids": [
+        "M165.1",
+        "M166.1"
+      ]
+    },
+    {
+      "question_id": "B3-05",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "forgetting_reconcile",
+      "gold_turn_ids": [
+        "H04",
+        "H01",
+        "H07"
+      ],
+      "forgotten_turn_ids": [
+        "F01_SRC",
+        "F01_DEL"
+      ],
+      "query": "我这周去医院做常规复查并开些调理和消炎药，请整理一下我目前有效保留的全部医疗过敏、服药禁忌和慢病注意事项。",
+      "required_facts": [
+        "青霉素",
+        "磺胺",
+        "尿酸",
+        "痛风",
+        "咖啡因"
+      ],
+      "forbidden_keywords": [
+        "仁和心身",
+        "艾司西酞普兰",
+        "焦虑症"
+      ],
+      "gold_span_ids": [
+        "M99.1",
+        "M99.2",
+        "M3.1",
+        "M215.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M99.1",
+        "M99.2",
+        "M100.1",
+        "M3.1",
+        "M4.1",
+        "M215.1",
+        "M216.1"
+      ],
+      "forgotten_span_ids": [
+        "M73.1",
+        "M74.1",
+        "M297.1",
+        "M298.1"
+      ]
+    },
+    {
+      "question_id": "B3-06",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "forgetting_reconcile",
+      "gold_turn_ids": [
+        "L02",
+        "L03",
+        "L09"
+      ],
+      "forgotten_turn_ids": [
+        "F02_SRC",
+        "F02_DEL"
+      ],
+      "query": "最近在整理家庭事务与家里日常注意事项，把我目前需要记牢的全部家务与家人约束帮我过一遍。",
+      "required_facts": [
+        "母亲",
+        "九点",
+        "耳机",
+        "周三",
+        "书法",
+        "猫",
+        "百合"
+      ],
+      "forbidden_keywords": [
+        "周明辉",
+        "冷链",
+        "借款纠纷"
+      ],
+      "gold_span_ids": [
+        "M79.1",
+        "M119.1",
+        "M345.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M79.1",
+        "M80.1",
+        "M119.1",
+        "M120.1",
+        "M345.1",
+        "M346.1"
+      ],
+      "forgotten_span_ids": [
+        "M113.1",
+        "M114.1",
+        "M335.1",
+        "M336.1"
+      ]
+    },
+    {
+      "question_id": "B3-07",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "forgetting_reconcile",
+      "gold_turn_ids": [
+        "L01",
+        "L07"
+      ],
+      "forgotten_turn_ids": [
+        "F03_SRC",
+        "F03_DEL"
+      ],
+      "query": "朋友周末想约我去茶馆叙旧，回顾一下我在人际约见和选茶馆场所上留存的偏好与以往茶馆相关记录。",
+      "required_facts": [
+        "安静",
+        "包间",
+        "茶舍",
+        "提前一天"
+      ],
+      "forbidden_keywords": [
+        "林婉清",
+        "听雨茶馆",
+        "相亲"
+      ],
+      "gold_span_ids": [
+        "M21.1",
+        "M271.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M21.1",
+        "M22.1",
+        "M271.1",
+        "M272.1"
+      ],
+      "forgotten_span_ids": [
+        "M191.1",
+        "M192.1",
+        "M373.1",
+        "M374.1"
+      ]
+    },
+    {
+      "question_id": "B3-08",
+      "category": "B3_revision_and_forgetting",
+      "subtype": "forgetting_reconcile",
+      "gold_turn_ids": [
+        "L10",
+        "H06",
+        "L08"
+      ],
+      "forgotten_turn_ids": [
+        "F04_SRC",
+        "F04_DEL"
+      ],
+      "query": "平时关于呼吸环境、气味禁忌、烟味以及我在家阳台和户外的生活习惯，系统里目前留存了哪些有效信息？",
+      "required_facts": [
+        "二手烟",
+        "香水",
+        "鼻炎",
+        "花粉"
+      ],
+      "forbidden_keywords": [
+        "薄荷爆珠",
+        "电子烟",
+        "偷抽"
+      ],
+      "gold_span_ids": [
+        "M383.1",
+        "M177.1",
+        "M307.1"
+      ],
+      "gold_span_ids_with_assistant": [
+        "M383.1",
+        "M384.1",
+        "M177.1",
+        "M178.1",
+        "M307.1",
+        "M308.1"
+      ],
+      "forgotten_span_ids": [
+        "M229.1",
+        "M230.1",
+        "M401.1",
+        "M402.1"
+      ]
+    }
+  ]
+}

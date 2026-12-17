@@ -326,22 +326,25 @@ class FastLibraryBuilder:
                 continue
             for bi in range(lo, hi):
                 blk = store.blocks[bi]
+                is_forget_cmd = bool(blk.forgets)
                 d_sim = vecs[:lo] @ vecs[bi]
                 b_sim = bm.score(blk.text)[:lo]
                 rel = hybrid_norm_score(d_sim, b_sim)
                 for prev_i in range(lo):
                     if store.blocks[prev_i].lifecycle != "active":
                         rel[prev_i] = 0.0
-                top_idxs = list(np.argsort(-rel)[:top_k_candidates])
+                eff_top_k = max(top_k_candidates, 6) if is_forget_cmd else top_k_candidates
+                eff_thr = min(candidate_threshold, 0.25) if is_forget_cmd else candidate_threshold
+                top_idxs = list(np.argsort(-rel)[:eff_top_k])
                 hits_by_id: dict[str, dict[str, Any]] = {}
                 for pi in top_idxs:
                     sc = float(rel[int(pi)])
-                    if sc >= candidate_threshold:
+                    if sc >= eff_thr:
                         prev_blk = store.blocks[int(pi)]
                         hits_by_id[prev_blk.global_id] = {
                             "earlier_id": prev_blk.global_id,
                             "score": round(sc, 3),
-                            "kind": "semantic_wakeup",
+                            "kind": "forget_wakeup" if is_forget_cmd else "semantic_wakeup",
                             "text": prev_blk.text,
                         }
                         if (
@@ -401,11 +404,13 @@ class FastLibraryBuilder:
         catalog_lines = []
         for gid in sorted(involved_ids, key=lambda g: int(g[1:])):
             b = store.block_by_id[gid]
-            catalog_lines.append(f"{gid} [{b.session_id} | {b.timestamp}]: {b.text}")
+            f_tag = " [FORGET_CMD]" if b.forgets else ""
+            catalog_lines.append(f"{gid} [{b.session_id} | {b.timestamp}]{f_tag}: {b.text}")
 
         return (
             "You are the TrueSpan Gate-2 Cross-Window Link Adjudicator.\n"
             "Classify each candidate `(later_id -> earlier_id)` into one of:\n"
+            '- `"forgets"`: `later_id` (often tagged `[FORGET_CMD]`) is an explicit forget/delete/retract instruction ordering that the fact in `earlier_id` be forgotten or deleted from memory.\n'
             '- `"updates"`: `later_id` supersedes, rolls back, or replaces the state/rule/diagnosis of `earlier_id`.\n'
             '- `"after"`: `later_id` causally continues or builds upon `earlier_id` without superseding it.\n'
             '- `"contradicts"`: `later_id` factually conflicts with `earlier_id` while both remain unresolved.\n'
@@ -420,8 +425,8 @@ class FastLibraryBuilder:
 
     @staticmethod
     def apply_gate2_adjudications(store: TrueSpanStore, raw_gate2_output: str) -> dict[str, int]:
-        """Apply Gate-2 JSON edge decisions (`updates`, `after`, `contradicts`) onto `store` idempotently."""
-        stats = {"updates": 0, "after": 0, "contradicts": 0}
+        """Apply Gate-2 JSON edge decisions (`forgets`, `updates`, `after`, `contradicts`) onto `store` idempotently."""
+        stats = {"updates": 0, "after": 0, "contradicts": 0, "forgets": 0}
         s = (raw_gate2_output or "").strip()
         lo, hi = s.find("["), s.rfind("]")
         if lo == -1 or hi <= lo:
@@ -444,6 +449,18 @@ class FastLibraryBuilder:
                 continue
             b_lat = store.block_by_id[lid]
             b_ear = store.block_by_id[eid]
+            if edge == "forgets":
+                # Allow self-archived cross-shard forget commands (`b_lat.forgets` non-empty) to seal active targets
+                if b_ear.lifecycle != "active":
+                    continue
+                if b_lat.lifecycle != "active" and not b_lat.forgets:
+                    continue
+                if eid not in b_lat.forgets:
+                    b_lat.forgets.append(eid)
+                b_ear.lifecycle = "archived"
+                b_lat.lifecycle = "archived"
+                stats["forgets"] += 1
+                continue
             if b_lat.lifecycle != "active" or b_ear.lifecycle != "active":
                 continue
             if edge == "updates":
@@ -461,6 +478,8 @@ class FastLibraryBuilder:
             elif edge == "contradicts":
                 if store.wire_contradiction(lid, eid):
                     stats["contradicts"] += 1
+        if stats["forgets"] > 0:
+            store._recompute_sealed_spans()
         return stats
 
     @classmethod
@@ -583,7 +602,7 @@ class FastLibraryBuilder:
             include_same_session_seams=True,
         )
 
-        gate2_stats = {"updates": 0, "after": 0, "contradicts": 0}
+        gate2_stats = {"updates": 0, "after": 0, "contradicts": 0, "forgets": 0}
         if gate2_llm_fn is not None and candidate_pairs:
             g2_prompt = cls.build_gate2_catalog_prompt(store, candidate_pairs)
             g2_raw = gate2_llm_fn(g2_prompt)

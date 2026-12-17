@@ -274,7 +274,40 @@ class SaturatedBM25:
 SMALL_CORPUS_N_THRESHOLD: int = 150
 
 
-def compute_whitened_null_z(
+def _robust_null_scale(
+    vals: np.ndarray,
+    *,
+    right_tail_ratio_trigger: float = 1.15,
+    min_ratio_to_mad: float = 0.72,
+) -> float:
+    """Estimate background null scale resilient to multi-block right-tail inflation.
+
+    When the distribution is symmetric (`two_sided_mad / left_mad <= trigger`), returns exact
+    two-sided `1.4826 * MAD`. When multi-block relevant clusters inflate the right tail, shifts
+    to the lower-half (`<= median`) background scale floored by `min_ratio_to_mad * two_sided_mad`.
+    """
+    med = float(np.median(vals))
+    two_mad = float(np.median(np.abs(vals - med))) * 1.4826
+    left_diffs = med - vals[vals <= med]
+    if len(left_diffs) < 4:
+        return two_mad + 1e-6
+    left_mad = float(np.median(left_diffs)) * 1.4826
+    if two_mad / max(left_mad, 1e-6) <= right_tail_ratio_trigger:
+        return two_mad + 1e-6
+    clamped = min(two_mad, max(left_mad, min_ratio_to_mad * two_mad))
+    return clamped + 1e-6
+
+
+def _trimmed_bg_std(vals: np.ndarray, *, upper_quantile: float = 0.85) -> float:
+    """Estimate background standard deviation using the lower bulk to prevent right-tail blowup."""
+    if len(vals) < 10 or upper_quantile >= 1.0:
+        return float(np.std(vals))
+    cutoff = float(np.quantile(vals, upper_quantile))
+    bg = vals[vals <= cutoff]
+    return float(np.std(bg)) if len(bg) >= 4 else float(np.std(vals))
+
+
+def _compute_whitened_null_z_detailed(
     c_iso: np.ndarray,
     b_raw: np.ndarray,
     valid_mask: np.ndarray,
@@ -282,27 +315,32 @@ def compute_whitened_null_z(
     w_c: float = 0.60,
     w_b: float = 0.40,
     b_floor: float = 4.0,
-) -> np.ndarray:
-    """
-    Stouffer's Whitened Two-Channel Corpus-Null Z-Score:
-    - Standardizes continuous centered cosine `c_iso` via robust Gaussian `Median / (1.4826 * MAD)`.
-    - Standardizes zero-inflated Okapi BM25 `b_raw` via `Mean / max(SD, eff_b_floor)` (preventing zero-point-mass MAD collapse).
-      For small corpora (`n_valid < 150`), scales `b_floor` smoothly with `ln(N) / ln(150)` (min 1.0) so low-IDF
-      small stores aren't starved while remaining continuous at `N = 150`; for `n_valid >= 150`, keeps `b_floor`
-      strictly unchanged (`4.0`).
-    - Combines channels accounting for empirical cross-channel correlation `rho` so the joint null has unit scale `N(0, 1)`.
+    silent_zb_lo: float = 0.25,
+    silent_zb_hi: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Whitened corpus-null Z-score returning `(z_joint, zc_null, max_zb)`.
+
+    - Standardizes centered cosine `c_iso` with right-tail-immune `_robust_null_scale`.
+    - Smoothly gates lexical weight `w_b` by `alpha_b` in `[0, 1]` based on peak lexical Z (`max_zb`):
+      when BM25 is all-zero or flat noise (`max_zb <= 0.25`), returns pure semantic `zc` directly
+      without `0.40` dead-weight dilution or triple re-standardization compression; preserves full
+      lexical boost whenever any genuine rare-term match exists (`max_zb >= 0.85`).
+    - Protects the `0.5 * std` floor against multi-block right-tail inflation via lower-85% trimmed std.
     """
     valid = valid_mask > 0
     n_valid = int(np.sum(valid))
     if n_valid == 0:
-        return np.full(len(c_iso), -999.0, dtype=np.float32)
+        neg = np.full(len(c_iso), -999.0, dtype=np.float32)
+        return neg, neg, 0.0
 
     cv = c_iso[valid]
     med_c = float(np.median(cv))
-    mad_c = float(np.median(np.abs(cv - med_c))) * 1.4826 + 1e-6
-    zc = (c_iso - med_c) / mad_c
+    scale_c = _robust_null_scale(cv, right_tail_ratio_trigger=1.15, min_ratio_to_mad=0.72)
+    zc = (c_iso - med_c) / scale_c
+    zc_out = np.where(valid, zc, -999.0).astype(np.float32)
 
     bv = b_raw[valid]
+    b_max = float(np.max(bv)) if len(bv) else 0.0
     mu_b = float(np.mean(bv))
     eff_b_floor = float(b_floor)
     if eff_b_floor > 0.0 and n_valid < SMALL_CORPUS_N_THRESHOLD:
@@ -312,7 +350,20 @@ def compute_whitened_null_z(
         )
     sd_b = max(float(np.std(bv)), eff_b_floor)
     zb = (b_raw - mu_b) / sd_b
+    max_zb = float(np.max(zb[valid])) if b_max > 1e-8 else 0.0
 
+    if b_max <= 1e-8 or max_zb <= silent_zb_lo:
+        alpha_b = 0.0
+    elif max_zb >= silent_zb_hi:
+        alpha_b = 1.0
+    else:
+        alpha_b = (max_zb - silent_zb_lo) / max(silent_zb_hi - silent_zb_lo, 1e-6)
+
+    if alpha_b <= 0.0:
+        return zc_out, zc_out, max_zb
+
+    eff_wb = float(w_b) * alpha_b
+    eff_wc = 1.0 - eff_wb
     zcv, zbv = zc[valid], zb[valid]
     if float(np.std(zbv)) > 1e-5 and float(np.std(zcv)) > 1e-5 and len(zcv) >= 4:
         corr_val = float(np.corrcoef(zcv, zbv)[0, 1])
@@ -320,12 +371,30 @@ def compute_whitened_null_z(
     else:
         rho = 0.0
 
-    denom = math.sqrt(w_c * w_c + w_b * w_b + 2.0 * w_c * w_b * rho)
-    zj = (w_c * zc + w_b * zb) / denom
+    denom = math.sqrt(eff_wc * eff_wc + eff_wb * eff_wb + 2.0 * eff_wc * eff_wb * rho)
+    zj = (eff_wc * zc + eff_wb * zb) / denom
     zjv = zj[valid]
     med_j = float(np.median(zjv))
-    mad_j = max(float(np.median(np.abs(zjv - med_j))) * 1.4826, 0.5 * float(np.std(zjv)), 1e-4)
-    return np.where(valid, (zj - med_j) / mad_j, -999.0).astype(np.float32)
+    bg_std = _trimmed_bg_std(zjv, upper_quantile=0.85)
+    mad_j = max(float(np.median(np.abs(zjv - med_j))) * 1.4826, 0.5 * bg_std, 1e-4)
+    z_out = np.where(valid, (zj - med_j) / mad_j, -999.0).astype(np.float32)
+    return z_out, zc_out, max_zb
+
+
+def compute_whitened_null_z(
+    c_iso: np.ndarray,
+    b_raw: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    w_c: float = 0.60,
+    w_b: float = 0.40,
+    b_floor: float = 4.0,
+) -> np.ndarray:
+    """Stouffer's Whitened Two-Channel Corpus-Null Z-Score with silent-BM25 & right-tail protection."""
+    z_out, _, _ = _compute_whitened_null_z_detailed(
+        c_iso, b_raw, valid_mask, w_c=w_c, w_b=w_b, b_floor=b_floor
+    )
+    return z_out
 
 
 def hybrid_norm_score(dense_sim: np.ndarray, bm25_raw: np.ndarray) -> np.ndarray:
@@ -1483,6 +1552,7 @@ class TrueSpanReadout:
                 "visible_note_sb_indices": [],
                 "span_indices": [],
                 "raw_fallback_span_indices": [],
+                "standing_woken_sb_indices": [],
                 "conflict_pairs": [],
                 "conflict_notes": {},
                 "z_scores": np.zeros(0, dtype=np.float32),
@@ -1499,11 +1569,12 @@ class TrueSpanReadout:
 
         c_sp = (self.v_spans_iso @ q_iso).astype(np.float32)
         b_sp = self.sat_bm_spans.raw_score(core_q)
-        z_sp = compute_whitened_null_z(c_sp, b_sp, eff_sp_mask)
+        z_sp, zc_sp, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, eff_sp_mask)
 
         c_sb = (self.v_sbs_iso @ q_iso).astype(np.float32)
         b_sb = self.sat_bm_sbs.raw_score(core_q)
-        z_sb_direct = compute_whitened_null_z(c_sb, b_sb, eff_sb_mask)
+        z_sb_direct, zc_sb, max_zb_sb = _compute_whitened_null_z_detailed(c_sb, b_sb, eff_sb_mask)
+        lexical_strong = max_zb_sb >= 2.5
 
         z_sb_bound = np.array(
             [
@@ -1515,14 +1586,24 @@ class TrueSpanReadout:
             ],
             dtype=np.float32,
         )
+        zc_sb_bound = np.array(
+            [
+                max(
+                    (float(zc_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                    default=float(zc_sb[bi]),
+                )
+                for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+            ],
+            dtype=np.float32,
+        )
         z_raw = 0.50 * z_sb_direct + 0.50 * z_sb_bound
         active_vals = z_raw[eff_sb_mask > 0]
         med = float(np.median(active_vals))
-        mad = max(
-            float(np.median(np.abs(active_vals - med))) * 1.4826,
-            0.5 * float(np.std(active_vals)),
-            1e-4,
+        scale_mad = _robust_null_scale(
+            active_vals, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72
         )
+        bg_std = _trimmed_bg_std(active_vals, upper_quantile=0.85)
+        mad = max(scale_mad, 0.5 * bg_std, 1e-4)
         z_scores = np.where(eff_sb_mask > 0, (z_raw - med) / mad, -999.0).astype(np.float32)
 
         base_set: set[int] = {int(i) for i, zv in enumerate(z_scores) if float(zv) >= z_sig}
@@ -1534,26 +1615,13 @@ class TrueSpanReadout:
             for bi in range(len(self.store.blocks)):
                 if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
                     base_set.add(bi)
-        fallback_argmax_used = False
-        n_active_sbs = int(np.sum(eff_sb_mask > 0))
-        if not base_set:
-            if 1 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
-                # In the 1..149 small-corpus regime (from day-1 cold-start stores up to the large-corpus
-                # IDF plateau), surface up to top-3 highest-z active blocks so downstream readers /
-                # Decisions 1 can inspect real candidates instead of a single blind argmax block.
-                ranked_active = sorted(
-                    (bi for bi in range(len(self.store.blocks)) if eff_sb_mask[bi] > 0),
-                    key=lambda bi: (-float(z_scores[bi]), bi),
-                )
-                base_set = set(ranked_active[: min(3, len(ranked_active))])
-            else:
-                base_set = {int(np.argmax(z_scores))}
-            fallback_argmax_used = True
-        base_sbs = sorted(base_set)
+        # Pure-semantic OR-gate when lexical signal is silent/weak (immune to zero-overlap starvation)
+        if not lexical_strong:
+            for bi in range(len(self.store.blocks)):
+                if eff_sb_mask[bi] > 0 and float(zc_sb[bi]) >= 3.15:
+                    base_set.add(bi)
 
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
-        admitted_sbs = set(base_sbs)
-
         term_z = sorted(
             [
                 float(z_scores[bi])
@@ -1567,6 +1635,72 @@ class TrueSpanReadout:
             reverse=True,
         )
         global_single_spike = len(term_z) >= 2 and (term_z[0] - term_z[1]) >= 1.35
+
+        n_active_sbs = int(np.sum(eff_sb_mask > 0))
+        if not global_single_spike:
+            # Distribution-driven starved-seed continuity eliminates the 1..3 decoy cliff without fixed Top-K
+            if lexical_strong and 1 <= len(base_set) <= 3:
+                for bi in range(len(self.store.blocks)):
+                    if eff_sb_mask[bi] > 0 and float(z_scores[bi]) >= 2.85:
+                        base_set.add(bi)
+            elif (not lexical_strong) and 1 <= len(base_set) <= 4:
+                for bi in range(len(self.store.blocks)):
+                    if eff_sb_mask[bi] > 0 and (
+                        float(z_scores[bi]) >= 2.20 or float(zc_sb[bi]) >= 2.20
+                    ):
+                        base_set.add(bi)
+            # Broad multi-block right-tail excess-mass test vs Gaussian null P(Z >= 2.20) = 0.0139
+            if len(base_set) <= 4:
+                obs_tail = int(np.sum((eff_sb_mask > 0) & (z_scores >= 2.20)))
+                exp_tail = 0.0139 * n_active_sbs
+                if obs_tail >= max(5, int(math.ceil(2.6 * exp_tail + 2.5))):
+                    for bi in range(len(self.store.blocks)):
+                        if eff_sb_mask[bi] > 0 and float(z_scores[bi]) >= 2.75:
+                            base_set.add(bi)
+
+        # Two-tier standing=True pure-semantic cosine wakeup bypass (exempt from BM25 & 1,200c slot cap)
+        standing_woken: set[int] = set()
+        if self.compile_profile != "work" and len(core_q.strip()) >= 6:
+            raw_cos_sb = (
+                (self.v_sbs @ q_raw).astype(np.float32)
+                if (len(self.v_sbs) == len(self.store.blocks) and q_raw.shape[0] == self.v_sbs.shape[1])
+                else c_sb
+            )
+            bg_med_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
+            for bi, blk in enumerate(self.store.blocks):
+                if (
+                    blk.standing
+                    and blk.lifecycle == "active"
+                    and eff_sb_mask[bi] > 0
+                    and full_sb_vis[bi] > 0
+                    and not blk.forgets
+                    and not any(
+                        (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
+                        for uid in blk.updated_by
+                    )
+                ):
+                    z_st = max(float(zc_sb[bi]), 0.85 * float(zc_sb_bound[bi]))
+                    if z_st >= 1.90 and float(raw_cos_sb[bi]) >= bg_med_cos + 0.03:
+                        standing_woken.add(bi)
+
+        fallback_argmax_used = False
+        if not base_set:
+            fallback_argmax_used = True
+            if not standing_woken:
+                if 1 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
+                    # In the 1..149 small-corpus regime (from day-1 cold-start stores up to the large-corpus
+                    # IDF plateau), surface up to top-3 highest-z active blocks so downstream readers /
+                    # Decisions 1 can inspect real candidates instead of a single blind argmax block.
+                    ranked_active = sorted(
+                        (bi for bi in range(len(self.store.blocks)) if eff_sb_mask[bi] > 0),
+                        key=lambda bi: (-float(z_scores[bi]), bi),
+                    )
+                    base_set = set(ranked_active[: min(3, len(ranked_active))])
+                else:
+                    base_set = {int(np.argmax(z_scores))}
+        base_sbs = sorted(base_set)
+        admitted_sbs = set(base_sbs) | set(standing_woken)
+
         if not global_single_spike:
             q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2}
             for g in self.surface3_groups:
@@ -1712,6 +1846,7 @@ class TrueSpanReadout:
             "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
             "span_indices": sorted(deref_spans),
             "raw_fallback_span_indices": sorted(raw_fallback_spans),
+            "standing_woken_sb_indices": sorted(standing_woken),
             "conflict_pairs": sorted(conflict_pairs_set),
             "conflict_notes": conflict_notes,
             "z_scores": z_scores,

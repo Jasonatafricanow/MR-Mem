@@ -113,6 +113,8 @@ class _VectorCache:
 
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute("PRAGMA secure_delete=ON")
         self._db.execute("CREATE TABLE IF NOT EXISTS vec (k TEXT PRIMARY KEY, v BLOB)")
         self._lock = threading.Lock()
@@ -138,6 +140,16 @@ class _VectorCache:
                 "INSERT OR REPLACE INTO vec VALUES (?, ?)",
                 (self._k(text), array.array("f", vector).tobytes()),
             )
+            self._db.commit()
+
+    def put_many(self, items: list[tuple[str, tuple[float, ...]]]) -> None:
+        if not items:
+            return
+        import array
+
+        rows = [(self._k(t), array.array("f", vec).tobytes()) for t, vec in items]
+        with self._lock:
+            self._db.executemany("INSERT OR REPLACE INTO vec VALUES (?, ?)", rows)
             self._db.commit()
 
 
@@ -212,10 +224,12 @@ class OpenAICompatibleEmbedding:
                 for chunk, vectors in zip(
                     chunks, pool.map(self._request_many, chunks), strict=True
                 ):
+                    batch_items: list[tuple[str, tuple[float, ...]]] = []
                     for text, vector in zip(chunk, vectors, strict=True):
                         out[text] = vector
-                        if self._cache is not None:
-                            self._cache.put(text, vector)
+                        batch_items.append((text, vector))
+                    if self._cache is not None:
+                        self._cache.put_many(batch_items)
         return [out[t] for t in scrubbed]
 
     def _auth_headers(self) -> dict[str, str]:

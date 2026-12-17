@@ -23,7 +23,11 @@ import shutil
 from pathlib import Path
 
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
-from mr_mem_aml.truespan.service import _make_bge_onnx_encoder, _make_fastembed_encoder
+from mr_mem_aml.truespan.service import (
+    _make_bge_onnx_encoder,
+    _make_cloud_embedding_encoder,
+    _make_fastembed_encoder,
+)
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
 
 
@@ -42,7 +46,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--encoder",
-        choices=("bge_onnx", "fastembed", "ngram"),
+        choices=("bge_onnx", "fastembed", "ngram", "dashscope", "openai", "gemini"),
         default="bge_onnx",
         help="Encoder backend to use",
     )
@@ -50,8 +54,13 @@ def main() -> int:
     ap.add_argument(
         "--embed-model",
         default="BAAI/bge-small-zh-v1.5",
-        help="Model name for --encoder fastembed",
+        help="Model name for --encoder fastembed/dashscope/openai/gemini",
     )
+    ap.add_argument("--embed-dim", type=int, default=1024, help="Vector dim for cloud encoders")
+    ap.add_argument("--base-url", default="", help="Optional API base URL for cloud encoders")
+    ap.add_argument("--api-key-env", default="", help="Optional env var name holding API key")
+    ap.add_argument("--cache-path", default="", help="Optional SQLite disk vector cache path")
+    ap.add_argument("--workers", type=int, default=8, help="Concurrency for cloud encoders")
     ap.add_argument("--encoder-id", default="", help="Logical encoder_id recorded in schema_meta")
     ap.add_argument("--ngram-dim", type=int, default=512, help="Vector dim for --encoder ngram")
     ap.add_argument("--max-length", type=int, default=512, help="Sliding window max_length (ONNX)")
@@ -88,6 +97,25 @@ def main() -> int:
     elif args.encoder == "fastembed":
         encode_fn = _make_fastembed_encoder(args.embed_model)
         enc_id = args.encoder_id or args.embed_model
+    elif args.encoder in ("dashscope", "openai", "gemini"):
+        model_name = args.embed_model
+        if model_name == "BAAI/bge-small-zh-v1.5":
+            model_name = (
+                "gemini-embedding-001"
+                if args.encoder == "gemini"
+                else "qwen3.7-text-embedding-flash"
+            )
+        encode_fn, eff_dim = _make_cloud_embedding_encoder(
+            provider=args.encoder,
+            model=model_name,
+            dimension=args.embed_dim,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            cache_path=args.cache_path or None,
+            batch_size=10 if args.encoder == "dashscope" else 64,
+            workers=args.workers,
+        )
+        enc_id = args.encoder_id or f"{model_name}:{eff_dim}d"
     else:
         dim_ng = int(args.ngram_dim)
 
