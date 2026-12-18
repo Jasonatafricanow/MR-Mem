@@ -109,6 +109,11 @@ _NOOP_FORBIDDEN_COMMIT_RE = re.compile(
     r"\b(?:switched\s+to|changed\s+to|rolled\s+back|upgraded\s+to|deprecated|forget\s+that|delete\s+from\s+memory)\b)",
     re.IGNORECASE,
 )
+FORGET_DIRECTIVE_GUARD_RE = re.compile(
+    r"(?:\b(?:forget|forgot|erase|delete|remove|drop|stop\s+remembering|never\s+mention)\b"
+    r"|遗忘|忘掉|忘记|抹掉|抹除|不再记住|删除.*记录)",
+    re.IGNORECASE,
+)
 _EXPLICIT_NO_CHANGE_RE = re.compile(
     r"(?:不改(?:动)?任何|一个字不动|一字不动|只做例行|未被新提交误触|no\s+config\s+change|read-only\s+check)",
     re.IGNORECASE,
@@ -307,14 +312,68 @@ def _span_sort_key(span_id: str) -> tuple[int, int]:
     return int(m_part), int(p_part)
 
 
-_COMPILE_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[一-鿿]+", re.IGNORECASE)
+_COMPILE_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[\u4e00-\u9fff]+", re.IGNORECASE)
+_EN_VOWELS = frozenset("aeiou")
 
 
-def _tokenize_for_envelope(text: str) -> list[str]:
+def en_light_stem(word: str) -> str | None:
+    """Zero-dependency lightweight English morphological stemmer for pure prose words (len >= 4)."""
+    w = word
+    if len(w) < 4:
+        return None
+    if len(w) >= 5 and w.endswith(("ies", "ied")):
+        w = w[:-3] + "y"
+    elif len(w) >= 6 and w.endswith(("shes", "ches", "xes", "zes", "sses")):
+        w = w[:-2]
+    elif len(w) >= 5 and w.endswith("es") and not w.endswith(("ees", "ies", "ses", "zes")):
+        w = w[:-1]
+    elif len(w) >= 4 and w.endswith("s") and not w.endswith(("ss", "us", "is", "as")):
+        w = w[:-1]
+
+    for suf, min_len in (
+        ("ation", 9),
+        ("ating", 9),
+        ("ated", 8),
+        ("ical", 8),
+        ("ate", 7),
+        ("ist", 7),
+        ("al", 7),
+        ("ing", 6),
+        ("ic", 6),
+        ("ed", 5),
+        ("er", 6),
+        ("ly", 6),
+    ):
+        if len(w) >= min_len and w.endswith(suf):
+            cand = w[: -len(suf)]
+            if (
+                suf in ("ing", "ed", "er")
+                and len(cand) >= 4
+                and cand[-1] == cand[-2]
+                and cand[-1] not in "lsz"
+            ):
+                cand = cand[:-1]
+            if len(cand) >= 3:
+                w = cand
+                break
+    else:
+        if len(w) >= 6 and w.endswith("y") and w[-2] not in _EN_VOWELS:
+            w = w[:-1]
+
+    if len(w) >= 6 and w.endswith("e") and w[-2] not in _EN_VOWELS and not w.endswith("ee"):
+        w = w[:-1]
+    return w if len(w) >= 3 else None
+
+
+def tokenize_mixed(text: str) -> list[str]:
+    """Tokenize prose, code identifiers (`lines.sqlite` -> `lines.sqlite`, `lines`, `sqlite`),
+    CJK unigrams+bigrams, and namespaced lightweight English stems (`~<root>`) for lowercase
+    natural-language alphabetic words (len >= 4)."""
     out: list[str] = []
-    for m in _COMPILE_TOK_RE.finditer((text or "").lower()):
-        tok = m.group(0)
-        if "一" <= tok[0] <= "鿿":
+    for m in _COMPILE_TOK_RE.finditer(text or ""):
+        raw = m.group(0)
+        tok = raw.lower()
+        if "\u4e00" <= tok[0] <= "\u9fff":
             out.extend(list(tok))
             if len(tok) >= 2:
                 out.extend(tok[i : i + 2] for i in range(len(tok) - 1))
@@ -326,7 +385,14 @@ def _tokenize_for_envelope(text: str) -> list[str]:
                     out.append(sub)
         else:
             out.append(tok)
+            if len(raw) >= 4 and raw.isascii() and raw.isalpha() and raw.islower():
+                stem = en_light_stem(tok)
+                if stem:
+                    out.append(f"~{stem}")
     return out
+
+
+_tokenize_for_envelope = tokenize_mixed
 
 
 def _has_empirical_or_path_payload(sp: Span, domain: str) -> bool:
@@ -348,7 +414,7 @@ def close_orphan_assistant_evidence(
     max_msg_dist: int = 8,
     min_idf_gain: float = 9.0,
     min_cov_ratio: float = 0.10,
-    max_span_chars: int = 620,
+    max_span_chars: int = 1800,
     max_spans_per_sb: int = 16,
 ) -> list[CompiledSB]:
     """
@@ -393,6 +459,20 @@ def close_orphan_assistant_evidence(
             return 0.0
         return _math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
 
+    def _effective_overlap_idf(a_toks: set[str], b_toks: set[str]) -> float:
+        ov = a_toks & b_toks
+        covered_stems: set[str] = set()
+        total = 0.0
+        for t in ov:
+            if not t.startswith("~"):
+                total += tok_idf(t)
+                if len(t) >= 4 and t.isascii() and t.isalpha() and (st := en_light_stem(t)):
+                    covered_stems.add(f"~{st}")
+        for t in ov:
+            if t.startswith("~") and t not in covered_stems:
+                total += 0.85 * tok_idf(t)
+        return total
+
     active_cbs = [cb for cb in compiled_sbs if cb.id not in sealed_bids]
     sb_spec_midxs: dict[str, dict[str, list[int]]] = {}
     sb_summary_toks: dict[str, set[str]] = {}
@@ -428,7 +508,9 @@ def close_orphan_assistant_evidence(
         }
         sb_summary_toks[cb.id] = sum_toks
         sb_full_toks[cb.id] = full_toks
-        sb_sum_idf_tot[cb.id] = max(1.0, sum(tok_idf(t) for t in sum_toks))
+        sb_sum_idf_tot[cb.id] = max(
+            1.0, sum(tok_idf(t) for t in sum_toks if not t.startswith("~"))
+        )
         sb_bound_toks[cb.id] = set(full_toks)
 
     additions: dict[str, set[str]] = {}
@@ -473,12 +555,10 @@ def close_orphan_assistant_evidence(
             if dist > max_msg_dist:
                 continue
 
-            ov_full = sp_tok_set & sb_full_toks[cb.id]
-            ov_sum = sp_tok_set & sb_summary_toks[cb.id]
-            idf_full = sum(tok_idf(t) for t in ov_full)
-            idf_sum = sum(tok_idf(t) for t in ov_sum)
+            idf_full = _effective_overlap_idf(sp_tok_set, sb_full_toks[cb.id])
+            idf_sum = _effective_overlap_idf(sp_tok_set, sb_summary_toks[cb.id])
             cov_ratio = idf_sum / sb_sum_idf_tot[cb.id]
-            novel = sp_tok_set - sb_bound_toks[cb.id]
+            novel = {t for t in (sp_tok_set - sb_bound_toks[cb.id]) if not t.startswith("~")}
             if len(novel) < 2:
                 continue
 
@@ -1072,7 +1152,7 @@ def build_window_prompt(
 ## Five Orthogonal Compilation Rules
 1. **One Atomic Matter = One Self-Contained Single-Layer SB (`<= 16` Spans) + Split Side-Facts**:
    - At query time, readout outputs ONLY the exact `M<k>.<p>` sub-spans bound to each retrieved SB (`1:1` dereferencing, zero ±1 turn expansion). Merge turns of the **same atomic episode (`trigger -> diagnosis -> outcome`)** into ONE block (`2..12` spans, hard ceiling `<= 16` spans; split multi-phase investigations into sequential `B1`, `B2` linked by `after`/`updates`).
-{extend_rule}   - **SIDE-FACT & PROVENANCE SPLIT**: Split distinct side-facts into their own `B<j>`. Spans tagged `SRC=PASTED_EXTERNAL` or `SRC=TOOL_LOG` are external reference material (not user commitments: exclude noise to `SKIP`, and NEVER let external quotes alone trigger `updates`). For `SRC=LONGFORM_ESSAY`, compile section-by-section thesis blocks `B1 -> B2` linked by `after`.
+{extend_rule}   - **SIDE-FACT & PROVENANCE SPLIT**: Split distinct side-facts into their own `B<j>`. Whenever the user incidentally discloses an ongoing personal condition, health/medical or therapy/counseling background, or stable preference inside a task request, email/message draft, or follow-up question, ALWAYS extract it into its own standalone atomic `B<j>` (setting `"standing": true` when durably active) — NEVER allow it to be swallowed by the main task block or dropped into `NOOP`. Spans tagged `SRC=PASTED_EXTERNAL` or `SRC=TOOL_LOG` are external reference material (not user commitments: exclude noise to `SKIP`, and NEVER let external quotes alone trigger `updates`). For `SRC=LONGFORM_ESSAY`, compile section-by-section thesis blocks `B1 -> B2` linked by `after`.
 2. **Surgical Sub-Message Span Mapping in `ANALYSIS` (`M<k>.<p> -> B<j>` | `N<x>` | `NOOP` | `SKIP`)**:
    - Explicitly account for `>= 90%` of substantive `user_authored` spans in `ANALYSIS`. NEVER use cross-message ranges like `M1-M3`.
    - **Ephemeral All-Green Ops/Status Checks (`M<k>.<p> -> NOOP`)**: Pure read-only health/status checks with all-green output and zero state/fact changes map to `-> NOOP` (emit `JSON:\n[]` if the entire window is `NOOP`/`SKIP`).
@@ -1153,7 +1233,7 @@ At query time, readout dereferences `SB.spans` 1:1 without ±1 adjacent-turn exp
    - Capture concrete completed artifacts/modules/sections, genuine blockers or empirical falsifications, the actual resolution or rollback, and the current parking point; split multi-phase sessions into sequential atomic blocks `B1 -> B2` (`<= 16` spans each) rather than one giant mega-block.
    - **Self-Contained Trigger + Empirical Outcome Closure**: Whenever a block binds a user question/command or `"继续"` / `"go ahead"`, ALSO bind the exact decisive assistant outcome/measurement/path sub-span(s) (even if 0 user spans carry content). For `SRC=LONGFORM_ESSAY` manuscripts, compile section-level thesis progression blocks `B1 -> B2` linked by `after`.
 {extend_rule}2. **Axis B - Human Decisions, Architecture/Editorial Design & Provenance Hygiene**:
-   - Capture every explicit human trade-off, architectural constraint, structural framing decision, rejected route, standing redline (`"standing": true`), or first-principles thesis.
+   - Capture every explicit human trade-off, architectural constraint, structural framing decision, rejected route, standing redline (`"standing": true`), or first-principles thesis. Whenever the user incidentally discloses an ongoing personal condition, health/counseling background, or stable workflow/formatting preference inside a task, draft, or follow-up, split it into a standalone atomic `B<j>` (`"standing": true` if durable) rather than letting it be swallowed into the main task block or `NOOP`.
    - Spans marked `SRC=PASTED_EXTERNAL` or `SRC=TOOL_LOG` are external quotes/logs: bind only decisive diagnostic lines and NEVER allow external pasted quotes alone to trigger `updates`. Collapse `"继续"` pings, intermediate retries, and routine all-green checks into `-> NOOP` (user) or `-> SKIP` (assistant).
 3. **Discriminative Summary (`text`, 14-35 words, Same Primary Language, Keep Identifiers, Strip Raw Numbers) & `occurred_at_hint`**:
    - Keep module/file/table/operator names, thesis concepts, and qualitative direction (`lines.sqlite`, `CSLS`, `A4-R`, `当抽象开始跑在现实前面`).
@@ -1231,7 +1311,7 @@ Therefore, your `ANALYSIS` mapping MUST obey four hard deterministic invariants 
 
 2. **Abolish the Unaccounted Black Hole (`>= 90%` Substantive User Accounting via `B<j>` or `NOOP`)**:
    - Account for `>= 90%` of substantive `user_authored` spans explicitly in `ANALYSIS` (NEVER use range shorthands like `M1-M5`).
-   - Map every turn carrying a fact, personal detail/background, side-note, config exclusion, architectural rule, anomaly, experiment, todo state, or correction to an atomic `B<j>` (split side-facts mentioned in passing into their own atomic `B<j>`).
+   - Map every turn carrying a fact, personal detail/background, side-note, config exclusion, architectural rule, anomaly, experiment, todo state, or correction to an atomic `B<j>`. Whenever the user incidentally discloses an ongoing personal state, health/medical or therapy/counseling background, or stable preference inside a task request, email/message draft, or follow-up question, extract it into a separate standalone atomic `B<j>` (setting `"standing": true` when durably active) — NEVER allow it to be swallowed into the main task block or routed to `NOOP`.
    - Map PURE routine read-only all-green health pings, bare `"继续/好的/收到"` acknowledgments, and zero-information filler to `-> NOOP`.
 
 3. **Discriminative Summary (`text`, 14–35 words / 16–45 Chinese chars, Same Primary Language, Exact Identifiers, ZERO Forbidden Numbers) & `occurred_at_hint`**:

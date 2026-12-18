@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from .engine import StoredSB, TrueSpanReadout, TrueSpanStore
+from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore
 from .runtime_modes import DynamicSessionRuntime
 from .security import (
     InvalidRequest,
@@ -286,6 +286,30 @@ def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
         if int(r["is_sealed"]) == 1:
             store.sealed_span_ids.add(sp.span_id)
 
+    for ar in conn.execute(
+        "SELECT span_id, asset_ord, sha256, mime_type, uri, page_idx, "
+        "bbox_json, t_start_ms, t_end_ms, meta_json, is_sealed "
+        "FROM span_assets ORDER BY span_id ASC, asset_ord ASC, sha256 ASC;"
+    ).fetchall():
+        sid = str(ar["span_id"])
+        if sid not in store.span_by_id:
+            continue
+        store.span_assets.setdefault(sid, []).append(
+            SpanAssetRef(
+                span_id=sid,
+                asset_ord=int(ar["asset_ord"]),
+                sha256=str(ar["sha256"]),
+                mime_type=str(ar["mime_type"]),
+                uri=str(ar["uri"]),
+                page_idx=int(ar["page_idx"]) if ar["page_idx"] is not None else None,
+                bbox_json=str(ar["bbox_json"]) if ar["bbox_json"] is not None else None,
+                t_start_ms=int(ar["t_start_ms"]) if ar["t_start_ms"] is not None else None,
+                t_end_ms=int(ar["t_end_ms"]) if ar["t_end_ms"] is not None else None,
+                meta_json=str(ar["meta_json"]),
+                is_sealed=bool(int(ar["is_sealed"]) == 1 or sid in store.sealed_span_ids),
+            )
+        )
+
     binds_by_sb: dict[str, list[str]] = defaultdict(list)
     for r in conn.execute(
         "SELECT global_id, span_id FROM sb_span_bindings ORDER BY global_id, bind_ord ASC;"
@@ -413,6 +437,8 @@ def purge_truespan_store(
     purged_spans_count = 0
     purged_sbs_count = 0
     trimmed_sbs_count = 0
+    purged_span_assets_count = 0
+    orphaned_asset_sha256s: list[str] = []
     remaining_spans = 0
     remaining_sbs = 0
 
@@ -581,10 +607,21 @@ def purge_truespan_store(
                     sb_list,
                 )
 
-            # 3. Delete target spans, their bindings, and their vectors
+            # 3. Delete target spans, their bindings, assets, and vectors
+            affected_asset_sha256s: set[str] = set()
             if target_span_ids:
                 sp_list = sorted(target_span_ids)
                 qmarks = ",".join("?" for _ in sp_list)
+                asset_rows = conn.execute(
+                    f"SELECT sha256 FROM span_assets WHERE span_id IN ({qmarks});",
+                    sp_list,
+                ).fetchall()
+                purged_span_assets_count = len(asset_rows)
+                affected_asset_sha256s = {str(r["sha256"]) for r in asset_rows}
+                conn.execute(
+                    f"DELETE FROM span_assets WHERE span_id IN ({qmarks});",
+                    sp_list,
+                )
                 conn.execute(
                     f"DELETE FROM sb_span_bindings WHERE span_id IN ({qmarks});",
                     sp_list,
@@ -760,6 +797,20 @@ def purge_truespan_store(
                         sp.span_id,
                     ),
                 )
+            conn.execute(
+                "UPDATE span_assets SET is_sealed = (SELECT is_sealed FROM spans WHERE spans.span_id = span_assets.span_id);"
+            )
+            if affected_asset_sha256s:
+                sha_list = sorted(affected_asset_sha256s)
+                sha_qm = ",".join("?" for _ in sha_list)
+                still_active = {
+                    str(r["sha256"])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT sha256 FROM span_assets WHERE is_sealed = 0 AND sha256 IN ({sha_qm});",
+                        sha_list,
+                    ).fetchall()
+                }
+                orphaned_asset_sha256s = sorted(affected_asset_sha256s - still_active)
             repo.recompute_corpus_stats(conn, surviving_store)
 
             purged_spans_count = len(target_span_ids)
@@ -778,4 +829,6 @@ def purge_truespan_store(
         "purged_spans": purged_spans_count,
         "purged_sbs": purged_sbs_count,
         "trimmed_sbs": trimmed_sbs_count,
+        "purged_span_assets": purged_span_assets_count,
+        "orphaned_asset_sha256s": orphaned_asset_sha256s,
     }

@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from .contract import (
+    FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
     ContractViolation,
     build_repair_prompt,
@@ -275,8 +276,8 @@ class FastLibraryBuilder:
         encode_fn: Callable[[list[str]], np.ndarray],
         *,
         auto_wire_threshold: float | None = None,
-        candidate_threshold: float = 0.48,
-        top_k_candidates: int = 5,
+        candidate_threshold: float = 0.36,
+        top_k_candidates: int = 6,
         include_same_session_seams: bool = True,
     ) -> tuple[TrueSpanStore, list[dict[str, Any]]]:
         """
@@ -998,6 +999,40 @@ class DynamicSessionRuntime:
         if self.wakeup_top_k is not None:
             ranked = ranked[: self.wakeup_top_k]
 
+        # Forget-directive guarantee: always inject up to 3 recent same-session active blocks
+        # (`forget_local_prev`) and top-6 dense semantic candidates so online forget turns
+        # never miss their target block due to low lexical overlap or frontier rollover.
+        is_forget_window = any(
+            FORGET_DIRECTIVE_GUARD_RE.search(sp.full_text or "") for sp in window_spans
+        )
+        if is_forget_window:
+            pinned: list[int] = []
+            sess_in_win = list(dict.fromkeys(sp.session_id for sp in window_spans))
+            for sess_id in sess_in_win:
+                local_added = 0
+                for bi in range(len(self.store.blocks) - 1, -1, -1):
+                    if elig_mask[bi] > 0 and self.store.blocks[bi].session_id == sess_id:
+                        if bi not in pinned:
+                            pinned.append(bi)
+                        local_added += 1
+                        if local_added >= 3:
+                            break
+            if len(ro.v_sbs) == len(self.store.blocks) and len(q_vecs) > 0:
+                dense_max = np.full(len(self.store.blocks), -999.0, dtype=np.float32)
+                for qv in q_vecs:
+                    if qv.shape[0] == ro.v_sbs.shape[1]:
+                        sims = (ro.v_sbs @ qv).astype(np.float32)
+                        dense_max = np.maximum(dense_max, np.where(elig_mask > 0, sims, -999.0))
+                top6_dense = [
+                    int(i)
+                    for i in np.argsort(-dense_max)[:6]
+                    if elig_mask[int(i)] > 0 and float(dense_max[int(i)]) > -900.0
+                ]
+                for bi in top6_dense:
+                    if bi not in pinned:
+                        pinned.append(bi)
+            ranked = list(dict.fromkeys(list(ranked) + pinned))
+
         ranked_sorted = sorted(ranked)
         lines: list[str] = []
         woken_ids: set[str] = set()
@@ -1079,6 +1114,122 @@ class DynamicSessionRuntime:
             "prompt_chars": len(prompt),
         }
 
+    _SELF_FORGET_STOPWORDS = frozenset(
+        {
+            "the", "and", "for", "with", "from", "that", "this", "what", "about", "user",
+            "assistant", "please", "forget", "forgot", "erase", "delete", "remove", "drop",
+            "memory", "remember", "remembering", "stop", "never", "mention", "told", "said",
+            "just", "previous", "earlier", "last", "prior", "record", "details", "asked",
+            "request", "requested", "用户", "助手", "要求", "请求", "遗忘", "忘掉", "忘记",
+            "抹掉", "抹除", "删除", "记录", "之前", "刚才", "前面", "上一条", "那条", "那件事",
+            "不再", "记住", "不要", "再提", "关于", "有关",
+        }
+    )
+    _ANAPHORIC_FORGET_RE = re.compile(
+        r"(?:\b(?:just\s+said|previous|earlier|last\s+(?:message|turn|thing)|that\s+(?:fact|detail|thing|note)|what\s+i\s+(?:just\s+)?(?:said|told|mentioned))\b"
+        r"|(?:刚才|刚刚|上一条|上一轮|前面那条|前面说的|那件事|那条记录))",
+        re.IGNORECASE,
+    )
+
+    def resolve_orphan_self_forgets(
+        self,
+        compiled_sbs: Sequence[CompiledSB],
+        window_spans: Sequence[Span],
+    ) -> list[str]:
+        """Resolve orphan `forgets: ["SELF"]` directives back to adjacent high-affinity active
+        same-session block(s) so online streaming never seals only the command while leaking the target."""
+        resolved_targets: list[str] = []
+        sp_by_id = {sp.span_id: sp for sp in window_spans}
+        active_by_sess: dict[str, list[int]] = defaultdict(list)
+        for bi, b in enumerate(self.store.blocks):
+            if b.lifecycle == "active":
+                active_by_sess[b.session_id].append(bi)
+
+        ro = self.readout() if self.store.blocks else None
+        for idx_cb, cb in enumerate(compiled_sbs):
+            if cb.op != "new" or not cb.forgets:
+                continue
+            if not all(r.strip().upper() == "SELF" for r in cb.forgets):
+                continue
+            cb_spans = [sp_by_id[sid] for sid in cb.spans if sid in sp_by_id]
+            user_txt = " ".join(sp.full_text for sp in cb_spans if sp.role == "user").strip()
+            probe_txt = f"{cb.text} {user_txt}".strip()
+            if not FORGET_DIRECTIVE_GUARD_RE.search(probe_txt):
+                continue
+
+            # Candidate pool: recent active store blocks in the same session + earlier same-window blocks
+            cand_entries: list[tuple[str, str, int]] = []
+            sess_bis = active_by_sess.get(cb.session_id, [])[-8:]
+            for rev_rank, bi in enumerate(reversed(sess_bis)):
+                b = self.store.blocks[bi]
+                span_txt = " ".join(
+                    self.store.span_by_id[sid].full_text
+                    for sid in b.spans
+                    if sid in self.store.span_by_id
+                )
+                cand_entries.append((b.global_id, f"{b.text} {span_txt}".strip(), rev_rank + 1))
+            for prev_cb in reversed(compiled_sbs[:idx_cb]):
+                if prev_cb.session_id == cb.session_id and not prev_cb.forgets and prev_cb.op == "new":
+                    p_txt = " ".join(
+                        sp_by_id[sid].full_text for sid in prev_cb.spans if sid in sp_by_id
+                    )
+                    cand_entries.insert(0, (prev_cb.id, f"{prev_cb.text} {p_txt}".strip(), 1))
+            if not cand_entries:
+                continue
+
+            probe_toks = {
+                t
+                for t in tokenize_mixed(probe_txt)
+                if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
+            }
+            if not probe_toks and self._ANAPHORIC_FORGET_RE.search(probe_txt):
+                target_id = cand_entries[0][0]
+                cb.forgets = [target_id]
+                resolved_targets.append(target_id)
+                continue
+
+            texts = [probe_txt] + [c[1] for c in cand_entries]
+            vecs = self.encode_fn(texts)
+            q_vec = vecs[0]
+            scored: list[tuple[float, int, str]] = []
+            for c_i, (cid, ctext, rec_dist) in enumerate(cand_entries):
+                cos = float(vecs[c_i + 1] @ q_vec) if len(vecs) > c_i + 1 else 0.0
+                if ro is not None and cid in self.store.block_by_id:
+                    bi_m = next(
+                        (i for i, b in enumerate(self.store.blocks) if b.global_id == cid), None
+                    )
+                    if (
+                        bi_m is not None
+                        and bi_m < len(ro.v_sbs)
+                        and q_vec.shape[0] == ro.v_sbs.shape[1]
+                    ):
+                        cos = max(cos, float(ro.v_sbs[bi_m] @ q_vec))
+                c_toks = {
+                    t
+                    for t in tokenize_mixed(ctext)
+                    if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
+                }
+                ov = len(probe_toks & c_toks)
+                prox_bonus = 0.08 if rec_dist == 1 else (0.04 if rec_dist == 2 else 0.0)
+                score = cos + 0.18 * ov + prox_bonus
+                if ov >= 1 or cos >= 0.30 or (rec_dist <= 2 and cos >= 0.15):
+                    scored.append((score, -rec_dist, cid))
+            if not scored and self._ANAPHORIC_FORGET_RE.search(probe_txt):
+                target_id = cand_entries[0][0]
+                cb.forgets = [target_id]
+                resolved_targets.append(target_id)
+                continue
+            if scored:
+                scored.sort(key=lambda x: (-x[0], -x[1]))
+                top_sc = scored[0][0]
+                picked = [scored[0][2]]
+                for sc, _, cid in scored[1:2]:
+                    if sc >= max(0.45, 0.85 * top_sc) and cid not in picked:
+                        picked.append(cid)
+                cb.forgets = picked
+                resolved_targets.extend(picked)
+        return resolved_targets
+
     def commit_micro_window(
         self,
         prepared: dict[str, Any],
@@ -1143,6 +1294,7 @@ class DynamicSessionRuntime:
                         normed.append(nf)
                 cb.facets = normed
 
+        self.resolve_orphan_self_forgets(compiled_sbs, spans)
         touched_ids = self.store.ingest_window(
             spans,
             compiled_sbs,

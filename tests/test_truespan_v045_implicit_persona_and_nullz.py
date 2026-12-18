@@ -191,16 +191,17 @@ def test_two_tier_standing_semantic_bypass_beyond_slot_cap_and_phatic_guard() ->
     assert gout_bi in res["standing_woken_sb_indices"]
     assert gout_bi in res["sb_indices"]
 
-    # Ultra-short phatic greeting (< 6 chars) must NOT wake standing bypass
+    # Ultra-short phatic greeting must NOT wake standing bypass
     res_phatic = ro.retrieve_pure_mechanism("早安呀", z_sig=3.80, z_span_or=5.15, z_dir_or=4.55)
     assert res_phatic["standing_woken_sb_indices"] == []
 
-    # Work profile disables companion standing semantic bypass
+    # Both work and companion profiles support Tier-2 standing semantic wakeup (v0.4.6)
     ro_work = TrueSpanReadout(store, enc, compile_profile="work")
     res_work = ro_work.retrieve_pure_mechanism(
         "weekend dinner plan recommendation", z_sig=3.80, z_span_or=5.15, z_dir_or=4.55
     )
-    assert res_work["standing_woken_sb_indices"] == []
+    assert gout_bi in res_work["standing_woken_sb_indices"]
+    assert gout_bi in res_work["sb_indices"]
 
 
 def test_decision_filter_forwards_semantic_standing_hits_instead_of_gate0_blind_abstain() -> None:

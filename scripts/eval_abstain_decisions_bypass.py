@@ -442,6 +442,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         parser.error("Specify either --dataset <path> or --builtin-companion-suite")
 
+    if any(arm != "off" for arm in args.arms):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _paid_api_guard import PaidApiBudgetGuard
+
+        PaidApiBudgetGuard(label="eval_abstain_decisions_bypass:gemini-decision-1")
+
     token = (os.environ.get(args.token_env) or "").strip()
     search_fn = make_http_searcher(
         base_url=args.url,

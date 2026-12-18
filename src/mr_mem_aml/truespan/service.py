@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -32,20 +33,32 @@ from mr_mem_aml.truespan.body_proposal import (
     split_body_piggyback_instruction,
 )
 from mr_mem_aml.truespan.colocated_redaction import build_colocated_span_redactor
+from mr_mem_aml.truespan.compiler_backends import (
+    build_compiler_backend,
+    parse_gemini_model_and_thinking,
+)
 from mr_mem_aml.truespan.contract import (
+    FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
     ContractViolation,
     close_orphan_assistant_evidence,
+    en_light_stem,
     extract_noop_span_ids,
     lint_sb_text,
     parse_and_lock_window,
 )
 from mr_mem_aml.truespan.decision_filter import (
     VALID_DECISION_MODES,
-    GeminiDecisionConfig,
     GeminiDecisionFilter,
 )
-from mr_mem_aml.truespan.engine import StoredSB, TrueSpanStore, dewrap_query, tokenize_mixed
+from mr_mem_aml.truespan.engine import (
+    SpanAssetRef,
+    StoredSB,
+    TrueSpanStore,
+    dewrap_query,
+    normalize_span_asset,
+    tokenize_mixed,
+)
 from mr_mem_aml.truespan.inspiration_trigger import (
     SQLiteInspirationStore,
     _is_sb_live_canonical,
@@ -63,7 +76,6 @@ from mr_mem_aml.truespan.security import (
     InvalidRequest,
     PrivacyPolicy,
     match_scope,
-    parse_env_bool,
     project_search_abstract_only,
     redact_pii_text,
     redact_secrets,
@@ -75,6 +87,9 @@ from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_m
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
 from mr_mem_aml.truespan.stretch import build_stretches_from_store
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
+
+log = logging.getLogger(__name__)
+_UNSET_DECISION_FILTER: Any = object()
 
 READOUT_PRESETS: dict[str, dict[str, Any]] = {
     "v4.1_benchmark": {
@@ -105,51 +120,110 @@ DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
 DEFAULT_TIME_WINDOW_MAX_SPANS: int = 200
 VALID_OVERVIEW_MODES: frozenset[str] = frozenset({"auto", "always", "off"})
 
-_FORGET_DIRECTIVE_GUARD_RE = re.compile(
-    r"(?:\b(?:forget|forgot|erase|delete|remove|drop|stop\s+remembering|never\s+mention)\b"
-    r"|遗忘|忘掉|忘记|抹掉|抹除|不再记住|删除.*记录)",
+_FORGET_DIRECTIVE_GUARD_RE = FORGET_DIRECTIVE_GUARD_RE
+
+_STANDING_FORMAT_DIRECTIVE_RE = re.compile(
+    r"(?:\b(?:output|reply|respond|response|answer|writing|communication|formatting)\s+"
+    r"(?:format|style|tone|rule|guideline|preference|in\s+bullet|concisely|briefly)"
+    r"|\b(?:always|never|prefer\s+to)\s+(?:reply|respond|answer|format|write|start|end|use\s+(?:bullet|markdown|tables?|json|plain))"
+    r"|\b(?:bullet\s*points?|numbered\s+list|markdown|json\s+only|concise\s+(?:answers?|replies|responses?)|"
+    r"no\s+emojis?|avoid\s+(?:jargon|emojis?|filler|fluff)|step-by-step\s+(?:format|explanation)|"
+    r"plain\s+language|formal\s+tone|casual\s+tone|tl;dr|tldr)\b"
+    r"|(?:(?:回复|回答|输出|表达|写作|沟通|交互)(?:时|一律|必须|请|要|格式|风格|语气|口吻|规范)"
+    r"|(?:分点|要点列表|表格形式|纯中文|纯英文|双语对照|先给结论|先说结论|直接给结论|不客套|禁(?:止|用)表情|格式要求|输出规范)))",
     re.IGNORECASE,
 )
 
 _MACRO_OVERVIEW_QUERY_RE = re.compile(
-    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of)\s+"
+    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of|synthesize|synthesise)\s+"
     r"(?:the\s+|our\s+|my\s+|all\s+|key\s+|main\s+|major\s+)?(?:entire|whole|full|complete|overall|all|everything|"
     r"conversation|conversations|discussion|discussions|history|chat|chats|sessions|"
     r"events|topics|projects|milestones|story|journey|points|themes|developments|progress|interactions|exchanges)|"
-    r"(?:summarize|summary|overview|recap)\b.{0,65}\b(?:so\s+far|over\s+time|"
+    r"(?:summarize|summary|overview|recap|synthesize|synthesise)\b.{0,65}\b(?:so\s+far|over\s+time|"
     r"across\s+(?:our|all|the)\s+(?:sessions|conversations|chats|discussions)|"
     r"from\s+(?:our|all|previous|past)\s+(?:sessions|conversations|chats|discussions)|"
     r"we(?:'ve|\s+have)?\s+(?:discussed|talked\s+about|covered)|"
     r"all\s+(?:the\s+)?(?:sessions|conversations|chats|events|topics|projects|discussions))|"
     r"(?:overall|full|complete|entire|comprehensive|global)\s+(?:summary|overview|recap|timeline)|"
+    r"(?:how\s+(?:has|have|did)\s+.{0,45}\s+(?:evolved|changed|progressed|developed|shifted)\s+(?:over\s+time|across|since|from))|"
+    r"(?:evolution|progression|trajectory|timeline|chronology|history)\s+of\b|"
+    r"(?:trace|track|walk\s+(?:me\s+)?through|review)\s+(?:the\s+|our\s+|my\s+)?(?:evolution|progression|timeline|history|changes?|journey|arc|themes?|topics?)|"
+    r"(?:all|every|major|main|key|recurring)\s+(?:themes?|topics?|subjects?|interests?|projects?|areas?|patterns?)\s+(?:we(?:'ve|\s+have)?\s+|discussed|covered|talked\s+about|across|from|in\s+(?:our|the)\s+(?:chats?|conversations?|sessions?))|"
+    r"(?:what|which)\s+(?:topics?|themes?|projects?|events?)\s+(?:have\s+we|did\s+we)\s+(?:discussed|talked\s+about|covered|worked\s+on)|"
     r"chronolog\w*|"
-    r"in\s+(?:what|which|the|correct|proper|chronological)\s+order|"
+    r"in\s+(?:what|which|the|correct|proper|chronological|temporal)\s+order|"
     r"order\s+in\s+which|order\s+of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|"
     r"order\s+(?:the\s+|all\s+|these\s+|those\s+|following\s+)(?:events|items|milestones|activities|occurrences|steps|actions|following)|"
     r"(?:what|which|correct|exact|proper)\s+order|"
-    r"(?:arrange|sort|rank|put|place)\s+.{0,45}\s+(?:in\s+(?:chronological\s+|correct\s+)?order|chronologically|by\s+(?:time|date))|"
+    r"(?:arrange|sort|rank|put|place|list)\s+.{0,55}\s+(?:in\s+(?:chronological\s+|temporal\s+|correct\s+)?order|chronologically|by\s+(?:time|date)|from\s+(?:earliest|first|oldest)\s+to\s+(?:latest|last|newest))|"
     r"sequence\s+of|earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
     r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
     r"in\s+order\s+from|"
     r"list\s+all\s+(?:the\s+)?(?:events|topics|projects|milestones))\b"
-    r"|(?:(?:全部|整体|全程|所有|完整|全局).{0,8}(?:总结|梳理|复盘|回顾|概览|脉络|发生|聊过)"
-    r"|(?:总结|梳理|复盘|回顾|概览|列出).{0,8}(?:全部|所有|整体|全程|完整|今天所有|至今|目前为止|这些天|这段时间)"
-    r"|(?:按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
+    r"|(?:(?:全部|整体|全程|所有|完整|全局|跨会话|多轮|一路|从头到尾|从早到晚).{0,10}(?:总结|梳理|复盘|回顾|概览|脉络|归纳|发生|聊过|主题|演变|演进|历程|盘点|排序)"
+    r"|(?:总结|梳理|复盘|回顾|概览|列出|盘点|汇总|归纳).{0,10}(?:全部|所有|整体|全程|完整|主要|核心|今天所有|至今|目前为止|这些天|这段时间)"
+    r"|(?:演变|演进|变化)(?:过程|脉络|历程|轨迹|盘点|梳理)"
+    r"|(?:按时间|依时间|时间先后|按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
     r"|(?:先发生|后发生|谁先谁后|哪个先发生|全局概览|全程复盘|整体梳理|脉络梳理)))",
     re.IGNORECASE,
 )
+
+_TEMPORAL_EVOLUTION_QUERY_RE = re.compile(
+    r"(?:\b(?:chronolog\w*|in\s+(?:what|which|the|correct|proper|chronological|temporal)\s+order|"
+    r"order\s+(?:in\s+which|of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|(?:the|all|these|those|following)\s+(?:events|items|milestones|activities|occurrences|steps|actions))|"
+    r"earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
+    r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
+    r"(?:evolved|evolution|progression|trajectory|timeline|history\s+of|used\s+to|originally|previously|before\s+(?:switching|changing|moving|updating)))\b"
+    r"|(?:按时间|依时间|时间顺序|先后顺序|前后顺序|排列顺序|时间线|先发生|后发生|谁先谁后|哪个先发生|演变|演进|变化历程|变化脉络|最初|之前.*后来|盘点.*变化))",
+    re.IGNORECASE,
+)
+
+
+def _format_bitemporal_text(text: str, timestamp: str, occurred_at_hint: str | None) -> str:
+    """Explicitly surface dual-timeline `[timestamp | occurred: occurred_at_hint]` per LCE_FROZEN.md §4."""
+    if not occurred_at_hint:
+        return text
+    tag = f"[{timestamp} | occurred: {occurred_at_hint}]" if timestamp else f"[occurred: {occurred_at_hint}]"
+    if text.startswith(tag):
+        return text
+    return f"{tag} {text}"
 
 _TOMBSTONE_STOPWORDS: frozenset[str] = frozenset(
     {
         "the", "and", "for", "with", "from", "that", "this", "have", "has", "had",
         "what", "when", "where", "which", "who", "how", "about", "user", "assistant",
-        "asked", "request", "requested", "forget", "forgot", "please", "memory",
-        "remember", "prior", "details", "information", "mention", "told", "said",
+        "asked", "explicitly", "request", "requested", "forget", "forgot", "please",
+        "delete", "deleted", "erase", "erased", "remove", "removed", "retract", "retracted",
+        "memory", "remember", "prior", "earlier", "previous", "topic", "details",
+        "information", "mention", "mentioned", "told", "said", "personal", "preference",
+        "prefer", "recommend", "recommendation", "suggest", "suggestion", "option",
         "would", "could", "should", "they", "their", "them", "your", "you", "are",
         "was", "were", "can", "will", "just", "also", "like", "know", "want",
+        "some", "more", "very", "into", "make", "take", "give", "keep", "help",
+        "good", "best", "great", "time", "days", "week", "work", "life", "feel",
+        "feeling", "think", "need", "going", "there", "here", "been", "being",
+        "other", "than", "then", "only", "even", "still", "well", "back", "much",
+        "many", "something", "anything", "really", "maybe", "might", "plan",
         "用户", "助手", "要求", "请求", "遗忘", "忘记", "之前", "有关", "关于", "记录",
     }
 )
+
+
+def _tombstone_content_keys(text: str) -> set[str]:
+    """Canonical deduplicated content tokens for tombstone matching (each word counted once)."""
+    keys: set[str] = set()
+    for t in tokenize_mixed(text):
+        if t.startswith("~") or len(t) < 2:
+            continue
+        low = t.lower()
+        if low in _TOMBSTONE_STOPWORDS:
+            continue
+        if len(low) >= 4 and low.isascii() and low.isalpha():
+            st = en_light_stem(low)
+            keys.add(st or low)
+        else:
+            keys.add(low)
+    return keys
 
 
 def _utc_now_iso() -> str:
@@ -206,8 +280,10 @@ def _make_bge_onnx_encoder(
         raise FileNotFoundError(f"tokenizer.json not found in {root}")
 
     tokenizer = Tokenizer.from_file(str(tok_path))
-    tokenizer.no_truncation()
-    tokenizer.no_padding()
+    if hasattr(tokenizer, "no_truncation"):
+        tokenizer.no_truncation()
+    if hasattr(tokenizer, "no_padding"):
+        tokenizer.no_padding()
     cls_id = tokenizer.token_to_id("[CLS]")
     if cls_id is None:
         cls_id = tokenizer.token_to_id("<s>")
@@ -604,177 +680,14 @@ def _split_prompt_for_egress(
     )
 
 
-def _parse_gemini_model_and_thinking(model_name: str) -> tuple[str, str | None]:
-    raw = model_name.strip()
-    for suffix, level in (
-        ("-minimal", "MINIMAL"),
-        ("-low", "LOW"),
-        ("-medium", "MEDIUM"),
-        ("-high", "HIGH"),
-    ):
-        if raw.lower().endswith(suffix):
-            return raw[: -len(suffix)], level
-    return raw, None
+_parse_gemini_model_and_thinking = parse_gemini_model_and_thinking
 
 
 def _make_online_compiler(
     env: Mapping[str, str] | None = None,
 ) -> tuple[Callable[[str], str] | None, str | None]:
-    """Build an online micro-window LLM compiler callable when configured via env."""
-    src = os.environ if env is None else env
-    model_spec = (src.get("MR_MEM_TRUESPAN_COMPILER_MODEL") or "").strip()
-    if not model_spec:
-        return None, None
-
-    provider = (src.get("MR_MEM_TRUESPAN_COMPILER_PROVIDER") or "").strip().lower()
-    if provider in {"agy_sub", "agy", "agy_cli", "gemini_batch"}:
-        from .compiler_backends import build_compiler_backend
-
-        return build_compiler_backend(src)
-
-    key_env_name = (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV") or "").strip()
-    api_key = (
-        (src.get("MR_MEM_TRUESPAN_COMPILER_API_KEY") or "").strip()
-        or (src.get(key_env_name, "").strip() if key_env_name else "")
-    )
-    if not api_key:
-        raise ValueError(
-            "MR_MEM_TRUESPAN_COMPILER_MODEL is set, but compiler API key is missing "
-            "(set MR_MEM_TRUESPAN_COMPILER_API_KEY or MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV)"
-        )
-
-    if not provider:
-        provider = "gemini" if model_spec.lower().startswith("gemini") else "openai"
-
-    scrub_flag = parse_env_bool(
-        src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS"),
-        default=True,
-        name="MR_MEM_TRUESPAN_SCRUB_EGRESS",
-    )
-    redact_pii = parse_env_bool(
-        src.get("MR_MEM_TRUESPAN_REDACT_PII"),
-        default=True,
-        name="MR_MEM_TRUESPAN_REDACT_PII",
-    )
-    compiler_trust_zone = (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower() or None
-    timeout = float((src.get("MR_MEM_TRUESPAN_COMPILER_TIMEOUT") or "120").strip())
-    proxy_url = (
-        (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
-        or (src.get("HTTPS_PROXY") or "").strip()
-        or (src.get("https_proxy") or "").strip()
-        or None
-    )
-
-    if provider == "gemini":
-        base_url = (
-            (src.get("MR_MEM_TRUESPAN_COMPILER_URL") or "").strip()
-            or "https://generativelanguage.googleapis.com/v1beta"
-        ).rstrip("/")
-        api_model, thinking_level = _parse_gemini_model_and_thinking(model_spec)
-        explicit_thinking = (src.get("MR_MEM_TRUESPAN_THINKING_LEVEL") or "").strip().upper()
-        if explicit_thinking:
-            thinking_level = explicit_thinking
-
-        def _compile_gemini(prompt: str) -> str:
-            import httpx
-
-            static_prefix, dynamic_footer = _split_prompt_for_egress(
-                prompt,
-                scrub_egress=scrub_flag,
-                redact_pii=redact_pii,
-                base_url=base_url,
-                trust_zone=compiler_trust_zone,
-            )
-            gen_cfg: dict[str, Any] = {
-                "temperature": 0.0,
-                "maxOutputTokens": 8192,
-            }
-            if thinking_level:
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
-            body: dict[str, Any] = {
-                "contents": [{"role": "user", "parts": [{"text": dynamic_footer}]}],
-                "generationConfig": gen_cfg,
-            }
-            if static_prefix:
-                body["systemInstruction"] = {"parts": [{"text": static_prefix}]}
-            url = f"{base_url}/models/{api_model}:generateContent"
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
-            client_kwargs: dict[str, Any] = {"timeout": timeout}
-            if proxy_url and not base_url.startswith(("http://127.0.0.1", "http://172.", "http://localhost")):
-                client_kwargs["proxy"] = proxy_url
-            with httpx.Client(**client_kwargs) as client:
-                resp = client.post(url, headers=headers, json=body)
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"Gemini compiler HTTP {resp.status_code}: {sanitize_log_text(resp.text, limit=300)}"
-                    )
-                data = resp.json()
-            parts = (
-                (data.get("candidates") or [{}])[0]
-                .get("content", {})
-                .get("parts", [])
-            )
-            out_chunks = [
-                str(p["text"])
-                for p in parts
-                if isinstance(p, dict) and "text" in p and not p.get("thought")
-            ]
-            if not out_chunks:
-                raise RuntimeError("Gemini compiler returned empty text")
-            return "".join(out_chunks)
-
-        return _compile_gemini, model_spec
-
-    base_url = (src.get("MR_MEM_TRUESPAN_COMPILER_URL") or "").strip().rstrip("/")
-    if not base_url:
-        raise ValueError("MR_MEM_TRUESPAN_COMPILER_URL is required for non-gemini compiler provider")
-
-    def _compile_openai(prompt: str) -> str:
-        import httpx
-
-        static_prefix, dynamic_footer = _split_prompt_for_egress(
-            prompt,
-            scrub_egress=scrub_flag,
-            redact_pii=redact_pii,
-            base_url=base_url,
-            trust_zone=compiler_trust_zone,
-        )
-        msgs: list[dict[str, str]] = []
-        if static_prefix:
-            msgs.append({"role": "system", "content": static_prefix})
-        msgs.append({"role": "user", "content": dynamic_footer})
-        url = (
-            base_url
-            if base_url.endswith("/chat/completions")
-            else f"{base_url}/chat/completions"
-        )
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        }
-        client_kwargs: dict[str, Any] = {"timeout": timeout}
-        if proxy_url and not base_url.startswith(("http://127.0.0.1", "http://172.", "http://localhost")):
-            client_kwargs["proxy"] = proxy_url
-        with httpx.Client(**client_kwargs) as client:
-            resp = client.post(
-                url,
-                headers=headers,
-                json={"model": model_spec, "messages": msgs, "temperature": 0.0},
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    f"OpenAI compiler HTTP {resp.status_code}: {sanitize_log_text(resp.text, limit=300)}"
-                )
-            data = resp.json()
-        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        if not str(content).strip():
-            raise RuntimeError("OpenAI compiler returned empty content")
-        return str(content)
-
-    return _compile_openai, model_spec
+    """Build an online micro-window LLM compiler callable via the unified compiler_backends factory."""
+    return build_compiler_backend(env)
 
 
 def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> str:
@@ -807,6 +720,9 @@ def _snapshot_truespan_store(store: TrueSpanStore) -> TrueSpanStore:
     snap.span_by_id = dict(store.span_by_id)
     snap.sealed_span_ids = set(store.sealed_span_ids)
     snap.noop_span_ids = set(store.noop_span_ids)
+    snap.span_assets = {
+        sid: [dc_replace(a) for a in assets] for sid, assets in store.span_assets.items()
+    }
     blocks_copy: list[StoredSB] = []
     for b in store.blocks:
         bc = StoredSB(
@@ -832,6 +748,22 @@ def _snapshot_truespan_store(store: TrueSpanStore) -> TrueSpanStore:
         snap.block_by_id[bc.global_id] = bc
     snap.blocks = blocks_copy
     return snap
+
+
+_INBOUND_SOURCE_KIND_ALIASES: dict[str, str] = {
+    "engineering_note": "user_authored",
+    "agent_note": "user_authored",
+}
+
+
+def _normalize_inbound_source_kind(raw_sk: object, *, field_label: str) -> tuple[str, str | None]:
+    sk = str(raw_sk).strip()
+    if sk in VALID_SOURCE_KINDS:
+        return sk, None
+    mapped = _INBOUND_SOURCE_KIND_ALIASES.get(sk.lower())
+    if mapped is not None:
+        return mapped, sk
+    raise ValueError(f"{field_label} invalid: {sk!r}; valid: {sorted(VALID_SOURCE_KINDS)}")
 
 
 class TrueSpanV41Service:
@@ -863,7 +795,7 @@ class TrueSpanV41Service:
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         tenant_isolation: str = "shared",
-        decision_filter: GeminiDecisionFilter | None = None,
+        decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> None:
         self._state_lock = threading.RLock()
         self._compile_lock = threading.Lock()
@@ -911,13 +843,12 @@ class TrueSpanV41Service:
         else:
             self.compile_fn = compile_fn
             self.compiler_model = compiler_model or "custom-compiler"
-        if decision_filter is not None:
-            self.decision_filter: GeminiDecisionFilter | None = decision_filter
-        else:
-            dec_cfg = GeminiDecisionConfig.from_env(privacy=self.privacy)
-            self.decision_filter = (
-                GeminiDecisionFilter(dec_cfg) if dec_cfg is not None else None
+        if decision_filter is _UNSET_DECISION_FILTER:
+            self.decision_filter: GeminiDecisionFilter | None = GeminiDecisionFilter.from_env(
+                privacy=self.privacy
             )
+        else:
+            self.decision_filter = decision_filter
         self.max_open_frontier_spans = int(max_open_frontier_spans)
         self.max_spans_per_sb = int(max_spans_per_sb)
 
@@ -1005,7 +936,7 @@ class TrueSpanV41Service:
         compile_fn: Callable[[str], str] | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
-        decision_filter: GeminiDecisionFilter | None = None,
+        decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> TrueSpanV41Service:
         src = os.environ if env is None else env
         raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
@@ -1048,11 +979,11 @@ class TrueSpanV41Service:
             if isinstance(privacy, PrivacyPolicy)
             else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
         )
-        eff_decision = decision_filter
-        if eff_decision is None:
-            dec_cfg = GeminiDecisionConfig.from_env(src, privacy=eff_privacy)
-            if dec_cfg is not None:
-                eff_decision = GeminiDecisionFilter(dec_cfg)
+        eff_decision = (
+            GeminiDecisionFilter.from_env(src, privacy=eff_privacy)
+            if decision_filter is _UNSET_DECISION_FILTER
+            else decision_filter
+        )
 
         return cls(
             sqlite_path=db_path,
@@ -1094,14 +1025,14 @@ class TrueSpanV41Service:
 
     def _normalize_add_messages(
         self, payload: Mapping[str, Any], *, session_id: str
-    ) -> tuple[list[dict[str, Any]], dict[int, str]]:
-        top_sk = payload.get("source_kind")
-        if top_sk is not None:
-            top_sk = str(top_sk).strip()
-            if top_sk not in VALID_SOURCE_KINDS:
-                raise ValueError(
-                    f"Unsupported source_kind {top_sk!r}; valid: {sorted(VALID_SOURCE_KINDS)}"
-                )
+    ) -> tuple[list[dict[str, Any]], dict[int, str], dict[int, list[dict[str, Any]]]]:
+        top_sk_raw = payload.get("source_kind")
+        top_sk: str | None = None
+        top_orig_sk: str | None = None
+        if top_sk_raw is not None:
+            top_sk, top_orig_sk = _normalize_inbound_source_kind(
+                top_sk_raw, field_label="Unsupported source_kind"
+            )
 
         raw_msgs = payload.get("messages")
         if raw_msgs is None:
@@ -1119,8 +1050,12 @@ class TrueSpanV41Service:
             }
             if payload.get("speaker"):
                 single["speaker"] = str(payload["speaker"]).strip()
-            if top_sk is not None:
-                single["source_kind"] = top_sk
+            if top_sk_raw is not None:
+                single["source_kind"] = top_sk_raw
+            if isinstance(payload.get("meta"), Mapping):
+                single["meta"] = dict(payload["meta"])
+            if payload.get("attachments") is not None:
+                single["attachments"] = payload["attachments"]
             raw_msgs = [single]
 
         if not isinstance(raw_msgs, list) or not raw_msgs:
@@ -1128,6 +1063,7 @@ class TrueSpanV41Service:
 
         normalized: list[dict[str, Any]] = []
         explicit_sk_by_idx: dict[int, str] = {}
+        attachments_by_idx: dict[int, list[dict[str, Any]]] = {}
         for idx, item in enumerate(raw_msgs):
             if not isinstance(item, dict):
                 raise ValueError(f"messages[{idx}] must be an object")
@@ -1137,15 +1073,32 @@ class TrueSpanV41Service:
             role = str(item.get("role") or "user").strip()
             if role not in ("user", "assistant", "system", "tool"):
                 raise ValueError(f"messages[{idx}].role unsupported: {role!r}")
-            msg_sk = item.get("source_kind", top_sk)
+            has_item_sk = item.get("source_kind") is not None
+            msg_sk: str | None = None
+            orig_sk: str | None = None
+            if has_item_sk:
+                msg_sk, orig_sk = _normalize_inbound_source_kind(
+                    item["source_kind"], field_label=f"messages[{idx}].source_kind"
+                )
+            elif top_sk is not None:
+                msg_sk, orig_sk = top_sk, top_orig_sk
             if msg_sk is not None:
-                msg_sk = str(msg_sk).strip()
-                if msg_sk not in VALID_SOURCE_KINDS:
-                    raise ValueError(
-                        f"messages[{idx}].source_kind invalid: {msg_sk!r}; "
-                        f"valid: {sorted(VALID_SOURCE_KINDS)}"
-                    )
                 explicit_sk_by_idx[idx] = msg_sk
+            raw_atts = item.get("attachments")
+            if raw_atts is not None:
+                if not isinstance(raw_atts, list):
+                    raise ValueError(f"messages[{idx}].attachments must be a list of metadata dicts")
+                clean_atts: list[dict[str, Any]] = []
+                for a_i, raw_a in enumerate(raw_atts):
+                    # Validate zero-binary + schema eagerly before any persistence
+                    ref = normalize_span_asset("_validate", raw_a, default_ord=a_i)
+                    att_dict = ref.to_dict(abstract_only=False)
+                    att_dict.pop("span_id", None)
+                    if isinstance(raw_a, Mapping) and raw_a.get("part_idx") is not None:
+                        att_dict["part_idx"] = int(raw_a["part_idx"])
+                    clean_atts.append(att_dict)
+                if clean_atts:
+                    attachments_by_idx[idx] = clean_atts
             msg_obj: dict[str, Any] = {
                 "session_id": str(item.get("session_id") or session_id).strip() or session_id,
                 "role": role,
@@ -1157,8 +1110,12 @@ class TrueSpanV41Service:
             }
             if msg_sk is not None:
                 msg_obj["source_kind"] = msg_sk
+            if orig_sk is not None:
+                meta_d = dict(item["meta"]) if isinstance(item.get("meta"), Mapping) else {}
+                meta_d["original_source_kind"] = orig_sk
+                msg_obj["meta"] = meta_d
             normalized.append(msg_obj)
-        return normalized, explicit_sk_by_idx
+        return normalized, explicit_sk_by_idx, attachments_by_idx
 
     def _deterministic_compile_blocks(
         self,
@@ -1571,7 +1528,9 @@ class TrueSpanV41Service:
         if occurred_at_hint is not None:
             occurred_at_hint = str(occurred_at_hint).strip() or None
 
-        messages, explicit_sk = self._normalize_add_messages(payload, session_id=session_id)
+        messages, explicit_sk, attachments_by_idx = self._normalize_add_messages(
+            payload, session_id=session_id
+        )
 
         req_sha_override = payload.get("window_sha256")
         if req_sha_override is not None and str(req_sha_override).strip():
@@ -1585,6 +1544,8 @@ class TrueSpanV41Service:
                 "doc_mode": doc_mode,
                 "messages": messages,
             }
+            if attachments_by_idx:
+                canon_obj["attachments"] = attachments_by_idx
             if scope is not None:
                 canon_obj["scope"] = scope
             canon = json.dumps(
@@ -1772,6 +1733,26 @@ class TrueSpanV41Service:
                                 normed.append(nf)
                         cb.facets = normed
 
+                self.runtime.resolve_orphan_self_forgets(compiled_sbs, spans)
+
+                span_assets_by_sid: dict[str, list[SpanAssetRef]] = {}
+                if attachments_by_idx and spans:
+                    for sp in spans:
+                        rel_idx = sp.msg_idx - start_idx
+                        att_list = attachments_by_idx.get(rel_idx)
+                        if not att_list:
+                            continue
+                        refs_for_sp: list[SpanAssetRef] = []
+                        for a_ord, att in enumerate(att_list):
+                            target_part = att.get("part_idx")
+                            if target_part is not None and int(target_part) != sp.part_idx:
+                                continue
+                            refs_for_sp.append(
+                                normalize_span_asset(sp.span_id, att, default_ord=a_ord)
+                            )
+                        if refs_for_sp:
+                            span_assets_by_sid[sp.span_id] = refs_for_sp
+
                 safe_raw_out = redact_secrets(raw_out)
                 if self.privacy.ingest_mode == "strict_pii":
                     safe_raw_out = redact_pii_text(safe_raw_out)
@@ -1787,6 +1768,7 @@ class TrueSpanV41Service:
                     raw_compiler_response=safe_raw_out,
                     max_cumulative_spans=self.max_spans_per_sb,
                     encode_fn=self.encode_fn,
+                    span_assets=span_assets_by_sid or None,
                 )
                 if spans:
                     with self.repo.write_transaction() as scope_conn:
@@ -1862,6 +1844,17 @@ class TrueSpanV41Service:
                         1 for b in self.runtime.store.blocks if b.lifecycle == "active"
                     ),
                 }
+                orig_sk_meta = [
+                    {
+                        "msg_index": idx,
+                        "original_source_kind": m["meta"]["original_source_kind"],
+                        "mapped_source_kind": m.get("source_kind", "user_authored"),
+                    }
+                    for idx, m in enumerate(messages)
+                    if isinstance(m.get("meta"), Mapping) and m["meta"].get("original_source_kind")
+                ]
+                if orig_sk_meta:
+                    resp["source_kind_metadata"] = orig_sk_meta
                 if repaired_block_ids:
                     resp["repaired_block_ids"] = repaired_block_ids
                 if fallback_violations:
@@ -1878,16 +1871,20 @@ class TrueSpanV41Service:
         eff_sp_mask: np.ndarray,
         max_chars: int = DEFAULT_STANDING_MAX_CHARS,
         include_raw_quotes: bool = True,
+        standing_woken_set: set[int] | None = None,
+        z_scores: np.ndarray | None = None,
     ) -> list[dict[str, Any]]:
-        """Collect active, non-superseded, non-forget `standing=True` constraints in an independent low-budget slot."""
+        """Collect active, non-superseded `standing=True` constraints via 3-tier priority packing:
+        Tier-A global output/interaction format directives -> Tier-B query-woken standing hits
+        -> Tier-C newest-first remaining standing blocks within `max_chars`."""
         if max_chars <= 0:
             return []
         store = self.runtime.store
         id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
         span_id_to_idx = {sp.span_id: idx for idx, sp in enumerate(store.spans)}
-        standing_out: list[dict[str, Any]] = []
-        used_chars = 0
+        woken = standing_woken_set or set()
 
+        eligible_bis: list[int] = []
         for bi, b in enumerate(store.blocks):
             if not b.standing or b.lifecycle != "active":
                 continue
@@ -1895,22 +1892,51 @@ class TrueSpanV41Service:
                 continue
             if b.forgets or _FORGET_DIRECTIVE_GUARD_RE.search(b.text or ""):
                 continue
-            # Exclude superseded standing blocks whose successor is active and visible
-            if any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by
-            ):
+            if any((uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by):
                 continue
+            if not (b.text or "").strip():
+                continue
+            eligible_bis.append(bi)
 
+        if not eligible_bis:
+            return []
+
+        tier_a = [
+            bi
+            for bi in reversed(eligible_bis)
+            if _STANDING_FORMAT_DIRECTIVE_RE.search(store.blocks[bi].text or "")
+        ]
+        tier_a_set = set(tier_a)
+        tier_b = sorted(
+            [bi for bi in eligible_bis if bi in woken and bi not in tier_a_set],
+            key=lambda i: (
+                -(float(z_scores[i]) if z_scores is not None and i < len(z_scores) else 0.0),
+                -i,
+            ),
+        )
+        tier_ab_set = tier_a_set | set(tier_b)
+        tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set]
+        prioritized = tier_a + tier_b + tier_c
+
+        redact_span_text = build_colocated_span_redactor(store) if include_raw_quotes else None
+        per_block_quote_cap = (
+            max_chars if len(prioritized) == 1 else max(160, max_chars // min(len(prioritized), 4))
+        )
+        standing_out: list[dict[str, Any]] = []
+        used_chars = 0
+
+        for bi in prioritized:
+            b = store.blocks[bi]
             entry_text = (b.text or "").strip()
-            if not entry_text:
-                continue
             if used_chars > 0 and used_chars + len(entry_text) + 2 > max_chars:
-                break
+                if max_chars - used_chars < 24:
+                    break
+                continue
             used_chars += len(entry_text) + 2
 
             quote_spans: list[dict[str, Any]] = []
-            if include_raw_quotes:
-                redact_span_text = build_colocated_span_redactor(store)
+            if include_raw_quotes and redact_span_text is not None:
+                quote_budget_left = min(max_chars - used_chars, per_block_quote_cap)
                 for sid in b.spans:
                     si = span_id_to_idx.get(sid)
                     if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
@@ -1921,10 +1947,13 @@ class TrueSpanV41Service:
                     qtxt = (redact_span_text(sp) or "").strip()
                     if not qtxt or _FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
                         continue
-                    rem = max_chars - used_chars
-                    if rem < 24:
+                    if quote_budget_left < 24:
                         break
-                    snippet = qtxt if len(qtxt) <= rem else (qtxt[: max(0, rem - 1)].rstrip() + "…")
+                    snippet = (
+                        qtxt
+                        if len(qtxt) <= quote_budget_left
+                        else (qtxt[: max(0, quote_budget_left - 1)].rstrip() + "…")
+                    )
                     quote_spans.append(
                         {
                             "span_id": sp.span_id,
@@ -1934,6 +1963,7 @@ class TrueSpanV41Service:
                         }
                     )
                     used_chars += len(snippet) + 2
+                    quote_budget_left -= len(snippet) + 2
 
             standing_out.append(
                 {
@@ -1970,26 +2000,20 @@ class TrueSpanV41Service:
 
         ro = self.runtime.readout()
         id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-        core_q, _ = dewrap_query(query.strip())
-        q_toks = {
-            t.lower()
-            for t in tokenize_mixed(core_q)
-            if len(t) >= 2 and t.lower() not in _TOMBSTONE_STOPWORDS
-        }
-        q_vec = (
-            self.encode_fn([core_q])[0]
-            if len(ro.v_sbs) == len(store.blocks)
-            else None
-        )
-        # Use corpus-mean-centered isotropic cosine so cross-lingual embedding anisotropy
-        # (e.g. bge-small-zh-v1.5 on English) never causes pink-elephant tombstone leaks.
-        q_iso: np.ndarray | None = None
-        if q_vec is not None and len(ro.v_sbs_iso) == len(store.blocks):
-            if q_vec.shape[0] == ro.corpus_mean_vec.shape[1]:
-                q_c = q_vec - ro.corpus_mean_vec[0]
-                q_iso = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
-            else:
-                q_iso = q_vec
+        core_q, opt_probes = dewrap_query(query.strip())
+        probes = [core_q] + [p.strip() for p in opt_probes if p and p.strip()]
+        probe_toks_list = [_tombstone_content_keys(p) for p in probes]
+        probe_isos: list[np.ndarray | None] = [None] * len(probes)
+        if len(ro.v_sbs) == len(store.blocks) and len(ro.v_sbs_iso) == len(store.blocks):
+            q_vecs = self.encode_fn(probes)
+            for idx_p, q_vec in enumerate(q_vecs):
+                if q_vec.shape[0] == ro.corpus_mean_vec.shape[1]:
+                    q_c = q_vec - ro.corpus_mean_vec[0]
+                    probe_isos[idx_p] = (
+                        q_c / (float(np.linalg.norm(q_c)) + 1e-12)
+                    ).astype(np.float32)
+                else:
+                    probe_isos[idx_p] = q_vec
 
         scored: list[tuple[float, int, Any]] = []
         for bi in forget_bis:
@@ -2017,25 +2041,36 @@ class TrueSpanV41Service:
                 if tbi is not None:
                     match_bis.append(tbi)
 
-            max_iso = -1.0
-            if q_iso is not None:
-                for mbi in match_bis:
-                    if mbi < len(ro.v_sbs_iso):
-                        max_iso = max(max_iso, float(np.dot(ro.v_sbs_iso[mbi], q_iso)))
-
             cand_toks: set[str] = set()
             for mbi in match_bis:
                 mb = store.blocks[mbi]
-                cand_toks.update(
-                    t.lower()
-                    for t in tokenize_mixed(mb.text or "")
-                    if len(t) >= 2 and t.lower() not in _TOMBSTONE_STOPWORDS
-                )
-            overlap = q_toks & cand_toks
-            rare_hit = any(len(t) >= 4 for t in overlap)
-            if (max_iso >= 0.42) or (len(overlap) >= 2 and max_iso >= 0.15) or (rare_hit and max_iso >= 0.30):
-                score = max(0.0, max_iso) + 0.12 * len(overlap)
-                scored.append((score, bi, b))
+                cand_toks.update(_tombstone_content_keys(mb.text or ""))
+
+            best_probe_sc = -1.0
+            for idx_p, (p_toks, p_iso) in enumerate(
+                zip(probe_toks_list, probe_isos, strict=True)
+            ):
+                max_iso = -1.0
+                if p_iso is not None:
+                    for mbi in match_bis:
+                        if mbi < len(ro.v_sbs_iso):
+                            max_iso = max(max_iso, float(np.dot(ro.v_sbs_iso[mbi], p_iso)))
+                overlap = p_toks & cand_toks
+                rare_hit = any(len(t) >= 4 for t in overlap)
+                is_opt = idx_p > 0
+                iso_hi = 0.46 if is_opt else 0.42
+                iso_ov2 = 0.24 if is_opt else 0.15
+                iso_rare = 0.36 if is_opt else 0.30
+                if (
+                    (max_iso >= iso_hi)
+                    or (len(overlap) >= 2 and max_iso >= iso_ov2)
+                    or (rare_hit and max_iso >= iso_rare)
+                ):
+                    sc = max(0.0, max_iso) + 0.12 * len(overlap)
+                    if sc > best_probe_sc:
+                        best_probe_sc = sc
+            if best_probe_sc >= 0.0:
+                scored.append((best_probe_sc, bi, b))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         out: list[dict[str, Any]] = []
@@ -2064,6 +2099,7 @@ class TrueSpanV41Service:
         full_sb_vis: np.ndarray,
         as_of_raw: str | None,
         max_chars: int = DEFAULT_MACRO_OVERVIEW_MAX_CHARS,
+        include_evolved_history: bool = False,
     ) -> dict[str, Any] | None:
         """Build a zero-LLM chronological ProjectTree + Stretch macro overview strictly within visible active SBs."""
         store = self.runtime.store
@@ -2110,6 +2146,7 @@ class TrueSpanV41Service:
                     }
                 )
         except Exception:
+            log.debug("build_emergent_project_trees failed during macro overview", exc_info=True)
             trees_out = []
 
         stretches_out: list[dict[str, Any]] = []
@@ -2135,9 +2172,10 @@ class TrueSpanV41Service:
                     }
                 )
         except Exception:
+            log.debug("build_stretches_from_store failed during macro overview", exc_info=True)
             stretches_out = []
 
-        # Chronological active non-superseded SB milestone timeline (strictly respecting visibility)
+        # Chronological active SB milestone timeline (strictly respecting visibility)
         def _sb_sort_key(bi: int) -> tuple[str, int]:
             blk = store.blocks[bi]
             return (str(blk.occurred_at_hint or blk.timestamp or ""), bi)
@@ -2145,18 +2183,37 @@ class TrueSpanV41Service:
         timeline_out: list[dict[str, Any]] = []
         for bi in sorted(vis_bis, key=_sb_sort_key):
             blk = store.blocks[bi]
-            if any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
-            ):
+            active_updaters = [
+                uid
+                for uid in blk.updated_by
+                if uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0
+            ]
+            if active_updaters and not include_evolved_history:
                 continue
-            timeline_out.append(
-                {
-                    "global_id": blk.global_id,
-                    "session_id": blk.session_id,
-                    "timestamp": blk.occurred_at_hint or blk.timestamp,
-                    "text": blk.text,
-                }
-            )
+            evolved_from: list[str] = []
+            if blk.updates:
+                queue_anc = list(blk.updates)
+                seen_anc: set[str] = {blk.global_id}
+                while queue_anc:
+                    anc_id = queue_anc.pop(0)
+                    if anc_id in seen_anc or anc_id not in id_to_bi:
+                        continue
+                    seen_anc.add(anc_id)
+                    abi = id_to_bi[anc_id]
+                    if abi < len(eff_sb_mask) and eff_sb_mask[abi] > 0:
+                        evolved_from.append(anc_id)
+                        queue_anc.extend(store.blocks[abi].updates)
+            ml_entry: dict[str, Any] = {
+                "global_id": blk.global_id,
+                "session_id": blk.session_id,
+                "timestamp": blk.occurred_at_hint or blk.timestamp,
+                "text": _format_bitemporal_text(blk.text, blk.timestamp, blk.occurred_at_hint),
+            }
+            if evolved_from:
+                ml_entry["evolved_from"] = evolved_from
+            if active_updaters:
+                ml_entry["superseded_by"] = active_updaters
+            timeline_out.append(ml_entry)
 
         lines: list[str] = ["[Macro Memory Overview (Chronological Skeleton)]"]
         used = len(lines[0])
@@ -2198,7 +2255,17 @@ class TrueSpanV41Service:
             for ml in timeline_out:
                 ts_s = f"[{ml['timestamp']}] " if ml["timestamp"] else ""
                 sess_s = f"({ml['session_id']}) " if ml["session_id"] else ""
-                raw_rows.append(f"- {ts_s}{sess_s}{ml['text']}")
+                sup_s = (
+                    f"[{ml['global_id']}, superseded by {', '.join(ml['superseded_by'])}] "
+                    if ml.get("superseded_by")
+                    else ""
+                )
+                evo_s = (
+                    f" (evolved from {', '.join(ml['evolved_from'])})"
+                    if ml.get("evolved_from")
+                    else ""
+                )
+                raw_rows.append(f"- {ts_s}{sess_s}{sup_s}{ml['text']}{evo_s}")
             total_tl_len = sum(len(r) + 1 for r in raw_rows)
             if total_tl_len <= rem_tl:
                 for row in raw_rows:
@@ -2232,6 +2299,7 @@ class TrueSpanV41Service:
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
+        options: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """POST /v1/memory/search & MCP memory_search: whitened Null-Z, time-window replay, standing & macro overview."""
         if not isinstance(payload, Mapping):
@@ -2272,6 +2340,19 @@ class TrueSpanV41Service:
             raise InvalidRequest("query must be a nonempty string")
         else:
             query = query_raw
+
+        raw_options = options if options is not None else payload.get("options")
+        if raw_options is not None:
+            if isinstance(raw_options, (str, bytes)) or not isinstance(raw_options, Sequence):
+                raise InvalidRequest("options must be a list of strings")
+            clean_opts = [str(o).strip() for o in raw_options if isinstance(o, str) and o.strip()]
+            if clean_opts and query.strip() and not dewrap_query(query)[1]:
+                query = query.rstrip() + "\nOptions:\n" + "\n".join(f"- {o}" for o in clean_opts)
+
+        core_q_for_routing, _ = dewrap_query(query.strip())
+        is_temporal_evolution = bool(
+            core_q_for_routing and _TEMPORAL_EVOLUTION_QUERY_RE.search(core_q_for_routing)
+        )
 
         raw_scope = payload.get("scope")
         if raw_scope is not None and not isinstance(raw_scope, str):
@@ -2336,9 +2417,11 @@ class TrueSpanV41Service:
                 f"Unsupported preset {preset!r}; valid presets: {sorted(READOUT_PRESETS)}"
             )
         preset_cfg = dict(READOUT_PRESETS[preset])
-        for opt_k in ("z_sig", "z_span_or", "z_dir_or", "dag_hop2_z", "stage_d_z", "raw_fallback_z"):
+        for opt_k in ("z_sig", "z_span_or", "z_dir_or", "dag_hop2_z", "stage_d_z", "raw_fallback_z", "sup_deref_z"):
             if payload.get(opt_k) is not None:
                 preset_cfg[opt_k] = float(payload[opt_k])
+        if is_temporal_evolution and payload.get("sup_deref_z") is None:
+            preset_cfg["sup_deref_z"] = min(float(preset_cfg["sup_deref_z"]), 0.65)
 
         as_of_raw = payload.get("as_of")
         as_of_ep: float | None = None
@@ -2622,7 +2705,8 @@ class TrueSpanV41Service:
                         if b.updated_by and any(
                             succ in store.block_by_id
                             and store.block_by_id[succ].lifecycle == "active"
-                            and eff_sb_mask[ro.sb_id_to_idx[succ]] > 0
+                            and (succ_idx := ro.sb_id_to_idx.get(succ)) is not None
+                            and eff_sb_mask[succ_idx] > 0
                             for succ in b.updated_by
                         ):
                             continue
@@ -2678,6 +2762,8 @@ class TrueSpanV41Service:
                 eff_sp_mask=eff_sp_mask,
                 max_chars=standing_max_chars,
                 include_raw_quotes=include_spans,
+                standing_woken_set=standing_woken_set,
+                z_scores=z_scores,
             )
             forget_tombstones = (
                 self._collect_forget_tombstones_locked(
@@ -2694,8 +2780,8 @@ class TrueSpanV41Service:
                 or (
                     overview_mode == "auto"
                     and not has_time_window
-                    and bool(query.strip())
-                    and bool(_MACRO_OVERVIEW_QUERY_RE.search(query))
+                    and bool(core_q_for_routing)
+                    and bool(_MACRO_OVERVIEW_QUERY_RE.search(core_q_for_routing))
                 )
             )
             if want_macro:
@@ -2704,22 +2790,45 @@ class TrueSpanV41Service:
                     full_sb_vis=eff_full_sb_vis,
                     as_of_raw=str(as_of_raw) if as_of_raw is not None else None,
                     max_chars=overview_max_chars,
+                    include_evolved_history=is_temporal_evolution,
                 )
                 if macro_overview is not None and retrieval_mode == "standard":
                     retrieval_mode = "macro_overview"
 
+            def _visible_asset_dicts_for_span(sid: str) -> list[dict[str, Any]]:
+                if sid in store.sealed_span_ids:
+                    return []
+                si_chk = ro.span_id_to_idx.get(sid)
+                if si_chk is None or si_chk >= len(eff_sp_mask) or eff_sp_mask[si_chk] <= 0:
+                    return []
+                return [
+                    a.to_dict(abstract_only=False)
+                    for a in store.span_assets.get(sid, ())
+                    if not a.is_sealed
+                ]
+
             summaries: list[dict[str, Any]] = []
             dag_neighbors: dict[str, set[str]] = {}
+            top_asset_refs: list[dict[str, Any]] = []
+            seen_top_assets: set[tuple[str, str, int]] = set()
             for bi in visible_sb_indices:
                 b = store.blocks[bi]
                 cf_peers = list(conflict_notes.get(bi, ()))
                 nbs = set(b.updates) | set(b.updated_by) | set(b.after) | set(b.continued_by) | set(cf_peers)
                 if nbs:
                     dag_neighbors[b.global_id] = nbs
+                sb_assets: list[dict[str, Any]] = []
+                for sid in b.spans:
+                    for ad in _visible_asset_dicts_for_span(sid):
+                        sb_assets.append(ad)
+                        akey = (ad["span_id"], ad["sha256"], int(ad["asset_ord"]))
+                        if akey not in seen_top_assets:
+                            seen_top_assets.add(akey)
+                            top_asset_refs.append(ad)
                 sum_item: dict[str, Any] = {
                     "global_id": b.global_id,
                     "session_id": b.session_id,
-                    "text": b.text,
+                    "text": _format_bitemporal_text(b.text, b.timestamp, b.occurred_at_hint),
                     "timestamp": b.timestamp,
                     "occurred_at_hint": b.occurred_at_hint,
                     "facets": list(b.facets),
@@ -2731,6 +2840,8 @@ class TrueSpanV41Service:
                     "conflict_with": cf_peers,
                     "z_score": round(float(z_scores[bi]), 4) if bi < len(z_scores) else 0.0,
                 }
+                if sb_assets:
+                    sum_item["asset_refs"] = sb_assets
                 if bi in standing_woken_set:
                     sum_item["standing_semantic_hit"] = True
                 summaries.append(sum_item)
@@ -2755,6 +2866,14 @@ class TrueSpanV41Service:
                         "full_text": redact_span_text(sp),
                         "raw_fallback": si in raw_fb_set,
                     }
+                    sp_assets = _visible_asset_dicts_for_span(sp.span_id)
+                    if sp_assets:
+                        sp_entry["asset_refs"] = sp_assets
+                        for ad in sp_assets:
+                            akey = (ad["span_id"], ad["sha256"], int(ad["asset_ord"]))
+                            if akey not in seen_top_assets:
+                                seen_top_assets.add(akey)
+                                top_asset_refs.append(ad)
                     if has_time_window and include_noop:
                         sp_entry["is_noop"] = sp.span_id in noop_sids_out
                     spans_out.append(sp_entry)
@@ -2813,6 +2932,12 @@ class TrueSpanV41Service:
             if abstained:
                 macro_overview = None
                 standing_blocks = []
+                top_asset_refs = []
+            elif top_asset_refs:
+                kept_sids = {sp_d["span_id"] for sp_d in spans_out} | {
+                    sid for s in summaries for sid in (s.get("spans") or ())
+                }
+                top_asset_refs = [ad for ad in top_asset_refs if ad["span_id"] in kept_sids]
 
         data_items: list[dict[str, Any]] = []
         if not abstained:
@@ -2882,6 +3007,8 @@ class TrueSpanV41Service:
                 "conflict_with": s["conflict_with"],
                 "z_score": s["z_score"],
             }
+            if s.get("occurred_at_hint"):
+                meta_d["occurred_at_hint"] = s["occurred_at_hint"]
             if "decision_prob" in s:
                 meta_d["decision_prob"] = s["decision_prob"]
             data_items.append(
@@ -2924,6 +3051,8 @@ class TrueSpanV41Service:
             "conflict_pairs": conflict_pairs,
             "data": data_items,
         }
+        if top_asset_refs:
+            result["asset_refs"] = top_asset_refs
         if time_window_meta is not None:
             result["time_window"] = time_window_meta
         if macro_overview is not None:

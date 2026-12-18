@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 from pathlib import Path
 
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
@@ -98,6 +99,11 @@ def main() -> int:
         encode_fn = _make_fastembed_encoder(args.embed_model)
         enc_id = args.encoder_id or args.embed_model
     elif args.encoder in ("dashscope", "openai", "gemini"):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _paid_api_guard import PaidApiBudgetGuard
+
         model_name = args.embed_model
         if model_name == "BAAI/bge-small-zh-v1.5":
             model_name = (
@@ -105,6 +111,7 @@ def main() -> int:
                 if args.encoder == "gemini"
                 else "qwen3.7-text-embedding-flash"
             )
+        PaidApiBudgetGuard(label=f"reembed_truespan_sqlite:{args.encoder}:{model_name}")
         encode_fn, eff_dim = _make_cloud_embedding_encoder(
             provider=args.encoder,
             model=model_name,

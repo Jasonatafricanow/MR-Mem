@@ -1542,7 +1542,9 @@ def build_emergent_project_trees(
         terms = _merge_overlapping_cjk_phrases(scored, sample_texts, max_terms=4)
         if not terms:
             first_gid = sublines[sl_idxs[0]].head_ids[0]
-            terms = [t for t in tokenize_mixed(sb_by_id[first_gid].text) if len(t) >= 2][:3] or [
+            terms = [
+                t for t in tokenize_mixed(sb_by_id[first_gid].text) if len(t) >= 2 and not t.startswith("~")
+            ][:3] or [
                 first_gid
             ]
         return " · ".join(terms), tuple(terms)
@@ -1897,7 +1899,7 @@ def _build_safe_readout_labels(
     signature = " ".join(clean_terms[:3])
 
     def _toks(s: str) -> set[str]:
-        return {t for t in tokenize_mixed(s) if len(t) >= 2}
+        return {t for t in tokenize_mixed(s) if len(t) >= 2 and not t.startswith("~")}
 
     def _is_balanced_label(parts: Sequence[str]) -> bool:
         uniq_parts = [p for p in dict.fromkeys(parts) if p]
