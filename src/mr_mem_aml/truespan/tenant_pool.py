@@ -998,3 +998,24 @@ class TenantTrueSpanPool:
             slot.service.close()
         if self._owns_audit and self.audit is not None:
             self.audit.close()
+
+    def session_search(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """Multi-tenant router for POST /v1/memory/session_search (zero-LLM raw-span recall)."""
+        from .session_search import empty_session_search_response, parse_session_search_params
+
+        params = parse_session_search_params(payload, enforced_read_tier=enforced_read_tier)
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.session_search(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            return empty_session_search_response(params)
+        with self.lease(uid) as svc:
+            return svc.session_search(payload, enforced_read_tier=enforced_read_tier)
