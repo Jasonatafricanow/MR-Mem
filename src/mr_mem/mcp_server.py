@@ -395,6 +395,7 @@ class _TrueSpanV41EmbeddedBackend:
         compile_profile: str | None = None,
         source_kind: str | None = None,
         window_sha256: str | None = None,
+        defer_compile: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "user_id": user_id,
@@ -409,7 +410,9 @@ class _TrueSpanV41EmbeddedBackend:
             payload["source_kind"] = source_kind
         if window_sha256 is not None:
             payload["window_sha256"] = window_sha256
-        return self.service.add(payload)
+        if defer_compile:
+            payload["defer_compile"] = True
+        return self.service.add(payload, defer_compile=bool(defer_compile))
 
     def search(
         self,
@@ -521,6 +524,7 @@ class _TrueSpanV41RemoteBackend:
         compile_profile: str | None = None,
         source_kind: str | None = None,
         window_sha256: str | None = None,
+        defer_compile: bool = False,
     ) -> dict[str, Any]:
         eff_prof = compile_profile if compile_profile is not None else self.compile_profile
         payload: dict[str, Any] = {
@@ -536,6 +540,8 @@ class _TrueSpanV41RemoteBackend:
             payload["source_kind"] = source_kind
         if window_sha256 is not None:
             payload["window_sha256"] = window_sha256
+        if defer_compile:
+            payload["defer_compile"] = True
         return self._req("POST", "/v1/memory/add", payload)
 
     def search(
@@ -690,6 +696,14 @@ class MrMemMcpServer:
                                         "tool_log",
                                         "longform_essay",
                                     ],
+                                },
+                                "defer_compile": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": (
+                                        "Fast WAL span persistence (< 50ms, 0 LLM calls) with "
+                                        "immediate session_search recall and deferred compile."
+                                    ),
                                 },
                             }
                         ),
@@ -1134,6 +1148,11 @@ class MrMemMcpServer:
                     add_kwargs["source_kind"] = str(arguments["source_kind"])
                 if arguments.get("window_sha256") is not None:
                     add_kwargs["window_sha256"] = str(arguments["window_sha256"])
+                if arguments.get("defer_compile") is not None:
+                    raw_dc = arguments["defer_compile"]
+                    if not isinstance(raw_dc, bool):
+                        raise MrMemValidationError("defer_compile must be a boolean")
+                    add_kwargs["defer_compile"] = raw_dc
             return self.backend.add(**add_kwargs)
 
         if name == "memory_sleep":

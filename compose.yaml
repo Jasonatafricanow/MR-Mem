@@ -7,6 +7,7 @@ services:
     env_file: .env
     environment:
       MRMEM_COMPILE_CONCURRENCY: ${MRMEM_COMPILE_CONCURRENCY:-8}
+      MR_MEM_TRUESPAN_DECISION_MODE: ${MR_MEM_TRUESPAN_DECISION_MODE:-off}
     ports:
       - "${MRMEM_BIND_ADDRESS:-127.0.0.1}:${MRMEM_HOST_PORT:-8765}:8765"
     volumes:
