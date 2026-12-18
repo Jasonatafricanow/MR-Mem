@@ -584,12 +584,12 @@ class TenantTrueSpanPool:
         with self._guard:
             return list(self._slots.keys())
 
-    def add(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def add(self, payload: Mapping[str, Any], *, defer_compile: bool = False) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None
-            return self._shared_service.add(payload)
+            return self._shared_service.add(payload, defer_compile=defer_compile)
 
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         # Run pre-persistence ingest gate BEFORE creating any tenant DB directory/file
@@ -600,7 +600,7 @@ class TenantTrueSpanPool:
         )
         scrubbed["user_id"] = uid
         with self.lease(uid) as svc:
-            return svc.add(scrubbed, _already_scrubbed=True)
+            return svc.add(scrubbed, defer_compile=defer_compile, _already_scrubbed=True)
 
     def search(
         self,

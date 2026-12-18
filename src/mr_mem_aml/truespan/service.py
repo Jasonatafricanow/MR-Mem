@@ -882,6 +882,9 @@ class TrueSpanV41Service:
             "fallback_reasons": {},
         }
         self._inspiration_store: SQLiteInspirationStore | None = None
+        self._deferred_compile_queue: Any | None = None
+        self._in_flight_max_msg_idx: int = 0
+        self._closed: bool = False
 
     def get_inspiration_store(self) -> SQLiteInspirationStore:
         """Lazily initialize derived SQLite inspiration pool & negative ledger on the same WAL DB."""
@@ -1495,10 +1498,23 @@ class TrueSpanV41Service:
                 as_of=as_of,
             )
 
-    def add(self, payload: Mapping[str, Any], *, _already_scrubbed: bool = False) -> dict[str, Any]:
+    def add(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        defer_compile: bool = False,
+        _already_scrubbed: bool = False,
+    ) -> dict[str, Any]:
         """POST /v1/memory/add & MCP memory_add: idempotent WAL commit with ingest gate, inline-proposal fast-path & compiler fallback."""
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
+        from mr_mem_aml.truespan.defer_compile import (
+            fast_persist_deferred_spans,
+            lookup_window_span_coords,
+            parse_defer_compile_flag,
+        )
+
+        eff_defer_compile = parse_defer_compile_flag(payload, defer_compile)
         if not _already_scrubbed:
             payload = scrub_ingest_payload(
                 payload,
@@ -1556,6 +1572,26 @@ class TrueSpanV41Service:
             )
             win_sha = hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
+        if eff_defer_compile:
+            return fast_persist_deferred_spans(
+                self,
+                user_id=user_id,
+                scope=scope,
+                session_id=session_id,
+                resolved=resolved,
+                engine_profile=engine_profile,
+                eff_domain=eff_domain,
+                doc_mode=doc_mode,
+                messages=messages,
+                explicit_sk=explicit_sk,
+                win_sha=win_sha,
+                facets=facets,
+                contradicts=contradicts,
+                occurred_at_hint=occurred_at_hint,
+                inline_proposal=inline_proposal,
+                payload=payload,
+            )
+
         # Serialize online compilation windows via _compile_lock while releasing _state_lock
         # across outbound LLM requests so concurrent search() and sleep() are never blocked.
         with self._compile_lock:
@@ -1585,9 +1621,12 @@ class TrueSpanV41Service:
                     conn.close()
                 if row is not None:
                     self._proposal_telemetry["idempotent_hits"] += 1
+                    wid_rep = str(row["window_id"])
+                    rep_sids, rep_msg_range = lookup_window_span_coords(self.repo, wid_rep)
                     return {
                         "status": "duplicate_replayed",
                         "idempotent_hit": True,
+                        "deferred_compile": False,
                         "engine_mode": "truespan_v41",
                         "admission_path": "idempotent_replay",
                         "compiler_llm_calls": 0,
@@ -1595,9 +1634,11 @@ class TrueSpanV41Service:
                         "user_id": user_id,
                         "session_id": session_id,
                         "compile_profile": resolved.value,
-                        "window_id": str(row["window_id"]),
+                        "window_id": wid_rep,
                         "window_sha256": win_sha,
                         "span_count": int(row["span_count"]),
+                        "span_ids": rep_sids,
+                        "msg_range": rep_msg_range,
                         "touched_ids": json.loads(row["touched_sb_ids_json"]),
                     }
 
@@ -1696,6 +1737,10 @@ class TrueSpanV41Service:
                                     for sp in spans
                                 ]
                             need_online_llm = True
+                            self._in_flight_max_msg_idx = max(
+                                self._in_flight_max_msg_idx,
+                                max((sp.msg_idx for sp in spans), default=0),
+                            )
                         else:
                             compiler_used = "deterministic"
                             compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
@@ -1711,16 +1756,22 @@ class TrueSpanV41Service:
             # Outbound LLM compilation runs completely outside self._state_lock.
             if need_online_llm:
                 assert online_prep is not None
-                spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
-                    self._run_online_compiler_unlocked(
-                        prep=online_prep,
-                        spans=spans,
-                        engine_profile=engine_profile,
-                        eff_domain=eff_domain,
+                try:
+                    spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
+                        self._run_online_compiler_unlocked(
+                            prep=online_prep,
+                            spans=spans,
+                            engine_profile=engine_profile,
+                            eff_domain=eff_domain,
+                        )
                     )
-                )
+                except Exception:
+                    with self._state_lock:
+                        self._in_flight_max_msg_idx = 0
+                    raise
 
             with self._state_lock:
+                self._in_flight_max_msg_idx = 0
                 if compiler_llm_calls > 0:
                     self._proposal_telemetry["compiler_llm_calls"] += compiler_llm_calls
 
@@ -1827,6 +1878,7 @@ class TrueSpanV41Service:
                 resp: dict[str, Any] = {
                     "status": "committed",
                     "idempotent_hit": bool(commit_res["idempotent_hit"]),
+                    "deferred_compile": False,
                     "engine_mode": "truespan_v41",
                     "compiler_used": compiler_used,
                     "admission_path": admission_path,
@@ -1838,6 +1890,8 @@ class TrueSpanV41Service:
                     "window_id": commit_res["window_id"],
                     "window_sha256": commit_res["window_sha256"],
                     "span_count": len(spans),
+                    "span_ids": [sp.span_id for sp in spans],
+                    "msg_range": [spans[0].msg_id, spans[-1].msg_id] if spans else [],
                     "source_kinds": [sp.source_kind for sp in spans],
                     "touched_ids": commit_res["touched_ids"],
                     "active_sbs_total": sum(
@@ -3263,6 +3317,13 @@ class TrueSpanV41Service:
 
         # Serialize overlapping sleep() jobs via _sleep_lock without blocking search() or add().
         with self._sleep_lock:
+            from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
+
+            deferred_report = _drain_deferred(
+                self,
+                timeout=30.0,
+                allow_deterministic_fallback=True,
+            )
             # Phase 1A: Brief read-only snapshot under _state_lock
             with self._state_lock:
                 ro = self.runtime.readout() if self.runtime.store.blocks else None
@@ -3442,6 +3503,7 @@ class TrueSpanV41Service:
                         "sealed_spans": len(store.sealed_span_ids),
                         "noop_spans": len(store.noop_span_ids),
                     },
+                    "deferred_compile": deferred_report,
                 }
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
@@ -3629,11 +3691,18 @@ class TrueSpanV41Service:
                     else {"configured": False, "status": "disabled", "mode": "off"}
                 ),
             }
+            from mr_mem_aml.truespan.defer_compile import get_deferred_compile_status
+
+            body["deferred_compile"] = get_deferred_compile_status(self)
             if self.audit is not None:
                 body["audit"] = self.audit.health_summary()
             return body
 
     def close(self) -> None:
+        self._closed = True
+        q = getattr(self, "_deferred_compile_queue", None)
+        if q is not None:
+            q.close()
         with self._state_lock:
             if (
                 self._dirty
@@ -3670,3 +3739,18 @@ class TrueSpanV41Service:
                 enforced_read_tier=enforced_read_tier,
                 scope_index=scope_index,
             )
+
+    def drain_deferred_compile(
+        self,
+        *,
+        timeout: float = 30.0,
+        allow_deterministic_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Wait for queued background deferred SB compilations and settle pending windows."""
+        from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
+
+        return _drain_deferred(
+            self,
+            timeout=timeout,
+            allow_deterministic_fallback=allow_deterministic_fallback,
+        )
