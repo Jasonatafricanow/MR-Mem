@@ -503,3 +503,113 @@ def test_cloud_gemini_embedding_cache_and_dim_validation(
     v2 = enc_fn(["hello world", "second text"])
     assert np.allclose(v1, v2)
     assert calls[0] == 1
+
+
+def test_gate2_forgets_same_shard_single_shard_and_seam_local_prev() -> None:
+    def _mk_span(idx: int, sid: str, text: str) -> Span:
+        return Span(
+            span_id=f"M{idx}.1",
+            msg_id=f"M{idx}",
+            msg_idx=idx,
+            part_idx=1,
+            session_id=sid,
+            role="user",
+            speaker="U",
+            timestamp=f"2026-06-01T10:{idx:02d}:00Z",
+            full_text=text,
+            kind="user_turn",
+        )
+
+    def _ortho_enc(texts: list[str]) -> np.ndarray:
+        # Strictly orthogonal vectors so cosine similarity is 0.0 across all pairs
+        dim = max(len(texts), 1)
+        return np.eye(len(texts), dim, dtype=np.float32)
+
+    # 1. Single shard WITHOUT forgets must skip encoding entirely
+    enc_calls = [0]
+
+    def _counting_enc(texts: list[str]) -> np.ndarray:
+        enc_calls[0] += 1
+        return _ortho_enc(texts)
+
+    sp_clean = [_mk_span(1, "S1", "alpha"), _mk_span(2, "S1", "beta")]
+    cb_clean = [
+        CompiledSB(id="B1", session_id="S1", spans=["M1.1"], text="alpha note"),
+        CompiledSB(id="B2", session_id="S1", spans=["M2.1"], text="beta note"),
+    ]
+    _, pairs_clean = FastLibraryBuilder.merge_parallel_shards([(sp_clean, cb_clean)], _counting_enc)
+    assert pairs_clean == []
+    assert enc_calls[0] == 0
+
+    # 2. Single shard WITH self-only forget wakes up zero-overlap prior block in same session,
+    #    and excludes unrelated session from forget_local_prev
+    sp_single = [
+        _mk_span(1, "OTHER", "unrelated other session"),
+        _mk_span(2, "S1", "playing with Simba at home"),
+        _mk_span(3, "S1", "please erase pet cat preference"),
+    ]
+    cb_single = [
+        CompiledSB(id="B1", session_id="OTHER", spans=["M1.1"], text="quantum physics lecture"),
+        CompiledSB(id="B2", session_id="S1", spans=["M2.1"], text="suggests playing with Simba"),
+        CompiledSB(
+            id="B3",
+            session_id="S1",
+            spans=["M3.1"],
+            text="forget enjoying pet cat",
+            forgets=["SELF"],
+        ),
+    ]
+    st_single, pairs_single = FastLibraryBuilder.merge_parallel_shards(
+        [(sp_single, cb_single)],
+        _ortho_enc,
+        candidate_threshold=0.99,  # force semantic/BM25 wakeup off to test local-prev injection
+    )
+    assert len(pairs_single) == 1
+    assert pairs_single[0]["later_id"] == "N3"
+    cand_map = {c["earlier_id"]: c for c in pairs_single[0]["candidates"]}
+    assert "N2" in cand_map
+    assert cand_map["N2"]["kind"] == "forget_local_prev"
+    assert "N1" not in cand_map
+
+    # 3. Multi-shard: archived forget at shard-1 head wakes shard-0 tail across seam,
+    #    and a forget already targeting N3 still wakes intermediate follow-up N4 in same shard
+    sh0_sp = [_mk_span(1, "S1", "edgy stand-up comedians like Jeselnik")]
+    sh0_cb = [CompiledSB(id="B1", session_id="S1", spans=["M1.1"], text="recommends Jeselnik")]
+    sh1_sp = [
+        _mk_span(2, "S1", "forget irreverent humor"),
+        _mk_span(3, "S1", "weak Hindi at family visit"),
+        _mk_span(4, "S1", "learn casual Hindi phrases"),
+        _mk_span(5, "S1", "forget feeling disconnected on family visit"),
+    ]
+    sh1_cb = [
+        CompiledSB(
+            id="B1",
+            session_id="S1",
+            spans=["M2.1"],
+            text="forget edgy humor",
+            forgets=["SELF"],
+        ),
+        CompiledSB(id="B2", session_id="S1", spans=["M3.1"], text="weak Hindi on family visit"),
+        CompiledSB(id="B3", session_id="S1", spans=["M4.1"], text="casual phrase study tip"),
+        CompiledSB(
+            id="B4",
+            session_id="S1",
+            spans=["M5.1"],
+            text="forget disconnection on visit",
+            forgets=["B2"],  # already seals N3, misses intermediate N4
+        ),
+    ]
+    st_multi, pairs_multi = FastLibraryBuilder.merge_parallel_shards(
+        [(sh0_sp, sh0_cb), (sh1_sp, sh1_cb)],
+        _ortho_enc,
+        candidate_threshold=0.99,
+    )
+    by_later = {
+        p["later_id"]: {c["earlier_id"] for c in p["candidates"]} for p in pairs_multi
+    }
+    assert "N1" in by_later.get("N2", set())
+    assert "N4" in by_later.get("N5", set())
+    assert "N3" not in by_later.get("N5", set())  # already archived by B2 edge
+
+    prompt = FastLibraryBuilder.build_gate2_catalog_prompt(st_multi, pairs_multi)
+    assert "follow-up/recommendation blocks" in prompt
