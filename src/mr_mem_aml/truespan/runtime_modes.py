@@ -295,7 +295,10 @@ class FastLibraryBuilder:
             end_idx = len(store.blocks)
             shard_ranges.append((start_idx, end_idx))
 
-        if len(shard_ranges) <= 1 or not store.blocks:
+        if not store.blocks:
+            return store, []
+        has_forget_cmds = any(b.forgets for b in store.blocks)
+        if len(shard_ranges) <= 1 and not has_forget_cmds:
             return store, []
 
         sb_texts = [b.text for b in store.blocks]
@@ -320,17 +323,20 @@ class FastLibraryBuilder:
                     for h_bi in heads:
                         seam_prev_for_bi[h_bi].extend(tails)
 
-        for s_idx in range(1, len(shard_ranges)):
+        for s_idx in range(len(shard_ranges)):
             lo, hi = shard_ranges[s_idx]
-            if lo == 0:
-                continue
             for bi in range(lo, hi):
                 blk = store.blocks[bi]
                 is_forget_cmd = bool(blk.forgets)
-                d_sim = vecs[:lo] @ vecs[bi]
-                b_sim = bm.score(blk.text)[:lo]
+                if s_idx == 0 and not is_forget_cmd:
+                    continue
+                search_end = bi if is_forget_cmd else lo
+                if search_end <= 0:
+                    continue
+                d_sim = vecs[:search_end] @ vecs[bi]
+                b_sim = bm.score(blk.text)[:search_end]
                 rel = hybrid_norm_score(d_sim, b_sim)
-                for prev_i in range(lo):
+                for prev_i in range(search_end):
                     if store.blocks[prev_i].lifecycle != "active":
                         rel[prev_i] = 0.0
                 eff_top_k = max(top_k_candidates, 6) if is_forget_cmd else top_k_candidates
@@ -355,6 +361,23 @@ class FastLibraryBuilder:
                         ):
                             blk.after.append(prev_blk.global_id)
                             prev_blk.continued_by.append(blk.global_id)
+
+                if is_forget_cmd:
+                    local_added = 0
+                    for prev_i in range(bi - 1, -1, -1):
+                        p_blk = store.blocks[prev_i]
+                        if p_blk.lifecycle != "active" or p_blk.session_id != blk.session_id:
+                            continue
+                        if p_blk.global_id not in hits_by_id:
+                            hits_by_id[p_blk.global_id] = {
+                                "earlier_id": p_blk.global_id,
+                                "score": round(float(rel[prev_i]), 3),
+                                "kind": "forget_local_prev",
+                                "text": p_blk.text,
+                            }
+                        local_added += 1
+                        if local_added >= 3:
+                            break
 
                 for seam_pi in seam_prev_for_bi.get(bi, ()):
                     if seam_pi < lo and store.blocks[seam_pi].lifecycle == "active":
@@ -410,7 +433,7 @@ class FastLibraryBuilder:
         return (
             "You are the TrueSpan Gate-2 Cross-Window Link Adjudicator.\n"
             "Classify each candidate `(later_id -> earlier_id)` into one of:\n"
-            '- `"forgets"`: `later_id` (often tagged `[FORGET_CMD]`) is an explicit forget/delete/retract instruction ordering that the fact in `earlier_id` be forgotten or deleted from memory.\n'
+            '- `"forgets"`: `later_id` (often tagged `[FORGET_CMD]`) is an explicit forget/delete/retract instruction ordering that the fact in `earlier_id` be forgotten or deleted from memory. Include BOTH direct statements and follow-up/recommendation blocks that rely on or reveal that forgotten fact (multiple earlier blocks may need `"forgets"`).\n'
             '- `"updates"`: `later_id` supersedes, rolls back, or replaces the state/rule/diagnosis of `earlier_id`.\n'
             '- `"after"`: `later_id` causally continues or builds upon `earlier_id` without superseding it.\n'
             '- `"contradicts"`: `later_id` factually conflicts with `earlier_id` while both remain unresolved.\n'
