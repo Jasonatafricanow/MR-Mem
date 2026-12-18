@@ -3642,3 +3642,31 @@ class TrueSpanV41Service:
             ):
                 self.repo.save_runtime_state(self.runtime)
                 self._dirty = False
+
+    def session_search(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/session_search & MCP memory_session_search: zero-LLM raw-span recall."""
+        from mr_mem_aml.truespan.session_search import (
+            execute_session_search,
+            parse_session_search_params,
+        )
+
+        params = parse_session_search_params(payload, enforced_read_tier=enforced_read_tier)
+        scope_index: Mapping[str, Mapping[str, Any]] | None = None
+        with self._state_lock:
+            if params.scope is not None:
+                conn = self.repo._connect()
+                try:
+                    scope_index = self.repo.read_scope_index(conn)
+                finally:
+                    conn.close()
+            return execute_session_search(
+                self.runtime.store,
+                payload,
+                enforced_read_tier=enforced_read_tier,
+                scope_index=scope_index,
+            )

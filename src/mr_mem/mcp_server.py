@@ -465,6 +465,10 @@ class _TrueSpanV41EmbeddedBackend:
     def close(self) -> None:
         self.service.close()
 
+    def session_search(self, **kwargs: Any) -> dict[str, Any]:
+        payload = {k: v for k, v in kwargs.items() if v is not None}
+        return self.service.session_search(payload)
+
 
 class _TrueSpanV41RemoteBackend:
     """Remote HTTP proxy targeting MR-Mem TrueSpan v4.1.1 (`/v1/memory/{add,search,sleep}`)."""
@@ -587,6 +591,10 @@ class _TrueSpanV41RemoteBackend:
 
     def close(self) -> None:
         return None
+
+    def session_search(self, **kwargs: Any) -> dict[str, Any]:
+        payload = {k: v for k, v in kwargs.items() if v is not None}
+        return self._req("POST", "/v1/memory/session_search", payload)
 
 
 class MrMemMcpServer:
@@ -759,6 +767,74 @@ class MrMemMcpServer:
                     "inputSchema": {
                         "type": "object",
                         "properties": {},
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "memory_session_search",
+                    "description": (
+                        "在未封存的原始会话历史（含日常未入块细节与近期刚折叠对话）中执行"
+                        "逐字子串、关键词、时间窗或消息坐标回溯并带出紧邻问答上下文，"
+                        "无需外部宿主另备本地会话搜索。"
+                    ),
+                    "annotations": {
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "query": {"type": "string", "default": ""},
+                                "match_mode": {
+                                    "type": "string",
+                                    "enum": ["hybrid", "literal", "regex"],
+                                    "default": "hybrid",
+                                },
+                                "session_id": {"type": "string"},
+                                "time_from": {"type": "string"},
+                                "time_to": {"type": "string"},
+                                "msg_from": {
+                                    "oneOf": [{"type": "string"}, {"type": "integer"}]
+                                },
+                                "msg_to": {
+                                    "oneOf": [{"type": "string"}, {"type": "integer"}]
+                                },
+                                "recent_turns": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 200,
+                                },
+                                "context_turns": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 3,
+                                    "default": 1,
+                                },
+                                "roles": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "enum": ["user", "assistant", "system", "tool"],
+                                    },
+                                },
+                                "as_of": {"type": "string"},
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 100,
+                                    "default": 12,
+                                },
+                                "max_chars": {
+                                    "type": "integer",
+                                    "minimum": 200,
+                                    "maximum": 64000,
+                                    "default": 8000,
+                                },
+                            }
+                        ),
                         "additionalProperties": False,
                     },
                 },
@@ -1116,6 +1192,32 @@ class MrMemMcpServer:
                 session_id=session_id,
                 record_ids=record_ids,
             )
+
+        if name == "memory_session_search":
+            if not self._is_truespan_v41 or not hasattr(self.backend, "session_search"):
+                raise MrMemValidationError(
+                    "memory_session_search requires truespan_v41 engine mode"
+                )
+            uid = self._resolve_user(arguments)
+            ss_kwargs: dict[str, Any] = {"user_id": uid}
+            for key in (
+                "query",
+                "match_mode",
+                "session_id",
+                "time_from",
+                "time_to",
+                "msg_from",
+                "msg_to",
+                "recent_turns",
+                "context_turns",
+                "roles",
+                "as_of",
+                "limit",
+                "max_chars",
+            ):
+                if key in arguments and arguments[key] is not None:
+                    ss_kwargs[key] = arguments[key]
+            return self.backend.session_search(**ss_kwargs)
 
         raise KeyError(f"unknown tool: {name}")
 
