@@ -311,6 +311,22 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 2. **报错严禁暴露解锁开关名 + 强制累计美元硬熔断**：拦截报错文案仅提示“付费同步 API 已默认锁死，请切 `MRMEM_EVAL_BACKEND=agy_sub` / `GeminiBatchCompilerBackend` 或停下向主人汇报”，**绝不在异常字符串中泄露解锁环境变量名**，防止自主 Agent 遇错后自行拼接环境变量绕过闸门；即便人工显式放行，也必须同时传入正数美元预算上限，客户端按每次响应的 `usageMetadata` 线程安全累加估算金额，过线立刻触发 `CIRCUIT BREAKER TRIPPED` 硬中止。
 3. **凭据物理隔离（撤出操作系统全局环境变量）**：付费 API Key 严禁常驻操作系统用户/系统级全局环境变量，否则任意 Agent 随手新写几行裸 HTTP 脚本即可绕过一切代码层闸门；已将付费 Key 撤出本机全局环境变量，仅在人工受控终端或显式批处理任务中按需注入，使无授权子进程物理上只能走零额外账单的订阅轨或受控半价 Batch 轨。
 
+### 12-18 `v0.4.5` 收口：隐式画像唤醒、`Null-Z` 防饿死、云端 Embedding 与 `Gate-2` 遗忘补完
+
+在 12-16 复核 `PM2` 失分与源码时定位到两类中英文通杀问题（编译侧未明确定义 `standing: true` 且 `Gate-2` 漏跨片 `forgets`；检索侧 `Null-Z` 公式在零词面重合隐式偏好与多块宽总结题上易被饿死），并在 12-18 变基收口前额外揪出 `Gate-2` 同分片/接缝 `forgets` 盲区，一并合入 `main` / `dev`（与双轨编译器后端及三道付费熔断护栏 `scripts/_paid_api_guard.py` 合并落地）：
+
+1. **核心改动**：
+   - **检索防饿死与隐式画像唤醒（`engine.py` / `decision_filter.py` / `service.py`）**：修复 `Null-Z` 在 `BM25 = 0`（零词面重合）与宽总结（多块拉胖 `MAD`）下的过度截断/误拒答；新增云端 Embedding 编码器接入与 SQLite 持久化向量缓存（`embedding.py` / `service.py` / `storage_sqlite.py` / `reembed_truespan_sqlite.py`）。
+   - **编译契约 `standing` 与 `forgets` 补齐（`contract.py` / `body_proposal.py`）**：在 `companion`、`work` 与原子冷启动提示词及 `body_proposal` 静态前缀中显式定义 `standing: true` 判定标准与 `forgets` 指向 earlier `B<y>`/`N<x>`（禁止在目标块可见时仅发 `SELF`），同时保留 `same primary natural language` 约束与静态 KV 前缀边界；确认 `engine.py` 超 16 切片自动分叉（`sb_fork`）已自带 `standing = cb.standing or existing.standing`。
+   - **`Gate-2` 同分片、单分片与接缝遗忘补完（`runtime_modes.py`）**：排查发现 `PM2` 两库新重编 `forgets` 审计仅 `2/14`（旧库 `10/14`），`parse_and_lock_window` 本身未洗掉合法同窗 `B<j>` 引用，真正的代码漏口在于 `merge_parallel_shards` 对 `forgets` 仅搜更早分片 `[:lo]`、跳过 `s_idx == 0` 与单分片库，且 `same_session_seam` 过滤了已自归档的 `FORGET_CMD`。现改为：存在 `forgets` 块时不再跳过单分片与 `s_idx == 0`（无 `forgets` 库仍零开销早退）；对 `is_forget_cmd` 放开同分片搜索 `[:bi]` 并注入同会话紧邻最多 3 个活跃前驱块（`forget_local_prev`，可跨片）；在 `build_gate2_catalog_prompt` 中明确要求将直接陈述与依赖/暴露该事实的后续追问或推荐块一并封存。
+   - **付费同步 API 护栏入库**：将 `scripts/_paid_api_guard.py` 与 4 个评测脚本（`eval_v043_exp1..3`、`eval_v045_cn_persona_broad.py`）的防呆闸门单独提交进主线。
+2. **实测结果与已知边界**：
+   - **`CN-24` 中文基准（冷启动 + 流式 12 组全完）**：冷启动 `forgets` 从 `v0.4.4` 的 4 条全 `SELF`（`B3` 泄露 3 题）修至冷启动/流式均 `4/4` 跨块封存（`archived = 8`、`sealed_spans = 16`、读写与 E2E 均 **`0` 泄露**）。检索与 E2E（同新库 `v0.4.4` vs `v0.4.5` 检索）：冷启动 `bge_zh off` `SpRec 57.63% → 78.04%`（E2E `59.16 → 79.55`）；`bge_zh unc` `38.76% → 78.04%`（E2E `36.13 → 79.32`，`B1` 拒答 `6/8 → 0/8`）；`gemini001` 冷启动 `SpRec 89.78%`（E2E `89.48 / 91.28`）、流式 `90.78%`（E2E `89.25 / 89.44`）。
+   - **`SLQ-60`**：冻结库零重编 `bge_zh` 过硬门禁（`SpRec 78.25%`、`Reg41 = 0`、`FullQ = 31/60`）；`68/68` 新冷启动 5 项完整性不变量全 `0`（`standing_sbs = 65`、`forgets_sbs = 0`；旧基线唯一 `forgets` `W_59` 实为要求删除本机目录而非遗忘记忆，属正常）；单次重编检索 `ArmB 63.04%` / `ArmAB 64.01%`（落在 `exp2` 单次方差带下沿 `63.52%–68.11%`）。
+   - **`PM2` 英文两库 `Gate-2` 验证（零重编译，仅 2 次免费 `agy_sub` 调用）**：基于 `phase4` 现成 SQLite（`gemini-4-hydrogen-low`），12 道漏封题零 LLM 候选召回从 `0/12` 升至 **`12/12`**；实跑 2 次免费 `agy_sub` Gate-2（共 `42s`）后，`pm232k:656` 补封 `9` 块（`sealed_spans 113 → 153`）、`pm232k:689` 补封 `24` 块（`sealed_spans 136 → 199`，跨片接缝 `N63 → N62` 归档），14 题封存审计由 **`2/14` 升至 `13/14`**（超越旧库 `10/14`，仅余 `pm232k:4859` 语义边界 1 题）。
+   - **已知边界**：① `pm2_32k` `standing_sbs` 仍为 `2 / 1`（`M1` 开场 `[System]` JSON 画像已正确标 `standing=1`，后续 `health`/`therapy` 等金标均为间接日常提问或邮件润色草稿，非代码漏口，维持严格规则不放宽）；② `122Q × 2-Pass` E2E 答题/判分停在首臂 `80/244`，按成本约束暂不补跑；③ `Mind-Runtime` 宿主侧 `truespan_inline_adapter.py` 回退前缀同步对齐 `standing=true` 与 `forgets` 规范；④ 暂不推送 `v0.4.5` Git 标签（避免自动触发 PyPI 发布）。
+   - **门禁**：`pytest` 全量通过（`exp/v045` `624` 项全绿 + 变基后合并面单测全绿）、`ruff check src tests` `0` 告警、`gitleaks git`（`441` commits）零泄露。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
