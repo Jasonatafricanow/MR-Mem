@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .body_proposal import build_inline_proposal_telemetry
+from .decision_filter import GeminiDecisionFilter
 from .security import (
     AuditLedger,
     ForbiddenRequest,
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
 VALID_TENANT_ISOLATION_MODES = ("shared", "per_user")
 DEFAULT_MAX_LOADED_TENANTS = 16
+_UNSET_DECISION_FILTER: Any = object()
 
 
 def tenant_dir(data_dir: Path | str, user_id: str) -> Path:
@@ -136,6 +138,7 @@ class TenantTrueSpanPool:
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         enable_audit: bool = True,
+        decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> None:
         from .service import TrueSpanV41Service, _make_online_compiler, _resolve_encoder
 
@@ -171,6 +174,13 @@ class TenantTrueSpanPool:
             self.privacy = PrivacyPolicy.from_env(env={}, privacy=privacy)
         else:
             self.privacy = PrivacyPolicy()
+
+        if decision_filter is _UNSET_DECISION_FILTER:
+            self.decision_filter: GeminiDecisionFilter | None = GeminiDecisionFilter.from_env(
+                privacy=self.privacy
+            )
+        else:
+            self.decision_filter = decision_filter
 
         # Single shared read-only encoder instance across all tenants
         if encode_fn is None:
@@ -252,6 +262,7 @@ class TenantTrueSpanPool:
                 privacy=self.privacy,
                 audit_ledger=self.audit,
                 tenant_isolation="shared",
+                decision_filter=self.decision_filter,
             )
         else:
             self.sqlite_path = None
@@ -276,6 +287,7 @@ class TenantTrueSpanPool:
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         enable_audit: bool = True,
+        decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> TenantTrueSpanPool:
         import json
 
@@ -335,6 +347,11 @@ class TenantTrueSpanPool:
             if isinstance(privacy, PrivacyPolicy)
             else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
         )
+        eff_decision = (
+            GeminiDecisionFilter.from_env(src, privacy=eff_privacy)
+            if decision_filter is _UNSET_DECISION_FILTER
+            else decision_filter
+        )
 
         return cls(
             data_dir=root,
@@ -352,6 +369,7 @@ class TenantTrueSpanPool:
             privacy=eff_privacy,
             audit_ledger=audit_ledger,
             enable_audit=enable_audit,
+            decision_filter=eff_decision,
         )
 
     def _create_tenant_service(self, user_id: str, db_path: Path) -> TrueSpanV41Service:
@@ -377,6 +395,7 @@ class TenantTrueSpanPool:
             privacy=self.privacy,
             audit_ledger=None,
             tenant_isolation="per_user",
+            decision_filter=self.decision_filter,
         )
 
     def _collect_evictions_locked(self) -> list[tuple[_TenantSlot, threading.Event]]:
@@ -588,12 +607,15 @@ class TenantTrueSpanPool:
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
+        options: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None
-            return self._shared_service.search(payload, enforced_read_tier=enforced_read_tier)
+            return self._shared_service.search(
+                payload, enforced_read_tier=enforced_read_tier, options=options
+            )
 
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         has_time_window = bool(
@@ -656,7 +678,7 @@ class TenantTrueSpanPool:
             return empty
 
         with self.lease(uid) as svc:
-            return svc.search(payload, enforced_read_tier=enforced_read_tier)
+            return svc.search(payload, enforced_read_tier=enforced_read_tier, options=options)
 
     def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, Mapping):

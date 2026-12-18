@@ -39,6 +39,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # engine
     "SaturatedBM25": ("mr_mem_aml.truespan.engine", "SaturatedBM25"),
     "SimpleBM25": ("mr_mem_aml.truespan.engine", "SimpleBM25"),
+    "SpanAssetRef": ("mr_mem_aml.truespan.engine", "SpanAssetRef"),
     "StoredSB": ("mr_mem_aml.truespan.engine", "StoredSB"),
     "TrueSpanReadout": ("mr_mem_aml.truespan.engine", "TrueSpanReadout"),
     "TrueSpanStore": ("mr_mem_aml.truespan.engine", "TrueSpanStore"),

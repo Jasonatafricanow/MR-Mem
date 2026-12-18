@@ -3,39 +3,42 @@
 from __future__ import annotations
 
 import ast
+import json
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from .contract import _COMMON_FORBIDDEN, _RD_EXTRA_FORBIDDEN, CompiledSB, resolve_compile_profile
+from .contract import (
+    _COMMON_FORBIDDEN,
+    _RD_EXTRA_FORBIDDEN,
+    CompiledSB,
+    en_light_stem,
+    resolve_compile_profile,
+    tokenize_mixed,
+)
 from .segmenter import Span
 
-_COMPOUND_TOK_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*|[\u4e00-\u9fff]+", re.IGNORECASE)
+_PURE_GREETING_QUERY_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening|night)|"
+    r"morning|thanks|thank\s+you|thx|ok|okay|got\s+it|sure|bye|goodbye|"
+    r"早安|早上好|早呀|你好|您好|哈喽|嗨|晚安|谢谢|感谢|好的|收到|明白|没问题|哈哈+|呵呵+|嗯+)"
+    r"[呀啊呢哦吧嘛啦,!.，。！？~\s]*$",
+    re.IGNORECASE,
+)
 
 
-def tokenize_mixed(text: str) -> list[str]:
-    """Tokenize prose, code identifiers (`lines.sqlite` -> `lines.sqlite`, `lines`, `sqlite`), and CJK unigrams+bigrams."""
-    out: list[str] = []
-    for m in _COMPOUND_TOK_RE.finditer((text or "").lower()):
-        tok = m.group(0)
-        if "\u4e00" <= tok[0] <= "\u9fff":
-            out.extend(list(tok))
-            if len(tok) >= 2:
-                out.extend(tok[i : i + 2] for i in range(len(tok) - 1))
-        elif any(sep in tok for sep in (".", "_", "/", "-")):
-            if any(c.isalpha() for c in tok):
-                out.append(tok)
-            for sub in re.split(r"[._/-]+", tok):
-                if len(sub) >= 1 and sub.isalnum():
-                    out.append(sub)
-        else:
-            out.append(tok)
-    return out
+def _is_substantive_standing_query(core_q: str) -> bool:
+    """CJK-aware non-greeting check for Tier-2 standing semantic wakeup."""
+    s = (core_q or "").strip()
+    if not s or _PURE_GREETING_QUERY_RE.match(s):
+        return False
+    cjk_cnt = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    return cjk_cnt >= 4 or len(s) >= 6
 
 
 def _span_has_stripped_quantitative_payload(sp: Span, domain: str) -> bool:
@@ -84,7 +87,7 @@ class SimpleBM25:
             toks = tokenize_mixed(d)
             tf = Counter(toks)
             self.doc_tfs.append(tf)
-            dl = len(toks)
+            dl = sum(1 for t in toks if not t.startswith("~"))
             self.doc_lens.append(dl)
             self._total_len += dl
             self.n += 1
@@ -111,7 +114,7 @@ class SimpleBM25:
                     del self._postings[w]
         toks = tokenize_mixed(new_doc)
         new_tf = Counter(toks)
-        new_dl = len(toks)
+        new_dl = sum(1 for t in toks if not t.startswith("~"))
         self.doc_tfs[idx] = new_tf
         self.doc_lens[idx] = new_dl
         self._total_len += new_dl - old_dl
@@ -136,15 +139,43 @@ class SimpleBM25:
         denom_base = self._denom_base
         postings = self._postings
         idf = self.idf
+        exact_by_stem: dict[str, set[int]] = {}
         for tok in q_toks:
+            if tok.startswith("~"):
+                continue
             post = postings.get(tok)
             if not post:
                 continue
             idf_t = idf.get(tok, 0.0)
             if idf_t == 0.0:
                 continue
+            stem_k = (
+                f"~{st}"
+                if (len(tok) >= 4 and tok.isascii() and tok.isalpha() and (st := en_light_stem(tok)))
+                else None
+            )
+            hit_set = exact_by_stem.setdefault(stem_k, set()) if stem_k else None
             for idx, freq in post.items():
                 acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+                if hit_set is not None:
+                    hit_set.add(idx)
+        for tok in q_toks:
+            if not tok.startswith("~"):
+                continue
+            post = postings.get(tok)
+            if not post:
+                continue
+            idf_t = idf.get(tok, 0.0)
+            if idf_t == 0.0:
+                continue
+            covered = exact_by_stem.get(tok)
+            for idx, freq in post.items():
+                if covered and idx in covered:
+                    continue
+                acc[idx] = (
+                    acc.get(idx, 0.0)
+                    + 0.85 * idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+                )
         for idx, val in acc.items():
             scores[idx] = val
         return scores
@@ -202,7 +233,7 @@ class SaturatedBM25:
             toks = [t for t in tokenize_mixed(d) if len(t) >= 2]
             tf = Counter(toks)
             self.doc_tfs.append(tf)
-            dl = len(toks)
+            dl = sum(1 for t in toks if not t.startswith("~"))
             self.doc_lens.append(dl)
             self._total_len += dl
             self.n += 1
@@ -229,7 +260,7 @@ class SaturatedBM25:
                     del self._postings[w]
         toks = [t for t in tokenize_mixed(new_doc) if len(t) >= 2]
         new_tf = Counter(toks)
-        new_dl = len(toks)
+        new_dl = sum(1 for t in toks if not t.startswith("~"))
         self.doc_tfs[idx] = new_tf
         self.doc_lens[idx] = new_dl
         self._total_len += new_dl - old_dl
@@ -255,13 +286,39 @@ class SaturatedBM25:
         denom_base = self._denom_base
         postings = self._postings
         idf = self.idf
+        exact_by_stem: dict[str, set[int]] = {}
         for tok in q_set:
+            if tok.startswith("~"):
+                continue
             post = postings.get(tok)
             if not post:
                 continue
             idf_t = idf[tok]
+            stem_k = (
+                f"~{st}"
+                if (len(tok) >= 4 and tok.isascii() and tok.isalpha() and (st := en_light_stem(tok)))
+                else None
+            )
+            hit_set = exact_by_stem.setdefault(stem_k, set()) if stem_k else None
             for idx, freq in post.items():
                 acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+                if hit_set is not None:
+                    hit_set.add(idx)
+        for tok in q_set:
+            if not tok.startswith("~"):
+                continue
+            post = postings.get(tok)
+            if not post:
+                continue
+            idf_t = idf[tok]
+            covered = exact_by_stem.get(tok)
+            for idx, freq in post.items():
+                if covered and idx in covered:
+                    continue
+                acc[idx] = (
+                    acc.get(idx, 0.0)
+                    + 0.85 * idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
+                )
         for idx, val in acc.items():
             raw[idx] = val
         return raw
@@ -442,6 +499,112 @@ def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
     return q, opt_lines
 
 
+_FORBIDDEN_ASSET_BINARY_KEYS = frozenset({"data", "bytes", "raw_bytes", "blob", "base64", "content_b64", "content_base64"})
+
+
+@dataclass
+class SpanAssetRef:
+    span_id: str
+    sha256: str
+    asset_ord: int = 0
+    mime_type: str = ""
+    uri: str = ""
+    page_idx: int | None = None
+    bbox_json: str | None = None
+    t_start_ms: int | None = None
+    t_end_ms: int | None = None
+    meta_json: str = "{}"
+    is_sealed: bool = False
+
+    def to_dict(self, *, abstract_only: bool = False) -> dict[str, Any]:
+        if abstract_only:
+            return {
+                "sha256": self.sha256,
+                "mime_type": self.mime_type,
+            }
+        return {
+            "span_id": self.span_id,
+            "asset_ord": self.asset_ord,
+            "sha256": self.sha256,
+            "mime_type": self.mime_type,
+            "uri": self.uri,
+            "page_idx": self.page_idx,
+            "bbox_json": self.bbox_json,
+            "t_start_ms": self.t_start_ms,
+            "t_end_ms": self.t_end_ms,
+            "meta_json": self.meta_json,
+        }
+
+
+def normalize_span_asset(
+    span_id: str,
+    raw: SpanAssetRef | Mapping[str, Any],
+    *,
+    default_ord: int = 0,
+    is_sealed: bool = False,
+) -> SpanAssetRef:
+    """Validate and normalize a zero-binary multimodal asset reference for `span_assets`."""
+    if isinstance(raw, SpanAssetRef):
+        return SpanAssetRef(
+            span_id=span_id,
+            sha256=raw.sha256.strip(),
+            asset_ord=int(raw.asset_ord),
+            mime_type=str(raw.mime_type or ""),
+            uri=str(raw.uri or ""),
+            page_idx=int(raw.page_idx) if raw.page_idx is not None else None,
+            bbox_json=raw.bbox_json,
+            t_start_ms=int(raw.t_start_ms) if raw.t_start_ms is not None else None,
+            t_end_ms=int(raw.t_end_ms) if raw.t_end_ms is not None else None,
+            meta_json=str(raw.meta_json or "{}"),
+            is_sealed=bool(is_sealed or raw.is_sealed),
+        )
+    if not isinstance(raw, Mapping):
+        raise ValueError("attachment entry must be an object")
+    for k, v in raw.items():
+        if str(k).lower() in _FORBIDDEN_ASSET_BINARY_KEYS or isinstance(v, (bytes, bytearray)):
+            raise ValueError(f"binary payload field {k!r} is forbidden in span_assets (zero-binary contract)")
+    sha = str(raw.get("sha256") or "").strip()
+    if not sha:
+        raise ValueError("attachment requires nonempty 'sha256'")
+    raw_ord = raw.get("asset_ord", default_ord)
+    asset_ord = int(raw_ord)
+    mime_type = str(raw.get("mime_type") or "").strip()
+    uri = str(raw.get("uri") or "").strip()
+    page_idx = int(raw["page_idx"]) if raw.get("page_idx") is not None else None
+    t_start_ms = int(raw["t_start_ms"]) if raw.get("t_start_ms") is not None else None
+    t_end_ms = int(raw["t_end_ms"]) if raw.get("t_end_ms") is not None else None
+
+    bbox_json: str | None = None
+    if raw.get("bbox_json") is not None:
+        bbox_json = str(raw["bbox_json"])
+    elif raw.get("bbox") is not None:
+        bbox = raw["bbox"]
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            raise ValueError("attachment 'bbox' must be a 4-element normalized list [x0, y0, x1, y1]")
+        bbox_json = json.dumps([float(x) for x in bbox], separators=(",", ":"))
+
+    if raw.get("meta_json") is not None:
+        meta_json = str(raw["meta_json"])
+    elif raw.get("meta") is not None:
+        meta_json = json.dumps(raw["meta"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        meta_json = "{}"
+
+    return SpanAssetRef(
+        span_id=span_id,
+        sha256=sha,
+        asset_ord=asset_ord,
+        mime_type=mime_type,
+        uri=uri,
+        page_idx=page_idx,
+        bbox_json=bbox_json,
+        t_start_ms=t_start_ms,
+        t_end_ms=t_end_ms,
+        meta_json=meta_json,
+        is_sealed=bool(is_sealed),
+    )
+
+
 @dataclass
 class StoredSB:
     global_id: str
@@ -473,6 +636,7 @@ class TrueSpanStore:
         self.block_by_id: dict[str, StoredSB] = {}
         self.sealed_span_ids: set[str] = set()
         self.noop_span_ids: set[str] = set()
+        self.span_assets: dict[str, list[SpanAssetRef]] = {}
 
     @staticmethod
     def _span_key(sid: str) -> tuple[int, int]:
@@ -513,11 +677,24 @@ class TrueSpanStore:
         *,
         compile_profile: str = "companion",
         max_cumulative_spans: int | None = None,
+        span_assets: Mapping[str, Sequence[SpanAssetRef | Mapping[str, Any]]] | None = None,
     ) -> list[str]:
         for sp in window_spans:
             if sp.span_id not in self.span_by_id:
                 self.spans.append(sp)
                 self.span_by_id[sp.span_id] = sp
+        if span_assets:
+            for sid, raw_list in span_assets.items():
+                if sid not in self.span_by_id or not raw_list:
+                    continue
+                bucket = self.span_assets.setdefault(sid, [])
+                existing_keys = {(a.sha256, a.asset_ord) for a in bucket}
+                for idx, raw_a in enumerate(raw_list):
+                    ref = normalize_span_asset(sid, raw_a, default_ord=idx)
+                    if (ref.sha256, ref.asset_ord) not in existing_keys:
+                        bucket.append(ref)
+                        existing_keys.add((ref.sha256, ref.asset_ord))
+                bucket.sort(key=lambda a: (a.asset_ord, a.sha256))
         if noop_span_ids:
             self.noop_span_ids.update(noop_span_ids)
 
@@ -716,6 +893,10 @@ class TrueSpanStore:
             and sp.span_id not in active_bound
         }
         self.sealed_span_ids = (archived_bound | paired_turn_spans) - active_bound
+        for sid, assets in self.span_assets.items():
+            sealed = sid in self.sealed_span_ids
+            for a in assets:
+                a.is_sealed = sealed
 
     def active_steps_for_prompt(self, max_steps: int = 75) -> list[str]:
         candidates = [b for b in self.blocks if b.lifecycle == "active"][-max_steps:]
@@ -766,6 +947,13 @@ class TrueSpanReadout:
 
     @staticmethod
     def _format_sb_display_text(b: StoredSB) -> str:
+        if b.occurred_at_hint:
+            ts_tag = (
+                f"[{b.timestamp} | occurred: {b.occurred_at_hint}] "
+                if b.timestamp
+                else f"[occurred: {b.occurred_at_hint}] "
+            )
+            return ts_tag + b.text
         return (f"[{b.timestamp}] " if b.timestamp else "") + b.text
 
     @staticmethod
@@ -793,6 +981,7 @@ class TrueSpanReadout:
     def _refresh_masks_and_bindings(self, *, rebuild_surface3: bool = True) -> None:
         store = self.store
         self.span_id_to_idx = {sp.span_id: i for i, sp in enumerate(store.spans)}
+        self.sb_id_to_idx = {b.global_id: i for i, b in enumerate(store.blocks)}
         self.span_lens = np.array([len(t) for t in self.span_texts], dtype=np.int32)
         self.active_sb_mask = np.array(
             [1.0 if b.lifecycle == "active" else 0.0 for b in store.blocks], dtype=np.float32
@@ -998,7 +1187,10 @@ class TrueSpanReadout:
                 x = parent[x]
             return x
 
-        bi_toks = [{t for t in tokenize_mixed(lbl) if len(t) >= 2} for lbl in labels]
+        bi_toks = [
+            {t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}
+            for lbl in labels
+        ]
         has_cjk = [any("\u4e00" <= c <= "\u9fff" for c in lbl) for lbl in labels]
         for i in range(len(labels)):
             for j in range(i + 1, len(labels)):
@@ -1167,7 +1359,7 @@ class TrueSpanReadout:
         if (term_vals[0] - term_vals[1]) / term_vals[0] >= 0.18:
             return None
 
-        q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2}
+        q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2 and not t.startswith("~")}
         q_has_cjk = any("\u4e00" <= c <= "\u9fff" for c in core_q)
         q_vec = self.encode_fn([core_q])[0]
         top6 = set(int(x) for x in np.argsort(-sb_fused_raw)[:6] if sb_fused_raw[x] > 0)
@@ -1184,7 +1376,7 @@ class TrueSpanReadout:
             if (m_vals[0] - m_vals[1]) / m_vals[0] >= 0.18:
                 continue
 
-            g_toks = {t for t in tokenize_mixed(g["desc"]) if len(t) >= 2}
+            g_toks = {t for t in tokenize_mixed(g["desc"]) if len(t) >= 2 and not t.startswith("~")}
             g_has_cjk = any("\u4e00" <= c <= "\u9fff" for c in g["desc"])
             lex_overlap = len(q_toks & g_toks) / max(min(len(g_toks), 3), 1)
             cos_sim = float(g["vec"] @ q_vec)
@@ -1535,7 +1727,8 @@ class TrueSpanReadout:
         - Preserves exact 60-question `Synthetic-Life-Quant v1.1.1` v4.1 behavior when zero `contradicts` edges exist,
           and symmetrically pulls dual-alive conflict peers (`[CONFLICT_WITH: Note #k]`) when `contradicts` edges are present.
         """
-        core_q, _ = dewrap_query(raw_query)
+        core_q, opt_probes = dewrap_query(raw_query)
+        opt_clean = [p.strip() for p in opt_probes if p and p.strip()]
         eff_sb_mask = self.active_sb_mask if active_sb_mask is None else active_sb_mask
         eff_sp_mask = (
             self.unsealed_span_mask
@@ -1618,10 +1811,131 @@ class TrueSpanReadout:
         # Pure-semantic OR-gate when lexical signal is silent/weak (immune to zero-overlap starvation)
         if not lexical_strong:
             for bi in range(len(self.store.blocks)):
-                if eff_sb_mask[bi] > 0 and float(zc_sb[bi]) >= 3.15:
+                if eff_sb_mask[bi] > 0 and (
+                    float(zc_sb[bi]) >= 3.15 or float(zc_sb_bound[bi]) >= 3.45
+                ):
                     base_set.add(bi)
 
         id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
+        elig_standing_bis = [
+            bi
+            for bi, blk in enumerate(self.store.blocks)
+            if blk.standing
+            and blk.lifecycle == "active"
+            and eff_sb_mask[bi] > 0
+            and full_sb_vis[bi] > 0
+            and not blk.forgets
+            and not any(
+                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
+            )
+        ]
+        standing_mult_log = math.log(max(len(elig_standing_bis) / 16.0, 1.0))
+        standing_z_thr = 1.90 + 0.75 * standing_mult_log
+        standing_cos_margin = 0.03 + 0.03 * standing_mult_log
+
+        # Independent MCQ option-probe channel (strictly bypassed when opt_probes is empty -> bit-exact non-MCQ path).
+        # Each option probe computes its OWN whitened Null-Z distribution; local probe maxima feed admission ONLY
+        # and are NEVER written back into global `z_scores` Median/MAD.
+        z_opt_max: np.ndarray | None = None
+        z_sp_opt_max: np.ndarray | None = None
+        opt_standing_hits: set[int] = set()
+        if opt_clean:
+            n_sbs = len(self.store.blocks)
+            z_opt_max = np.full(n_sbs, -999.0, dtype=np.float32)
+            z_opt_span_max = np.full(n_sbs, -999.0, dtype=np.float32)
+            z_opt_dir_max = np.full(n_sbs, -999.0, dtype=np.float32)
+            z_sp_opt_max = np.full(len(self.store.spans), -999.0, dtype=np.float32)
+            opt_vecs = self.encode_fn(opt_clean)
+            has_v_sbs = len(self.v_sbs) == n_sbs
+            for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
+                if op_raw.shape[0] == self.corpus_mean_vec.shape[1]:
+                    op_c = op_raw - self.corpus_mean_vec[0]
+                    op_iso = (op_c / (float(np.linalg.norm(op_c)) + 1e-12)).astype(np.float32)
+                else:
+                    op_iso = op_raw
+                z_sp_k, zc_sp_k, _ = _compute_whitened_null_z_detailed(
+                    (self.v_spans_iso @ op_iso).astype(np.float32),
+                    self.sat_bm_spans.raw_score(op_txt),
+                    eff_sp_mask,
+                )
+                z_sp_opt_max = np.maximum(z_sp_opt_max, z_sp_k)
+                z_dir_k, zc_sb_k, max_zb_k = _compute_whitened_null_z_detailed(
+                    (self.v_sbs_iso @ op_iso).astype(np.float32),
+                    self.sat_bm_sbs.raw_score(op_txt),
+                    eff_sb_mask,
+                )
+                z_bnd_k = np.array(
+                    [
+                        max(
+                            (float(z_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                            default=float(z_dir_k[bi]),
+                        )
+                        for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                    ],
+                    dtype=np.float32,
+                )
+                zc_bnd_k = np.array(
+                    [
+                        max(
+                            (float(zc_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                            default=float(zc_sb_k[bi]),
+                        )
+                        for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                    ],
+                    dtype=np.float32,
+                )
+                zr_k = 0.50 * z_dir_k + 0.50 * z_bnd_k
+                av_k = zr_k[eff_sb_mask > 0]
+                med_k = float(np.median(av_k))
+                mad_k = max(
+                    _robust_null_scale(av_k, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72),
+                    0.5 * _trimmed_bg_std(av_k, upper_quantile=0.85),
+                    1e-4,
+                )
+                z_k = np.where(eff_sb_mask > 0, (zr_k - med_k) / mad_k, -999.0).astype(np.float32)
+                z_opt_max = np.maximum(z_opt_max, z_k)
+                z_opt_span_max = np.maximum(z_opt_span_max, z_bnd_k)
+                z_opt_dir_max = np.maximum(z_opt_dir_max, z_dir_k)
+                if max_zb_k < 2.5:
+                    for bi in range(n_sbs):
+                        if eff_sb_mask[bi] > 0 and (
+                            float(zc_sb_k[bi]) >= 3.45 or float(zc_bnd_k[bi]) >= 3.75
+                        ):
+                            base_set.add(bi)
+                # Option-level standing semantic probe wakeup (Bonferroni-guarded)
+                if elig_standing_bis and _is_substantive_standing_query(op_txt):
+                    raw_cos_k = (
+                        (self.v_sbs @ op_raw).astype(np.float32)
+                        if (has_v_sbs and op_raw.shape[0] == self.v_sbs.shape[1])
+                        else (self.v_sbs_iso @ op_iso).astype(np.float32)
+                    )
+                    bg_med_k = float(np.median(raw_cos_k[eff_sb_mask > 0]))
+                    for bi in elig_standing_bis:
+                        k_sp = max(
+                            sum(1 for si in self.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
+                            1,
+                        )
+                        z_st_k = max(
+                            float(zc_sb_k[bi]),
+                            0.85 * (float(zc_bnd_k[bi]) - 0.35 * math.log(k_sp)),
+                        )
+                        if (
+                            z_st_k >= standing_z_thr + 0.35
+                            and float(raw_cos_k[bi]) >= bg_med_k + standing_cos_margin + 0.01
+                        ):
+                            opt_standing_hits.add(bi)
+
+            opt_z_sig = z_sig + 0.35
+            for bi in range(n_sbs):
+                if eff_sb_mask[bi] <= 0:
+                    continue
+                if float(z_opt_max[bi]) >= opt_z_sig:
+                    base_set.add(bi)
+                elif z_span_or is not None and float(z_opt_span_max[bi]) >= z_span_or + 0.35:
+                    base_set.add(bi)
+                elif z_dir_or is not None and float(z_opt_dir_max[bi]) >= z_dir_or + 0.35:
+                    base_set.add(bi)
+
         term_z = sorted(
             [
                 float(z_scores[bi])
@@ -1658,30 +1972,27 @@ class TrueSpanReadout:
                         if eff_sb_mask[bi] > 0 and float(z_scores[bi]) >= 2.75:
                             base_set.add(bi)
 
-        # Two-tier standing=True pure-semantic cosine wakeup bypass (exempt from BM25 & 1,200c slot cap)
-        standing_woken: set[int] = set()
-        if self.compile_profile != "work" and len(core_q.strip()) >= 6:
+        # Two-tier standing=True pure-semantic cosine wakeup bypass (both work & companion profiles,
+        # multiplicity-calibrated over active standing pool size & bound-span count)
+        standing_woken: set[int] = set(opt_standing_hits)
+        if elig_standing_bis and _is_substantive_standing_query(core_q):
             raw_cos_sb = (
                 (self.v_sbs @ q_raw).astype(np.float32)
                 if (len(self.v_sbs) == len(self.store.blocks) and q_raw.shape[0] == self.v_sbs.shape[1])
                 else c_sb
             )
             bg_med_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
-            for bi, blk in enumerate(self.store.blocks):
-                if (
-                    blk.standing
-                    and blk.lifecycle == "active"
-                    and eff_sb_mask[bi] > 0
-                    and full_sb_vis[bi] > 0
-                    and not blk.forgets
-                    and not any(
-                        (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
-                        for uid in blk.updated_by
-                    )
-                ):
-                    z_st = max(float(zc_sb[bi]), 0.85 * float(zc_sb_bound[bi]))
-                    if z_st >= 1.90 and float(raw_cos_sb[bi]) >= bg_med_cos + 0.03:
-                        standing_woken.add(bi)
+            for bi in elig_standing_bis:
+                k_sp = max(
+                    sum(1 for si in self.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
+                    1,
+                )
+                z_st = max(
+                    float(zc_sb[bi]),
+                    0.85 * (float(zc_sb_bound[bi]) - 0.35 * math.log(k_sp)),
+                )
+                if z_st >= standing_z_thr and float(raw_cos_sb[bi]) >= bg_med_cos + standing_cos_margin:
+                    standing_woken.add(bi)
 
         fallback_argmax_used = False
         if not base_set:
@@ -1693,7 +2004,13 @@ class TrueSpanReadout:
                     # Decisions 1 can inspect real candidates instead of a single blind argmax block.
                     ranked_active = sorted(
                         (bi for bi in range(len(self.store.blocks)) if eff_sb_mask[bi] > 0),
-                        key=lambda bi: (-float(z_scores[bi]), bi),
+                        key=lambda bi: (
+                            -max(
+                                float(z_scores[bi]),
+                                (float(z_opt_max[bi]) - 0.35) if z_opt_max is not None else -999.0,
+                            ),
+                            bi,
+                        ),
                     )
                     base_set = set(ranked_active[: min(3, len(ranked_active))])
                 else:
@@ -1702,7 +2019,7 @@ class TrueSpanReadout:
         admitted_sbs = set(base_sbs) | set(standing_woken)
 
         if not global_single_spike:
-            q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2}
+            q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2 and not t.startswith("~")}
             for g in self.surface3_groups:
                 act_members = [bi for bi in g["member_bis"] if eff_sb_mask[bi] > 0]
                 if len(act_members) < 3:
@@ -1712,8 +2029,14 @@ class TrueSpanReadout:
                     continue
                 cand_labels = g.get("all_labels") or [g["label"]]
                 best_lbl_ov = max(
-                    len(q_toks & {t for t in tokenize_mixed(lbl) if len(t) >= 2})
-                    / max(len({t for t in tokenize_mixed(lbl) if len(t) >= 2}), 1)
+                    len(
+                        q_toks
+                        & {t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}
+                    )
+                    / max(
+                        len({t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}),
+                        1,
+                    )
                     for lbl in cand_labels
                 )
                 sig_members = sum(1 for zv in m_z if zv >= 2.0)
@@ -1836,7 +2159,13 @@ class TrueSpanReadout:
                     si not in deref_spans
                     and si not in all_active_bound
                     and eff_sp_mask[si] > 0
-                    and float(z_sp[si]) >= raw_fallback_z
+                    and (
+                        float(z_sp[si]) >= raw_fallback_z
+                        or (
+                            z_sp_opt_max is not None
+                            and float(z_sp_opt_max[si]) >= raw_fallback_z + 0.35
+                        )
+                    )
                 ):
                     deref_spans.add(si)
                     raw_fallback_spans.append(si)

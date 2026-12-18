@@ -66,9 +66,6 @@ DEFAULT_BGE_ZH_DIR = Path(
 DEFAULT_BGE_M3_DIR = Path(
     os.environ.get("MR_MEM_BGE_M3_DIR") or (_FASTEMBED_CACHE / "models--Xenova--bge-m3")
 )
-DEFAULT_GEMINI_KEY_FILE = Path(
-    os.environ.get("GEMINI_KEY_FILE") or (Path.home() / "Downloads" / "gemini key.txt")
-)
 
 
 def estimate_llm_tokens(text: str) -> int:
@@ -83,16 +80,22 @@ def estimate_llm_tokens(text: str) -> int:
     return int(round(0.66 * cjk + ascii_toks + 0.55 * punct + 0.05 * ws))
 
 
+def _require_paid_api_guard(label: str) -> Any:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from _paid_api_guard import PaidApiBudgetGuard
+
+    return PaidApiBudgetGuard(label=label)
+
+
 def load_gemini_keys() -> list[str]:
     env_k = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if env_k:
         return [env_k]
-    if DEFAULT_GEMINI_KEY_FILE.is_file():
-        raw = DEFAULT_GEMINI_KEY_FILE.read_text(encoding="utf-8-sig")
-        keys = re.findall(r"[A-Za-z0-9_.-]{35,}", raw)
-        if keys:
-            return keys
-    raise RuntimeError("No Gemini API key found in GEMINI_API_KEY or default key file")
+    raise RuntimeError(
+        "GEMINI_API_KEY environment variable is required; plaintext local key files are forbidden."
+    )
 
 
 class GeminiPoolClient:
@@ -106,12 +109,7 @@ class GeminiPoolClient:
         thinking: str = "LOW",
         temperature: float = 0.0,
     ) -> None:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        from _paid_api_guard import PaidApiBudgetGuard
-
-        self._budget_guard = PaidApiBudgetGuard(label=f"eval_v045_cn24:{model}")
+        self._budget_guard = _require_paid_api_guard(f"eval_v045_cn24:{model}")
         self._keys = list(keys)
         self._dead: set[str] = set()
         self._cycle = itertools.cycle(self._keys)
@@ -225,10 +223,11 @@ def make_encoder(
         mp = Path(model_path) if model_path else DEFAULT_BGE_M3_DIR
         fn = _make_bge_onnx_encoder(mp, max_length=512, stride=256)
         return fn, "BAAI/bge-m3", 1024
-    # Cloud embedding backends (added in Phase 2)
+    # Cloud embedding backends (added in Phase 2; paid API guard enforced by default)
     from mr_mem_aml.truespan.service import _make_cloud_embedding_encoder  # noqa: E402
 
     if kind in ("qwen", "qwen3.7", "qwen3.7-text-embedding-flash"):
+        _require_paid_api_guard("eval_v045_cn24:dashscope-embed")
         fn, dim = _make_cloud_embedding_encoder(
             provider="dashscope",
             model="qwen3.7-text-embedding-flash",
@@ -237,6 +236,7 @@ def make_encoder(
         )
         return fn, "qwen3.7-text-embedding-flash", dim
     if kind in ("gemini", "gemini-embedding-001"):
+        _require_paid_api_guard("eval_v045_cn24:gemini-embed")
         fn, dim = _make_cloud_embedding_encoder(
             provider="gemini",
             model="gemini-embedding-001",
@@ -561,6 +561,7 @@ def retrieve_truespan_contexts(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     dec_filter = None
     if decision_mode != "off":
+        _require_paid_api_guard(f"eval_v045_cn24:gemini-decision-1:{decision_mode}")
         dec_filter = GeminiDecisionFilter(
             GeminiDecisionConfig(
                 mode=decision_mode,

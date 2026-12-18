@@ -11,7 +11,7 @@ import json
 import sqlite3
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from .contract import CompiledSB
-from .engine import StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
+from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
 from .runtime_modes import DynamicSessionRuntime
 from .security import set_secure_permissions
 from .segmenter import Span, segment_single_message
@@ -174,6 +174,27 @@ class SQLiteTrueSpanRepository:
         "CREATE INDEX IF NOT EXISTS idx_embed_vectors_kind_ord ON embed_vectors(entity_kind, entity_ord);",
     )
 
+    ASSET_DDL_STATEMENTS: tuple[str, ...] = (
+        """
+        CREATE TABLE IF NOT EXISTS span_assets (
+            span_id     TEXT NOT NULL REFERENCES spans(span_id) ON DELETE CASCADE,
+            asset_ord   INTEGER NOT NULL DEFAULT 0,
+            sha256      TEXT NOT NULL,
+            mime_type   TEXT NOT NULL DEFAULT '',
+            uri         TEXT NOT NULL DEFAULT '',
+            page_idx    INTEGER,
+            bbox_json   TEXT,
+            t_start_ms  INTEGER,
+            t_end_ms    INTEGER,
+            meta_json   TEXT NOT NULL DEFAULT '{}',
+            is_sealed   INTEGER NOT NULL DEFAULT 0 CHECK (is_sealed IN (0, 1)),
+            PRIMARY KEY (span_id, sha256, asset_ord)
+        ) STRICT;
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_span_assets_sha256 ON span_assets(sha256);",
+        "CREATE INDEX IF NOT EXISTS idx_span_assets_visible ON span_assets(is_sealed, span_id);",
+    )
+
     def __init__(self, db_path: str | Path, *, encoder_id: str = "BAAI/bge-small-zh-v1.5") -> None:
         self.db_path = Path(db_path)
         parent_existed = self.db_path.parent.exists()
@@ -310,6 +331,8 @@ class SQLiteTrueSpanRepository:
                 conn.execute("BEGIN IMMEDIATE;")
                 for stmt in self.DDL_STATEMENTS:
                     conn.execute(stmt)
+                for stmt in self.ASSET_DDL_STATEMENTS:
+                    conn.execute(stmt)
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
                     ("schema_version", SCHEMA_VERSION, now),
@@ -367,6 +390,42 @@ class SQLiteTrueSpanRepository:
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return _sha256_text(canonical)
 
+    @staticmethod
+    def _upsert_span_assets(
+        conn: sqlite3.Connection,
+        store: TrueSpanStore,
+        span_ids: Sequence[str],
+    ) -> None:
+        if not store.span_assets:
+            return
+        for sid in span_ids:
+            assets = store.span_assets.get(sid)
+            if not assets:
+                continue
+            sealed = 1 if sid in store.sealed_span_ids else 0
+            for a in assets:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO span_assets(
+                        span_id, asset_ord, sha256, mime_type, uri, page_idx,
+                        bbox_json, t_start_ms, t_end_ms, meta_json, is_sealed
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        sid,
+                        int(a.asset_ord),
+                        a.sha256,
+                        a.mime_type,
+                        a.uri,
+                        a.page_idx,
+                        a.bbox_json,
+                        a.t_start_ms,
+                        a.t_end_ms,
+                        a.meta_json,
+                        sealed,
+                    ),
+                )
+
     def _sync_store_to_conn(
         self,
         conn: sqlite3.Connection,
@@ -417,6 +476,11 @@ class SQLiteTrueSpanRepository:
                     "UPDATE spans SET span_ord = ?, is_noop = ?, is_sealed = ? WHERE span_id = ?;",
                     (ord_i, is_noop, is_sealed, sp.span_id),
                 )
+
+        self._upsert_span_assets(conn, store, [sp.span_id for sp in store.spans])
+        conn.execute(
+            "UPDATE span_assets SET is_sealed = (SELECT is_sealed FROM spans WHERE spans.span_id = span_assets.span_id);"
+        )
 
         existing_sbs = {
             r["global_id"]: r["created_window_id"]
@@ -655,6 +719,9 @@ class SQLiteTrueSpanRepository:
                 if len(tok) >= 2:
                     sp_df_delta[tok] += 1
 
+        if new_spans:
+            self._upsert_span_assets(conn, store, [sp.span_id for sp in new_spans])
+
         # Update existing spans whose sealed/noop flags changed
         new_span_id_set = {sp.span_id for sp in new_spans}
         mutated_flag_sids = (
@@ -662,13 +729,18 @@ class SQLiteTrueSpanRepository:
         ) - new_span_id_set
         for sid in mutated_flag_sids:
             if sid in store.span_by_id:
+                is_sealed_flag = 1 if sid in store.sealed_span_ids else 0
                 conn.execute(
                     "UPDATE spans SET is_noop = ?, is_sealed = ? WHERE span_id = ?;",
                     (
                         1 if sid in store.noop_span_ids else 0,
-                        1 if sid in store.sealed_span_ids else 0,
+                        is_sealed_flag,
                         sid,
                     ),
+                )
+                conn.execute(
+                    "UPDATE span_assets SET is_sealed = ? WHERE span_id = ?;",
+                    (is_sealed_flag, sid),
                 )
 
         # Sync only new or mutated SBs
@@ -908,7 +980,7 @@ class SQLiteTrueSpanRepository:
                             window_id,
                             snap_sha,
                             compile_profile,
-                            len(store.spans),
+                            0,
                             json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
                             json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
                             now,
@@ -935,7 +1007,7 @@ class SQLiteTrueSpanRepository:
                         window_id,
                         snap_sha,
                         compile_profile,
-                        len(store.spans),
+                        0,
                         json.dumps(list(mutated_sb_ids), ensure_ascii=False),
                         json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
                         now,
@@ -1014,6 +1086,7 @@ class SQLiteTrueSpanRepository:
         raw_compiler_response: str = "",
         max_cumulative_spans: int | None = 16,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
+        span_assets: Mapping[str, Sequence[SpanAssetRef | Mapping[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """
         Crash-idempotent atomic window ingestion + SQLite WAL commit:
@@ -1070,6 +1143,7 @@ class SQLiteTrueSpanRepository:
                     noop_span_ids=noop_span_ids,
                     compile_profile=compile_profile,
                     max_cumulative_spans=max_cumulative_spans,
+                    span_assets=span_assets,
                 )
                 conn.execute(
                     """
@@ -1196,6 +1270,30 @@ class SQLiteTrueSpanRepository:
                     store.noop_span_ids.add(sp.span_id)
                 if int(r["is_sealed"]) == 1:
                     store.sealed_span_ids.add(sp.span_id)
+
+            for ar in conn.execute(
+                "SELECT span_id, asset_ord, sha256, mime_type, uri, page_idx, "
+                "bbox_json, t_start_ms, t_end_ms, meta_json, is_sealed "
+                "FROM span_assets ORDER BY span_id ASC, asset_ord ASC, sha256 ASC;"
+            ).fetchall():
+                sid = str(ar["span_id"])
+                if sid not in store.span_by_id:
+                    continue
+                store.span_assets.setdefault(sid, []).append(
+                    SpanAssetRef(
+                        span_id=sid,
+                        asset_ord=int(ar["asset_ord"]),
+                        sha256=str(ar["sha256"]),
+                        mime_type=str(ar["mime_type"]),
+                        uri=str(ar["uri"]),
+                        page_idx=int(ar["page_idx"]) if ar["page_idx"] is not None else None,
+                        bbox_json=str(ar["bbox_json"]) if ar["bbox_json"] is not None else None,
+                        t_start_ms=int(ar["t_start_ms"]) if ar["t_start_ms"] is not None else None,
+                        t_end_ms=int(ar["t_end_ms"]) if ar["t_end_ms"] is not None else None,
+                        meta_json=str(ar["meta_json"]),
+                        is_sealed=bool(int(ar["is_sealed"]) == 1 or sid in store.sealed_span_ids),
+                    )
+                )
 
             binds_by_sb: dict[str, list[str]] = defaultdict(list)
             for r in conn.execute(

@@ -1019,6 +1019,8 @@ def test_6_fine_grained_purge_contamination_guard_and_zero_disk_residue(tmp_path
             "purged_spans": 2,
             "purged_sbs": 2,  # N1 (single-source) + N2 (multi-source contaminated)
             "trimmed_sbs": 1,  # N3 (multi-source clean)
+            "purged_span_assets": 0,
+            "orphaned_asset_sha256s": [],
         }
 
         # Check surviving store state & 5 SQL invariants

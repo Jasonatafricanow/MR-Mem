@@ -26,6 +26,7 @@ Track B — Subscription AGY CLI (``provider="agy_sub"``):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -46,6 +47,8 @@ from .security import (
     sanitize_log_text,
     split_and_scrub_compiler_prompt,
 )
+
+log = logging.getLogger("mr_mem_aml.truespan.compiler")
 
 DEFAULT_AGY_COMPILER_PREAMBLE = (
     "You are acting ONLY as a pure-text structured JSON compiler for TrueSpan. "
@@ -206,6 +209,8 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         timeout: float = 120.0,
         proxy_url: str | None = None,
         max_output_tokens: int = 8192,
+        max_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
         http_post_fn: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__()
@@ -219,6 +224,8 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         self.timeout = float(timeout)
         self.proxy_url = proxy_url
         self.max_output_tokens = int(max_output_tokens)
+        self.max_retries = max(0, int(max_retries))
+        self._sleep_fn = sleep_fn
         self.cached_content = (cached_content or "").strip() or None
         self._http_post_fn = http_post_fn
 
@@ -252,14 +259,27 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
             timeout=self.timeout,
             proxy_url=self.proxy_url,
         )
-        with httpx.Client(**client_kwargs) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                label = "Gemini" if self.provider == "gemini" else "OpenAI"
-                raise RuntimeError(
+        label = "Gemini" if self.provider == "gemini" else "OpenAI"
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                with httpx.Client(**client_kwargs) as client:
+                    resp = client.post(url, headers=headers, json=body)
+                if resp.status_code < 400:
+                    return resp.json()
+                err = RuntimeError(
                     f"{label} compiler HTTP {resp.status_code}: {sanitize_log_text(resp.text, limit=300)}"
                 )
-            return resp.json()
+                if resp.status_code not in (429, 500, 502, 503, 504) or attempt >= self.max_retries:
+                    raise err
+                last_err = err
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_err = exc
+                if attempt >= self.max_retries:
+                    raise
+            self._sleep_fn(min(10.0, 1.0 * (2**attempt)))
+        assert last_err is not None
+        raise last_err
 
     def __call__(self, prompt: str) -> str:
         static_prefix, dynamic_footer = split_and_scrub_compiler_prompt(
@@ -306,11 +326,14 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
-        data = self._post_json(
-            url,
-            headers,
-            {"model": self.api_model, "messages": msgs, "temperature": 0.0},
-        )
+        req_body: dict[str, Any] = {
+            "model": self.api_model,
+            "messages": msgs,
+            "temperature": 0.0,
+        }
+        if self.max_output_tokens > 0:
+            req_body["max_tokens"] = self.max_output_tokens
+        data = self._post_json(url, headers, req_body)
         usage = data.get("usage") or {}
         prompt_tok = int(usage.get("prompt_tokens") or 0)
         cached_tok = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
@@ -935,10 +958,14 @@ def build_compiler_backend(
         or (src.get(key_env_name, "").strip() if key_env_name else "")
     )
     if not api_key:
-        raise ValueError(
-            "MR_MEM_TRUESPAN_COMPILER_MODEL is set, but compiler API key is missing "
-            "(set MR_MEM_TRUESPAN_COMPILER_API_KEY or MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV)"
+        log.warning(
+            "MR_MEM_TRUESPAN_COMPILER_MODEL=%r (provider=%s) is set without a compiler API key "
+            "(MR_MEM_TRUESPAN_COMPILER_API_KEY / MR_MEM_TRUESPAN_COMPILER_API_KEY_ENV); "
+            "downgrading gracefully to deterministic / raw-span ingest mode.",
+            model_spec,
+            provider,
         )
+        return None, None
 
     proxy_url = (
         (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
@@ -949,6 +976,8 @@ def build_compiler_backend(
     base_url = (src.get("MR_MEM_TRUESPAN_COMPILER_URL") or "").strip() or None
     explicit_thinking = (src.get("MR_MEM_TRUESPAN_THINKING_LEVEL") or "").strip().upper() or None
     cached_content = (src.get("MR_MEM_TRUESPAN_GEMINI_CACHED_CONTENT") or "").strip() or None
+    max_output_tokens = int((src.get("MR_MEM_TRUESPAN_COMPILER_MAX_TOKENS") or "8192").strip())
+    max_retries = int((src.get("MR_MEM_TRUESPAN_COMPILER_MAX_RETRIES") or "2").strip())
 
     if provider == "gemini_batch":
         batch_size = int((src.get("MR_MEM_TRUESPAN_BATCH_SIZE") or "256").strip())
@@ -968,6 +997,7 @@ def build_compiler_backend(
             job_timeout_sec=job_timeout,
             http_timeout_sec=timeout,
             proxy_url=proxy_url,
+            max_output_tokens=max_output_tokens,
         )
         return backend, model_spec
 
@@ -983,5 +1013,7 @@ def build_compiler_backend(
         trust_zone=compiler_trust_zone,
         timeout=timeout,
         proxy_url=proxy_url,
+        max_output_tokens=max_output_tokens,
+        max_retries=max_retries,
     )
     return backend, model_spec

@@ -245,6 +245,16 @@ class GeminiDecisionConfig:
 class GeminiDecisionFilter:
     """Elastic, DAG-safe abstain & noise filter powered by Gemini Decisions 1 (`gemini-decision-1`)."""
 
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        privacy: PrivacyPolicy | None = None,
+    ) -> GeminiDecisionFilter | None:
+        cfg = GeminiDecisionConfig.from_env(env, privacy=privacy)
+        return cls(cfg) if cfg is not None else None
+
     def __init__(
         self,
         config: GeminiDecisionConfig,

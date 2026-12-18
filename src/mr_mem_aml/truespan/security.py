@@ -903,6 +903,24 @@ class PrincipalAuthPolicy:
 # ---------------------------------------------------------------------------
 
 
+def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:
+    """Strip URI, raw spatiotemporal coordinates, and arbitrary metadata under `abstract_only`."""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for ref in raw_refs or ():
+        if not isinstance(ref, Mapping):
+            continue
+        sha = str(ref.get("sha256") or "").strip()
+        if not sha:
+            continue
+        mime = str(ref.get("mime_type") or "").strip()
+        key = (sha, mime)
+        if key not in seen:
+            seen.add(key)
+            out.append({"sha256": sha, "mime_type": mime})
+    return out
+
+
 def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
     """Strip ALL raw spans & raw_fallback hits and secondary-redact SB abstracts & facets."""
     out = dict(result)
@@ -931,6 +949,8 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
             "conflict_with": conflict_with,
             "z_score": s.get("z_score", 0.0),
         }
+        if s.get("asset_refs"):
+            item["asset_refs"] = _project_asset_refs_abstract_only(s.get("asset_refs"))
         clean_summaries.append(item)
 
         cf_tag = f" [CONFLICT_WITH: {', '.join(conflict_with)}]" if conflict_with else ""
@@ -1064,6 +1084,8 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
 
     out["summaries"] = clean_summaries
     out["spans"] = []
+    if "asset_refs" in result:
+        out["asset_refs"] = _project_asset_refs_abstract_only(result.get("asset_refs"))
     if "standing_blocks" in result or clean_standing:
         out["standing_blocks"] = clean_standing
     if "forget_tombstones" in result or clean_forgets:

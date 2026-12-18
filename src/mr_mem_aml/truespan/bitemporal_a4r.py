@@ -244,8 +244,8 @@ def _idf_matter_cosine_matrix(texts: Sequence[str]) -> np.ndarray:
     doc_toks: list[Counter[str]] = []
     df: Counter[str] = Counter()
     for t in texts:
-        # Keep >= 2-char bigrams/identifiers so single-char CJK particles never create noise
-        toks = [w for w in tokenize_mixed(t) if len(w) >= 2]
+        # Keep >= 2-char bigrams/identifiers (excluding auxiliary ~stem tokens so L2 norm stays balanced)
+        toks = [w for w in tokenize_mixed(t) if len(w) >= 2 and not w.startswith("~")]
         tf = Counter(toks)
         doc_toks.append(tf)
         for w in tf:
