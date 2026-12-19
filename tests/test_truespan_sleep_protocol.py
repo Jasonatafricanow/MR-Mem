@@ -752,3 +752,126 @@ def test_sleep_protocol_auth_boundaries_and_zero_plaintext_audit(
         assert tok_full.encode("utf-8") not in raw_bytes
     finally:
         _stop_server(server, svc, th)
+
+
+def test_sleep_protocol_excludes_superseded_and_avoids_stretch_id_domino_eviction(
+    tmp_path: Path,
+) -> None:
+    """Superseded stretches are excluded before Stage 2, and colliding S<k> IDs are reallocated."""
+    db_path = tmp_path / "sleep_proto_no_domino.sqlite"
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        sb_old = _inline_add(
+            svc,
+            req_id="dom-1",
+            session_id="sess-old",
+            text="旧策略：表层心跳返回 200 就认为链路健康，结果静默丢单。",
+            ts="2026-12-01T10:00:00Z",
+        )["touched_ids"][0]
+        # Supersede sb_old with an updates edge so sb_old is non-canonical under H1
+        sb_new = svc.add(
+            {
+                "user_id": "jason",
+                "session_id": "sess-new",
+                "request_id": "dom-2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-02T10:00:00Z",
+                        "content": "改用下游独立回执对账，替代旧表层心跳策略并修复静默丢单。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "改用下游独立回执对账，替代旧表层心跳策略并修复静默丢单。",
+                            "updates": [sb_old],
+                        }
+                    ],
+                },
+            }
+        )["touched_ids"][0]
+        sb_c = _inline_add(
+            svc,
+            req_id="dom-3",
+            session_id="sess-c",
+            text="仓储清点模块同样暴露假绿探针盲区，后续补齐独立回执校验。",
+            ts="2026-12-03T10:00:00Z",
+        )["touched_ids"][0]
+
+        # Pre-seed an existing stretch occupying stretch_id="S1" for sb_c (so fresh stretch for
+        # sb_new built as "S1" would collide if not reassigned!)
+        stretch_repo = SQLiteStretchStore(db_path)
+        stretch_repo.upsert_stretches(
+            [
+                _make_process_stretch(
+                    stretch_id="S1",
+                    sb_id=sb_c,
+                    session_id="sess-c",
+                    ts="2026-12-03T10:00:00Z",
+                    summary="仓储清点假绿探针盲区修复",
+                    rupture="表层探针与下游状态脱节",
+                    operator="独立回执校验守卫",
+                    sha="sha_existing_s1",
+                )
+            ]
+        )
+
+        prep1 = svc.sleep_prepare(
+            {"discover_inspirations": True, "run_phase1": False, "now": "2026-12-09T00:00:00Z"}
+        )
+        assert prep1["stage"] == "stretch_cards"
+        t1 = prep1["tasks"][0]
+        # Only sb_new should be extracted (sb_old is superseded and excluded; S1 is already taken!)
+        assert len(t1["stretch_ids"]) == 1
+        allocated_sid = t1["stretch_ids"][0]
+        assert allocated_sid != "S1"
+        assert sb_new in svc.runtime.store.block_by_id
+
+        comm1 = svc.sleep_commit(
+            {
+                "job_id": prep1["job_id"],
+                "results": [
+                    {
+                        "task_id": t1["task_id"],
+                        "output": [
+                            {
+                                "stretch_id": allocated_sid,
+                                "stretch_summary": "",
+                                "arc_type": "SILENT_BLINDSPOT",
+                                "operator_tags": ["INDEPENDENT_RECEIPT_AUDIT"],
+                                "slot_expectation": "表层心跳反映真实状态",
+                                "slot_rupture": "表层心跳与真实消费脱节导致静默漏报",
+                                "slot_diagnosis": "下游对账揭穿假健康信号",
+                                "slot_operator": "落地独立回执对账守卫",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert comm1["ok"] is True
+        assert comm1["persisted_stretches"] == 1
+        # Existing S1 must NOT be evicted — both stretches must coexist!
+        all_after = stretch_repo.load_stretches()
+        assert len(all_after) == 2
+        assert {st.stretch_id for st in all_after} == {"S1", allocated_sid}
+
+        # Next prepare MUST NOT repeat stretch_cards (no domino loop!)
+        prep2 = svc.sleep_prepare(
+            {"discover_inspirations": True, "run_phase1": False, "now": "2026-12-09T00:00:00Z"}
+        )
+        assert prep2["stage"] != "stretch_cards"
+    finally:
+        svc.close()
