@@ -1172,3 +1172,95 @@ def test_span_dedup_key_normalization() -> None:
     assert span_dedup_key(" s1 ", "user", "abc") == span_dedup_key("s1", "user", "abc\n")
     assert span_dedup_key("s1", "user", "abc") != span_dedup_key("s2", "user", "abc")
     assert span_dedup_key("s1", "user", "abc") != span_dedup_key("s1", "assistant", "abc")
+
+
+def test_sleep_llm_primary_and_fallback_chain_with_egress_scrub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MR_MEM_TRUESPAN_SLEEP_LLM_* -> MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_* chain."""
+    import httpx
+
+    calls: list[dict[str, Any]] = []
+    mode = {"primary_ok": True}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload, ensure_ascii=False)
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> _FakeResp:
+            calls.append({"url": url, "headers": dict(headers), "json": json})
+            if ":8892/internal/llm/chat/completions" in url:
+                if mode["primary_ok"]:
+                    return _FakeResp(
+                        200,
+                        {"choices": [{"message": {"content": "PRIMARY_OK"}}]},
+                    )
+                return _FakeResp(502, {"error": {"message": "subscription quota exhausted"}})
+            if ":8700/p/deepseek/chat/completions" in url:
+                return _FakeResp(
+                    200,
+                    {"choices": [{"message": {"content": "FALLBACK_DEEPSEEK_OK"}}]},
+                )
+            return _FakeResp(404, {"error": "unexpected url"})
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    env = {
+        "MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER": "openai",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_URL": "http://198.51.100.10:8892/internal/llm",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL": "google-ai-ultra/gemini-4-hydrogen-low",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY": "tok-internal-sub",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_PROVIDER": "deepseek",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_URL": "http://198.51.100.10:8700/p/deepseek",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_MODEL": "deepseek-flash",
+        "MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_API_KEY": "tok-consumer-xiyue",
+        "MR_MEM_TRUESPAN_SCRUB_EGRESS": "1",
+        "MR_MEM_TRUESPAN_REDACT_PII": "1",
+    }
+    fn, model_label = _make_sleep_llm(env)
+    assert fn is not None
+    assert model_label == "google-ai-ultra/gemini-4-hydrogen-low (fallback: deepseek-flash)"
+
+    prompt = (
+        "Static instructions\n<!-- STATIC_SYSTEM_PREFIX_END -->\n"
+        "User phone 13812345678 and secret sk-1234567890abcdef1234567890"
+    )
+
+    # 1. Primary succeeds -> fallback is NOT called, and egress scrubbing applies on proxy URL
+    out1 = fn(prompt)
+    assert out1 == "PRIMARY_OK"
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://198.51.100.10:8892/internal/llm/chat/completions"
+    assert calls[0]["headers"]["Authorization"] == "Bearer tok-internal-sub"
+    sent_primary = json.dumps(calls[0]["json"], ensure_ascii=False)
+    assert "sk-1234567890abcdef1234567890" not in sent_primary
+    assert "13812345678" not in sent_primary
+
+    # 2. Primary fails (502) -> automatically falls back to DeepSeek, also egress-scrubbed
+    calls.clear()
+    mode["primary_ok"] = False
+    out2 = fn(prompt)
+    assert out2 == "FALLBACK_DEEPSEEK_OK"
+    assert len(calls) == 2
+    assert calls[0]["url"] == "http://198.51.100.10:8892/internal/llm/chat/completions"
+    assert calls[1]["url"] == "http://198.51.100.10:8700/p/deepseek/chat/completions"
+    assert calls[1]["headers"]["Authorization"] == "Bearer tok-consumer-xiyue"
+    assert calls[1]["json"]["model"] == "deepseek-flash"
+    sent_fallback = json.dumps(calls[1]["json"], ensure_ascii=False)
+    assert "sk-1234567890abcdef1234567890" not in sent_fallback
+    assert "13812345678" not in sent_fallback
