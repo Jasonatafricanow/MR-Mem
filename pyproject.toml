@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mr-mem"
-version = "0.4.5"
+version = "0.4.6"
 description = "Standalone Memory runtime extracted from Mind Runtime"
 readme = "README.md"
 license = "MIT"

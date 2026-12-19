@@ -327,6 +327,22 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - **已知边界**：① `pm2_32k` `standing_sbs` 仍为 `2 / 1`（`M1` 开场 `[System]` JSON 画像已正确标 `standing=1`，后续 `health`/`therapy` 等金标均为间接日常提问或邮件润色草稿，非代码漏口，维持严格规则不放宽）；② `122Q × 2-Pass` E2E 答题/判分停在首臂 `80/244`，按成本约束暂不补跑；③ `Mind-Runtime` 宿主侧 `truespan_inline_adapter.py` 回退前缀同步对齐 `standing=true` 与 `forgets` 规范；④ 暂不推送 `v0.4.5` Git 标签（避免自动触发 PyPI 发布）。
    - **门禁**：`pytest` 全量通过（`exp/v045` `624` 项全绿 + 变基后合并面单测全绿）、`ruff check src tests` `0` 告警、`gitleaks git`（`441` commits）零泄露。
 
+### 12-19 `v0.4.6` 合流：`span_assets` 槽位、原生 `session_search`、`defer_compile` 快落盘与去重/睡眠解耦
+
+围绕生产检索延时归零、热尾原话无损回捞、零二进制多模态资产索引与写入侧零额外付费调用四条主线，将三个功能分支正交合流进 `main` / `dev`（全程 `$0.00` 云端付费调用；`LCE_FROZEN.md`、`segmenter.py`、`MR_HOT_START_SOURCE_CURATION_FROZEN_INVARIANT.md` 严格 `0 diff`；暂不打 `v0.4.6` Git 标签）：
+
+1. **核心改动**：
+   - **`span_assets` 零二进制多模态槽位、内核修复与生产边界加固（`engine.py` / `storage_sqlite.py` / `purge.py` / `service.py` / `security.py`）**：新增 `span_assets` 表与 `SpanAssetRef` 零二进制契约（拒绝裸 `bytes`/`base64`，`forgets` 与 `purge` 同步联动 `is_sealed` 零泄露，`abstract_only` 仅暴露 `sha256` + `mime_type`）；同步补齐 `source_kind` 别名归一（`engineering_note` / `agent_note` → `user_authored` 并保留 `original_source_kind`）、`service.py` 脱水整理与检索边界修复。
+   - **原生零 LLM `session_search` 与两阶段 `defer_compile` 快落盘（`session_search.py` / `defer_compile.py` / `server.py` / `mcp_server.py`）**：新增 `POST /v1/memory/session_search` 与 MCP `memory_session_search`，覆盖未封存 `is_noop=1` 与孤儿切片的 `literal / hybrid / regex` 词面与坐标回放（严格执行 `is_sealed=0`、共置遮罩、`as_of`、`scope` 与 `abstract_only` 403 fail-closed）；新增 `add(..., defer_compile=True)` Stage-1 毫秒级 SQLite WAL 落盘与 Stage-2 异步/睡眠结算；默认将 `MR_MEM_TRUESPAN_DECISION_MODE` 切为 `off` 消除跨网决策门 >3s 抖动。
+   - **交叉点语义对齐（`defer_compile.py` / `service.py` / `session_search.py`）**：确保 `defer_compile=True` Stage-1 同步复用 `source_kind` 别名归一并返回 `source_kind_metadata`，将 `attachments -> span_assets` 与原始切片同事务落盘并在 Stage-2 结算与重启水化中无损衔接，且 `session_search` 对未封存可见切片携带对应 `asset_refs`（封存后零泄露）。
+   - **切片级增量去重、零 LLM 遗留迁移与睡眠 LLM 解耦（`service.py` / `tenant_pool.py` / `migration.py` / `scripts/migrate_mrmem_vector_to_truespan.py`）**：默认开启 `MR_MEM_TRUESPAN_SPAN_DEDUP=1` 按 `(session_id, role, content_sha256)` 拦截滑窗重复推送并保持部分去重后的 `attachments` 索引对齐；`MR_MEM_TRUESPAN_ADD_FALLBACK_MODE` 默认锁定 `deterministic` 杜绝无提案回退触发付费编译；独立 `MR_MEM_TRUESPAN_SLEEP_LLM_*` 解耦睡眠 Phase 2 灵感发现。
+2. **门禁验证**：
+   - `ruff check src tests`：`0` 告警；
+   - 全量 `pytest`：`661/661` 全绿（含 `defer_compile + engineering_note + attachments + session_search` 端到端交叉集成单测）；
+   - `SLQ-60` 离线硬门禁（`bge-small-zh-v1.5`）：`SpRec = 78.80%`、`FullQ = 31/60`、`Reg41 = 0`、`Leaks = 0/0`、`MeanTok = 32,841.7`、`MedTok = 21,826.5`、5 项 SQLite `verify_integrity()` 不变量全 `0`；
+   - `gitleaks git`（`446` commits）：零泄露；
+   - 配套 `Mind-Runtime`（`v0.3.4` 读出保真、规范出口、水位线与 `session_search`）与 `xiyue-service-work`（防预刷雪崩、`defer_compile` 压缩屏障、`COMPACTED_SPAN_WINDOW` 锚点与 `memory_session_search`）同批合流并滚动升级飞牛 NAS。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
