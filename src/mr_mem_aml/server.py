@@ -1022,7 +1022,11 @@ def make_handler(
                 self._audit("auth_denied", "anonymous", "", 401, {"route": route})
                 return self._send(401, {"error": "unauthorized"})
             length = int(self.headers.get("Content-Length") or 0)
-            if length == 0 and route in ("/admin/flush", "/v1/memory/sleep"):
+            if length == 0 and route in (
+                "/admin/flush",
+                "/v1/memory/sleep",
+                "/v1/memory/sleep/prepare",
+            ):
                 payload = {}
             elif length <= 0 or length > MAX_BODY:
                 return self._send(400, {"error": "missing or oversized body"})
@@ -1155,6 +1159,8 @@ def make_handler(
                     "/v1/memory/add",
                     "/v1/memory/search",
                     "/v1/memory/sleep",
+                    "/v1/memory/sleep/prepare",
+                    "/v1/memory/sleep/commit",
                     "/v1/memory/purge",
                     "/v1/memory/inspirations/reserve",
                     "/v1/memory/inspirations/consume",
@@ -1341,6 +1347,48 @@ def make_handler(
                             200,
                             {
                                 "healthy": bool(res.get("healthy", True)),
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
+                    if route in ("/v1/memory/sleep/prepare", "/v1/memory/sleep/commit"):
+                        if principal.read_tier == "abstract_only":
+                            self._audit(
+                                "auth_denied",
+                                principal.principal_id,
+                                user_str,
+                                403,
+                                {"route": route, "read_tier": principal.read_tier},
+                            )
+                            return self._send(
+                                403,
+                                {"error": "forbidden: abstract_only cannot access sleep protocol"},
+                            )
+                        if route == "/v1/memory/sleep/prepare":
+                            res = truespan_service.sleep_prepare(payload)
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            self._audit(
+                                "sleep_prepare",
+                                principal.principal_id,
+                                user_str,
+                                200,
+                                {
+                                    "stage": str(res.get("stage") or ""),
+                                    "task_count": len(res.get("tasks") or ()),
+                                    "ms": elapsed_ms,
+                                },
+                            )
+                            return self._send(200, res)
+                        res = truespan_service.sleep_commit(payload)
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        self._audit(
+                            "sleep_commit",
+                            principal.principal_id,
+                            user_str,
+                            200,
+                            {
+                                "stage": str(res.get("stage") or ""),
+                                "ok": bool(res.get("ok", False)),
                                 "ms": elapsed_ms,
                             },
                         )

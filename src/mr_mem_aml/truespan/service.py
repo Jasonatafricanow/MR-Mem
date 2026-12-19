@@ -3862,6 +3862,199 @@ class TrueSpanV41Service:
                 "pair_sig": str(res["pair_sig"]) if dismissed and res.get("pair_sig") else None,
             }
 
+    def _consolidate_phase1_unlocked(
+        self,
+        *,
+        as_of: str,
+        auto_wire: bool = False,
+    ) -> dict[str, Any]:
+        """Run deterministic Phase-1 Stage-D consolidation + WAL patch (caller holds `_sleep_lock`)."""
+        from collections import defaultdict
+
+        from mr_mem_aml.truespan.bitemporal_a4r import BitemporalA4RRuntime, BitemporalBlock
+        from mr_mem_aml.truespan.runtime_modes import _normalize_iso_timestamp
+
+        # Phase 1A: Brief read-only snapshot under _state_lock
+        with self._state_lock:
+            ro = self.runtime.readout() if self.runtime.store.blocks else None
+            store_snap = _snapshot_truespan_store(self.runtime.store)
+            last_cons_idx = int(self.runtime._last_consolidated_sb_idx)
+            cached_vec_by_text: dict[str, np.ndarray] = {}
+            if ro is not None and len(ro.v_sbs) == len(self.runtime.store.blocks):
+                for bi, b in enumerate(self.runtime.store.blocks):
+                    if b.text not in cached_vec_by_text:
+                        cached_vec_by_text[b.text] = ro.v_sbs[bi].copy()
+
+        # Phase 1B: Heavy BitemporalA4R trajectory computation outside _state_lock
+        b_blocks: list[BitemporalBlock] = []
+        off_diagonal_count = 0
+        for b in store_snap.blocks:
+            if b.lifecycle != "active":
+                continue
+            known_ts = _normalize_iso_timestamp(b.timestamp)
+            if b.occurred_at_hint:
+                occ_ts = _normalize_iso_timestamp(b.occurred_at_hint, fallback=known_ts)
+                if occ_ts != known_ts:
+                    off_diagonal_count += 1
+            else:
+                occ_ts = known_ts
+            b_blocks.append(
+                BitemporalBlock(
+                    block_id=b.global_id,
+                    text=b.text,
+                    domain="work",
+                    session_id=b.session_id,
+                    raw_span_ids=tuple(b.spans),
+                    occurred_start=occ_ts,
+                    occurred_end=occ_ts,
+                    known_at=known_ts,
+                    explicit_after=tuple(b.after),
+                    updates=tuple(b.updates),
+                    forgets=tuple(b.forgets),
+                    facets=tuple(b.facets),
+                    standing=b.standing,
+                )
+            )
+
+        mature_lines_ids: list[tuple[str, tuple[str, ...]]] = []
+        if len(b_blocks) >= 2:
+            def _cached_encode_matter(texts: list[str]) -> np.ndarray:
+                if not texts:
+                    return np.zeros((0, self.vector_dim), dtype=np.float32)
+                missing = [t for t in texts if t not in cached_vec_by_text]
+                if missing:
+                    enc = self.encode_fn(missing)
+                    for t, v in zip(missing, enc, strict=True):
+                        cached_vec_by_text[t] = v
+                return np.vstack([cached_vec_by_text[t] for t in texts]).astype(np.float32)
+
+            rt_a4r = BitemporalA4RRuntime(encode_matter_fn=_cached_encode_matter)
+            rt_a4r.add_blocks(b_blocks)
+            snap_a4r = rt_a4r.snapshot_at(as_of)
+            mature_lines_ids = [
+                (ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines
+            ]
+
+        # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
+        with self._state_lock:
+            store = self.runtime.store
+            facets_snapped = 0
+            mutated_sb_ids: list[str] = []
+            for b in store.blocks:
+                if b.lifecycle != "active" or not b.facets:
+                    continue
+                new_fcs: list[str] = []
+                changed_fc = False
+                for fc in b.facets:
+                    nf = self.runtime.normalize_facet_label(fc)
+                    if nf != fc:
+                        facets_snapped += 1
+                        changed_fc = True
+                    if nf and nf not in new_fcs:
+                        new_fcs.append(nf)
+                if changed_fc or new_fcs != b.facets:
+                    b.facets = new_fcs
+                    mutated_sb_ids.append(b.global_id)
+
+            id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+            sibs: dict[int, set[int]] = defaultdict(set)
+            uncovered_drift_pairs: list[dict[str, Any]] = []
+            existing_edges = {
+                tuple(sorted((b.global_id, r)))
+                for b in store.blocks
+                for r in (b.after + b.updates + b.forgets + b.contradicts)
+            }
+            seen_pairs = set(existing_edges)
+            for line_id, block_ids in mature_lines_ids:
+                live_block_ids = [
+                    nid
+                    for nid in block_ids
+                    if nid in id_to_bi and store.blocks[id_to_bi[nid]].lifecycle == "active"
+                ]
+                bis = [id_to_bi[nid] for nid in live_block_ids]
+                for bi in bis:
+                    sibs[bi].update(bis)
+                    sibs[bi].discard(bi)
+                for idx_b in range(len(live_block_ids) - 1):
+                    u_id, v_id = live_block_ids[idx_b], live_block_ids[idx_b + 1]
+                    u_bi, v_bi = id_to_bi[u_id], id_to_bi[v_id]
+                    if max(u_bi, v_bi) < last_cons_idx:
+                        continue
+                    bu, bv = store.blocks[u_bi], store.blocks[v_bi]
+                    if bu.session_id == bv.session_id:
+                        continue
+                    key = tuple(sorted((u_id, v_id)))
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        uncovered_drift_pairs.append(
+                            {
+                                "earlier_id": u_id,
+                                "earlier_session": bu.session_id,
+                                "earlier_text": bu.text,
+                                "later_id": v_id,
+                                "later_session": bv.session_id,
+                                "later_text": bv.text,
+                                "line_id": line_id,
+                            }
+                        )
+                        if (
+                            auto_wire
+                            and u_id not in bv.after
+                            and u_id not in bv.updates
+                        ):
+                            bv.after.append(u_id)
+                            if v_id not in bu.continued_by:
+                                bu.continued_by.append(v_id)
+                            if bv.global_id not in mutated_sb_ids:
+                                mutated_sb_ids.append(bv.global_id)
+
+            self.runtime._cached_stage_d_siblings = dict(sibs)
+            prev_idx = self.runtime._last_consolidated_sb_idx
+            self.runtime._last_consolidated_sb_idx = len(store.blocks)
+            if self.runtime._readout_cache is not None and mutated_sb_ids:
+                self.runtime._last_sync_telemetry = (
+                    self.runtime._readout_cache.sync_incremental()
+                )
+            consol = {
+                "consolidated_from_sb_idx": prev_idx,
+                "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
+                "facets_snapped": facets_snapped,
+                "off_diagonal_bitemporal_blocks": off_diagonal_count,
+                "mature_lines": len(mature_lines_ids),
+                "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
+            }
+            self.repo.save_sleep_patch(
+                store,
+                window_id="W_SLEEP_CONSOLIDATE",
+                compile_profile=self.runtime.compile_profile or "companion",
+                mutated_sb_ids=mutated_sb_ids,
+                encode_fn=self.encode_fn,
+                stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
+            )
+            self.repo.save_runtime_state(
+                self.runtime,
+                sync_store=False,
+                touched_sessions=(),
+            )
+            integrity = self.repo.verify_integrity()
+            healthy = all(v == 0 for v in integrity.values())
+            return {
+                "status": "ok" if healthy else "degraded",
+                "healthy": healthy,
+                "engine_mode": "truespan_v41",
+                "schema_version": SCHEMA_VERSION,
+                "sqlite_path": str(self.sqlite_path),
+                "integrity": integrity,
+                "consolidation": consol,
+                "store_stats": {
+                    "spans": len(store.spans),
+                    "blocks": len(store.blocks),
+                    "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
+                    "sealed_spans": len(store.sealed_span_ids),
+                    "noop_spans": len(store.noop_span_ids),
+                },
+            }
+
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep & MCP memory_sleep: unlocked slow-path consolidation + optimistic revalidated WAL commit."""
         req = payload if isinstance(payload, Mapping) else {}
@@ -3875,11 +4068,6 @@ class TrueSpanV41Service:
                 f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
             )
 
-        from collections import defaultdict
-
-        from mr_mem_aml.truespan.bitemporal_a4r import BitemporalA4RRuntime, BitemporalBlock
-        from mr_mem_aml.truespan.runtime_modes import _normalize_iso_timestamp
-
         # Serialize overlapping sleep() jobs via _sleep_lock without blocking search() or add().
         with self._sleep_lock:
             from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
@@ -3889,187 +4077,8 @@ class TrueSpanV41Service:
                 timeout=30.0,
                 allow_deterministic_fallback=True,
             )
-            # Phase 1A: Brief read-only snapshot under _state_lock
-            with self._state_lock:
-                ro = self.runtime.readout() if self.runtime.store.blocks else None
-                store_snap = _snapshot_truespan_store(self.runtime.store)
-                last_cons_idx = int(self.runtime._last_consolidated_sb_idx)
-                cached_vec_by_text: dict[str, np.ndarray] = {}
-                if ro is not None and len(ro.v_sbs) == len(self.runtime.store.blocks):
-                    for bi, b in enumerate(self.runtime.store.blocks):
-                        if b.text not in cached_vec_by_text:
-                            cached_vec_by_text[b.text] = ro.v_sbs[bi].copy()
-
-            # Phase 1B: Heavy BitemporalA4R trajectory computation outside _state_lock
-            b_blocks: list[BitemporalBlock] = []
-            off_diagonal_count = 0
-            for b in store_snap.blocks:
-                if b.lifecycle != "active":
-                    continue
-                known_ts = _normalize_iso_timestamp(b.timestamp)
-                if b.occurred_at_hint:
-                    occ_ts = _normalize_iso_timestamp(b.occurred_at_hint, fallback=known_ts)
-                    if occ_ts != known_ts:
-                        off_diagonal_count += 1
-                else:
-                    occ_ts = known_ts
-                b_blocks.append(
-                    BitemporalBlock(
-                        block_id=b.global_id,
-                        text=b.text,
-                        domain="work",
-                        session_id=b.session_id,
-                        raw_span_ids=tuple(b.spans),
-                        occurred_start=occ_ts,
-                        occurred_end=occ_ts,
-                        known_at=known_ts,
-                        explicit_after=tuple(b.after),
-                        updates=tuple(b.updates),
-                        forgets=tuple(b.forgets),
-                        facets=tuple(b.facets),
-                        standing=b.standing,
-                    )
-                )
-
-            mature_lines_ids: list[tuple[str, tuple[str, ...]]] = []
-            if len(b_blocks) >= 2:
-                def _cached_encode_matter(texts: list[str]) -> np.ndarray:
-                    if not texts:
-                        return np.zeros((0, self.vector_dim), dtype=np.float32)
-                    missing = [t for t in texts if t not in cached_vec_by_text]
-                    if missing:
-                        enc = self.encode_fn(missing)
-                        for t, v in zip(missing, enc, strict=True):
-                            cached_vec_by_text[t] = v
-                    return np.vstack([cached_vec_by_text[t] for t in texts]).astype(np.float32)
-
-                rt_a4r = BitemporalA4RRuntime(encode_matter_fn=_cached_encode_matter)
-                rt_a4r.add_blocks(b_blocks)
-                snap_a4r = rt_a4r.snapshot_at(as_of)
-                mature_lines_ids = [
-                    (ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines
-                ]
-
-            # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
-            with self._state_lock:
-                store = self.runtime.store
-                facets_snapped = 0
-                mutated_sb_ids: list[str] = []
-                for b in store.blocks:
-                    if b.lifecycle != "active" or not b.facets:
-                        continue
-                    new_fcs: list[str] = []
-                    changed_fc = False
-                    for fc in b.facets:
-                        nf = self.runtime.normalize_facet_label(fc)
-                        if nf != fc:
-                            facets_snapped += 1
-                            changed_fc = True
-                        if nf and nf not in new_fcs:
-                            new_fcs.append(nf)
-                    if changed_fc or new_fcs != b.facets:
-                        b.facets = new_fcs
-                        mutated_sb_ids.append(b.global_id)
-
-                id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-                sibs: dict[int, set[int]] = defaultdict(set)
-                uncovered_drift_pairs: list[dict[str, Any]] = []
-                existing_edges = {
-                    tuple(sorted((b.global_id, r)))
-                    for b in store.blocks
-                    for r in (b.after + b.updates + b.forgets + b.contradicts)
-                }
-                seen_pairs = set(existing_edges)
-                for line_id, block_ids in mature_lines_ids:
-                    live_block_ids = [
-                        nid
-                        for nid in block_ids
-                        if nid in id_to_bi and store.blocks[id_to_bi[nid]].lifecycle == "active"
-                    ]
-                    bis = [id_to_bi[nid] for nid in live_block_ids]
-                    for bi in bis:
-                        sibs[bi].update(bis)
-                        sibs[bi].discard(bi)
-                    for idx_b in range(len(live_block_ids) - 1):
-                        u_id, v_id = live_block_ids[idx_b], live_block_ids[idx_b + 1]
-                        u_bi, v_bi = id_to_bi[u_id], id_to_bi[v_id]
-                        if max(u_bi, v_bi) < last_cons_idx:
-                            continue
-                        bu, bv = store.blocks[u_bi], store.blocks[v_bi]
-                        if bu.session_id == bv.session_id:
-                            continue
-                        key = tuple(sorted((u_id, v_id)))
-                        if key not in seen_pairs:
-                            seen_pairs.add(key)
-                            uncovered_drift_pairs.append(
-                                {
-                                    "earlier_id": u_id,
-                                    "earlier_session": bu.session_id,
-                                    "earlier_text": bu.text,
-                                    "later_id": v_id,
-                                    "later_session": bv.session_id,
-                                    "later_text": bv.text,
-                                    "line_id": line_id,
-                                }
-                            )
-                            if (
-                                auto_wire
-                                and u_id not in bv.after
-                                and u_id not in bv.updates
-                            ):
-                                bv.after.append(u_id)
-                                if v_id not in bu.continued_by:
-                                    bu.continued_by.append(v_id)
-                                if bv.global_id not in mutated_sb_ids:
-                                    mutated_sb_ids.append(bv.global_id)
-
-                self.runtime._cached_stage_d_siblings = dict(sibs)
-                prev_idx = self.runtime._last_consolidated_sb_idx
-                self.runtime._last_consolidated_sb_idx = len(store.blocks)
-                if self.runtime._readout_cache is not None and mutated_sb_ids:
-                    self.runtime._last_sync_telemetry = (
-                        self.runtime._readout_cache.sync_incremental()
-                    )
-                consol = {
-                    "consolidated_from_sb_idx": prev_idx,
-                    "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
-                    "facets_snapped": facets_snapped,
-                    "off_diagonal_bitemporal_blocks": off_diagonal_count,
-                    "mature_lines": len(mature_lines_ids),
-                    "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
-                }
-                self.repo.save_sleep_patch(
-                    store,
-                    window_id="W_SLEEP_CONSOLIDATE",
-                    compile_profile=self.runtime.compile_profile or "companion",
-                    mutated_sb_ids=mutated_sb_ids,
-                    encode_fn=self.encode_fn,
-                    stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
-                )
-                self.repo.save_runtime_state(
-                    self.runtime,
-                    sync_store=False,
-                    touched_sessions=(),
-                )
-                integrity = self.repo.verify_integrity()
-                healthy = all(v == 0 for v in integrity.values())
-                body: dict[str, Any] = {
-                    "status": "ok" if healthy else "degraded",
-                    "healthy": healthy,
-                    "engine_mode": "truespan_v41",
-                    "schema_version": SCHEMA_VERSION,
-                    "sqlite_path": str(self.sqlite_path),
-                    "integrity": integrity,
-                    "consolidation": consol,
-                    "store_stats": {
-                        "spans": len(store.spans),
-                        "blocks": len(store.blocks),
-                        "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
-                        "sealed_spans": len(store.sealed_span_ids),
-                        "noop_spans": len(store.noop_span_ids),
-                    },
-                    "deferred_compile": deferred_report,
-                }
+            body = self._consolidate_phase1_unlocked(as_of=as_of, auto_wire=auto_wire)
+            body["deferred_compile"] = deferred_report
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
             if discover_insp:
@@ -4083,6 +4092,18 @@ class TrueSpanV41Service:
                     now=req.get("now"),
                 )
             return body
+
+    def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """POST /v1/memory/sleep/prepare: agent-driven pull packet for sleep curation (0 LLM)."""
+        from mr_mem_aml.truespan.sleep_protocol import sleep_prepare as _sleep_prepare
+
+        return _sleep_prepare(self, payload)
+
+    def sleep_commit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """POST /v1/memory/sleep/commit: validate & commit agent-curated sleep decisions."""
+        from mr_mem_aml.truespan.sleep_protocol import sleep_commit as _sleep_commit
+
+        return _sleep_commit(self, payload)
 
     def _run_incremental_inspiration_discovery_unlocked(
         self,
