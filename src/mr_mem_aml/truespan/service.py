@@ -4179,12 +4179,24 @@ class TrueSpanV41Service:
         live_stored = [
             st
             for st in stored_stretches
-            if st.member_sb_ids and all(mid in store_snap.block_by_id for mid in st.member_sb_ids)
+            if st.member_sb_ids
+            and all(
+                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
+                for mid in st.member_sb_ids
+            )
         ]
-        covered_shas = {st.stretch_sha256 for st in live_stored}
-        covered_member_sets = {frozenset(st.member_sb_ids) for st in live_stored}
+        covered_shas = {st.stretch_sha256 for st in stored_stretches}
+        covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
 
-        built = build_stretches_from_store(store_snap, as_of=as_of)
+        built = [
+            st
+            for st in build_stretches_from_store(store_snap, as_of=as_of)
+            if st.member_sb_ids
+            and all(
+                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
+                for mid in st.member_sb_ids
+            )
+        ]
         fresh = [
             st
             for st in built
@@ -4192,6 +4204,9 @@ class TrueSpanV41Service:
             and frozenset(st.member_sb_ids) not in covered_member_sets
         ]
         if fresh:
+            from mr_mem_aml.truespan.sleep_protocol import _allocate_noncolliding_stretch_ids
+
+            _allocate_noncolliding_stretch_ids(fresh, stored_stretches)
             if self.sleep_llm_fn is not None:
                 try:
                     extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)

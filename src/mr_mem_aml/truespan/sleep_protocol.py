@@ -184,6 +184,30 @@ def _collect_live_valid_stretches(
     return valid_ids, valid_shas
 
 
+def _allocate_noncolliding_stretch_ids(
+    fresh: list[Stretch],
+    stored_stretches: list[Stretch],
+) -> None:
+    """Ensure fresh stretches never reuse an existing `stretch_id` with a different sha256.
+
+    `build_stretches_from_store()` numbers stretches sequentially (`S1..Sn`), so when an earlier
+    stretch merges or shifts, a newly built stretch can receive an existing `S<k>` ID. Without
+    reassignment, `SQLiteStretchStore.upsert_stretches()` deletes the previous row holding `S<k>`,
+    causing domino evictions and infinite re-extraction loops across incremental sleep batches.
+    """
+    used_ids: set[str] = {st.stretch_id for st in stored_stretches}
+    max_num = 0
+    for sid in used_ids:
+        m = re.fullmatch(r"S(\d+)", sid)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    for st in fresh:
+        if st.stretch_id in used_ids:
+            max_num += 1
+            st.stretch_id = f"S{max_num}"
+        used_ids.add(st.stretch_id)
+
+
 def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Run deterministic sleep consolidation and return the next agent-curated work packet."""
     req = payload if isinstance(payload, Mapping) else {}
@@ -317,13 +341,25 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         live_stored = [
             st
             for st in stored_stretches
-            if st.member_sb_ids and all(mid in store_snap.block_by_id for mid in st.member_sb_ids)
+            if st.member_sb_ids
+            and all(
+                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
+                for mid in st.member_sb_ids
+            )
         ]
-        covered_shas = {st.stretch_sha256 for st in live_stored}
-        covered_member_sets = {frozenset(st.member_sb_ids) for st in live_stored}
+        covered_shas = {st.stretch_sha256 for st in stored_stretches}
+        covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
 
-        # Stage 2: Fresh stretch card extraction
-        built = build_stretches_from_store(store_snap, as_of=as_of_clean)
+        # Stage 2: Fresh stretch card extraction (H1-live canonical stretches only)
+        built = [
+            st
+            for st in build_stretches_from_store(store_snap, as_of=as_of_clean)
+            if st.member_sb_ids
+            and all(
+                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
+                for mid in st.member_sb_ids
+            )
+        ]
         fresh = [
             st
             for st in built
@@ -331,6 +367,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             and frozenset(st.member_sb_ids) not in covered_member_sets
         ]
         if fresh:
+            _allocate_noncolliding_stretch_ids(fresh, stored_stretches)
             todo: list[Stretch] = []
             auto_persist: list[Stretch] = []
             for st in fresh:
