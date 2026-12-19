@@ -40,7 +40,7 @@ import numpy as np
 
 from mr_mem.contracts.compile_profile import CompileProfile, parse_compile_profile
 from mr_mem_aml.truespan.contract import CompiledSB, build_window_prompt
-from mr_mem_aml.truespan.engine import TrueSpanReadout
+from mr_mem_aml.truespan.engine import SpanAssetRef, TrueSpanReadout, normalize_span_asset
 from mr_mem_aml.truespan.security import InvalidRequest, redact_pii_text, redact_secrets
 from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 
@@ -325,7 +325,11 @@ def _build_deferred_window_prep_locked(
             if psp.span_id not in target_sid_set:
                 pending_spans.append(psp)
 
-    if service.compile_fn is None:
+    can_use_online_llm = (
+        service.compile_fn is not None
+        and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
+    )
+    if not can_use_online_llm:
         return target_spans, None, sorted(frontier_ids), sessions_in_batch
 
     service.runtime.compile_profile = job.engine_profile
@@ -424,7 +428,11 @@ def compile_deferred_job(
                 _remove_pending_job(service.repo, job.window_sha256)
                 return {"status": "noop_no_pending_spans", "touched_ids": [], "compiler_llm_calls": 0}
 
-            if service.compile_fn is not None:
+            can_use_online_llm = (
+                service.compile_fn is not None
+                and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
+            )
+            if can_use_online_llm:
                 need_online_llm = True
             elif allow_deterministic_fallback:
                 resolved = parse_compile_profile(
@@ -472,6 +480,8 @@ def compile_deferred_job(
                         if nf and nf not in normed:
                             normed.append(nf)
                     cb.facets = normed
+
+            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans)
 
             safe_raw_out = redact_secrets(raw_out)
             if service.privacy.ingest_mode == "strict_pii":
@@ -705,6 +715,7 @@ def fast_persist_deferred_spans(
     occurred_at_hint: str | None,
     inline_proposal: Any,
     payload: Mapping[str, Any],
+    attachments_by_idx: Mapping[int, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Stage-1 synchronous fast WAL persist (`< 50ms`, 0 LLM calls, non-blocking on `_compile_lock`)."""
     with service._state_lock:
@@ -757,7 +768,25 @@ def fast_persist_deferred_spans(
         span_ids = [sp.span_id for sp in spans]
         msg_range = [spans[0].msg_id, spans[-1].msg_id] if spans else []
 
-        # Commit ONLY spans to SQLite WAL with encode_fn=None -> guaranteed millisecond latency
+        span_assets_by_sid: dict[str, list[SpanAssetRef]] = {}
+        if attachments_by_idx and spans:
+            for sp in spans:
+                rel_idx = sp.msg_idx - start_idx
+                att_list = attachments_by_idx.get(rel_idx)
+                if not att_list:
+                    continue
+                refs_for_sp: list[SpanAssetRef] = []
+                for a_ord, att in enumerate(att_list):
+                    target_part = att.get("part_idx")
+                    if target_part is not None and int(target_part) != sp.part_idx:
+                        continue
+                    refs_for_sp.append(
+                        normalize_span_asset(sp.span_id, att, default_ord=a_ord)
+                    )
+                if refs_for_sp:
+                    span_assets_by_sid[sp.span_id] = refs_for_sp
+
+        # Commit ONLY spans + span_assets to SQLite WAL with encode_fn=None -> millisecond latency
         commit_res = service.repo.commit_window(
             service.runtime.store,
             spans,
@@ -769,7 +798,10 @@ def fast_persist_deferred_spans(
             raw_compiler_response="",
             max_cumulative_spans=service.max_spans_per_sb,
             encode_fn=None,
+            span_assets=span_assets_by_sid or None,
         )
+        if spans and hasattr(service, "_register_spans_in_dedup_index_locked"):
+            service._register_spans_in_dedup_index_locked(spans)
 
         job = DeferredCompileJob(
             window_id=str(commit_res["window_id"]),
@@ -861,7 +893,10 @@ def fast_persist_deferred_spans(
                 touched_sessions=sessions_in_batch,
             )
 
-        has_compiler = service.compile_fn is not None
+        has_compiler = (
+            service.compile_fn is not None
+            and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
+        )
         if has_compiler and spans:
             q = getattr(service, "_deferred_compile_queue", None)
             if q is None:
@@ -874,7 +909,7 @@ def fast_persist_deferred_spans(
             compile_status = "pending_batch" if spans else "empty"
             compiler_used = "deferred"
 
-        return {
+        resp: dict[str, Any] = {
             "status": "committed",
             "idempotent_hit": bool(commit_res["idempotent_hit"]),
             "deferred_compile": True,
@@ -898,3 +933,15 @@ def fast_persist_deferred_spans(
                 1 for b in service.runtime.store.blocks if b.lifecycle == "active"
             ),
         }
+        orig_sk_meta = [
+            {
+                "msg_index": idx,
+                "original_source_kind": m["meta"]["original_source_kind"],
+                "mapped_source_kind": m.get("source_kind", "user_authored"),
+            }
+            for idx, m in enumerate(messages)
+            if isinstance(m.get("meta"), Mapping) and m["meta"].get("original_source_kind")
+        ]
+        if orig_sk_meta:
+            resp["source_kind_metadata"] = orig_sk_meta
+        return resp

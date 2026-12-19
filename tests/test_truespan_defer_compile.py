@@ -574,3 +574,237 @@ def test_decision_mode_defaults_to_off_in_code_and_templates() -> None:
 
     compose_yaml = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
     assert "MR_MEM_TRUESPAN_DECISION_MODE: ${MR_MEM_TRUESPAN_DECISION_MODE:-off}" in compose_yaml
+
+
+def test_defer_compile_source_kind_alias_span_assets_and_session_search_e2e(
+    tmp_path: Path,
+) -> None:
+    """End-to-end cross-feature check: defer_compile=True + source_kind aliases + attachments."""
+    db_path = tmp_path / "defer_assets_e2e.sqlite"
+    sha_pdf = "a" * 64
+    sha_png = "b" * 64
+    compiler_calls = 0
+
+    def _mock_compiler(prompt: str) -> str:
+        nonlocal compiler_calls
+        compiler_calls += 1
+        return _make_valid_compiler_output(
+            ["M1.1", "M2.1"],
+            "Recorded engineering architecture PDF ARCH_SLOT_TOKEN_77 and deployment "
+            "verification screenshot DEPLOY_SHOT_TOKEN_88.",
+        )
+
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        compile_fn=_mock_compiler,
+        add_fallback_mode="deterministic",
+        decision_filter=None,
+    )
+    try:
+        # Stage 1: defer_compile=True with source_kind aliases & zero-binary attachments
+        res = svc.add(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "request_id": "req-defer-assets-1",
+                "defer_compile": True,
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "User",
+                        "source_kind": "engineering_note",
+                        "timestamp": "2026-12-19T02:00:00Z",
+                        "content": "ARCH_SLOT_TOKEN_77: uploaded architecture spec PDF.",
+                        "attachments": [
+                            {
+                                "sha256": sha_pdf,
+                                "mime_type": "application/pdf",
+                                "uri": "s3://vault/specs/arch-v046.pdf",
+                                "page_idx": 3,
+                                "bbox": [0.1, 0.2, 0.8, 0.9],
+                                "meta": {"label": "arch-diagram"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "speaker": "Assistant",
+                        "source_kind": "agent_note",
+                        "timestamp": "2026-12-19T02:00:05Z",
+                        "content": "DEPLOY_SHOT_TOKEN_88: captured verification screenshot.",
+                        "attachments": [
+                            {
+                                "sha256": sha_png,
+                                "mime_type": "image/png",
+                                "uri": "s3://vault/shots/deploy-046.png",
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+        assert res["status"] == "committed"
+        assert res["deferred_compile"] is True
+        assert res["compile_status"] == "pending_batch"
+        assert res["compiler_llm_calls"] == 0
+        assert compiler_calls == 0
+        assert res["source_kinds"] == ["user_authored", "user_authored"]
+        assert res["source_kind_metadata"] == [
+            {
+                "msg_index": 0,
+                "original_source_kind": "engineering_note",
+                "mapped_source_kind": "user_authored",
+            },
+            {
+                "msg_index": 1,
+                "original_source_kind": "agent_note",
+                "mapped_source_kind": "user_authored",
+            },
+        ]
+        assert len(res["span_ids"]) == 2
+        sid1, sid2 = res["span_ids"]
+
+        # Verify span_assets committed atomically in Stage-1 SQLite WAL
+        conn = svc.repo._connect()
+        try:
+            asset_rows = conn.execute(
+                "SELECT span_id, sha256, mime_type, uri, page_idx, is_sealed "
+                "FROM span_assets ORDER BY span_id ASC, asset_ord ASC;"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert len(asset_rows) == 2
+        assert asset_rows[0]["span_id"] == sid1
+        assert asset_rows[0]["sha256"] == sha_pdf
+        assert asset_rows[0]["page_idx"] == 3
+        assert asset_rows[0]["is_sealed"] == 0
+        assert asset_rows[1]["span_id"] == sid2
+        assert asset_rows[1]["sha256"] == sha_png
+        assert asset_rows[1]["is_sealed"] == 0
+
+        # Immediate zero-LLM session_search BEFORE Stage-2 returns visible asset_refs
+        ss_pre = svc.session_search(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "query": "ARCH_SLOT_TOKEN_77",
+                "match_mode": "literal",
+                "context_turns": 1,
+            }
+        )
+        assert ss_pre["total_windows"] == 1
+        top_shas_pre = {a["sha256"] for a in ss_pre.get("asset_refs", [])}
+        assert top_shas_pre == {sha_pdf, sha_png}
+        win0 = ss_pre["windows"][0]
+        assert {a["sha256"] for a in win0.get("asset_refs", [])} == {sha_pdf, sha_png}
+        turn0 = win0["turns"][0]
+        assert turn0["asset_refs"][0]["sha256"] == sha_pdf
+        assert turn0["asset_refs"][0]["uri"] == "s3://vault/specs/arch-v046.pdf"
+        assert turn0["asset_refs"][0]["page_idx"] == 3
+
+        # Stage-2 settlement (online_llm) must preserve span_assets with 0 duplicate spans
+        svc.add_fallback_mode = "online_llm"
+        drain = svc.drain_deferred_compile(timeout=10.0)
+        assert drain["compiled_windows"] == 1
+        assert drain["remaining_pending"] == 0
+        assert compiler_calls == 1
+        assert len(svc.runtime.store.spans) == 2
+        assert all(v == 0 for v in svc.repo.verify_integrity().values())
+
+        # Search and session_search both surface intact asset_refs after Stage-2
+        srch = svc.search({"user_id": "jason", "query": "ARCH_SLOT_TOKEN_77"})
+        assert {a["sha256"] for a in srch.get("asset_refs", [])} == {sha_pdf, sha_png}
+        ss_post = svc.session_search(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "recent_turns": 5,
+            }
+        )
+        assert {a["sha256"] for a in ss_post.get("asset_refs", [])} == {sha_pdf, sha_png}
+    finally:
+        svc.close()
+
+    # Reopen from SQLite: 0 startup encode calls, assets hydrated & visible, then seal via forgets
+    svc2 = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        decision_filter=None,
+    )
+    try:
+        assert svc2.startup_encode_calls == 0
+        ss_reopen = svc2.session_search(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "query": "DEPLOY_SHOT_TOKEN_88",
+                "match_mode": "literal",
+                "context_turns": 0,
+            }
+        )
+        assert ss_reopen["total_windows"] == 1
+        assert [a["sha256"] for a in ss_reopen.get("asset_refs", [])] == [sha_png]
+
+        # Seal N1 via forgets -> span_assets must become is_sealed=1 and vanish from session_search
+        target_gid = svc2.runtime.store.blocks[0].global_id
+        forget_res = svc2.add(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "request_id": "req-defer-assets-forget",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "User",
+                        "timestamp": "2026-12-19T02:10:00Z",
+                        "content": "Forget the architecture PDF and deployment screenshot notes.",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forget",
+                            "target_id": target_gid,
+                            "text": "Forget architecture and screenshot notes.",
+                            "spans": ["M3.1"],
+                        }
+                    ],
+                },
+            }
+        )
+        assert forget_res["status"] == "committed"
+        assert all(v == 0 for v in svc2.repo.verify_integrity().values())
+
+        conn2 = svc2.repo._connect()
+        try:
+            sealed_flags = [
+                int(r["is_sealed"])
+                for r in conn2.execute("SELECT is_sealed FROM span_assets;").fetchall()
+            ]
+        finally:
+            conn2.close()
+        assert sealed_flags == [1, 1]
+
+        ss_sealed = svc2.session_search(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "query": "ARCH_SLOT_TOKEN_77",
+                "match_mode": "literal",
+            }
+        )
+        assert ss_sealed["total_windows"] == 0
+        assert not ss_sealed.get("asset_refs")
+
+        ss_tail = svc2.session_search(
+            {
+                "user_id": "jason",
+                "session_id": "sess-defer-assets",
+                "recent_turns": 10,
+            }
+        )
+        assert not ss_tail.get("asset_refs")
+    finally:
+        svc2.close()

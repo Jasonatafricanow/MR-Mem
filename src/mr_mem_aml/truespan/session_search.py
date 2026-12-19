@@ -99,6 +99,7 @@ class _TurnSlot:
     safe_texts: tuple[str, ...] = ()
     joined_text: str = ""
     is_noop: bool = False
+    asset_refs: tuple[dict[str, Any], ...] = ()
 
 
 def _parse_iso_epoch(ts: str | None, *, end_of_day: bool = True) -> float | None:
@@ -514,7 +515,7 @@ def _format_turn_dict(
     is_hit: bool,
     text_override: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "msg_id": slot.msg_id,
         "msg_idx": slot.msg_idx,
         "role": slot.role,
@@ -525,6 +526,9 @@ def _format_turn_dict(
         "is_hit": is_hit,
         "is_noop": slot.is_noop,
     }
+    if slot.asset_refs:
+        out["asset_refs"] = [dict(a) for a in slot.asset_refs]
+    return out
 
 
 def _resolve_non_numeric_msg_coord(
@@ -632,6 +636,14 @@ def execute_session_search(
                 ts_ep = None
             s_texts = tuple(safe_texts[oi] for oi in vis_ords)
             s_ids = tuple(spans[oi].span_id for oi in vis_ords)
+            span_assets_map = getattr(store, "span_assets", None) or {}
+            slot_assets: list[dict[str, Any]] = []
+            for sid in s_ids:
+                if sid in sealed_ids:
+                    continue
+                for asset in span_assets_map.get(sid, ()):
+                    if not getattr(asset, "is_sealed", False):
+                        slot_assets.append(asset.to_dict(abstract_only=False))
             slot = _TurnSlot(
                 session_id=sess_id,
                 msg_idx=msg_idx,
@@ -647,6 +659,7 @@ def execute_session_search(
                 safe_texts=s_texts,
                 joined_text="\n".join(s_texts),
                 is_noop=all(sid in noop_ids for sid in s_ids),
+                asset_refs=tuple(slot_assets),
             )
             timeline.append(slot)
             for oi in vis_ords:
@@ -1012,22 +1025,40 @@ def execute_session_search(
         win_hit_sids = [sid for sid in w["hit_span_ids"] if sid in kept_span_ids]
         first_sl = chosen_slots_for_meta[0]
         last_sl = chosen_slots_for_meta[-1]
-        final_windows.append(
-            {
-                "session_id": w["session_id"],
-                "msg_range": [first_sl.msg_id, last_sl.msg_id],
-                "msg_idx_range": [first_sl.msg_idx, last_sl.msg_idx],
-                "time_range": [first_sl.timestamp, last_sl.timestamp],
-                "hit_span_ids": win_hit_sids,
-                "score": w["score"],
-                "turns": chosen_turn_dicts,
-            }
-        )
+        win_asset_refs: list[dict[str, Any]] = []
+        seen_win_assets: set[tuple[str, str, int]] = set()
+        for sl in chosen_slots_for_meta:
+            for ad in sl.asset_refs:
+                akey = (str(ad.get("span_id") or ""), str(ad.get("sha256") or ""), int(ad.get("asset_ord", 0)))
+                if akey not in seen_win_assets:
+                    seen_win_assets.add(akey)
+                    win_asset_refs.append(dict(ad))
+        win_entry: dict[str, Any] = {
+            "session_id": w["session_id"],
+            "msg_range": [first_sl.msg_id, last_sl.msg_id],
+            "msg_idx_range": [first_sl.msg_idx, last_sl.msg_idx],
+            "time_range": [first_sl.timestamp, last_sl.timestamp],
+            "hit_span_ids": win_hit_sids,
+            "score": w["score"],
+            "turns": chosen_turn_dicts,
+        }
+        if win_asset_refs:
+            win_entry["asset_refs"] = win_asset_refs
+        final_windows.append(win_entry)
 
     if mode == "recent_turns":
         final_windows.reverse()
 
-    return {
+    top_asset_refs: list[dict[str, Any]] = []
+    seen_top_assets: set[tuple[str, str, int]] = set()
+    for win_entry in final_windows:
+        for ad in win_entry.get("asset_refs") or ():
+            akey = (str(ad.get("span_id") or ""), str(ad.get("sha256") or ""), int(ad.get("asset_ord", 0)))
+            if akey not in seen_top_assets:
+                seen_top_assets.add(akey)
+                top_asset_refs.append(dict(ad))
+
+    resp: dict[str, Any] = {
         "engine_mode": "truespan_v41",
         "mode": mode,
         "match_mode": params.match_mode,
@@ -1039,6 +1070,9 @@ def execute_session_search(
         "truncated": truncated,
         "windows": final_windows,
     }
+    if top_asset_refs:
+        resp["asset_refs"] = top_asset_refs
+    return resp
 
 
 __all__ = [

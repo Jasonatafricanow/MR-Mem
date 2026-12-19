@@ -76,6 +76,7 @@ from mr_mem_aml.truespan.security import (
     InvalidRequest,
     PrivacyPolicy,
     match_scope,
+    parse_env_bool,
     project_search_abstract_only,
     redact_pii_text,
     redact_secrets,
@@ -1986,6 +1987,7 @@ class TrueSpanV41Service:
                 doc_mode=doc_mode,
                 messages=messages,
                 explicit_sk=explicit_sk,
+                attachments_by_idx=attachments_by_idx,
                 win_sha=win_sha,
                 facets=facets,
                 contradicts=contradicts,
@@ -2049,6 +2051,9 @@ class TrueSpanV41Service:
 
                 start_idx = self.runtime.next_msg_idx
                 spans = presegment_messages(messages, start_msg_idx=start_idx, doc_mode=doc_mode)
+                orig_rel_by_sid: dict[str, int] = {
+                    sp.span_id: sp.msg_idx - start_idx for sp in spans
+                }
                 if explicit_sk:
                     adjusted: list[Span] = []
                     for sp in spans:
@@ -2140,7 +2145,15 @@ class TrueSpanV41Service:
                                 skip_resp["inspiration_settlement"] = insp_settlement
                             return skip_resp
                         self._proposal_telemetry["span_dedup_partial_hits"] += 1
+                        kept_orig_rels = [
+                            orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
+                            for sp in kept_raw
+                        ]
                         spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
+                        orig_rel_by_sid = {
+                            sp.span_id: rel_i
+                            for sp, rel_i in zip(spans, kept_orig_rels, strict=True)
+                        }
 
                 sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
                 frontier_ids_set: set[str] = set()
@@ -2272,7 +2285,7 @@ class TrueSpanV41Service:
                 span_assets_by_sid: dict[str, list[SpanAssetRef]] = {}
                 if attachments_by_idx and spans:
                     for sp in spans:
-                        rel_idx = sp.msg_idx - start_idx
+                        rel_idx = orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
                         att_list = attachments_by_idx.get(rel_idx)
                         if not att_list:
                             continue
