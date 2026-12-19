@@ -227,23 +227,37 @@ def make_encoder(
     from mr_mem_aml.truespan.service import _make_cloud_embedding_encoder  # noqa: E402
 
     if kind in ("qwen", "qwen3.7", "qwen3.7-text-embedding-flash"):
-        _require_paid_api_guard("eval_v045_cn24:dashscope-embed")
-        fn, dim = _make_cloud_embedding_encoder(
+        guard = _require_paid_api_guard("eval_v045_cn24:dashscope-embed")
+        raw_fn, dim = _make_cloud_embedding_encoder(
             provider="dashscope",
             model="qwen3.7-text-embedding-flash",
             dimension=1024,
             cache_path=cache_path or None,
         )
-        return fn, "qwen3.7-text-embedding-flash", dim
+
+        def _guarded_qwen(texts: list[str]) -> np.ndarray:
+            guard.before_call()
+            out = raw_fn(texts)
+            guard.record_embed_texts("qwen3.7-text-embedding-flash", texts)
+            return out
+
+        return _guarded_qwen, "qwen3.7-text-embedding-flash", dim
     if kind in ("gemini", "gemini-embedding-001"):
-        _require_paid_api_guard("eval_v045_cn24:gemini-embed")
-        fn, dim = _make_cloud_embedding_encoder(
+        guard = _require_paid_api_guard("eval_v045_cn24:gemini-embed")
+        raw_fn, dim = _make_cloud_embedding_encoder(
             provider="gemini",
             model="gemini-embedding-001",
             dimension=1024,
             cache_path=cache_path or None,
         )
-        return fn, "gemini-embedding-001", dim
+
+        def _guarded_gemini(texts: list[str]) -> np.ndarray:
+            guard.before_call()
+            out = raw_fn(texts)
+            guard.record_embed_texts("gemini-embedding-001", texts)
+            return out
+
+        return _guarded_gemini, "gemini-embedding-001", dim
     raise ValueError(f"Unsupported encoder_kind: {encoder_kind!r}")
 
 
