@@ -1276,42 +1276,97 @@ def build_emergent_project_trees(
     recorded_cap_pairs: set[tuple[frozenset[int], frozenset[int]]] = set()
     recorded_cliff_pairs: set[tuple[frozenset[int], frozenset[int]]] = set()
 
-    while len(clusters) > 1:
-        active_cids = sorted(clusters.keys())
-        k_cur = len(active_cids)
-        cen_mat = np.stack([_cluster_centroid(clusters[c].subline_indices) for c in active_cids], axis=0)
-        c_cos = np.clip(cen_mat @ cen_mat.T, -1.0, 1.0)
+    active_cids: list[int] = list(range(m))
+    if m > 0:
+        cen_mat = np.stack([_cluster_centroid([i]) for i in range(m)], axis=0).astype(np.float32)
+        c_cos = np.clip(cen_mat @ cen_mat.T, -1.0, 1.0).astype(np.float32)
         np.fill_diagonal(c_cos, -2.0)
+    else:
+        cen_mat = np.zeros((0, sl_vecs.shape[1] if sl_vecs.ndim == 2 else 1), dtype=np.float32)
+        c_cos = np.zeros((0, 0), dtype=np.float32)
+
+    anchor_cache: dict[int, dict[str, float]] = {i: dict(sl_anchors[i]) for i in range(m)}
+    anchor_norm_cache: dict[int, float] = {
+        i: math.sqrt(sum(v * v for v in sl_anchors[i].values())) for i in range(m)
+    }
+    time_cache: dict[int, tuple[float | None, float | None]] = {
+        i: _cluster_time_bounds([i]) for i in range(m)
+    }
+    sl_id_to_idx = {sublines[i].subline_id: i for i in range(m)}
+    explicit_adj: dict[int, set[int]] = defaultdict(set)
+    for i in range(m):
+        for nb_sl_id in cross_sl_links.get(sublines[i].subline_id, ()):
+            j_idx = sl_id_to_idx.get(nb_sl_id)
+            if j_idx is not None and j_idx != i:
+                explicit_adj[i].add(j_idx)
+                explicit_adj[j_idx].add(i)
+
+    def _fast_anchor_cos(cid1: int, cid2: int) -> tuple[float, int]:
+        w1 = anchor_cache[cid1]
+        w2 = anchor_cache[cid2]
+        if not w1 or not w2:
+            return 0.0, 0
+        n1 = anchor_norm_cache[cid1]
+        n2 = anchor_norm_cache[cid2]
+        if n1 <= 1e-8 or n2 <= 1e-8:
+            return 0.0, 0
+        if len(w1) > len(w2):
+            w1, w2 = w2, w1
+        dot = 0.0
+        shared_cnt = 0
+        for k, v1 in w1.items():
+            v2 = w2.get(k)
+            if v2 is not None:
+                dot += v1 * v2
+                shared_cnt += 1
+        if shared_cnt == 0:
+            return 0.0, 0
+        return float(dot / (n1 * n2)), shared_cnt
+
+    while len(clusters) > 1:
+        k_cur = len(active_cids)
         c_csls, _ = _compute_csls(c_cos, cfg.csls_k)
         apply_csls = k_cur > 4
 
+        # Vectorized top-K candidate extraction via np.argpartition (O(k^2) C-speed, O(k*mutual_k) Python)
+        if apply_csls:
+            cand_mask = (c_cos >= cfg.min_centered_cos) & (c_csls >= cfg.min_csls)
+            score_mat = np.where(cand_mask, c_csls, -9.0)
+        else:
+            cand_mask = c_cos >= cfg.min_centered_cos
+            score_mat = np.where(cand_mask, c_cos, -9.0)
+
+        kk = min(cfg.mutual_k, k_cur - 1)
+        top_cols = np.argpartition(score_mat, k_cur - kk, axis=1)[:, k_cur - kk :]
+        row_arange = np.arange(k_cur)[:, None]
+        top_valid = cand_mask[row_arange, top_cols]
+        top_s_arr = score_mat[row_arange, top_cols]
+        top_c_arr = c_cos[row_arange, top_cols]
+        active_rows = np.flatnonzero(np.any(top_valid, axis=1))
+
         # Build dynamic CSLS mutual-kNN + steep-drop neighbor sets over active clusters
         admissible: list[set[int]] = [set() for _ in range(k_cur)]
-        for i in range(k_cur):
-            cands: list[tuple[float, float, int]] = []
-            for j in range(k_cur):
-                if i == j:
-                    continue
-                cij = float(c_cos[i, j])
-                if cij < cfg.min_centered_cos:
-                    continue
-                sij = float(c_csls[i, j]) if apply_csls else cij
-                if apply_csls and sij < cfg.min_csls:
-                    continue
-                cands.append((sij, cij, j))
+        for i in active_rows.tolist():
+            cols_i = top_cols[i].tolist()
+            val_i = top_valid[i].tolist()
+            s_i = top_s_arr[i].tolist()
+            c_i = top_c_arr[i].tolist()
+            cands = [
+                (s_i[p], c_i[p], cols_i[p]) for p in range(kk) if val_i[p]
+            ]
             if not cands:
                 continue
             cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
             top_s = cands[0][0]
             kept: list[tuple[float, float, int]] = []
-            for rank, (sij, cij, j) in enumerate(cands[: cfg.mutual_k]):
+            for rank, (sij, cij, j) in enumerate(cands):
                 if rank > 0:
                     prev_s = kept[-1][0]
                     abs_drop = prev_s - sij
                     rel_ratio = sij / max(top_s, 1e-6) if top_s > 0 else 1.0
                     if abs_drop >= cfg.csls_steep_drop_abs or rel_ratio < cfg.csls_steep_drop_ratio:
-                        for _, _, dropped_j in cands[rank : cfg.mutual_k]:
-                            ka = frozenset(clusters[active_cids[i]].subline_indices)
+                        ka = frozenset(clusters[active_cids[i]].subline_indices)
+                        for _, _, dropped_j in cands[rank:]:
                             kb = frozenset(clusters[active_cids[dropped_j]].subline_indices)
                             pair_sig = (ka, kb) if min(ka) < min(kb) else (kb, ka)
                             if pair_sig not in recorded_cliff_pairs:
@@ -1321,29 +1376,33 @@ def build_emergent_project_trees(
                 kept.append((sij, cij, j))
             admissible[i] = {j for _, _, j in kept}
 
-        anchor_maps = [_cluster_anchor_map(clusters[c].subline_indices) for c in active_cids]
-        time_bounds = [_cluster_time_bounds(clusters[c].subline_indices) for c in active_cids]
-
-        best_pair: tuple[int, int] | None = None
-        best_score = -1.0
-        best_cen_cos = 0.0
+        cid_to_pos = {c: pos for pos, c in enumerate(active_cids)}
+        # Collect all valid guarded merge candidates; exact 1-by-1 for k_cur <= 200,
+        # greedy disjoint top-band matching for large graphs (k_cur > 200) to avoid O(N^3) blowup.
+        valid_pairs: list[tuple[float, int, int, int, int, float]] = []
 
         for i in range(k_cur):
-            ca = clusters[active_cids[i]]
-            for j in range(i + 1, k_cur):
-                cb = clusters[active_cids[j]]
+            cid_i = active_cids[i]
+            adm_i = admissible[i]
+            exp_nbs = explicit_adj.get(cid_i)
+            cand_js: set[int] = {j for j in adm_i if j > i and i in admissible[j]}
+            if exp_nbs:
+                for nb_cid in exp_nbs:
+                    j_pos = cid_to_pos.get(nb_cid)
+                    if j_pos is not None and j_pos > i:
+                        cand_js.add(j_pos)
+            if not cand_js:
+                continue
+
+            ca = clusters[cid_i]
+            tb_i = time_cache[cid_i]
+            for j in sorted(cand_js):
                 cij = float(c_cos[i, j])
                 if cij < cfg.min_centered_cos:
                     continue
-
-                is_mutual = (j in admissible[i]) and (i in admissible[j])
-                has_explicit = any(
-                    sublines[sb_j].subline_id in cross_sl_links.get(sublines[sb_i].subline_id, ())
-                    for sb_i in ca.subline_indices
-                    for sb_j in cb.subline_indices
-                )
-                if not (is_mutual or has_explicit):
-                    continue
+                cid_j = active_cids[j]
+                cb = clusters[cid_j]
+                has_explicit = bool(exp_nbs and cid_j in exp_nbs)
 
                 # Hard <= 20% single-tree capacity guardrail
                 if len(ca.active_sb_set | cb.active_sb_set) > max_tree_cap:
@@ -1356,15 +1415,20 @@ def build_emergent_project_trees(
                     continue
 
                 # Anti-chaining / anti-snake floor across constituent sublines
-                cross_sub = cos_mat[np.ix_(ca.subline_indices, cb.subline_indices)]
-                min_cos = float(np.min(cross_sub))
-                avg_cos = float(np.mean(cross_sub))
+                if len(ca.subline_indices) == 1 and len(cb.subline_indices) == 1:
+                    c_val = float(cos_mat[ca.subline_indices[0], cb.subline_indices[0]])
+                    min_cos = c_val
+                    avg_cos = c_val
+                else:
+                    cross_sub = cos_mat[np.ix_(ca.subline_indices, cb.subline_indices)]
+                    min_cos = float(np.min(cross_sub))
+                    avg_cos = float(np.mean(cross_sub))
                 if min_cos < cfg.min_complete_cos and not has_explicit:
                     continue
 
                 # High-IDF domain entity anchor sharing gate
-                a_cos, shared_a = _anchor_cosine(anchor_maps[i], anchor_maps[j])
-                if len(shared_a) < cfg.min_shared_anchors or a_cos < cfg.min_anchor_cos:
+                a_cos, shared_cnt = _fast_anchor_cos(cid_i, cid_j)
+                if shared_cnt < cfg.min_shared_anchors or a_cos < cfg.min_anchor_cos:
                     continue
 
                 # Merge cohesion steep-drop gate (blocks bridging two distinct tight projects)
@@ -1383,50 +1447,123 @@ def build_emergent_project_trees(
                             blocked_csls_cliff += 1
                         continue
 
-                t_aff = _temporal_affinity(time_bounds[i], time_bounds[j], cfg.temporal_decay_days)
+                t_aff = _temporal_affinity(tb_i, time_cache[cid_j], cfg.temporal_decay_days)
                 sij_bonus = 0.05 * max(float(c_csls[i, j]), 0.0) if apply_csls else 0.0
                 exp_bonus = 0.05 if has_explicit else 0.0
                 score = (
                     0.56 * cij + 0.22 * a_cos + 0.14 * t_aff + 0.08 * max(avg_cos, 0.0)
                     + sij_bonus + exp_bonus
                 )
-                if score > best_score:
-                    best_score = score
-                    best_pair = (active_cids[i], active_cids[j])
-                    best_cen_cos = cij
+                valid_pairs.append((score, cid_i, cid_j, i, j, cij))
 
-        if best_pair is None:
+        if not valid_pairs:
             break
 
-        cid_a, cid_b = best_pair
-        ca = clusters.pop(cid_a)
-        cb = clusters.pop(cid_b)
-        merged_indices = sorted(ca.subline_indices + cb.subline_indices)
-        merged_sbs = ca.active_sb_set | cb.active_sb_set
-        merged_cohs = ca.merge_cohesions + cb.merge_cohesions + [best_cen_cos]
-
-        if len(ca.subline_indices) >= 2 and len(cb.subline_indices) >= 2:
-            wrapped: list[_ClusterState] = []
-            for ch in (ca, cb):
-                if ch.depth >= cfg.max_depth and ch.children:
-                    wrapped.extend(ch.children)
-                else:
-                    wrapped.append(ch)
-            new_children = wrapped
-            new_depth = min(cfg.max_depth, 3)
+        valid_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+        if k_cur <= 200:
+            merges_this_pass = [valid_pairs[0]]
         else:
-            new_children = ca.children + cb.children
-            new_depth = max(2, ca.depth, cb.depth)
+            top_score_pass = valid_pairs[0][0]
+            min_batch_score = top_score_pass * 0.88
+            used_cids: set[int] = set()
+            merges_this_pass = []
+            for vp in valid_pairs:
+                sc, c_a, c_b, _, _, _ = vp
+                if merges_this_pass and sc < min_batch_score:
+                    break
+                if c_a in used_cids or c_b in used_cids:
+                    continue
+                used_cids.add(c_a)
+                used_cids.add(c_b)
+                merges_this_pass.append(vp)
 
-        clusters[next_cid] = _ClusterState(
-            cid=next_cid,
-            subline_indices=merged_indices,
-            active_sb_set=merged_sbs,
-            children=new_children,
-            merge_cohesions=merged_cohs,
-            depth=new_depth,
-        )
-        next_cid += 1
+        removed_pos: set[int] = set()
+        new_cids_batch: list[int] = []
+        new_cens_batch: list[np.ndarray] = []
+
+        for _, cid_a, cid_b, ia, ib, best_cen_cos in merges_this_pass:
+            removed_pos.add(ia)
+            removed_pos.add(ib)
+            ca = clusters.pop(cid_a)
+            cb = clusters.pop(cid_b)
+            merged_indices = sorted(ca.subline_indices + cb.subline_indices)
+            merged_sbs = ca.active_sb_set | cb.active_sb_set
+            merged_cohs = ca.merge_cohesions + cb.merge_cohesions + [best_cen_cos]
+
+            if len(ca.subline_indices) >= 2 and len(cb.subline_indices) >= 2:
+                wrapped: list[_ClusterState] = []
+                for ch in (ca, cb):
+                    if ch.depth >= cfg.max_depth and ch.children:
+                        wrapped.extend(ch.children)
+                    else:
+                        wrapped.append(ch)
+                new_children = wrapped
+                new_depth = min(cfg.max_depth, 3)
+            else:
+                new_children = ca.children + cb.children
+                new_depth = max(2, ca.depth, cb.depth)
+
+            clusters[next_cid] = _ClusterState(
+                cid=next_cid,
+                subline_indices=merged_indices,
+                active_sb_set=merged_sbs,
+                children=new_children,
+                merge_cohesions=merged_cohs,
+                depth=new_depth,
+            )
+            new_cids_batch.append(next_cid)
+            new_cens_batch.append(_cluster_centroid(merged_indices))
+
+            amap_a = anchor_cache.pop(cid_a)
+            amap_b = anchor_cache.pop(cid_b)
+            anchor_norm_cache.pop(cid_a, None)
+            anchor_norm_cache.pop(cid_b, None)
+            new_amap = dict(amap_a)
+            for tok, w in amap_b.items():
+                new_amap[tok] = new_amap.get(tok, 0.0) + w
+            anchor_cache[next_cid] = new_amap
+            anchor_norm_cache[next_cid] = math.sqrt(sum(v * v for v in new_amap.values()))
+
+            tba = time_cache.pop(cid_a)
+            tbb = time_cache.pop(cid_b)
+            starts = [x for x in (tba[0], tbb[0]) if x is not None]
+            ends = [x for x in (tba[1], tbb[1]) if x is not None]
+            time_cache[next_cid] = (min(starts), max(ends)) if (starts and ends) else (None, None)
+
+            nb_a = explicit_adj.pop(cid_a, set())
+            nb_b = explicit_adj.pop(cid_b, set())
+            merged_nbs = (nb_a | nb_b) - {cid_a, cid_b}
+            for nb in merged_nbs:
+                explicit_adj[nb].discard(cid_a)
+                explicit_adj[nb].discard(cid_b)
+                explicit_adj[nb].add(next_cid)
+            if merged_nbs:
+                explicit_adj[next_cid] = merged_nbs
+
+            next_cid += 1
+
+        # Incrementally update centroid & cosine matrices for all merges in this pass
+        keep = np.ones(k_cur, dtype=bool)
+        for rp in removed_pos:
+            keep[rp] = False
+        cen_kept = cen_mat[keep]
+        new_cen_mat = np.stack(new_cens_batch, axis=0).astype(np.float32)
+        n_kept = cen_kept.shape[0]
+        n_new = new_cen_mat.shape[0]
+        k_new = n_kept + n_new
+        next_cos = np.empty((k_new, k_new), dtype=np.float32)
+        if n_kept > 0:
+            next_cos[:n_kept, :n_kept] = c_cos[np.ix_(keep, keep)]
+            cross_new = np.clip(cen_kept @ new_cen_mat.T, -1.0, 1.0).astype(np.float32)
+            next_cos[:n_kept, n_kept:] = cross_new
+            next_cos[n_kept:, :n_kept] = cross_new.T
+        new_self = np.clip(new_cen_mat @ new_cen_mat.T, -1.0, 1.0).astype(np.float32)
+        np.fill_diagonal(new_self, -2.0)
+        next_cos[n_kept:, n_kept:] = new_self
+        c_cos = next_cos
+        cen_mat = np.vstack([cen_kept, new_cen_mat]) if n_kept > 0 else new_cen_mat
+        active_cids = [c for idx_c, c in enumerate(active_cids) if idx_c not in removed_pos]
+        active_cids.extend(new_cids_batch)
 
     # Partition into emergent top-level trees vs unassigned isolated singletons
     primary_clusters: list[_ClusterState] = []

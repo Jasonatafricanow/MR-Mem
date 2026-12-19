@@ -1672,7 +1672,8 @@ def build_stretch_extraction_prompt(
         "   - `slot_rupture`：实际失真、静默漏报、被删前提或失效的因果机制；",
         "   - `slot_diagnosis`：揭穿盲区、撞上硬边界或锁定根因的外部对照动作；",
         "   - `slot_operator`：最终落地的结构性修补算子或边界重算规约。",
-        "   - **绝对脱域禁词铁律**：四个槽位中只允许使用抽象角色变量（如“主链路、表层探针、真实状态、守卫门禁、下游消费端、独立回执、外部对照、刚性约束、使能前提、跨层外推、异构备份、条件重算、目标组件、业务对象”），**严禁出现任何具体业务名词、领域实体、文件名/代码标识符、数字或日期**，尤其严禁出现每段列出的 `forbidden_terms`！",
+        "   - **绝对脱域禁词铁律**：四个槽位中只允许使用抽象角色变量（如“主链路、表层探针、真实状态、守卫门禁、下游消费端、独立回执、外部对照、刚性约束、使能前提、跨层外推、异构备份、目标组件、业务对象”），**严禁出现任何具体业务名词、领域实体、文件名/代码标识符、数字或日期**，尤其严禁出现每段列出的 `forbidden_terms`！",
+        "   - **反套话铁律**：严禁对不同经历段复用相同的固定模板句式（如反复套用同一开头或结尾），每段的四槽位必须精准刻画该段独有的因果失真与修补机制。",
         "",
         '仅输出严格 JSON 数组：`[{"stretch_id":"S1","stretch_summary":"...","arc_type":"...","operator_tags":["..."],"slot_expectation":"...","slot_rupture":"...","slot_diagnosis":"...","slot_operator":"..."}]`',
         "",
@@ -2301,9 +2302,11 @@ def prescreen_stretch_pairs(
                 )
                 idf_ov = _rare_idf_cosine(rare_idf_vecs[i], rare_idf_vecs[j])
                 if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
-                    # Gently discount near-verbatim duplicate summaries so multi-day evolutions
-                    # are not crowded out by adjacent process-log / recap clones.
-                    dup_discount = 0.65 if mc > 0.92 else (0.85 if mc > 0.85 else 1.0)
+                    # Skip near-verbatim duplicate recaps (e.g. adjacent wake-* status clones)
+                    # and gently discount high-overlap recaps so genuine multi-day evolutions win.
+                    if mc >= 0.94:
+                        continue
+                    dup_discount = 0.55 if mc > 0.88 else 1.0
                     score_bridge = dup_discount * (0.45 * idf_ov + 0.55 * cont_sim)
                     bridge_raw.append(
                         {
