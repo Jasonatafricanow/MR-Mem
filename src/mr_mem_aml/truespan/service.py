@@ -1656,9 +1656,11 @@ class TrueSpanV41Service:
         spans: list[Span],
         engine_profile: str,
         eff_domain: str,
+        compiler_fn: Callable[[str], str] | None = None,
     ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
         """Run external LLM compiler retries strictly outside ``self._state_lock``."""
-        assert self.compile_fn is not None
+        eff_compiler_fn = compiler_fn if compiler_fn is not None else self.compile_fn
+        assert eff_compiler_fn is not None
         prompt_text = str(prep["prompt"])
         last_err: Exception | None = None
         raw_out = ""
@@ -1675,7 +1677,7 @@ class TrueSpanV41Service:
                 )
             )
             llm_calls += 1
-            raw_out = self.compile_fn(call_prompt)
+            raw_out = eff_compiler_fn(call_prompt)
             try:
                 compiled_sbs, _ = parse_and_lock_window(
                     raw_out,
@@ -4102,7 +4104,13 @@ class TrueSpanV41Service:
             )
             prev_watermark = insp_store.get_discovery_watermark_sb_ids()
             new_active_sbs = [gid for gid in active_sb_ids_snap if gid not in prev_watermark]
-            if not new_active_sbs:
+            prev_stretch_wm = insp_store.get_stretch_consolidation_watermark_sb_ids()
+            need_stretch_consolidation = (
+                self.sleep_llm_fn is not None
+                and len(active_sb_ids_snap) >= 2
+                and any(gid not in prev_stretch_wm for gid in active_sb_ids_snap)
+            )
+            if not new_active_sbs and not need_stretch_consolidation:
                 revalidate_pending_inspirations(
                     insp_store,
                     store_live,
@@ -4117,6 +4125,13 @@ class TrueSpanV41Service:
                     "pending_materials": pending_count,
                     "stale_support_dropped": 0,
                     "stale_stretches_dropped": 0,
+                    "stretch_links_created": 0,
+                    "stretch_pairs_rejected": 0,
+                    "stretch_pairs_sent_to_llm": 0,
+                    "stretch_llm_calls": 0,
+                    "skipped_no_llm": 0,
+                    "sleep_llm_configured": self.sleep_llm_fn is not None,
+                    "sleep_llm_model": self.sleep_llm_model,
                 }
             store_snap = _snapshot_truespan_store(store_live)
             pre_vecs: dict[str, np.ndarray] = {}
@@ -4128,16 +4143,18 @@ class TrueSpanV41Service:
                     if bi < len(ro.v_sbs)
                 }
 
-        # Step 2: Stretch extraction, ProjectTree discovery, and external LLM calls outside _state_lock
+        # Step 2: Stretch extraction, link consolidation, ProjectTree discovery, and LLM calls unlocked
         from mr_mem_aml.truespan.stretch import (
             SQLiteStretchStore,
             build_stretches_from_store,
+            consolidate_sleep_stretches,
             extract_stretch_cards,
         )
 
         stretch_repo = SQLiteStretchStore(self.sqlite_path)
         stored_stretches = stretch_repo.load_stretches()
         stored_links = stretch_repo.load_stretch_links()
+        stored_rejected_shas = stretch_repo.load_rejected_pair_shas()
         live_stored = [
             st
             for st in stored_stretches
@@ -4154,10 +4171,52 @@ class TrueSpanV41Service:
             and frozenset(st.member_sb_ids) not in covered_member_sets
         ]
         if fresh:
-            extract_stretch_cards(store_snap, fresh, llm_fn=None)
+            if self.sleep_llm_fn is not None:
+                try:
+                    extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)
+                except Exception as exc:  # noqa: BLE001 — fail-soft to deterministic cards
+                    log.warning(
+                        "sleep extract_stretch_cards LLM failed; falling back to deterministic: %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+                    extract_stretch_cards(store_snap, fresh, llm_fn=None)
+            else:
+                extract_stretch_cards(store_snap, fresh, llm_fn=None)
             effective_stretches = [*live_stored, *fresh]
         else:
             effective_stretches = live_stored
+
+        new_stretch_links = []
+        new_rejected_pairs = []
+        stretch_sent_to_llm = 0
+        stretch_llm_calls = 0
+        stretch_consol_ok = False
+        effective_links = list(stored_links)
+        if self.sleep_llm_fn is not None:
+            if len(effective_stretches) >= 2:
+                try:
+                    consol_res = consolidate_sleep_stretches(
+                        store_snap,
+                        effective_stretches,
+                        self.encode_fn,
+                        llm_fn=self.sleep_llm_fn,
+                        stretch_repo=None,
+                        existing_links=stored_links,
+                        rejected_pair_shas=stored_rejected_shas,
+                    )
+                    new_stretch_links = list(consol_res["new_links"])
+                    new_rejected_pairs = list(consol_res["new_rejected"])
+                    effective_links = list(consol_res["all_links"])
+                    stretch_sent_to_llm = int(consol_res["sent_to_llm_pairs"])
+                    stretch_llm_calls = int(consol_res["llm_calls"])
+                    stretch_consol_ok = True
+                except Exception as exc:  # noqa: BLE001 — fail-soft on sleep stretch consolidation
+                    log.warning(
+                        "sleep consolidate_sleep_stretches failed (fail-soft): %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+            else:
+                stretch_consol_ok = True
 
         project_forest = None
         if store_snap.blocks:
@@ -4171,7 +4230,7 @@ class TrueSpanV41Service:
             store_snap,
             effective_stretches,
             inspiration_store=insp_store,
-            stretch_links=stored_links,
+            stretch_links=effective_links,
             stretch_repo=stretch_repo,
             project_forest=project_forest,
             encode_fn=self.encode_fn,
@@ -4184,10 +4243,21 @@ class TrueSpanV41Service:
             skip_initial_revalidation=True,
         )
 
-        # Step 3: Optimistic H1 revalidation for fresh stretches + pending sweep + watermark update
+        # Step 3: Optimistic H1 revalidation for fresh stretches + stretch links + pending sweep + watermarks
         stale_stretches_dropped = 0
+        validated_new_links = []
+        validated_new_rejected = []
         with self._state_lock:
             live_store_now = self.runtime.store
+            live_valid_stretch_ids: set[str] = set()
+            live_valid_stretch_shas: set[str] = set()
+            for st in live_stored:
+                if st.member_sb_ids and all(
+                    _is_sb_live_canonical(mid, live_store_now, as_of_ep=as_of_ep)[0]
+                    for mid in st.member_sb_ids
+                ):
+                    live_valid_stretch_ids.add(st.stretch_id)
+                    live_valid_stretch_shas.add(st.stretch_sha256)
             if fresh:
                 validated_fresh = []
                 for st in fresh:
@@ -4196,17 +4266,40 @@ class TrueSpanV41Service:
                         for mid in st.member_sb_ids
                     ):
                         validated_fresh.append(st)
+                        live_valid_stretch_ids.add(st.stretch_id)
+                        live_valid_stretch_shas.add(st.stretch_sha256)
                     else:
                         stale_stretches_dropped += 1
                 if validated_fresh:
                     stretch_repo.upsert_stretches(validated_fresh)
+            validated_new_links = [
+                lk
+                for lk in new_stretch_links
+                if lk.stretch_a_id in live_valid_stretch_ids
+                and lk.stretch_b_id in live_valid_stretch_ids
+            ]
+            if validated_new_links:
+                stretch_repo.upsert_stretch_links(validated_new_links)
+            validated_new_rejected = [
+                rp
+                for rp in new_rejected_pairs
+                if rp.stretch_a_sha256 in live_valid_stretch_shas
+                and rp.stretch_b_sha256 in live_valid_stretch_shas
+            ]
+            if validated_new_rejected:
+                stretch_repo.record_rejected_pairs(validated_new_rejected)
             revalidate_pending_inspirations(
                 insp_store,
                 live_store_now,
                 now=eff_now,
                 as_of=as_of,
             )
-            insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
+            if self.sleep_llm_fn is not None:
+                insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
+                if stretch_consol_ok:
+                    insp_store.set_stretch_consolidation_watermark_sb_ids(
+                        active_sb_ids_snap, now=eff_now
+                    )
             pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
 
         funnel = disc.get("funnel") or {}
@@ -4217,6 +4310,12 @@ class TrueSpanV41Service:
             "pending_materials": pending_count,
             "stale_support_dropped": int(funnel.get("stale_support_dropped", 0)),
             "stale_stretches_dropped": stale_stretches_dropped,
+            "stretch_links_created": len(validated_new_links),
+            "stretch_links_total": len(stored_links) + len(validated_new_links),
+            "stretch_pairs_rejected": len(validated_new_rejected),
+            "stretch_pairs_sent_to_llm": stretch_sent_to_llm,
+            "stretch_llm_calls": stretch_llm_calls,
+            "skipped_no_llm": int(funnel.get("skipped_no_llm", 0)),
             "sleep_llm_configured": self.sleep_llm_fn is not None,
             "sleep_llm_model": self.sleep_llm_model,
         }

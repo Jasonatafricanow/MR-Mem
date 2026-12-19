@@ -30,7 +30,7 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
@@ -41,7 +41,12 @@ import numpy as np
 from mr_mem.contracts.compile_profile import CompileProfile, parse_compile_profile
 from mr_mem_aml.truespan.contract import CompiledSB, build_window_prompt
 from mr_mem_aml.truespan.engine import SpanAssetRef, TrueSpanReadout, normalize_span_asset
-from mr_mem_aml.truespan.security import InvalidRequest, redact_pii_text, redact_secrets
+from mr_mem_aml.truespan.security import (
+    InvalidRequest,
+    redact_pii_text,
+    redact_secrets,
+    sanitize_log_text,
+)
 from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 
 log = logging.getLogger(__name__)
@@ -290,6 +295,8 @@ def backfill_missing_span_vectors(
 def _build_deferred_window_prep_locked(
     service: Any,
     job: DeferredCompileJob,
+    *,
+    need_llm_prompt: bool = False,
 ) -> tuple[list[Span], dict[str, Any] | None, list[str], list[str]]:
     """Build compilation context for already-persisted spans (caller holds `_state_lock`)."""
     store = service.runtime.store
@@ -325,11 +332,7 @@ def _build_deferred_window_prep_locked(
             if psp.span_id not in target_sid_set:
                 pending_spans.append(psp)
 
-    can_use_online_llm = (
-        service.compile_fn is not None
-        and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
-    )
-    if not can_use_online_llm:
+    if not need_llm_prompt:
         return target_spans, None, sorted(frontier_ids), sessions_in_batch
 
     service.runtime.compile_profile = job.engine_profile
@@ -395,9 +398,11 @@ def compile_deferred_job(
         noop_sids: set[str] | list[str] = []
         raw_out = ""
         compiler_llm_calls = 0
-        need_online_llm = False
+        chosen_llm_fn: Callable[[str], str] | None = None
+        compiler_used = "deterministic"
         online_prep: dict[str, Any] | None = None
         target_spans: list[Span] = []
+        frontier_ids: list[str] = []
         sessions_in_batch: list[str] = [job.session_id]
 
         with service._state_lock:
@@ -421,20 +426,69 @@ def compile_deferred_job(
                     "compiler_llm_calls": 0,
                 }
 
+            can_use_online_llm = (
+                service.compile_fn is not None
+                and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
+            )
+            can_use_sleep_llm = (
+                allow_deterministic_fallback
+                and getattr(service, "sleep_llm_fn", None) is not None
+            )
+            if can_use_online_llm:
+                chosen_llm_fn = service.compile_fn
+                compiler_used = "online_llm"
+            elif can_use_sleep_llm:
+                chosen_llm_fn = service.sleep_llm_fn
+                compiler_used = "sleep_llm"
+
             target_spans, online_prep, frontier_ids, sessions_in_batch = (
-                _build_deferred_window_prep_locked(service, job)
+                _build_deferred_window_prep_locked(
+                    service,
+                    job,
+                    need_llm_prompt=(chosen_llm_fn is not None),
+                )
             )
             if not target_spans:
                 _remove_pending_job(service.repo, job.window_sha256)
                 return {"status": "noop_no_pending_spans", "touched_ids": [], "compiler_llm_calls": 0}
 
-            can_use_online_llm = (
-                service.compile_fn is not None
-                and getattr(service, "add_fallback_mode", "online_llm") == "online_llm"
-            )
-            if can_use_online_llm:
-                need_online_llm = True
-            elif allow_deterministic_fallback:
+            if chosen_llm_fn is None:
+                if allow_deterministic_fallback:
+                    resolved = parse_compile_profile(
+                        job.compile_profile, default=CompileProfile.COMPANION
+                    )
+                    compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
+                        target_spans,
+                        session_id=job.session_id,
+                        resolved_profile=resolved,
+                        frontier_ids=frontier_ids,
+                        contradicts=list(job.contradicts),
+                        occurred_at_hint=job.occurred_at_hint,
+                        facets=list(job.facets),
+                    )
+                    compiler_used = "deterministic"
+                else:
+                    return {"status": "pending_batch", "touched_ids": [], "compiler_llm_calls": 0}
+
+        if chosen_llm_fn is not None:
+            assert online_prep is not None
+            try:
+                _, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
+                    service._run_online_compiler_unlocked(
+                        prep=online_prep,
+                        spans=target_spans,
+                        engine_profile=job.engine_profile,
+                        eff_domain=job.eff_domain,
+                        compiler_fn=chosen_llm_fn,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 — fail-soft during sleep/batch drain
+                if compiler_used != "sleep_llm" or not allow_deterministic_fallback:
+                    raise
+                log.warning(
+                    "deferred compile sleep_llm failed; falling back to deterministic: %s",
+                    sanitize_log_text(str(exc), limit=200),
+                )
                 resolved = parse_compile_profile(
                     job.compile_profile, default=CompileProfile.COMPANION
                 )
@@ -447,19 +501,7 @@ def compile_deferred_job(
                     occurred_at_hint=job.occurred_at_hint,
                     facets=list(job.facets),
                 )
-            else:
-                return {"status": "pending_batch", "touched_ids": [], "compiler_llm_calls": 0}
-
-        if need_online_llm:
-            assert online_prep is not None
-            _, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
-                service._run_online_compiler_unlocked(
-                    prep=online_prep,
-                    spans=target_spans,
-                    engine_profile=job.engine_profile,
-                    eff_domain=job.eff_domain,
-                )
-            )
+                compiler_used = "deterministic_fallback"
 
         with service._state_lock:
             if getattr(service, "_closed", False):
@@ -515,6 +557,7 @@ def compile_deferred_job(
         "window_id": commit_res["window_id"],
         "touched_ids": list(commit_res["touched_ids"]),
         "compiler_llm_calls": compiler_llm_calls,
+        "compiler_used": compiler_used,
     }
 
 
@@ -668,6 +711,8 @@ def drain_deferred_compile(
 
     pending_jobs = read_pending_deferred_jobs(service.repo)
     compiled_windows = 0
+    compiled_via_llm = 0
+    compiled_via_deterministic = 0
     touched_ids: list[str] = []
     skipped = 0
     for job in pending_jobs:
@@ -679,6 +724,10 @@ def drain_deferred_compile(
         st = res.get("status")
         if st == "compiled":
             compiled_windows += 1
+            if res.get("compiler_used") in ("online_llm", "sleep_llm"):
+                compiled_via_llm += 1
+            else:
+                compiled_via_deterministic += 1
             touched_ids.extend(res.get("touched_ids") or ())
         elif st == "pending_batch":
             skipped += 1
@@ -691,6 +740,8 @@ def drain_deferred_compile(
     return {
         "idle": bool(idle),
         "compiled_windows": compiled_windows,
+        "compiled_via_llm": compiled_via_llm,
+        "compiled_via_deterministic": compiled_via_deterministic,
         "touched_ids": touched_ids,
         "remaining_pending": len(read_pending_deferred_jobs(service.repo)),
         "skipped_no_compiler": skipped,
