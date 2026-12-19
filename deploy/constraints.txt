@@ -14,7 +14,7 @@ numpy==2.5.4
 portalocker==3.2.0
 protobuf==7.36.2
 pydantic==2.14.2
-pydantic-core==2.50.2
+pydantic-core==2.50.5
 pywin32==312; sys_platform == "win32"
 qdrant-client==1.19.0
 typing-extensions==4.16.0
