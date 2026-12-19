@@ -782,32 +782,30 @@ def _make_online_compiler(
     return build_compiler_backend(env)
 
 
-def _make_sleep_llm(
-    env: Mapping[str, str] | None = None,
+def _build_single_sleep_llm(
+    src: Mapping[str, str],
+    *,
+    prefix: str,
 ) -> tuple[Callable[[str], str] | None, str | None]:
-    """Build an independent LLM callable for sleep Phase 2 inspiration discovery.
-
-    Decoupled from ``MR_MEM_TRUESPAN_COMPILER_*`` and never implicitly bound to paid Gemini keys.
-    Supports low-cost OpenAI-compatible endpoints (DeepSeek, DashScope, OpenRouter, local gateway,
-    etc.) via ``MR_MEM_TRUESPAN_SLEEP_LLM_*`` environment variables.
-    """
-    src = os.environ if env is None else env
-    model_spec = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MODEL") or "").strip()
+    """Build a single sleep Phase 2 LLM callable from env vars sharing ``prefix``."""
+    model_spec = (src.get(f"{prefix}MODEL") or "").strip()
     if not model_spec:
         return None, None
 
-    raw_provider = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER") or "").strip().lower()
-    base_url_raw = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_URL") or "").strip().rstrip("/")
+    raw_provider = (src.get(f"{prefix}PROVIDER") or "").strip().lower()
+    base_url_raw = (src.get(f"{prefix}URL") or "").strip().rstrip("/")
     if raw_provider in {"agy_sub", "agy", "agy_cli"}:
         from .compiler_backends import build_compiler_backend
 
         mapped_env = dict(src)
         mapped_env["MR_MEM_TRUESPAN_COMPILER_PROVIDER"] = raw_provider
         mapped_env["MR_MEM_TRUESPAN_COMPILER_MODEL"] = model_spec
-        if (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "").strip():
-            mapped_env["MR_MEM_TRUESPAN_COMPILER_TIMEOUT"] = str(
-                src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT")
-            )
+        raw_to = (
+            (src.get(f"{prefix}TIMEOUT") or "").strip()
+            or (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "").strip()
+        )
+        if raw_to:
+            mapped_env["MR_MEM_TRUESPAN_COMPILER_TIMEOUT"] = raw_to
         return build_compiler_backend(mapped_env)
 
     if not raw_provider:
@@ -830,11 +828,11 @@ def _make_sleep_llm(
     elif raw_provider == "gemini":
         provider = "gemini"
     else:
-        raise ValueError(f"Unsupported MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER: {raw_provider!r}")
+        raise ValueError(f"Unsupported {prefix}PROVIDER: {raw_provider!r}")
 
-    key_env_name = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV") or "").strip()
+    key_env_name = (src.get(f"{prefix}API_KEY_ENV") or "").strip()
     api_key = (
-        (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY") or "").strip()
+        (src.get(f"{prefix}API_KEY") or "").strip()
         or (src.get(key_env_name, "").strip() if key_env_name else "")
     )
     scrub_flag = parse_env_bool(
@@ -848,13 +846,32 @@ def _make_sleep_llm(
         name="MR_MEM_TRUESPAN_REDACT_PII",
     )
     trust_zone = (
-        (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TRUST_ZONE") or "").strip().lower()
+        (src.get(f"{prefix}TRUST_ZONE") or "").strip().lower()
+        or (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TRUST_ZONE") or "").strip().lower()
         or (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower()
         or None
     )
-    timeout = float((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "120").strip())
-    temperature = float((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TEMPERATURE") or "0.0").strip())
-    max_tokens = int((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS") or "4096").strip())
+    timeout = float(
+        (
+            src.get(f"{prefix}TIMEOUT")
+            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT")
+            or "120"
+        ).strip()
+    )
+    temperature = float(
+        (
+            src.get(f"{prefix}TEMPERATURE")
+            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TEMPERATURE")
+            or "0.0"
+        ).strip()
+    )
+    max_tokens = int(
+        (
+            src.get(f"{prefix}MAX_TOKENS")
+            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS")
+            or "4096"
+        ).strip()
+    )
     proxy_url = (
         (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
         or (src.get("HTTPS_PROXY") or "").strip()
@@ -865,12 +882,15 @@ def _make_sleep_llm(
     if provider == "gemini":
         if not api_key:
             raise ValueError(
-                "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL is set for gemini, but sleep LLM API key is missing "
-                "(set MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY or MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV)"
+                f"{prefix}MODEL is set for gemini, but sleep LLM API key is missing "
+                f"(set {prefix}API_KEY or {prefix}API_KEY_ENV)"
             )
         base_url = base_url_raw or "https://generativelanguage.googleapis.com/v1beta"
         api_model, thinking_level = _parse_gemini_model_and_thinking(model_spec)
-        explicit_thinking = (src.get("MR_MEM_TRUESPAN_SLEEP_THINKING_LEVEL") or "").strip().upper()
+        explicit_thinking = (
+            (src.get(f"{prefix}THINKING_LEVEL") or "").strip().upper()
+            or (src.get("MR_MEM_TRUESPAN_SLEEP_THINKING_LEVEL") or "").strip().upper()
+        )
         if explicit_thinking:
             thinking_level = explicit_thinking
 
@@ -930,12 +950,12 @@ def _make_sleep_llm(
 
     if not base_url_raw:
         raise ValueError(
-            "MR_MEM_TRUESPAN_SLEEP_LLM_URL is required for OpenAI-compatible sleep LLM provider"
+            f"{prefix}URL is required for OpenAI-compatible sleep LLM provider"
         )
     if not api_key and (key_env_name or not _is_local_http_url(base_url_raw)):
         raise ValueError(
-            "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL is set, but sleep LLM API key is missing "
-            "(set MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY or MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV)"
+            f"{prefix}MODEL is set, but sleep LLM API key is missing "
+            f"(set {prefix}API_KEY or {prefix}API_KEY_ENV)"
         )
 
     def _sleep_openai(prompt: str) -> str:
@@ -986,6 +1006,45 @@ def _make_sleep_llm(
         return str(content)
 
     return _sleep_openai, model_spec
+
+
+def _make_sleep_llm(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Callable[[str], str] | None, str | None]:
+    """Build an independent LLM callable for sleep Phase 2 inspiration discovery.
+
+    Decoupled from ``MR_MEM_TRUESPAN_COMPILER_*`` and never implicitly bound to paid Gemini keys.
+    Supports low-cost OpenAI-compatible or subscription endpoints via
+    ``MR_MEM_TRUESPAN_SLEEP_LLM_*`` and an optional automatic fallback via
+    ``MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_*``.
+    """
+    src = os.environ if env is None else env
+    primary_fn, primary_model = _build_single_sleep_llm(
+        src, prefix="MR_MEM_TRUESPAN_SLEEP_LLM_"
+    )
+    fallback_fn, fallback_model = _build_single_sleep_llm(
+        src, prefix="MR_MEM_TRUESPAN_SLEEP_LLM_FALLBACK_"
+    )
+    if primary_fn is None and fallback_fn is None:
+        return None, None
+    if primary_fn is None:
+        return fallback_fn, fallback_model
+    if fallback_fn is None:
+        return primary_fn, primary_model
+
+    def _sleep_with_fallback(prompt: str) -> str:
+        try:
+            return primary_fn(prompt)
+        except Exception as exc:
+            log.warning(
+                "Sleep LLM primary (%s) failed (%s); falling back to %s",
+                primary_model,
+                sanitize_log_text(str(exc), limit=200),
+                fallback_model,
+            )
+            return fallback_fn(prompt)
+
+    return _sleep_with_fallback, f"{primary_model} (fallback: {fallback_model})"
 
 
 def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> str:
