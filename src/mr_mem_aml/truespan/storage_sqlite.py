@@ -434,8 +434,24 @@ class SQLiteTrueSpanRepository:
         window_id: str,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         stage_d_siblings: dict[int, set[int]] | None = None,
+        preserve_stage_d_siblings: bool = False,
     ) -> None:
         now = _utc_now_iso()
+        preserved_stage_d: list[tuple[str, str, int, str, str]] = []
+        if preserve_stage_d_siblings and stage_d_siblings is None:
+            preserved_stage_d = [
+                (
+                    str(r["src_id"]),
+                    str(r["dst_id"]),
+                    int(r["edge_ord"]),
+                    str(r["origin"] or "sleep_a4r"),
+                    str(r["created_at"] or now),
+                )
+                for r in conn.execute(
+                    "SELECT src_id, dst_id, edge_ord, origin, created_at "
+                    "FROM governance_edges WHERE edge_kind = 'stage_d_sibling';"
+                ).fetchall()
+            ]
         existing_spans = {
             r["span_id"] for r in conn.execute("SELECT span_id FROM spans;").fetchall()
         }
@@ -564,6 +580,19 @@ class SQLiteTrueSpanRepository:
                                 "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
                                 (src_gid, dst_gid, e_ord, now),
                             )
+        elif preserved_stage_d:
+            valid_stage_d = [
+                row
+                for row in preserved_stage_d
+                if row[0] in store.block_by_id
+                and row[1] in store.block_by_id
+                and row[0] != row[1]
+            ]
+            if valid_stage_d:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, ?, ?);",
+                    valid_stage_d,
+                )
 
         # Refresh token_df incrementally / deterministically
         conn.execute("DELETE FROM token_df;")
@@ -788,10 +817,21 @@ class SQLiteTrueSpanRepository:
 
             conn.execute(
                 """
-                INSERT OR REPLACE INTO semantic_blocks(
+                INSERT INTO semantic_blocks(
                     global_id, sb_ord, session_id, text, timestamp, occurred_at_hint,
                     compile_profile, standing, lifecycle, created_window_id, last_extended_window_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(global_id) DO UPDATE SET
+                    sb_ord = excluded.sb_ord,
+                    session_id = excluded.session_id,
+                    text = excluded.text,
+                    timestamp = excluded.timestamp,
+                    occurred_at_hint = excluded.occurred_at_hint,
+                    compile_profile = excluded.compile_profile,
+                    standing = excluded.standing,
+                    lifecycle = excluded.lifecycle,
+                    created_window_id = excluded.created_window_id,
+                    last_extended_window_id = excluded.last_extended_window_id;
                 """,
                 (
                     b.global_id,
@@ -1176,7 +1216,13 @@ class SQLiteTrueSpanRepository:
                     encode_fn=encode_fn,
                 )
                 if not did_inc:
-                    self._sync_store_to_conn(conn, store, window_id=eff_wid, encode_fn=encode_fn)
+                    self._sync_store_to_conn(
+                        conn,
+                        store,
+                        window_id=eff_wid,
+                        encode_fn=encode_fn,
+                        preserve_stage_d_siblings=True,
+                    )
                 conn.execute("COMMIT;")
                 return {
                     "idempotent_hit": False,

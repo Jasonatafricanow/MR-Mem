@@ -1124,13 +1124,12 @@ class SQLiteInspirationStore:
             finally:
                 conn.close()
 
-    def get_discovery_watermark_sb_ids(self) -> set[str]:
-        """Return the set of active SB global_ids already scanned by sleep inspiration discovery."""
+    def _get_meta_sb_id_set(self, meta_key: str) -> set[str]:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT meta_value FROM inspiration_meta "
-                "WHERE meta_key = 'discovery_active_sb_ids_json';"
+                "SELECT meta_value FROM inspiration_meta WHERE meta_key = ?;",
+                (meta_key,),
             ).fetchone()
             if row is None or not row["meta_value"]:
                 return set()
@@ -1141,13 +1140,13 @@ class SQLiteInspirationStore:
         finally:
             conn.close()
 
-    def set_discovery_watermark_sb_ids(
+    def _set_meta_sb_id_set(
         self,
+        meta_key: str,
         sb_ids: Sequence[str],
         *,
         now: str | datetime | None = None,
     ) -> None:
-        """Persist the latest scanned active SB watermark without touching canonical tables."""
         clean = sorted({str(x).strip() for x in sb_ids if str(x).strip()})
         now_iso = _iso_utc(_utc_now(now))
         with self._write_lock:
@@ -1157,12 +1156,12 @@ class SQLiteInspirationStore:
                 conn.execute(
                     """
                     INSERT INTO inspiration_meta(meta_key, meta_value, updated_at)
-                    VALUES ('discovery_active_sb_ids_json', ?, ?)
+                    VALUES (?, ?, ?)
                     ON CONFLICT(meta_key) DO UPDATE SET
                         meta_value = excluded.meta_value,
                         updated_at = excluded.updated_at;
                     """,
-                    (json.dumps(clean, ensure_ascii=False), now_iso),
+                    (meta_key, json.dumps(clean, ensure_ascii=False), now_iso),
                 )
                 conn.execute("COMMIT;")
             except Exception:
@@ -1171,6 +1170,32 @@ class SQLiteInspirationStore:
                 raise
             finally:
                 conn.close()
+
+    def get_discovery_watermark_sb_ids(self) -> set[str]:
+        """Return the set of active SB global_ids already scanned by sleep inspiration discovery."""
+        return self._get_meta_sb_id_set("discovery_active_sb_ids_json")
+
+    def set_discovery_watermark_sb_ids(
+        self,
+        sb_ids: Sequence[str],
+        *,
+        now: str | datetime | None = None,
+    ) -> None:
+        """Persist the latest scanned active SB watermark without touching canonical tables."""
+        self._set_meta_sb_id_set("discovery_active_sb_ids_json", sb_ids, now=now)
+
+    def get_stretch_consolidation_watermark_sb_ids(self) -> set[str]:
+        """Return the set of active SB global_ids already consolidated for stretch links."""
+        return self._get_meta_sb_id_set("stretch_consolidation_active_sb_ids_json")
+
+    def set_stretch_consolidation_watermark_sb_ids(
+        self,
+        sb_ids: Sequence[str],
+        *,
+        now: str | datetime | None = None,
+    ) -> None:
+        """Persist the latest active SB watermark scanned by sleep stretch consolidation."""
+        self._set_meta_sb_id_set("stretch_consolidation_active_sb_ids_json", sb_ids, now=now)
 
     def record_rejection(self, rej: RejectedInspiration) -> None:
         now_s = rej.rejected_at or _iso_utc(_utc_now())
@@ -2277,6 +2302,7 @@ def discover_sleep_inspirations(
     revalidation_lock: threading.RLock | threading.Lock | None = None,
     live_store_fn: Callable[[], TrueSpanStore] | None = None,
     skip_initial_revalidation: bool = False,
+    allow_deterministic_offline_accept: bool = False,
 ) -> dict[str, Any]:
     """Slow-path sleep/idle inspiration discovery pipeline (0 LLM on query path, 0 writes to spans/sbs).
 
@@ -2481,6 +2507,7 @@ def discover_sleep_inspirations(
     tombstone_refs = 0
     stale_support_dropped = 0
     routine_linear_llm_calls = 0
+    skipped_no_llm = 0
 
     if to_submit:
         # Final defensive assertion: ZERO ROUTINE_LINEAR without dual-live contradicts may ever reach LLM
@@ -2512,13 +2539,17 @@ def discover_sleep_inspirations(
                         "content": str(row.get("content") or "").strip(),
                         "reason": str(row.get("reason") or "").strip(),
                     }
-        else:
+        elif allow_deterministic_offline_accept:
             for cid, cand in batch_items:
                 parsed_by_cid[cid] = {
                     "verdict": "ACCEPT",
                     "content": _deterministic_interpret_candidate(cand, store),
                     "reason": "deterministic_offline_accept",
                 }
+        else:
+            # Fail-closed without poisoning rejected_inspirations: skip until a sleep LLM is available
+            skipped_no_llm = len(batch_items)
+            batch_items = []
 
         def _commit_interpreted_batch() -> None:
             nonlocal llm_accepted, llm_rejected, tombstone_refs, stale_support_dropped
@@ -2644,7 +2675,8 @@ def discover_sleep_inspirations(
             "blocked_by_gate": blocked_counts,
             "h1_to_h3_survivors": len(h1_to_h3_survivors),
             "frontier_selected": len(frontier),
-            "submitted_to_llm": len(to_submit),
+            "submitted_to_llm": 0 if skipped_no_llm else len(to_submit),
+            "skipped_no_llm": skipped_no_llm,
             "llm_calls": llm_calls,
             "llm_accepted": llm_accepted,
             "llm_rejected": llm_rejected,

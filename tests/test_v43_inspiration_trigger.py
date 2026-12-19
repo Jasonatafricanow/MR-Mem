@@ -667,7 +667,7 @@ def test_cohort_root_signature_invariant_when_fourth_session_joins(tmp_path: Pat
     expected_sig = compute_cohort_root_signature(n1, n2, "PT_01", "SILENT_DROP")
     assert g3.pair_sig == g4.pair_sig == expected_sig
 
-    # Also verify Trigger 3 & Trigger 1 fire deterministically in offline mode
+    # Also verify Trigger 3 & Trigger 1 fire deterministically in explicit offline test mode
     insp_store = SQLiteInspirationStore(tmp_path / "cohort.sqlite")
     res = discover_sleep_inspirations(
         store,
@@ -675,6 +675,7 @@ def test_cohort_root_signature_invariant_when_fourth_session_joins(tmp_path: Pat
         inspiration_store=insp_store,
         encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
         llm_fn=None,
+        allow_deterministic_offline_accept=True,
         mode="DREAM",
         now="2026-08-05T00:00:00Z",
     )

@@ -2172,7 +2172,7 @@ def prescreen_stretch_pairs(
 
     dag_comp = _build_dag_components(store)
     stretch_comps = [
-        {dag_comp[mid] for mid in (s.member_sb_ids + s.revises_sb_ids) if mid in dag_comp}
+        {dag_comp[mid] for mid in (*s.member_sb_ids, *s.revises_sb_ids) if mid in dag_comp}
         for s in eligible
     ]
     stretch_sess = [set(s.session_ids) for s in eligible]
@@ -2412,6 +2412,7 @@ def consolidate_sleep_stretches(
     operator_min_cos: float = 0.12,
     bridge_rupture_min_cos: float = 0.10,
     bridge_operator_min_cos: float = 0.10,
+    allow_deterministic_offline: bool = False,
 ) -> dict[str, Any]:
     """Deep-Sleep `Vector-first, LLM-last` Stretch consolidation pipeline.
 
@@ -2449,41 +2450,47 @@ def consolidate_sleep_stretches(
     new_rejected: list[RejectedStretchPair] = []
     now = _utc_now_iso()
     llm_calls = 0
+    skipped_no_llm = 0
 
     if candidates:
         if llm_fn is None:
-            # Deterministic offline verifier for unit tests: accept pairs passing strict joint threshold
-            for cand in candidates:
-                sa: Stretch = cand["stretch_a"]
-                sb: Stretch = cand["stretch_b"]
-                ok = cand["rupture_cos"] >= 0.45 and cand["operator_cos"] >= 0.45
-                if ok:
-                    dk = _max_iso([sa.known_at, sb.known_at])
-                    new_links.append(
-                        StretchLink(
-                            link_id=f"SL_{cand['pair_sha256'][:12]}",
-                            stretch_a_id=sa.stretch_id,
-                            stretch_b_id=sb.stretch_id,
-                            link_kind=cand["link_kind"],
-                            confidence=round(min(0.99, 0.5 * (cand["rupture_cos"] + cand["operator_cos"])), 4),
-                            slot_alignment={
-                                "rupture_cos": cand["rupture_cos"],
-                                "operator_cos": cand["operator_cos"],
-                            },
-                            rationale="deterministic_offline_dual_slot_match",
-                            derived_known_at=dk,
+            if allow_deterministic_offline:
+                # Deterministic offline verifier for unit tests: accept pairs passing strict joint threshold
+                for cand in candidates:
+                    sa: Stretch = cand["stretch_a"]
+                    sb: Stretch = cand["stretch_b"]
+                    ok = cand["rupture_cos"] >= 0.45 and cand["operator_cos"] >= 0.45
+                    if ok:
+                        dk = _max_iso([sa.known_at, sb.known_at])
+                        new_links.append(
+                            StretchLink(
+                                link_id=f"SL_{cand['pair_sha256'][:12]}",
+                                stretch_a_id=sa.stretch_id,
+                                stretch_b_id=sb.stretch_id,
+                                link_kind=cand["link_kind"],
+                                confidence=round(
+                                    min(0.99, 0.5 * (cand["rupture_cos"] + cand["operator_cos"])), 4
+                                ),
+                                slot_alignment={
+                                    "rupture_cos": cand["rupture_cos"],
+                                    "operator_cos": cand["operator_cos"],
+                                },
+                                rationale="deterministic_offline_dual_slot_match",
+                                derived_known_at=dk,
+                            )
                         )
-                    )
-                else:
-                    new_rejected.append(
-                        RejectedStretchPair(
-                            pair_sha256=cand["pair_sha256"],
-                            stretch_a_sha256=sa.stretch_sha256,
-                            stretch_b_sha256=sb.stretch_sha256,
-                            reject_reason="deterministic_offline_below_accept_floor",
-                            checked_at=now,
+                    else:
+                        new_rejected.append(
+                            RejectedStretchPair(
+                                pair_sha256=cand["pair_sha256"],
+                                stretch_a_sha256=sa.stretch_sha256,
+                                stretch_b_sha256=sb.stretch_sha256,
+                                reject_reason="deterministic_offline_below_accept_floor",
+                                checked_at=now,
+                            )
                         )
-                    )
+            else:
+                skipped_no_llm = len(candidates)
         else:
             batches = [
                 candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)
@@ -2556,7 +2563,8 @@ def consolidate_sleep_stretches(
         "new_links": new_links,
         "all_links": all_links,
         "new_rejected": new_rejected,
-        "sent_to_llm_pairs": len(candidates),
+        "sent_to_llm_pairs": 0 if skipped_no_llm else len(candidates),
+        "skipped_no_llm": skipped_no_llm,
         "llm_calls": llm_calls,
         "pre_screen_stats": pre_stats,
     }

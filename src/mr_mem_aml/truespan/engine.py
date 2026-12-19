@@ -669,6 +669,19 @@ class TrueSpanStore:
             added = True
         return added
 
+    def _next_global_id(self) -> str:
+        """Allocate a strictly monotonic collision-free ``N<k>`` ID even after dedup/purge gaps."""
+        max_n = len(self.blocks)
+        for gid in self.block_by_id:
+            if gid.startswith("N") and gid[1:].isdigit():
+                n = int(gid[1:])
+                if n > max_n:
+                    max_n = n
+        nxt = max_n + 1
+        while f"N{nxt}" in self.block_by_id:
+            nxt += 1
+        return f"N{nxt}"
+
     def ingest_window(
         self,
         window_spans: Sequence[Span],
@@ -725,7 +738,7 @@ class TrueSpanStore:
                     delta_spans = sorted(
                         set(cb.spans) - set(existing.spans), key=self._span_key
                     ) or list(cb.spans)
-                    gid = f"N{len(self.blocks) + 1}"
+                    gid = self._next_global_id()
                     local_to_global[cb.id] = gid
                     first_sp = self.span_by_id.get(delta_spans[0]) if delta_spans else None
                     ts = first_sp.timestamp if first_sp else existing.timestamp
@@ -812,7 +825,7 @@ class TrueSpanStore:
                 touched_ids.append(existing.global_id)
                 continue
 
-            gid = f"N{len(self.blocks) + 1}"
+            gid = self._next_global_id()
             local_to_global[cb.id] = gid
             first_sp = self.span_by_id.get(cb.spans[0]) if cb.spans else None
             ts = first_sp.timestamp if first_sp else ""
