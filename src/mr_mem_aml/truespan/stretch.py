@@ -2451,6 +2451,7 @@ def consolidate_sleep_stretches(
     now = _utc_now_iso()
     llm_calls = 0
     skipped_no_llm = 0
+    omitted_pairs = 0
 
     if candidates:
         if llm_fn is None:
@@ -2518,7 +2519,11 @@ def consolidate_sleep_stretches(
                 sa = cand["stretch_a"]
                 sb = cand["stretch_b"]
                 v = all_verdicts.get(cand["pair_id"])
-                if v and v["verdict"] == "ACCEPT" and v["confidence"] >= min_accept_conf:
+                if v is None:
+                    # HTTP 200 truncation or omitted pair_id: skip without poisoning rejected_stretch_pairs
+                    omitted_pairs += 1
+                    continue
+                if v["verdict"] == "ACCEPT" and v["confidence"] >= min_accept_conf:
                     dk = _max_iso([sa.known_at, sb.known_at])
                     new_links.append(
                         StretchLink(
@@ -2535,12 +2540,8 @@ def consolidate_sleep_stretches(
                 else:
                     reason = (
                         v["rationale"]
-                        if v and v.get("rationale")
-                        else (
-                            f"low_confidence:{v['confidence']}"
-                            if v
-                            else "omitted_or_rejected_by_verifier"
-                        )
+                        if v.get("rationale")
+                        else f"low_confidence:{v['confidence']}"
                     )
                     new_rejected.append(
                         RejectedStretchPair(
@@ -2565,6 +2566,7 @@ def consolidate_sleep_stretches(
         "new_rejected": new_rejected,
         "sent_to_llm_pairs": 0 if skipped_no_llm else len(candidates),
         "skipped_no_llm": skipped_no_llm,
+        "omitted_pairs": omitted_pairs,
         "llm_calls": llm_calls,
         "pre_screen_stats": pre_stats,
     }

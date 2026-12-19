@@ -686,6 +686,31 @@ class SQLiteTrueSpanRepository:
                     "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
                     (mean_vec.tobytes(), now),
                 )
+        self._persist_max_sb_num_to_conn(conn, store, now)
+
+    @staticmethod
+    def _persist_max_sb_num_to_conn(
+        conn: sqlite3.Connection, store: TrueSpanStore, now: str
+    ) -> None:
+        row = conn.execute(
+            "SELECT meta_value FROM schema_meta WHERE meta_key = 'max_allocated_sb_num';"
+        ).fetchone()
+        prev_persisted = (
+            int(row["meta_value"]) if (row and str(row["meta_value"] or "").isdigit()) else 0
+        )
+        max_n = max(prev_persisted, int(getattr(store, "max_allocated_sb_num", 0) or 0))
+        for gid in store.block_by_id:
+            if gid.startswith("N") and gid[1:].isdigit():
+                n = int(gid[1:])
+                if n > max_n:
+                    max_n = n
+        if max_n > 0:
+            store.max_allocated_sb_num = max_n
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                "VALUES ('max_allocated_sb_num', ?, NULL, ?);",
+                (str(max_n), now),
+            )
 
     def _sync_incremental_window_to_conn(
         self,
@@ -983,6 +1008,7 @@ class SQLiteTrueSpanRepository:
                     "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
                     (mean_vec.tobytes(), now),
                 )
+        self._persist_max_sb_num_to_conn(conn, store, now)
         return True
 
     def save_sleep_patch(
@@ -1402,6 +1428,22 @@ class SQLiteTrueSpanRepository:
                 elif ek == "stage_d_sibling":
                     stage_d_sibs[id_to_bi[src]].add(id_to_bi[dst])
                     stage_d_sibs[id_to_bi[dst]].add(id_to_bi[src])
+
+            meta_max_row = conn.execute(
+                "SELECT meta_value FROM schema_meta WHERE meta_key = 'max_allocated_sb_num';"
+            ).fetchone()
+            persisted_max = (
+                int(meta_max_row["meta_value"])
+                if (meta_max_row and str(meta_max_row["meta_value"] or "").isdigit())
+                else 0
+            )
+            max_loaded_n = persisted_max
+            for gid in store.block_by_id:
+                if gid.startswith("N") and gid[1:].isdigit():
+                    n = int(gid[1:])
+                    if n > max_loaded_n:
+                        max_loaded_n = n
+            store.max_allocated_sb_num = max_loaded_n
 
             return store, dict(stage_d_sibs)
         finally:

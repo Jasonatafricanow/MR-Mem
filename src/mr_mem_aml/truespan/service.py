@@ -869,7 +869,7 @@ def _build_single_sleep_llm(
         (
             src.get(f"{prefix}MAX_TOKENS")
             or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS")
-            or "4096"
+            or "8192"
         ).strip()
     )
     proxy_url = (
