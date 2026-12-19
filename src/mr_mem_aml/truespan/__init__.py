@@ -62,9 +62,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "segment_single_message": ("mr_mem_aml.truespan.segmenter", "segment_single_message"),
     # service & storage
     "READOUT_PRESETS": ("mr_mem_aml.truespan.service", "READOUT_PRESETS"),
+    "VALID_ADD_FALLBACK_MODES": ("mr_mem_aml.truespan.service", "VALID_ADD_FALLBACK_MODES"),
     "TrueSpanV41Service": ("mr_mem_aml.truespan.service", "TrueSpanV41Service"),
+    "span_content_sha256": ("mr_mem_aml.truespan.service", "span_content_sha256"),
+    "span_dedup_key": ("mr_mem_aml.truespan.service", "span_dedup_key"),
     "SCHEMA_VERSION": ("mr_mem_aml.truespan.storage_sqlite", "SCHEMA_VERSION"),
     "SQLiteTrueSpanRepository": ("mr_mem_aml.truespan.storage_sqlite", "SQLiteTrueSpanRepository"),
+    # zero-LLM migration & duplicate-span cleanup
+    "cleanup_duplicate_spans": ("mr_mem_aml.truespan.migration", "cleanup_duplicate_spans"),
+    "migrate_mrmem_vector_to_truespan": (
+        "mr_mem_aml.truespan.migration",
+        "migrate_mrmem_vector_to_truespan",
+    ),
+    "read_mrmem_vector_entries": ("mr_mem_aml.truespan.migration", "read_mrmem_vector_entries"),
     # v4.3 security, multi-tenant pool, and cascade purge
     "AuditLedger": ("mr_mem_aml.truespan.security", "AuditLedger"),
     "ForbiddenRequest": ("mr_mem_aml.truespan.security", "ForbiddenRequest"),

@@ -1627,9 +1627,8 @@ class SQLiteTrueSpanRepository:
                 cfg.get("canonical_facets", ()), alias_map=cfg.get("facet_alias_map")
             )
             rt.store = store
-            rt.next_msg_idx = int(
-                cfg.get("next_msg_idx") or (max((sp.msg_idx for sp in store.spans), default=0) + 1)
-            )
+            span_floor = max((sp.msg_idx for sp in store.spans), default=0) + 1
+            rt.next_msg_idx = max(int(cfg.get("next_msg_idx") or 0), span_floor)
             rt._last_consolidated_sb_idx = int(cfg.get("last_consolidated_sb_idx", 0))
             rt._cached_stage_d_siblings = stage_d_sibs
             for fr in conn.execute("SELECT * FROM session_frontiers;").fetchall():

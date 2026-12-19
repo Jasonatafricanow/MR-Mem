@@ -1053,10 +1053,15 @@ class DynamicSessionRuntime:
         *,
         reference_timestamp: str | None = None,
         doc_mode: str | None = None,
+        presegmented_spans: Sequence[Span] | None = None,
     ) -> dict[str, Any]:
         """Prepare a concurrent-safe online micro-window compilation prompt with 12-span frontier rollover & 100% static KV header."""
-        spans = presegment_messages(
-            new_messages, start_msg_idx=self.next_msg_idx, doc_mode=doc_mode
+        spans = (
+            list(presegmented_spans)
+            if presegmented_spans is not None
+            else presegment_messages(
+                new_messages, start_msg_idx=self.next_msg_idx, doc_mode=doc_mode
+            )
         )
         sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) if spans else ["S1"]
         frontier_lines: list[str] = []
