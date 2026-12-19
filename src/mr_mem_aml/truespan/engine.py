@@ -637,6 +637,7 @@ class TrueSpanStore:
         self.sealed_span_ids: set[str] = set()
         self.noop_span_ids: set[str] = set()
         self.span_assets: dict[str, list[SpanAssetRef]] = {}
+        self.max_allocated_sb_num: int = 0
 
     @staticmethod
     def _span_key(sid: str) -> tuple[int, int]:
@@ -671,7 +672,7 @@ class TrueSpanStore:
 
     def _next_global_id(self) -> str:
         """Allocate a strictly monotonic collision-free ``N<k>`` ID even after dedup/purge gaps."""
-        max_n = len(self.blocks)
+        max_n = max(len(self.blocks), int(getattr(self, "max_allocated_sb_num", 0) or 0))
         for gid in self.block_by_id:
             if gid.startswith("N") and gid[1:].isdigit():
                 n = int(gid[1:])
@@ -680,6 +681,7 @@ class TrueSpanStore:
         nxt = max_n + 1
         while f"N{nxt}" in self.block_by_id:
             nxt += 1
+        self.max_allocated_sb_num = nxt
         return f"N{nxt}"
 
     def ingest_window(

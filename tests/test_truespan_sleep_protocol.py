@@ -875,3 +875,176 @@ def test_sleep_protocol_excludes_superseded_and_avoids_stretch_id_domino_evictio
         assert prep2["stage"] != "stretch_cards"
     finally:
         svc.close()
+
+
+def test_omitted_ids_under_http_200_never_poison_rejection_ledgers_and_tail_purge_monotonic(
+    tmp_path: Path,
+) -> None:
+    """Verify Review Items 2 & 3a:
+    1. Partial HTTP-200 LLM responses omitting a pair_id/cand_id skip without poisoning negative
+       ledgers (both `consolidate_sleep_stretches` / `discover_sleep_inspirations` and
+       `sleep_commit`).
+    2. Default sleep LLM max_tokens is raised to 8192.
+    3. Hard-purging the tail `N_max` and reloading from SQLite never reuses `N_max`.
+    """
+    import inspect
+
+    from mr_mem_aml.truespan.service import _build_single_sleep_llm
+    from mr_mem_aml.truespan.stretch import consolidate_sleep_stretches
+
+    # 1) Default sleep max_tokens == 8192
+
+    assert '"8192"' in inspect.getsource(_build_single_sleep_llm)
+    fn_none, model_none = _build_single_sleep_llm({}, prefix="MR_MEM_TRUESPAN_SLEEP_LLM_")
+    assert fn_none is None and model_none is None
+
+    db_path = tmp_path / "omit_and_tail.sqlite"
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        sb1 = _inline_add(
+            svc,
+            req_id="om-1",
+            session_id="sess-om-1",
+            text="海港潮汐监测浮标声呐链路探针失真并采用独立回执对账。",
+            ts="2026-12-01T10:00:00Z",
+        )["touched_ids"][0]
+        sb2 = _inline_add(
+            svc,
+            req_id="om-2",
+            session_id="sess-om-2",
+            text="冷链仓储温控清算队列状态码失真并采用独立回执对账。",
+            ts="2026-12-05T10:00:00Z",
+        )["touched_ids"][0]
+        sb3 = _inline_add(
+            svc,
+            req_id="om-3",
+            session_id="sess-om-3",
+            text="矿井通风传感网关状态探针失真并采用独立回执对账。",
+            ts="2026-12-06T10:00:00Z",
+        )["touched_ids"][0]
+        assert (sb1, sb2, sb3) == ("N1", "N2", "N3")
+
+        stretch_repo = SQLiteStretchStore(db_path)
+        stretches = [
+            _make_process_stretch(
+                stretch_id="ST_OM1",
+                sb_id=sb1,
+                session_id="sess-om-1",
+                ts="2026-12-01T10:00:00Z",
+                summary="海港浮标探针失真并采用独立回执对账",
+                rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+                operator="引入下游独立回执对账守卫拦截假健康信号",
+                sha="sha_om_1",
+            ),
+            _make_process_stretch(
+                stretch_id="ST_OM2",
+                sb_id=sb2,
+                session_id="sess-om-2",
+                ts="2026-12-05T10:00:00Z",
+                summary="冷链仓储状态码失真并采用独立回执对账",
+                rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+                operator="引入下游独立回执对账守卫拦截假健康信号",
+                sha="sha_om_2",
+            ),
+            _make_process_stretch(
+                stretch_id="ST_OM3",
+                sb_id=sb3,
+                session_id="sess-om-3",
+                ts="2026-12-06T10:00:00Z",
+                summary="矿井通风探针失真并采用独立回执对账",
+                rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+                operator="引入下游独立回执对账守卫拦截假健康信号",
+                sha="sha_om_3",
+            ),
+        ]
+        stretch_repo.upsert_stretches(stretches)
+
+        # Simulated HTTP 200 truncated response: returns verdict ONLY for P1, omitting P2/P3
+        res_trunc = consolidate_sleep_stretches(
+            svc.runtime.store,
+            stretches,
+            _enc,
+            llm_fn=lambda _p: json.dumps(
+                [
+                    {
+                        "pair_id": "P1",
+                        "verdict": "ACCEPT",
+                        "confidence": 0.9,
+                        "slot_alignment": {},
+                        "rationale": "valid analogy",
+                    }
+                ]
+            ),
+            stretch_repo=None,
+        )
+        assert len(res_trunc["new_links"]) == 1
+        assert res_trunc["omitted_pairs"] >= 1
+        assert res_trunc["new_rejected"] == []
+
+        # Same zero-poisoning check through sleep_protocol.sleep_commit (partial verdicts)
+        prep = svc.sleep_prepare(
+            {"discover_inspirations": True, "run_phase1": False, "now": "2026-12-09T00:00:00Z"}
+        )
+        assert prep["stage"] == "stretch_links"
+        t_sl = prep["tasks"][0]
+        assert len(t_sl["pair_ids"]) >= 2
+        only_first = t_sl["pair_ids"][0]
+        comm = svc.sleep_commit(
+            {
+                "job_id": prep["job_id"],
+                "results": [
+                    {
+                        "task_id": t_sl["task_id"],
+                        "output": [
+                            {
+                                "pair_id": only_first,
+                                "verdict": "ACCEPT",
+                                "confidence": 0.91,
+                                "slot_alignment": {},
+                                "rationale": "only first pair emitted before truncation",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert comm["ok"] is True
+        assert comm["links_created"] == 1
+        assert comm["pairs_omitted"] == len(t_sl["pair_ids"]) - 1
+        assert comm["pairs_rejected"] == 0
+        assert stretch_repo.load_rejected_pair_shas() == set()
+
+        # 3) Tail purge of N3 + reload from SQLite MUST allocate N4 (never reuse N3)
+        svc.purge({"user_id": "jason", "session_id": "sess-om-3"})
+        assert "N3" not in svc.runtime.store.block_by_id
+    finally:
+        svc.close()
+
+    svc2 = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        r_after = _inline_add(
+            svc2,
+            req_id="om-4",
+            session_id="sess-om-4",
+            text="重启后新增条目，不得复用已删除的尾部编号 N3。",
+            ts="2026-12-10T10:00:00Z",
+        )
+        assert r_after["touched_ids"] == ["N4"]
+    finally:
+        svc2.close()

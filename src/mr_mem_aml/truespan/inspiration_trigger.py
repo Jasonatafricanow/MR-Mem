@@ -2508,6 +2508,7 @@ def discover_sleep_inspirations(
     stale_support_dropped = 0
     routine_linear_llm_calls = 0
     skipped_no_llm = 0
+    omitted_candidates = 0
 
     if to_submit:
         # Final defensive assertion: ZERO ROUTINE_LINEAR without dual-live contradicts may ever reach LLM
@@ -2553,6 +2554,7 @@ def discover_sleep_inspirations(
 
         def _commit_interpreted_batch() -> None:
             nonlocal llm_accepted, llm_rejected, tombstone_refs, stale_support_dropped
+            nonlocal omitted_candidates
             commit_store = live_store_fn() if live_store_fn is not None else store
             live_rejected_sigs = (
                 inspiration_store.load_rejected_sigs() if live_store_fn is not None else rejected_sigs
@@ -2564,9 +2566,11 @@ def discover_sleep_inspirations(
             )
             for cid, cand in batch_items:
                 gate = gate_by_cid[cid]
-                verdict_info = parsed_by_cid.get(
-                    cid, {"verdict": "REJECT", "content": "", "reason": "missing_interpreter_verdict"}
-                )
+                if cid not in parsed_by_cid:
+                    # HTTP 200 truncation or omitted cand_id: skip without poisoning negative ledger
+                    omitted_candidates += 1
+                    continue
+                verdict_info = parsed_by_cid[cid]
                 verdict = verdict_info["verdict"]
                 raw_content = verdict_info["content"]
                 if verdict != "ACCEPT" or not raw_content:
@@ -2680,6 +2684,7 @@ def discover_sleep_inspirations(
             "llm_calls": llm_calls,
             "llm_accepted": llm_accepted,
             "llm_rejected": llm_rejected,
+            "omitted_candidates": omitted_candidates,
             "stale_support_dropped": stale_support_dropped,
             "stored_materials": len(created_materials),
             "egress_scrub_leaks": egress_scrub_leaks,

@@ -502,126 +502,128 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
 
         # Stage 4: Inspiration candidate interpretation (H1-H4 gated, 0 LLM pre-filter)
-        mode_norm = insp_mode_raw.upper()
-        eff_cap = MODE_PACKAGE_CAPS[mode_norm]
-        project_forest = (
-            build_emergent_project_trees(
-                store_snap, service.encode_fn, precomputed_sb_vecs=pre_vecs
-            )
-            if store_snap.blocks
-            else None
-        )
-        visible_stretches = [
-            st
-            for st in live_stored
-            if as_of_ep is None
-            or not st.known_at
-            or (_parse_epoch(st.known_at) or 0.0) <= as_of_ep + 1e-6
-        ]
-        visible_links = [
-            lk
-            for lk in stored_links
-            if as_of_ep is None
-            or not lk.derived_known_at
-            or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
-        ]
-        cands_prefix = _discover_prefix_hazard_candidates(
-            store_snap,
-            visible_stretches,
-            service.encode_fn,
-            project_forest=project_forest,
-            as_of_ep=as_of_ep,
-        )
-        cands_cross = _discover_cross_domain_bridge_candidates(
-            visible_stretches,
-            visible_links,
-            project_forest=project_forest,
-        )
-        cands_recur = _discover_recurrence_upgrade_candidates(
-            store_snap,
-            visible_stretches,
-            project_forest=project_forest,
-            as_of_ep=as_of_ep,
-        )
-        raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
-
-        graph_cache = _build_predecessor_graph(store_snap)
-        rejected_sigs = insp_store.load_rejected_sigs()
-        existing_pool_sigs = insp_store.load_active_or_consumed_sigs()
-        rejected_stretch_shas = (
-            insp_store.load_rejected_stretch_pair_shas() | stretch_repo.load_rejected_pair_shas()
-        )
-        h1_to_h3: list[tuple[Any, Any]] = []
-        seen_sigs: set[str] = set()
-        for cand in raw_candidates:
-            g13 = check_inspiration_hard_gates(
-                cand,
-                store_snap,
-                as_of=as_of_clean,
-                _graph_cache=graph_cache,
-            )
-            if not g13.passed or g13.pair_sig in seen_sigs:
-                continue
-            seen_sigs.add(g13.pair_sig)
-            h1_to_h3.append((cand, g13))
-        frontier = _select_balanced_frontier(h1_to_h3, eff_cap)
-        to_submit: list[tuple[Any, Any]] = []
-        for cand, _ in frontier:
-            g_full = check_inspiration_hard_gates(
-                cand,
-                store_snap,
-                as_of=as_of_clean,
-                rejected_sigs=rejected_sigs,
-                rejected_stretch_pair_shas=rejected_stretch_shas,
-                existing_pool_sigs=existing_pool_sigs,
-                _graph_cache=graph_cache,
-            )
-            if g_full.passed:
-                to_submit.append((cand, g_full))
-
         has_new_sbs = any(gid not in prev_insp_wm for gid in active_sb_ids_snap)
         links_just_minted = bool(getattr(service, "_sleep_protocol_links_minted", False))
-        if to_submit and (
+        should_discover = (
             has_new_sbs
             or need_stretch_links
             or links_just_minted
             or bool(req.get("force_scan", False))
-        ):
-            batch_items = [(f"C{i + 1}", cand) for i, (cand, _) in enumerate(to_submit)]
-            gate_by_cid = {f"C{i + 1}": gate for i, (_, gate) in enumerate(to_submit)}
-            cand_by_cid = {cid: cand for cid, cand in batch_items}
-            prompt, _ = _build_interpreter_prompt(batch_items, store=store_snap)
-            expires_iso = _iso_utc(now_dt + timedelta(days=DEFAULT_INSPIRATION_TTL_DAYS))
-            job_id = _store_job(
-                service,
-                {
-                    "stage": "inspirations",
-                    "batch_items": batch_items,
-                    "gate_by_cid": gate_by_cid,
-                    "cand_by_cid": cand_by_cid,
-                    "active_sb_ids_snap": active_sb_ids_snap,
-                    "as_of_clean": as_of_clean,
-                    "as_of_ep": as_of_ep,
-                    "now_dt": now_dt,
-                    "now_iso": _iso_utc(now_dt),
-                    "expires_iso": expires_iso,
-                },
+        )
+        if should_discover:
+            mode_norm = insp_mode_raw.upper()
+            eff_cap = MODE_PACKAGE_CAPS[mode_norm]
+            project_forest = (
+                build_emergent_project_trees(
+                    store_snap, service.encode_fn, precomputed_sb_vecs=pre_vecs
+                )
+                if store_snap.blocks
+                else None
             )
-            return {
-                "ok": True,
-                "stage": "inspirations",
-                "job_id": job_id,
-                "remaining_after_batch": 0,
-                "consolidation": phase1_body.get("consolidation") if phase1_body else None,
-                "tasks": [
+            visible_stretches = [
+                st
+                for st in live_stored
+                if as_of_ep is None
+                or not st.known_at
+                or (_parse_epoch(st.known_at) or 0.0) <= as_of_ep + 1e-6
+            ]
+            visible_links = [
+                lk
+                for lk in stored_links
+                if as_of_ep is None
+                or not lk.derived_known_at
+                or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
+            ]
+            cands_prefix = _discover_prefix_hazard_candidates(
+                store_snap,
+                visible_stretches,
+                service.encode_fn,
+                project_forest=project_forest,
+                as_of_ep=as_of_ep,
+            )
+            cands_cross = _discover_cross_domain_bridge_candidates(
+                visible_stretches,
+                visible_links,
+                project_forest=project_forest,
+            )
+            cands_recur = _discover_recurrence_upgrade_candidates(
+                store_snap,
+                visible_stretches,
+                project_forest=project_forest,
+                as_of_ep=as_of_ep,
+            )
+            raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
+
+            graph_cache = _build_predecessor_graph(store_snap)
+            rejected_sigs = insp_store.load_rejected_sigs()
+            existing_pool_sigs = insp_store.load_active_or_consumed_sigs()
+            rejected_stretch_shas = (
+                insp_store.load_rejected_stretch_pair_shas() | stretch_repo.load_rejected_pair_shas()
+            )
+            h1_to_h3: list[tuple[Any, Any]] = []
+            seen_sigs: set[str] = set()
+            for cand in raw_candidates:
+                g13 = check_inspiration_hard_gates(
+                    cand,
+                    store_snap,
+                    as_of=as_of_clean,
+                    _graph_cache=graph_cache,
+                )
+                if not g13.passed or g13.pair_sig in seen_sigs:
+                    continue
+                seen_sigs.add(g13.pair_sig)
+                h1_to_h3.append((cand, g13))
+            frontier = _select_balanced_frontier(h1_to_h3, eff_cap)
+            to_submit: list[tuple[Any, Any]] = []
+            for cand, _ in frontier:
+                g_full = check_inspiration_hard_gates(
+                    cand,
+                    store_snap,
+                    as_of=as_of_clean,
+                    rejected_sigs=rejected_sigs,
+                    rejected_stretch_pair_shas=rejected_stretch_shas,
+                    existing_pool_sigs=existing_pool_sigs,
+                    _graph_cache=graph_cache,
+                )
+                if g_full.passed:
+                    to_submit.append((cand, g_full))
+
+            if to_submit:
+                batch_items = [(f"C{i + 1}", cand) for i, (cand, _) in enumerate(to_submit)]
+                gate_by_cid = {f"C{i + 1}": gate for i, (_, gate) in enumerate(to_submit)}
+                cand_by_cid = {cid: cand for cid, cand in batch_items}
+                prompt, _ = _build_interpreter_prompt(batch_items, store=store_snap)
+                expires_iso = _iso_utc(now_dt + timedelta(days=DEFAULT_INSPIRATION_TTL_DAYS))
+                job_id = _store_job(
+                    service,
                     {
-                        "task_id": "INSP1",
-                        "kind": "inspirations",
-                        "cand_ids": [cid for cid, _ in batch_items],
-                        "prompt": prompt,
-                    }
-                ],
-            }
+                        "stage": "inspirations",
+                        "batch_items": batch_items,
+                        "gate_by_cid": gate_by_cid,
+                        "cand_by_cid": cand_by_cid,
+                        "active_sb_ids_snap": active_sb_ids_snap,
+                        "as_of_clean": as_of_clean,
+                        "as_of_ep": as_of_ep,
+                        "now_dt": now_dt,
+                        "now_iso": _iso_utc(now_dt),
+                        "expires_iso": expires_iso,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "stage": "inspirations",
+                    "job_id": job_id,
+                    "remaining_after_batch": 0,
+                    "consolidation": phase1_body.get("consolidation") if phase1_body else None,
+                    "tasks": [
+                        {
+                            "task_id": "INSP1",
+                            "kind": "inspirations",
+                            "cand_ids": [cid for cid, _ in batch_items],
+                            "prompt": prompt,
+                        }
+                    ],
+                }
 
         # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
         service._sleep_protocol_links_minted = False
@@ -931,11 +933,16 @@ def _commit_stretch_links(
 
     new_links: list[StretchLink] = []
     new_rejected: list[RejectedStretchPair] = []
+    omitted_pairs = 0
     for cand in all_cands:
         sa: Stretch = cand["stretch_a"]
         sb: Stretch = cand["stretch_b"]
         v = all_verdicts.get(str(cand["pair_id"]))
-        if v and v["verdict"] == "ACCEPT" and v["confidence"] >= _MIN_LINK_ACCEPT_CONF:
+        if v is None:
+            # Partial output / omitted pair_id: skip without poisoning rejected_stretch_pairs
+            omitted_pairs += 1
+            continue
+        if v["verdict"] == "ACCEPT" and v["confidence"] >= _MIN_LINK_ACCEPT_CONF:
             dk = _max_iso([sa.known_at, sb.known_at])
             new_links.append(
                 StretchLink(
@@ -952,12 +959,8 @@ def _commit_stretch_links(
         else:
             reason = (
                 v["rationale"]
-                if v and v.get("rationale")
-                else (
-                    f"low_confidence:{v['confidence']}"
-                    if v
-                    else "omitted_or_rejected_by_specialist"
-                )
+                if v.get("rationale")
+                else f"low_confidence:{v['confidence']}"
             )
             new_rejected.append(
                 RejectedStretchPair(
@@ -999,6 +1002,7 @@ def _commit_stretch_links(
         "stage": "stretch_links",
         "links_created": len(val_links),
         "pairs_rejected": len(val_rej),
+        "pairs_omitted": omitted_pairs,
         "watermark_advanced": all_cands_exhausted,
         "next_action": "call_sleep_prepare",
     }
@@ -1049,6 +1053,7 @@ def _commit_inspirations(
 
     accepted = 0
     rejected = 0
+    omitted = 0
     stale_dropped = 0
     with service._state_lock:
         insp_store = service.get_inspiration_store()
@@ -1057,9 +1062,11 @@ def _commit_inspirations(
         live_pool = insp_store.load_active_or_consumed_sigs()
         for cid, cand in batch_items:
             gate = gate_by_cid[cid]
-            verdict_info = parsed_by_cid.get(
-                cid, {"verdict": "REJECT", "content": "", "reason": "missing_specialist_verdict"}
-            )
+            if cid not in parsed_by_cid:
+                # Partial output / omitted cand_id: skip without poisoning rejected_inspirations
+                omitted += 1
+                continue
+            verdict_info = parsed_by_cid[cid]
             if verdict_info["verdict"] != "ACCEPT" or not verdict_info["content"]:
                 rejected += 1
                 insp_store.record_rejection(
@@ -1109,6 +1116,7 @@ def _commit_inspirations(
         "stage": "inspirations",
         "discovered_materials": accepted,
         "rejected_candidates": rejected,
+        "omitted_candidates": omitted,
         "stale_support_dropped": stale_dropped,
         "pending_materials": pending_count,
         "next_action": "call_sleep_prepare",
