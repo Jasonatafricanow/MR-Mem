@@ -119,6 +119,97 @@ DEFAULT_STANDING_MAX_CHARS: int = 1200
 DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
 DEFAULT_TIME_WINDOW_MAX_SPANS: int = 200
 VALID_OVERVIEW_MODES: frozenset[str] = frozenset({"auto", "always", "off"})
+VALID_ADD_FALLBACK_MODES: tuple[str, ...] = ("deterministic", "online_llm")
+_UNSET: Any = object()
+
+
+def span_content_sha256(text: str) -> str:
+    """Canonical SHA-256 of normalized span text for (session_id, role, content_sha256) dedup."""
+    normalized = (text or "").replace("\r\n", "\n").strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def span_dedup_key(session_id: str, role: str, text: str) -> tuple[str, str, str]:
+    """Build canonical span-level incremental deduplication key."""
+    return (
+        str(session_id or "").strip(),
+        str(role or "").strip(),
+        span_content_sha256(text),
+    )
+
+
+def _renumber_spans(spans: Sequence[Span], *, start_msg_idx: int) -> list[Span]:
+    """Renumber surviving spans contiguously from ``start_msg_idx`` while preserving message grouping."""
+    if not spans:
+        return []
+    out: list[Span] = []
+    cur_orig_msg_idx: int | None = None
+    next_midx = int(start_msg_idx) - 1
+    part_idx = 0
+    for sp in spans:
+        if sp.msg_idx != cur_orig_msg_idx:
+            cur_orig_msg_idx = sp.msg_idx
+            next_midx += 1
+            part_idx = 1
+        else:
+            part_idx += 1
+        msg_id = f"M{next_midx}"
+        out.append(
+            dc_replace(
+                sp,
+                span_id=f"{msg_id}.{part_idx}",
+                msg_id=msg_id,
+                msg_idx=next_midx,
+                part_idx=part_idx,
+            )
+        )
+    return out
+
+
+def _is_local_http_url(url: str) -> bool:
+    """Return True when ``url`` points to a loopback or private container/LAN HTTP endpoint."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").strip().lower()
+    if host in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}:
+        return True
+    return host.startswith(("172.", "10.", "192.168."))
+
+
+def _resolve_add_fallback_mode(
+    mode: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    explicit_compile_fn: bool = False,
+) -> str:
+    """Resolve `/v1/memory/add` no-inline fallback policy (`deterministic` by default for env/prod)."""
+    if mode is not None:
+        norm = str(mode).strip().lower()
+        if norm not in VALID_ADD_FALLBACK_MODES:
+            raise ValueError(
+                f"add_fallback_mode must be one of {VALID_ADD_FALLBACK_MODES}, got {mode!r}"
+            )
+        return norm
+    src = os.environ if env is None else env
+    raw_mode = (src.get("MR_MEM_TRUESPAN_ADD_FALLBACK_MODE") or "").strip().lower()
+    if raw_mode:
+        if raw_mode not in VALID_ADD_FALLBACK_MODES:
+            raise ValueError(
+                "MR_MEM_TRUESPAN_ADD_FALLBACK_MODE must be one of "
+                f"{VALID_ADD_FALLBACK_MODES}, got {raw_mode!r}"
+            )
+        return raw_mode
+    raw_allow = src.get("MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK")
+    if raw_allow is not None and str(raw_allow).strip():
+        allow = parse_env_bool(
+            raw_allow,
+            default=False,
+            name="MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK",
+        )
+        return "online_llm" if allow else "deterministic"
+    if explicit_compile_fn:
+        return "online_llm"
+    return "deterministic"
 
 _FORGET_DIRECTIVE_GUARD_RE = FORGET_DIRECTIVE_GUARD_RE
 
@@ -690,6 +781,212 @@ def _make_online_compiler(
     return build_compiler_backend(env)
 
 
+def _make_sleep_llm(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Callable[[str], str] | None, str | None]:
+    """Build an independent LLM callable for sleep Phase 2 inspiration discovery.
+
+    Decoupled from ``MR_MEM_TRUESPAN_COMPILER_*`` and never implicitly bound to paid Gemini keys.
+    Supports low-cost OpenAI-compatible endpoints (DeepSeek, DashScope, OpenRouter, local gateway,
+    etc.) via ``MR_MEM_TRUESPAN_SLEEP_LLM_*`` environment variables.
+    """
+    src = os.environ if env is None else env
+    model_spec = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MODEL") or "").strip()
+    if not model_spec:
+        return None, None
+
+    raw_provider = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER") or "").strip().lower()
+    base_url_raw = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_URL") or "").strip().rstrip("/")
+    if raw_provider in {"agy_sub", "agy", "agy_cli"}:
+        from .compiler_backends import build_compiler_backend
+
+        mapped_env = dict(src)
+        mapped_env["MR_MEM_TRUESPAN_COMPILER_PROVIDER"] = raw_provider
+        mapped_env["MR_MEM_TRUESPAN_COMPILER_MODEL"] = model_spec
+        if (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "").strip():
+            mapped_env["MR_MEM_TRUESPAN_COMPILER_TIMEOUT"] = str(
+                src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT")
+            )
+        return build_compiler_backend(mapped_env)
+
+    if not raw_provider:
+        if base_url_raw:
+            provider = "openai"
+        elif model_spec.lower().startswith("gemini"):
+            provider = "gemini"
+        else:
+            provider = "openai"
+    elif raw_provider in {
+        "openai",
+        "openai_compatible",
+        "deepseek",
+        "dashscope",
+        "openrouter",
+        "siliconflow",
+        "local",
+    }:
+        provider = "openai"
+    elif raw_provider == "gemini":
+        provider = "gemini"
+    else:
+        raise ValueError(f"Unsupported MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER: {raw_provider!r}")
+
+    key_env_name = (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV") or "").strip()
+    api_key = (
+        (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY") or "").strip()
+        or (src.get(key_env_name, "").strip() if key_env_name else "")
+    )
+    scrub_flag = parse_env_bool(
+        src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS"),
+        default=True,
+        name="MR_MEM_TRUESPAN_SCRUB_EGRESS",
+    )
+    redact_pii = parse_env_bool(
+        src.get("MR_MEM_TRUESPAN_REDACT_PII"),
+        default=True,
+        name="MR_MEM_TRUESPAN_REDACT_PII",
+    )
+    trust_zone = (
+        (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TRUST_ZONE") or "").strip().lower()
+        or (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower()
+        or None
+    )
+    timeout = float((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "120").strip())
+    temperature = float((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TEMPERATURE") or "0.0").strip())
+    max_tokens = int((src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS") or "4096").strip())
+    proxy_url = (
+        (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
+        or (src.get("HTTPS_PROXY") or "").strip()
+        or (src.get("https_proxy") or "").strip()
+        or None
+    )
+
+    if provider == "gemini":
+        if not api_key:
+            raise ValueError(
+                "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL is set for gemini, but sleep LLM API key is missing "
+                "(set MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY or MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV)"
+            )
+        base_url = base_url_raw or "https://generativelanguage.googleapis.com/v1beta"
+        api_model, thinking_level = _parse_gemini_model_and_thinking(model_spec)
+        explicit_thinking = (src.get("MR_MEM_TRUESPAN_SLEEP_THINKING_LEVEL") or "").strip().upper()
+        if explicit_thinking:
+            thinking_level = explicit_thinking
+
+        def _sleep_gemini(prompt: str) -> str:
+            import httpx
+
+            static_prefix, dynamic_footer = _split_prompt_for_egress(
+                prompt,
+                scrub_egress=scrub_flag,
+                redact_pii=redact_pii,
+                base_url=base_url,
+                trust_zone=trust_zone,
+            )
+            gen_cfg: dict[str, Any] = {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            }
+            if thinking_level:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+            body: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": [{"text": dynamic_footer}]}],
+                "generationConfig": gen_cfg,
+            }
+            if static_prefix:
+                body["systemInstruction"] = {"parts": [{"text": static_prefix}]}
+            url = f"{base_url}/models/{api_model}:generateContent"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            }
+            client_kwargs: dict[str, Any] = {"timeout": timeout}
+            if proxy_url and not _is_local_http_url(base_url):
+                client_kwargs["proxy"] = proxy_url
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.post(url, headers=headers, json=body)
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"Sleep Gemini LLM HTTP {resp.status_code}: "
+                        f"{sanitize_log_text(resp.text, limit=300)}"
+                    )
+                data = resp.json()
+            parts = (
+                (data.get("candidates") or [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            )
+            out_chunks = [
+                str(p["text"])
+                for p in parts
+                if isinstance(p, dict) and "text" in p and not p.get("thought")
+            ]
+            if not out_chunks:
+                raise RuntimeError("Sleep Gemini LLM returned empty text")
+            return "".join(out_chunks)
+
+        return _sleep_gemini, model_spec
+
+    if not base_url_raw:
+        raise ValueError(
+            "MR_MEM_TRUESPAN_SLEEP_LLM_URL is required for OpenAI-compatible sleep LLM provider"
+        )
+    if not api_key and (key_env_name or not _is_local_http_url(base_url_raw)):
+        raise ValueError(
+            "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL is set, but sleep LLM API key is missing "
+            "(set MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY or MR_MEM_TRUESPAN_SLEEP_LLM_API_KEY_ENV)"
+        )
+
+    def _sleep_openai(prompt: str) -> str:
+        import httpx
+
+        static_prefix, dynamic_footer = _split_prompt_for_egress(
+            prompt,
+            scrub_egress=scrub_flag,
+            redact_pii=redact_pii,
+            base_url=base_url_raw,
+            trust_zone=trust_zone,
+        )
+        msgs: list[dict[str, str]] = []
+        if static_prefix:
+            msgs.append({"role": "system", "content": static_prefix})
+        msgs.append({"role": "user", "content": dynamic_footer})
+        url = (
+            base_url_raw
+            if base_url_raw.endswith("/chat/completions")
+            else f"{base_url_raw}/chat/completions"
+        )
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if proxy_url and not _is_local_http_url(base_url_raw):
+            client_kwargs["proxy"] = proxy_url
+        with httpx.Client(**client_kwargs) as client:
+            resp = client.post(
+                url,
+                headers=headers,
+                json={
+                    "model": model_spec,
+                    "messages": msgs,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Sleep OpenAI LLM HTTP {resp.status_code}: "
+                    f"{sanitize_log_text(resp.text, limit=300)}"
+                )
+            data = resp.json()
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if not str(content).strip():
+            raise RuntimeError("Sleep OpenAI LLM returned empty content")
+        return str(content)
+
+    return _sleep_openai, model_spec
+
+
 def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> str:
     """Create a contract-valid, number-scrubbed atomic SB summary when running zero-key."""
     user_texts = [sp.full_text.strip() for sp in spans if sp.role == "user" and sp.full_text.strip()]
@@ -789,6 +1086,10 @@ class TrueSpanV41Service:
         vector_dim: int = 512,
         compile_fn: Callable[[str], str] | None = None,
         compiler_model: str | None = None,
+        add_fallback_mode: str | None = None,
+        sleep_llm_fn: Callable[[str], str] | None = _UNSET,
+        sleep_llm_model: str | None = None,
+        span_dedup_enabled: bool | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
         max_spans_per_sb: int = 16,
@@ -836,6 +1137,7 @@ class TrueSpanV41Service:
             return raw_encode_fn(texts)
 
         self.encode_fn = _counted_encode
+        explicit_compile_fn = compile_fn is not None
         if compile_fn is None:
             env_compile_fn, env_compiler_model = _make_online_compiler()
             self.compile_fn = env_compile_fn
@@ -843,6 +1145,34 @@ class TrueSpanV41Service:
         else:
             self.compile_fn = compile_fn
             self.compiler_model = compiler_model or "custom-compiler"
+        self.add_fallback_mode: str = _resolve_add_fallback_mode(
+            add_fallback_mode,
+            explicit_compile_fn=explicit_compile_fn,
+        )
+        if sleep_llm_fn is _UNSET:
+            env_sleep_fn, env_sleep_model = _make_sleep_llm()
+            if env_sleep_fn is not None:
+                self.sleep_llm_fn: Callable[[str], str] | None = env_sleep_fn
+                self.sleep_llm_model: str | None = sleep_llm_model or env_sleep_model
+            elif explicit_compile_fn:
+                self.sleep_llm_fn = self.compile_fn
+                self.sleep_llm_model = sleep_llm_model or self.compiler_model
+            else:
+                self.sleep_llm_fn = None
+                self.sleep_llm_model = sleep_llm_model
+        else:
+            self.sleep_llm_fn = sleep_llm_fn
+            self.sleep_llm_model = (
+                (sleep_llm_model or "custom-sleep-llm") if sleep_llm_fn is not None else None
+            )
+        if span_dedup_enabled is None:
+            self.span_dedup_enabled: bool = parse_env_bool(
+                os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
+                default=True,
+                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
+            )
+        else:
+            self.span_dedup_enabled = bool(span_dedup_enabled)
         if decision_filter is _UNSET_DECISION_FILTER:
             self.decision_filter: GeminiDecisionFilter | None = GeminiDecisionFilter.from_env(
                 privacy=self.privacy
@@ -874,6 +1204,9 @@ class TrueSpanV41Service:
         self._proposal_telemetry: dict[str, Any] = {
             "total_adds": 0,
             "idempotent_hits": 0,
+            "span_dedup_hits": 0,
+            "span_dedup_partial_hits": 0,
+            "deduped_spans_total": 0,
             "body_inline_zero_llm": 0,
             "body_inline_repaired_zero_llm": 0,
             "compiler_fallback": 0,
@@ -885,6 +1218,43 @@ class TrueSpanV41Service:
         self._deferred_compile_queue: Any | None = None
         self._in_flight_max_msg_idx: int = 0
         self._closed: bool = False
+        self._span_dedup_index: dict[tuple[str, str, str], str] = {}
+        self._span_dedup_index_sig: tuple[int, str, str] | None = None
+
+    def _invalidate_span_dedup_index_locked(self) -> None:
+        self._span_dedup_index.clear()
+        self._span_dedup_index_sig = None
+
+    def _get_span_dedup_index_locked(self) -> dict[tuple[str, str, str], str]:
+        spans = self.runtime.store.spans
+        sig = (
+            len(spans),
+            spans[0].span_id if spans else "",
+            spans[-1].span_id if spans else "",
+        )
+        if self._span_dedup_index_sig != sig:
+            idx: dict[tuple[str, str, str], str] = {}
+            for sp in spans:
+                key = span_dedup_key(sp.session_id, sp.role, sp.full_text)
+                if key not in idx:
+                    idx[key] = sp.span_id
+            self._span_dedup_index = idx
+            self._span_dedup_index_sig = sig
+        return self._span_dedup_index
+
+    def _register_spans_in_dedup_index_locked(self, committed_spans: Sequence[Span]) -> None:
+        if self._span_dedup_index_sig is None:
+            return
+        for sp in committed_spans:
+            key = span_dedup_key(sp.session_id, sp.role, sp.full_text)
+            if key not in self._span_dedup_index:
+                self._span_dedup_index[key] = sp.span_id
+        spans = self.runtime.store.spans
+        self._span_dedup_index_sig = (
+            len(spans),
+            spans[0].span_id if spans else "",
+            spans[-1].span_id if spans else "",
+        )
 
     def get_inspiration_store(self) -> SQLiteInspirationStore:
         """Lazily initialize derived SQLite inspiration pool & negative ledger on the same WAL DB."""
@@ -937,6 +1307,10 @@ class TrueSpanV41Service:
         scope_compile_profiles: Mapping[str, str] | None = None,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         compile_fn: Callable[[str], str] | None = None,
+        add_fallback_mode: str | None = None,
+        sleep_llm_fn: Callable[[str], str] | None = _UNSET,
+        sleep_llm_model: str | None = None,
+        span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
@@ -977,6 +1351,30 @@ class TrueSpanV41Service:
             resolved_compile = compile_fn
             resolved_compiler_model = None
 
+        eff_fallback_mode = _resolve_add_fallback_mode(
+            add_fallback_mode,
+            env=src,
+            explicit_compile_fn=(compile_fn is not None),
+        )
+        if sleep_llm_fn is _UNSET:
+            resolved_sleep_fn, resolved_sleep_model = _make_sleep_llm(src)
+            if resolved_sleep_fn is None and compile_fn is not None:
+                resolved_sleep_fn = compile_fn
+                resolved_sleep_model = sleep_llm_model or "custom-compiler"
+        else:
+            resolved_sleep_fn = sleep_llm_fn
+            resolved_sleep_model = sleep_llm_model
+
+        eff_span_dedup = (
+            bool(span_dedup_enabled)
+            if span_dedup_enabled is not None
+            else parse_env_bool(
+                src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
+                default=True,
+                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
+            )
+        )
+
         eff_privacy = (
             privacy
             if isinstance(privacy, PrivacyPolicy)
@@ -997,6 +1395,10 @@ class TrueSpanV41Service:
             vector_dim=resolved_dim,
             compile_fn=resolved_compile,
             compiler_model=resolved_compiler_model,
+            add_fallback_mode=eff_fallback_mode,
+            sleep_llm_fn=resolved_sleep_fn,
+            sleep_llm_model=sleep_llm_model or resolved_sleep_model,
+            span_dedup_enabled=eff_span_dedup,
             privacy=eff_privacy,
             audit_ledger=audit_ledger,
             decision_filter=eff_decision,
@@ -1607,6 +2009,8 @@ class TrueSpanV41Service:
             fallback_violations: list[str] = []
             repaired_block_ids: list[str] = []
             spans: list[Span] = []
+            deduped_span_count = 0
+            deduped_existing_span_ids: list[str] = []
 
             with self._state_lock:
                 self._proposal_telemetry["total_adds"] += 1
@@ -1639,6 +2043,7 @@ class TrueSpanV41Service:
                         "span_count": int(row["span_count"]),
                         "span_ids": rep_sids,
                         "msg_range": rep_msg_range,
+                        "deduped_span_count": 0,
                         "touched_ids": json.loads(row["touched_sb_ids_json"]),
                     }
 
@@ -1651,6 +2056,91 @@ class TrueSpanV41Service:
                         sk = explicit_sk.get(rel_idx)
                         adjusted.append(dc_replace(sp, source_kind=sk) if sk else sp)
                     spans = adjusted
+
+                skip_span_dedup = bool(payload.get("skip_span_dedup", False))
+                if self.span_dedup_enabled and not skip_span_dedup and spans:
+                    existing_dedup = self._get_span_dedup_index_locked()
+                    seen_in_batch: set[tuple[str, str, str]] = set()
+                    kept_raw: list[Span] = []
+                    for sp in spans:
+                        dkey = span_dedup_key(sp.session_id, sp.role, sp.full_text)
+                        existing_sid = existing_dedup.get(dkey)
+                        if existing_sid is not None:
+                            deduped_span_count += 1
+                            if existing_sid not in deduped_existing_span_ids:
+                                deduped_existing_span_ids.append(existing_sid)
+                            continue
+                        if dkey in seen_in_batch:
+                            deduped_span_count += 1
+                            continue
+                        seen_in_batch.add(dkey)
+                        kept_raw.append(sp)
+
+                    if deduped_span_count > 0:
+                        self._proposal_telemetry["deduped_spans_total"] += deduped_span_count
+                        if not kept_raw:
+                            self._proposal_telemetry["span_dedup_hits"] += 1
+                            self._proposal_telemetry["idempotent_hits"] += 1
+                            consumed_insp_ids, dismissed_insp_ids = (
+                                self._extract_inspiration_settlement_ids(inline_proposal, payload)
+                            )
+                            insp_settlement: dict[str, Any] | None = None
+                            if consumed_insp_ids or dismissed_insp_ids:
+                                insp_store = self.get_inspiration_store()
+                                dismissed_set = set(dismissed_insp_ids)
+                                settled_dismissed = [
+                                    settle_inspiration_feedback(
+                                        insp_store,
+                                        mid,
+                                        "DISMISSED",
+                                        reason="turn_proposal_dismissed",
+                                        store=self.runtime.store,
+                                    )
+                                    for mid in dismissed_insp_ids
+                                ]
+                                settled_consumed = [
+                                    settle_inspiration_feedback(
+                                        insp_store,
+                                        mid,
+                                        "CONSUMED",
+                                        reason="turn_proposal_consumed",
+                                    )
+                                    for mid in consumed_insp_ids
+                                    if mid not in dismissed_set
+                                ]
+                                insp_settlement = {
+                                    "consumed": settled_consumed,
+                                    "dismissed": settled_dismissed,
+                                }
+                            skip_resp: dict[str, Any] = {
+                                "status": "duplicate_replayed",
+                                "idempotent_hit": True,
+                                "span_dedup_hit": True,
+                                "deduped_span_count": deduped_span_count,
+                                "deduped_existing_span_ids": deduped_existing_span_ids,
+                                "engine_mode": "truespan_v41",
+                                "compiler_used": "none",
+                                "admission_path": "span_dedup_skip",
+                                "compiler_llm_calls": 0,
+                                "fallback_reason": None,
+                                "user_id": user_id,
+                                "session_id": session_id,
+                                "compile_profile": resolved.value,
+                                "window_id": "",
+                                "window_sha256": win_sha,
+                                "span_count": 0,
+                                "touched_ids": [],
+                                "active_sbs_total": sum(
+                                    1
+                                    for b in self.runtime.store.blocks
+                                    if b.lifecycle == "active"
+                                ),
+                            }
+                            if insp_settlement is not None:
+                                skip_resp["inspiration_settlement"] = insp_settlement
+                            return skip_resp
+                        self._proposal_telemetry["span_dedup_partial_hits"] += 1
+                        spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
 
                 sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
                 frontier_ids_set: set[str] = set()
@@ -1719,23 +2209,16 @@ class TrueSpanV41Service:
                         fallback_violations = list(adm.violations)
                         self._proposal_telemetry["compiler_fallback"] += 1
                         self._record_fallback_reason(fallback_reason)
-                        if self.compile_fn is not None:
+                        if self.add_fallback_mode == "online_llm" and self.compile_fn is not None:
                             compiler_used = "online_llm"
                             self.runtime.compile_profile = engine_profile
                             self.runtime.domain = eff_domain
                             online_prep = self.runtime.prepare_micro_window(
-                                messages, doc_mode=doc_mode
+                                messages,
+                                doc_mode=doc_mode,
+                                presegmented_spans=spans,
                             )
                             spans = list(online_prep["spans"])
-                            if explicit_sk:
-                                spans = [
-                                    dc_replace(
-                                        sp, source_kind=explicit_sk[sp.msg_idx - start_idx]
-                                    )
-                                    if (sp.msg_idx - start_idx) in explicit_sk
-                                    else sp
-                                    for sp in spans
-                                ]
                             need_online_llm = True
                             self._in_flight_max_msg_idx = max(
                                 self._in_flight_max_msg_idx,
@@ -1822,6 +2305,7 @@ class TrueSpanV41Service:
                     span_assets=span_assets_by_sid or None,
                 )
                 if spans:
+                    self._register_spans_in_dedup_index_locked(spans)
                     with self.repo.write_transaction() as scope_conn:
                         s_idx = self.repo.read_scope_index(scope_conn)
                         for sp in spans:
@@ -1892,6 +2376,7 @@ class TrueSpanV41Service:
                     "span_count": len(spans),
                     "span_ids": [sp.span_id for sp in spans],
                     "msg_range": [spans[0].msg_id, spans[-1].msg_id] if spans else [],
+                    "deduped_span_count": deduped_span_count,
                     "source_kinds": [sp.source_kind for sp in spans],
                     "touched_ids": commit_res["touched_ids"],
                     "active_sbs_total": sum(
@@ -1909,6 +2394,10 @@ class TrueSpanV41Service:
                 ]
                 if orig_sk_meta:
                     resp["source_kind_metadata"] = orig_sk_meta
+                if deduped_span_count > 0:
+                    resp["span_dedup_partial"] = True
+                    if deduped_existing_span_ids:
+                        resp["deduped_existing_span_ids"] = deduped_existing_span_ids
                 if repaired_block_ids:
                     resp["repaired_block_ids"] = repaired_block_ids
                 if fallback_violations:
@@ -3141,7 +3630,7 @@ class TrueSpanV41Service:
             raise InvalidRequest("JSON object required")
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         with self._compile_lock, self._state_lock:
-            return purge_truespan_store(
+            res = purge_truespan_store(
                 self.repo,
                 self.runtime,
                 user_id=uid,
@@ -3154,6 +3643,8 @@ class TrueSpanV41Service:
                 ),
                 tenant_isolation=self.tenant_isolation,
             )
+            self._invalidate_span_dedup_index_locked()
+            return res
 
     @staticmethod
     def _enforce_inspiration_access(
@@ -3612,7 +4103,7 @@ class TrueSpanV41Service:
             stretch_repo=stretch_repo,
             project_forest=project_forest,
             encode_fn=self.encode_fn,
-            llm_fn=self.compile_fn,
+            llm_fn=self.sleep_llm_fn,
             mode=mode.upper(),
             as_of=as_of,
             now=eff_now,
@@ -3654,6 +4145,8 @@ class TrueSpanV41Service:
             "pending_materials": pending_count,
             "stale_support_dropped": int(funnel.get("stale_support_dropped", 0)),
             "stale_stretches_dropped": stale_stretches_dropped,
+            "sleep_llm_configured": self.sleep_llm_fn is not None,
+            "sleep_llm_model": self.sleep_llm_model,
         }
 
     def health(self) -> dict[str, Any]:
@@ -3673,6 +4166,10 @@ class TrueSpanV41Service:
                 "vector_dim": self.vector_dim,
                 "compiler_configured": self.compile_fn is not None,
                 "compiler_model": self.compiler_model,
+                "add_fallback_mode": self.add_fallback_mode,
+                "span_dedup_enabled": self.span_dedup_enabled,
+                "sleep_llm_configured": self.sleep_llm_fn is not None,
+                "sleep_llm_model": self.sleep_llm_model,
                 "startup_encode_calls": self.startup_encode_calls,
                 "encode_calls_since_start": self._encode_calls,
                 "compile_profile": self.default_compile_profile,

@@ -1740,6 +1740,7 @@ def test_wave7_haystack_real_corpus_16_step_replay_if_present(tmp_path: Path) ->
     svc = TrueSpanV41Service(
         sqlite_path=tmp_path / "wave7_real_16.sqlite",
         compile_profile="work",
+        add_fallback_mode="online_llm",
     )
 
     zero_llm_count = 0

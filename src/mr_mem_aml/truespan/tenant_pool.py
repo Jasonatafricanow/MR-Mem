@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 VALID_TENANT_ISOLATION_MODES = ("shared", "per_user")
 DEFAULT_MAX_LOADED_TENANTS = 16
 _UNSET_DECISION_FILTER: Any = object()
+_UNSET: Any = object()
 
 
 def tenant_dir(data_dir: Path | str, user_id: str) -> Path:
@@ -132,6 +133,10 @@ class TenantTrueSpanPool:
         vector_dim: int = 512,
         compile_fn: Callable[[str], str] | None = None,
         compiler_model: str | None = None,
+        add_fallback_mode: str | None = None,
+        sleep_llm_fn: Callable[[str], str] | None = _UNSET,
+        sleep_llm_model: str | None = None,
+        span_dedup_enabled: bool | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
         max_spans_per_sb: int = 16,
@@ -140,7 +145,14 @@ class TenantTrueSpanPool:
         enable_audit: bool = True,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> None:
-        from .service import TrueSpanV41Service, _make_online_compiler, _resolve_encoder
+        from .security import parse_env_bool
+        from .service import (
+            TrueSpanV41Service,
+            _make_online_compiler,
+            _make_sleep_llm,
+            _resolve_add_fallback_mode,
+            _resolve_encoder,
+        )
 
         if tenant_isolation not in VALID_TENANT_ISOLATION_MODES:
             raise ValueError(
@@ -194,6 +206,7 @@ class TenantTrueSpanPool:
         self.vector_dim = int(resolved_dim)
 
         # Shared compile concurrency gate around the online compiler
+        explicit_compile_fn = compile_fn is not None
         if compile_fn is None:
             raw_compile_fn, resolved_compiler_model = _make_online_compiler()
             self.compiler_model = compiler_model or resolved_compiler_model
@@ -211,6 +224,36 @@ class TenantTrueSpanPool:
             self.compile_fn: Callable[[str], str] | None = _slotted_compile
         else:
             self.compile_fn = None
+
+        self.add_fallback_mode: str = _resolve_add_fallback_mode(
+            add_fallback_mode,
+            explicit_compile_fn=explicit_compile_fn,
+        )
+        if sleep_llm_fn is _UNSET:
+            env_sleep_fn, env_sleep_model = _make_sleep_llm()
+            if env_sleep_fn is not None:
+                self.sleep_llm_fn: Callable[[str], str] | None = env_sleep_fn
+                self.sleep_llm_model: str | None = sleep_llm_model or env_sleep_model
+            elif explicit_compile_fn:
+                self.sleep_llm_fn = self.compile_fn
+                self.sleep_llm_model = sleep_llm_model or self.compiler_model
+            else:
+                self.sleep_llm_fn = None
+                self.sleep_llm_model = sleep_llm_model
+        else:
+            self.sleep_llm_fn = sleep_llm_fn
+            self.sleep_llm_model = (
+                (sleep_llm_model or "custom-sleep-llm") if sleep_llm_fn is not None else None
+            )
+
+        if span_dedup_enabled is None:
+            self.span_dedup_enabled: bool = parse_env_bool(
+                os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
+                default=True,
+                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
+            )
+        else:
+            self.span_dedup_enabled = bool(span_dedup_enabled)
 
         # Top-level shared audit ledger
         self._owns_audit = False
@@ -231,6 +274,9 @@ class TenantTrueSpanPool:
         self._evicted_proposal_telemetry: dict[str, Any] = {
             "total_adds": 0,
             "idempotent_hits": 0,
+            "span_dedup_hits": 0,
+            "span_dedup_partial_hits": 0,
+            "deduped_spans_total": 0,
             "body_inline_zero_llm": 0,
             "body_inline_repaired_zero_llm": 0,
             "compiler_fallback": 0,
@@ -256,6 +302,10 @@ class TenantTrueSpanPool:
                 vector_dim=self.vector_dim,
                 compile_fn=self.compile_fn,
                 compiler_model=self.compiler_model,
+                add_fallback_mode=self.add_fallback_mode,
+                sleep_llm_fn=self.sleep_llm_fn,
+                sleep_llm_model=self.sleep_llm_model,
+                span_dedup_enabled=self.span_dedup_enabled,
                 canonical_facets=self.canonical_facets,
                 max_open_frontier_spans=self.max_open_frontier_spans,
                 max_spans_per_sb=self.max_spans_per_sb,
@@ -284,6 +334,10 @@ class TenantTrueSpanPool:
         scope_compile_profiles: Mapping[str, str] | None = None,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         compile_fn: Callable[[str], str] | None = None,
+        add_fallback_mode: str | None = None,
+        sleep_llm_fn: Callable[[str], str] | None = _UNSET,
+        sleep_llm_model: str | None = None,
+        span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         enable_audit: bool = True,
@@ -291,7 +345,13 @@ class TenantTrueSpanPool:
     ) -> TenantTrueSpanPool:
         import json
 
-        from .service import _make_online_compiler, _resolve_encoder
+        from .security import parse_env_bool
+        from .service import (
+            _make_online_compiler,
+            _make_sleep_llm,
+            _resolve_add_fallback_mode,
+            _resolve_encoder,
+        )
 
         src = os.environ if env is None else env
         iso = (
@@ -342,6 +402,30 @@ class TenantTrueSpanPool:
             resolved_compile = compile_fn
             resolved_compiler_model = None
 
+        eff_fallback_mode = _resolve_add_fallback_mode(
+            add_fallback_mode,
+            env=src,
+            explicit_compile_fn=(compile_fn is not None),
+        )
+        if sleep_llm_fn is _UNSET:
+            resolved_sleep_fn, resolved_sleep_model = _make_sleep_llm(src)
+            if resolved_sleep_fn is None and compile_fn is not None:
+                resolved_sleep_fn = compile_fn
+                resolved_sleep_model = sleep_llm_model or "custom-compiler"
+        else:
+            resolved_sleep_fn = sleep_llm_fn
+            resolved_sleep_model = sleep_llm_model
+
+        eff_span_dedup = (
+            bool(span_dedup_enabled)
+            if span_dedup_enabled is not None
+            else parse_env_bool(
+                src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
+                default=True,
+                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
+            )
+        )
+
         eff_privacy = (
             privacy
             if isinstance(privacy, PrivacyPolicy)
@@ -366,6 +450,10 @@ class TenantTrueSpanPool:
             vector_dim=resolved_dim,
             compile_fn=resolved_compile,
             compiler_model=resolved_compiler_model,
+            add_fallback_mode=eff_fallback_mode,
+            sleep_llm_fn=resolved_sleep_fn,
+            sleep_llm_model=sleep_llm_model or resolved_sleep_model,
+            span_dedup_enabled=eff_span_dedup,
             privacy=eff_privacy,
             audit_ledger=audit_ledger,
             enable_audit=enable_audit,
@@ -389,6 +477,10 @@ class TenantTrueSpanPool:
             vector_dim=self.vector_dim,
             compile_fn=self.compile_fn,
             compiler_model=self.compiler_model,
+            add_fallback_mode=self.add_fallback_mode,
+            sleep_llm_fn=self.sleep_llm_fn,
+            sleep_llm_model=self.sleep_llm_model,
+            span_dedup_enabled=self.span_dedup_enabled,
             canonical_facets=self.canonical_facets,
             max_open_frontier_spans=self.max_open_frontier_spans,
             max_spans_per_sb=self.max_spans_per_sb,
@@ -423,6 +515,9 @@ class TenantTrueSpanPool:
         for key in (
             "total_adds",
             "idempotent_hits",
+            "span_dedup_hits",
+            "span_dedup_partial_hits",
+            "deduped_spans_total",
             "body_inline_zero_llm",
             "body_inline_repaired_zero_llm",
             "compiler_fallback",
@@ -698,6 +793,13 @@ class TenantTrueSpanPool:
             agg: dict[str, Any] = {
                 "total_adds": int(self._evicted_proposal_telemetry["total_adds"]),
                 "idempotent_hits": int(self._evicted_proposal_telemetry["idempotent_hits"]),
+                "span_dedup_hits": int(self._evicted_proposal_telemetry["span_dedup_hits"]),
+                "span_dedup_partial_hits": int(
+                    self._evicted_proposal_telemetry["span_dedup_partial_hits"]
+                ),
+                "deduped_spans_total": int(
+                    self._evicted_proposal_telemetry["deduped_spans_total"]
+                ),
                 "body_inline_zero_llm": int(
                     self._evicted_proposal_telemetry["body_inline_zero_llm"]
                 ),
@@ -971,6 +1073,10 @@ class TenantTrueSpanPool:
             "vector_dim": self.vector_dim,
             "compiler_configured": self.compile_fn is not None,
             "compiler_model": self.compiler_model,
+            "add_fallback_mode": self.add_fallback_mode,
+            "span_dedup_enabled": self.span_dedup_enabled,
+            "sleep_llm_configured": self.sleep_llm_fn is not None,
+            "sleep_llm_model": self.sleep_llm_model,
             "compile_profile": self.default_compile_profile,
             "scope_compile_profiles": dict(self.scope_compile_profiles),
             "proposal_telemetry": prop_telem,
