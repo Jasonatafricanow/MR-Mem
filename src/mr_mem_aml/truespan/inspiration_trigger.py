@@ -63,6 +63,7 @@ from mr_mem_aml.truespan.stretch import (
     StretchLink,
     _resolve_sb_timestamps,
     compute_pair_sha256,
+    is_deterministic_fallback_card,
 )
 
 EPISTEMIC_DOWNGRADE_PREFIX = "[待核实推演 | 非既定事实]"
@@ -1878,6 +1879,7 @@ def _discover_prefix_hazard_candidates(
             st.is_closed
             and st.is_process_bearing
             and arch not in _TRIVIAL_ARCHETYPES
+            and not is_deterministic_fallback_card(st)
             and bool(st.slot_rupture.strip())
             and bool(st.slot_operator.strip())
         ):
@@ -2044,6 +2046,8 @@ def _discover_recurrence_upgrade_candidates(
         if arch in _TRIVIAL_ARCHETYPES:
             continue
         if not st.is_process_bearing:
+            continue
+        if is_deterministic_fallback_card(st):
             continue
         if not (st.slot_rupture.strip() or st.slot_operator.strip()):
             continue

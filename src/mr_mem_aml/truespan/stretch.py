@@ -1761,6 +1761,26 @@ def parse_stretch_extraction_response(
     return out
 
 
+_FALLBACK_SLOT_EXPECTATION = "主链路依据局部验证结果或表层信号假定既有条件持续成立"
+_FALLBACK_SLOT_RUPTURE = "真实状态受隐性刚性约束或静默漏报影响导致原假设失真失效"
+_FALLBACK_SLOT_DIAGNOSIS = "通过外部反例核验或独立对照排查暴露盲区并锁定根因"
+_FALLBACK_SLOT_OPERATOR = "引入显式保留刚性约束与独立核验的结构性修补并重算边界"
+
+
+def is_deterministic_fallback_card(st: Stretch) -> bool:
+    """Return True if a closed process-bearing stretch still holds the zero-LLM template card."""
+    if not st.is_process_bearing:
+        return False
+    rup = (st.slot_rupture or "").strip()
+    op = (st.slot_operator or "").strip()
+    exp = (st.slot_expectation or "").strip()
+    return (
+        rup == _FALLBACK_SLOT_RUPTURE
+        or op == _FALLBACK_SLOT_OPERATOR
+        or exp == _FALLBACK_SLOT_EXPECTATION
+    )
+
+
 def _deterministic_fallback_card(
     store: TrueSpanStore,
     st: Stretch,
@@ -1791,10 +1811,10 @@ def _deterministic_fallback_card(
         stretch_summary=summary,
         arc_type="ASSUMPTION_FALSIFIED" if re.search(r"外推|证伪|删去|假设|约束", joined) else "DRIFTED_CHAIN",
         operator_tags=["CONSTRAINT_PRESERVING_RECOMPUTE"],
-        slot_expectation="主链路依据局部验证结果或表层信号假定既有条件持续成立",
-        slot_rupture="真实状态受隐性刚性约束或静默漏报影响导致原假设失真失效",
-        slot_diagnosis="通过外部反例核验或独立对照排查暴露盲区并锁定根因",
-        slot_operator="引入显式保留刚性约束与独立核验的结构性修补并重算边界",
+        slot_expectation=_FALLBACK_SLOT_EXPECTATION,
+        slot_rupture=_FALLBACK_SLOT_RUPTURE,
+        slot_diagnosis=_FALLBACK_SLOT_DIAGNOSIS,
+        slot_operator=_FALLBACK_SLOT_OPERATOR,
     )
     return sanitize_structure_card(card, banned_terms)
 
@@ -1824,7 +1844,10 @@ def extract_stretch_cards(
         if not st.is_closed:
             continue
         needs_sum = len(st.member_sb_ids) >= 2 and not st.stretch_summary.strip()
-        needs_card = st.is_process_bearing and not st.arc_type.strip()
+        needs_card = st.is_process_bearing and (
+            not st.arc_type.strip()
+            or (llm_fn is not None and is_deterministic_fallback_card(st))
+        )
         if needs_sum or needs_card:
             todo.append(st)
 
@@ -2135,21 +2158,50 @@ def prescreen_stretch_pairs(
         shrink_alpha=1.0 if eff_matter_mean is not None else 0.0,
     )
 
-    # Shrinkage-stabilized slot centering: full centering for real corpora (`n >= 30`),
-    # avoiding negative-centroid collapse when a small benchmark has 4 nearly-identical core chains!
-    slot_alpha = min(1.0, max(0.0, (n_elig - 10) / 20.0))
+    # Shrinkage-stabilized slot centering over REAL (non-fallback) cards so legacy placeholder
+    # boilerplate cards cannot hijack the 4-slot centroid or flood Lane 1 with cos=1.0 clones.
+    is_fallback = [is_deterministic_fallback_card(s) for s in eligible]
+    real_idx = [i for i, fb in enumerate(is_fallback) if not fb]
+    n_slot_base = len(real_idx) if len(real_idx) >= 2 else n_elig
+    slot_alpha = min(1.0, max(0.0, (n_slot_base - 10) / 20.0))
     raw_exp = encode_fn([s.slot_expectation for s in eligible])
     raw_rup = encode_fn([s.slot_rupture for s in eligible])
     raw_dia = encode_fn([s.slot_diagnosis for s in eligible])
     raw_op = encode_fn([s.slot_operator for s in eligible])
 
-    v_exp = _center_and_normalize(raw_exp, shrink_alpha=slot_alpha)
-    v_rup = _center_and_normalize(raw_rup, shrink_alpha=slot_alpha)
-    v_dia = _center_and_normalize(raw_dia, shrink_alpha=slot_alpha)
-    v_op = _center_and_normalize(raw_op, shrink_alpha=slot_alpha)
+    if len(real_idx) >= 4:
+        v_exp = _center_and_normalize(
+            raw_exp,
+            mean_vec=np.mean(raw_exp[real_idx], axis=0, keepdims=True).astype(np.float32),
+            shrink_alpha=slot_alpha,
+        )
+        v_rup = _center_and_normalize(
+            raw_rup,
+            mean_vec=np.mean(raw_rup[real_idx], axis=0, keepdims=True).astype(np.float32),
+            shrink_alpha=slot_alpha,
+        )
+        v_dia = _center_and_normalize(
+            raw_dia,
+            mean_vec=np.mean(raw_dia[real_idx], axis=0, keepdims=True).astype(np.float32),
+            shrink_alpha=slot_alpha,
+        )
+        v_op = _center_and_normalize(
+            raw_op,
+            mean_vec=np.mean(raw_op[real_idx], axis=0, keepdims=True).astype(np.float32),
+            shrink_alpha=slot_alpha,
+        )
+        shared_op_exp_mean = np.mean(
+            np.vstack([raw_op[real_idx], raw_exp[real_idx]]), axis=0, keepdims=True
+        ).astype(np.float32)
+    else:
+        v_exp = _center_and_normalize(raw_exp, shrink_alpha=slot_alpha)
+        v_rup = _center_and_normalize(raw_rup, shrink_alpha=slot_alpha)
+        v_dia = _center_and_normalize(raw_dia, shrink_alpha=slot_alpha)
+        v_op = _center_and_normalize(raw_op, shrink_alpha=slot_alpha)
+        shared_op_exp_mean = np.mean(
+            np.vstack([raw_op, raw_exp]), axis=0, keepdims=True
+        ).astype(np.float32)
 
-    # Shared-origin vectors for directional head-tail continuity `cos(O_early, P_late)`
-    shared_op_exp_mean = np.mean(np.vstack([raw_op, raw_exp]), axis=0, keepdims=True).astype(np.float32)
     v_op_sh = _center_and_normalize(raw_op, mean_vec=shared_op_exp_mean, shrink_alpha=slot_alpha)
     v_exp_sh = _center_and_normalize(raw_exp, mean_vec=shared_op_exp_mean, shrink_alpha=slot_alpha)
 
@@ -2210,7 +2262,7 @@ def prescreen_stretch_pairs(
             tag_ov = len(stretch_tags[i] & stretch_tags[j])
             mech_overlap = 1.0 if tag_ov > 0 else 0.0
 
-            if mc < matter_analogy_max_cos:
+            if mc < matter_analogy_max_cos and not is_fallback[i] and not is_fallback[j]:
                 score_iso = max(
                     min(rc, oc),
                     0.35 * rc + 0.65 * oc + 0.35 * mech_overlap,
@@ -2249,7 +2301,10 @@ def prescreen_stretch_pairs(
                 )
                 idf_ov = _rare_idf_cosine(rare_idf_vecs[i], rare_idf_vecs[j])
                 if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
-                    score_bridge = 0.45 * idf_ov + 0.55 * cont_sim
+                    # Gently discount near-verbatim duplicate summaries so multi-day evolutions
+                    # are not crowded out by adjacent process-log / recap clones.
+                    dup_discount = 0.65 if mc > 0.92 else (0.85 if mc > 0.85 else 1.0)
+                    score_bridge = dup_discount * (0.45 * idf_ov + 0.55 * cont_sim)
                     bridge_raw.append(
                         {
                             "pair_sha256": p_sha,
@@ -2275,25 +2330,31 @@ def prescreen_stretch_pairs(
         key=lambda x: (-x["score"], -x["idf_overlap"], x["stretch_a"].stretch_id, x["stretch_b"].stretch_id)
     )
 
-    def _select_frontier(items: list[dict[str, Any]], cap: int, deg_cap: int) -> tuple[list[dict[str, Any]], int]:
-        frontier: list[dict[str, Any]] = []
+    def _select_frontier(
+        items: list[dict[str, Any]], cap: int, deg_cap: int
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        selected: list[dict[str, Any]] = []
         deg: dict[str, int] = defaultdict(int)
+        skipped = 0
+        unscreened_beyond_cap = 0
         for it in items:
-            if len(frontier) >= cap:
-                break
+            if it["pair_sha256"] in skip_shas:
+                skipped += 1
+                continue
             aid = it["stretch_a"].stretch_id
             bid = it["stretch_b"].stretch_id
+            if len(selected) >= cap:
+                unscreened_beyond_cap += 1
+                continue
             if deg[aid] >= deg_cap or deg[bid] >= deg_cap:
                 continue
-            frontier.append(it)
+            selected.append(it)
             deg[aid] += 1
             deg[bid] += 1
-        pending = [it for it in frontier if it["pair_sha256"] not in skip_shas]
-        skipped = len(frontier) - len(pending)
-        return pending, skipped
+        return selected, skipped, unscreened_beyond_cap
 
-    sel_analogy, skip_a = _select_frontier(analogy_raw, max_analogy_pairs, max_per_stretch)
-    sel_bridge, skip_b = _select_frontier(bridge_raw, max_bridge_pairs, max_per_stretch)
+    sel_analogy, skip_a, rem_a = _select_frontier(analogy_raw, max_analogy_pairs, max_per_stretch)
+    sel_bridge, skip_b, rem_b = _select_frontier(bridge_raw, max_bridge_pairs, max_per_stretch)
     skipped_checked = skip_a + skip_b
 
     combined = sel_analogy + sel_bridge
@@ -2307,9 +2368,12 @@ def prescreen_stretch_pairs(
 
     return combined, {
         "eligible_pool": n_elig,
+        "fallback_excluded_from_analogy": sum(1 for fb in is_fallback if fb),
         "skipped_existing_or_rejected": skipped_checked,
         "analogy_raw_count": len(analogy_raw),
         "bridge_raw_count": len(bridge_raw),
+        "remaining_analogy_unscreened": rem_a,
+        "remaining_bridge_unscreened": rem_b,
         "analogy_candidates": sum(1 for c in combined if c["link_kind"] == "SURFACE2_ANALOGY"),
         "bridge_candidates": sum(1 for c in combined if c["link_kind"] == "CROSS_SESSION_BRIDGE"),
     }

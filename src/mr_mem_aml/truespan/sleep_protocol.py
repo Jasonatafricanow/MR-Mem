@@ -67,7 +67,6 @@ from mr_mem_aml.truespan.stretch import (
     SQLiteStretchStore,
     Stretch,
     StretchLink,
-    _deterministic_fallback_card,
     _max_iso,
     _utc_now_iso,
     build_pairwise_verification_prompt,
@@ -75,6 +74,7 @@ from mr_mem_aml.truespan.stretch import (
     build_stretch_extraction_prompt,
     build_stretches_from_store,
     extract_self_anchor_banned_terms,
+    is_deterministic_fallback_card,
     lint_structure_card,
     parse_pairwise_verification_response,
     parse_stretch_extraction_response,
@@ -350,7 +350,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         covered_shas = {st.stretch_sha256 for st in stored_stretches}
         covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
 
-        # Stage 2: Fresh stretch card extraction (H1-live canonical stretches only)
+        # Stage 2: Fresh stretch card extraction + optional legacy fallback-card re-extraction
         built = [
             st
             for st in build_stretches_from_store(store_snap, as_of=as_of_clean)
@@ -366,12 +366,14 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             if st.stretch_sha256 not in covered_shas
             and frozenset(st.member_sb_ids) not in covered_member_sets
         ]
+        todo: list[Stretch] = []
         if fresh:
             _allocate_noncolliding_stretch_ids(fresh, stored_stretches)
-            todo: list[Stretch] = []
             auto_persist: list[Stretch] = []
             for st in fresh:
-                needs_sum = st.is_closed and len(st.member_sb_ids) >= 2 and not st.stretch_summary.strip()
+                needs_sum = (
+                    st.is_closed and len(st.member_sb_ids) >= 2 and not st.stretch_summary.strip()
+                )
                 needs_card = st.is_closed and st.is_process_bearing and not st.arc_type.strip()
                 if needs_sum or needs_card:
                     todo.append(st)
@@ -386,76 +388,117 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     if to_save:
                         stretch_repo.upsert_stretches(to_save)
                         live_stored.extend(to_save)
-            if todo:
-                eff_bm25 = build_stretch_bm25(store_snap, [*live_stored, *fresh])
-                all_batches = [
-                    todo[i : i + _STRETCH_CARD_BATCH_SIZE]
-                    for i in range(0, len(todo), _STRETCH_CARD_BATCH_SIZE)
-                ]
-                selected_batches = all_batches[:max_tasks]
-                selected_stretches = [st for b in selected_batches for st in b]
-                banned_by_sid = {
-                    st.stretch_id: extract_self_anchor_banned_terms(store_snap, st, eff_bm25)
-                    for st in selected_stretches
-                }
-                tasks_out: list[dict[str, Any]] = []
-                batch_meta: dict[str, list[str]] = {}
-                for idx_b, batch in enumerate(selected_batches, start=1):
-                    items = [
-                        {
-                            "stretch_id": st.stretch_id,
-                            "needs_summary": len(st.member_sb_ids) >= 2,
-                            "member_texts": [
-                                store_snap.block_by_id[mid].text
-                                for mid in st.member_sb_ids
-                                if mid in store_snap.block_by_id
-                            ],
-                            "forbidden_terms": banned_by_sid[st.stretch_id],
-                        }
-                        for st in batch
-                    ]
-                    tid = f"SC{idx_b}"
-                    tasks_out.append(
-                        {
-                            "task_id": tid,
-                            "kind": "stretch_cards",
-                            "stretch_ids": [st.stretch_id for st in batch],
-                            "prompt": build_stretch_extraction_prompt(items),
-                        }
-                    )
-                    batch_meta[tid] = [st.stretch_id for st in batch]
-                job_id = _store_job(
-                    service,
+
+        reextract_fallback = bool(req.get("reextract_fallback_cards", True))
+        reextract_todo: list[Stretch] = []
+        if reextract_fallback:
+            all_fallback_live = [
+                st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)
+            ]
+            raw_re_lim = req.get("reextract_limit", 0)
+            try:
+                re_lim = max(0, int(raw_re_lim))
+            except (TypeError, ValueError):
+                re_lim = 0
+            reextract_todo = all_fallback_live[:re_lim] if re_lim > 0 else all_fallback_live
+            todo.extend(reextract_todo)
+
+        if todo:
+            eff_bm25 = build_stretch_bm25(store_snap, [*live_stored, *fresh])
+            all_batches = [
+                todo[i : i + _STRETCH_CARD_BATCH_SIZE]
+                for i in range(0, len(todo), _STRETCH_CARD_BATCH_SIZE)
+            ]
+            selected_batches = all_batches[:max_tasks]
+            selected_stretches = [st for b in selected_batches for st in b]
+            banned_by_sid = {
+                st.stretch_id: extract_self_anchor_banned_terms(store_snap, st, eff_bm25)
+                for st in selected_stretches
+            }
+            tasks_out: list[dict[str, Any]] = []
+            batch_meta: dict[str, list[str]] = {}
+            for idx_b, batch in enumerate(selected_batches, start=1):
+                items = [
                     {
-                        "stage": "stretch_cards",
-                        "stretches_by_id": {st.stretch_id: st for st in selected_stretches},
-                        "banned_by_sid": banned_by_sid,
-                        "batch_meta": batch_meta,
-                        "store_snap": store_snap,
-                        "as_of_ep": as_of_ep,
-                    },
+                        "stretch_id": st.stretch_id,
+                        "needs_summary": len(st.member_sb_ids) >= 2,
+                        "member_texts": [
+                            store_snap.block_by_id[mid].text
+                            for mid in st.member_sb_ids
+                            if mid in store_snap.block_by_id
+                        ],
+                        "forbidden_terms": banned_by_sid[st.stretch_id],
+                    }
+                    for st in batch
+                ]
+                tid = f"SC{idx_b}"
+                tasks_out.append(
+                    {
+                        "task_id": tid,
+                        "kind": "stretch_cards",
+                        "stretch_ids": [st.stretch_id for st in batch],
+                        "prompt": build_stretch_extraction_prompt(items),
+                    }
                 )
-                return {
-                    "ok": True,
+                batch_meta[tid] = [st.stretch_id for st in batch]
+            job_id = _store_job(
+                service,
+                {
                     "stage": "stretch_cards",
-                    "job_id": job_id,
-                    "remaining_after_batch": max(0, len(all_batches) - len(selected_batches)),
-                    "consolidation": phase1_body.get("consolidation") if phase1_body else None,
-                    "tasks": tasks_out,
-                }
+                    "stretches_by_id": {st.stretch_id: st for st in selected_stretches},
+                    "banned_by_sid": banned_by_sid,
+                    "batch_meta": batch_meta,
+                    "store_snap": store_snap,
+                    "as_of_ep": as_of_ep,
+                },
+            )
+            return {
+                "ok": True,
+                "stage": "stretch_cards",
+                "job_id": job_id,
+                "remaining_after_batch": max(0, len(all_batches) - len(selected_batches)),
+                "fallback_cards_pending": len(reextract_todo),
+                "consolidation": phase1_body.get("consolidation") if phase1_body else None,
+                "tasks": tasks_out,
+            }
+
+        if bool(req.get("cards_only", False)):
+            with service._state_lock:
+                integrity = service.repo.verify_integrity()
+                healthy = all(v == 0 for v in integrity.values())
+            return {
+                "ok": True,
+                "stage": "done",
+                "healthy": healthy,
+                "integrity": integrity,
+                "consolidation": phase1_body.get("consolidation") if phase1_body else None,
+                "tasks": [],
+            }
 
         # Stage 3: Pairwise stretch-link consolidation
-        need_stretch_links = (
-            len(active_sb_ids_snap) >= 2
-            and any(gid not in prev_stretch_wm for gid in active_sb_ids_snap)
+        cards_just_upgraded = bool(getattr(service, "_sleep_protocol_cards_upgraded", False))
+        force_scan = bool(req.get("force_scan", False))
+        need_stretch_links = len(active_sb_ids_snap) >= 2 and (
+            any(gid not in prev_stretch_wm for gid in active_sb_ids_snap)
+            or cards_just_upgraded
+            or force_scan
         )
         if need_stretch_links and len(live_stored) >= 2:
+            raw_ma = req.get("max_analogy_pairs", 32)
+            raw_mb = req.get("max_bridge_pairs", 18)
+            raw_mt = req.get("max_total_pairs", 50)
+            max_analogy = max(1, min(120, int(raw_ma)))
+            max_bridge = max(1, min(80, int(raw_mb)))
+            max_total = max(1, min(160, int(raw_mt)))
             candidates, pre_stats = prescreen_stretch_pairs(
                 store_snap,
                 live_stored,
                 service.encode_fn,
                 existing_links=stored_links,
                 rejected_pair_shas=stored_rejected_shas,
+                max_analogy_pairs=max_analogy,
+                max_bridge_pairs=max_bridge,
+                max_total_pairs=max_total,
             )
             if candidates:
                 all_batches = [
@@ -512,7 +555,16 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         )
         if should_discover:
             mode_norm = insp_mode_raw.upper()
-            eff_cap = MODE_PACKAGE_CAPS[mode_norm]
+            raw_mi = req.get("max_inspirations")
+            if raw_mi is not None:
+                try:
+                    eff_cap = max(1, min(24, int(raw_mi)))
+                except (TypeError, ValueError) as exc:
+                    raise InvalidRequest(
+                        "max_inspirations must be an integer between 1 and 24"
+                    ) from exc
+            else:
+                eff_cap = MODE_PACKAGE_CAPS[mode_norm]
             project_forest = (
                 build_emergent_project_trees(
                     store_snap, service.encode_fn, precomputed_sb_vecs=pre_vecs
@@ -560,22 +612,9 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             rejected_stretch_shas = (
                 insp_store.load_rejected_stretch_pair_shas() | stretch_repo.load_rejected_pair_shas()
             )
-            h1_to_h3: list[tuple[Any, Any]] = []
+            h1_to_h4: list[tuple[Any, Any]] = []
             seen_sigs: set[str] = set()
             for cand in raw_candidates:
-                g13 = check_inspiration_hard_gates(
-                    cand,
-                    store_snap,
-                    as_of=as_of_clean,
-                    _graph_cache=graph_cache,
-                )
-                if not g13.passed or g13.pair_sig in seen_sigs:
-                    continue
-                seen_sigs.add(g13.pair_sig)
-                h1_to_h3.append((cand, g13))
-            frontier = _select_balanced_frontier(h1_to_h3, eff_cap)
-            to_submit: list[tuple[Any, Any]] = []
-            for cand, _ in frontier:
                 g_full = check_inspiration_hard_gates(
                     cand,
                     store_snap,
@@ -585,8 +624,11 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     existing_pool_sigs=existing_pool_sigs,
                     _graph_cache=graph_cache,
                 )
-                if g_full.passed:
-                    to_submit.append((cand, g_full))
+                if not g_full.passed or g_full.pair_sig in seen_sigs:
+                    continue
+                seen_sigs.add(g_full.pair_sig)
+                h1_to_h4.append((cand, g_full))
+            to_submit = _select_balanced_frontier(h1_to_h4, eff_cap)
 
             if to_submit:
                 batch_items = [(f"C{i + 1}", cand) for i, (cand, _) in enumerate(to_submit)]
@@ -627,6 +669,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
 
         # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
         service._sleep_protocol_links_minted = False
+        service._sleep_protocol_cards_upgraded = False
         with service._state_lock:
             live_store = service.runtime.store
             revalidate_pending_inspirations(
@@ -823,7 +866,6 @@ def _commit_stretch_cards(
     stretches_by_id: dict[str, Stretch] = job["stretches_by_id"]
     banned_by_sid: dict[str, list[str]] = job["banned_by_sid"]
     batch_meta: dict[str, list[str]] = job["batch_meta"]
-    store_snap = job["store_snap"]
     as_of_ep = job["as_of_ep"]
 
     parsed_all: dict[str, Any] = {}
@@ -847,13 +889,15 @@ def _commit_stretch_cards(
         }
 
     sanitized_count = 0
-    fallback_count = 0
+    omitted_count = 0
+    updated_stretches: list[Stretch] = []
     for sid, st in stretches_by_id.items():
         card = parsed_all.get(sid)
         if card is None:
-            card = _deterministic_fallback_card(store_snap, st, banned_by_sid[sid])
-            fallback_count += 1
-        elif st.is_process_bearing and lint_structure_card(card, banned_by_sid[sid]):
+            # Skip omitted items without overwriting with deterministic placeholder card
+            omitted_count += 1
+            continue
+        if st.is_process_bearing and lint_structure_card(card, banned_by_sid[sid]):
             card = sanitize_structure_card(card, banned_by_sid[sid])
             sanitized_count += 1
         if len(st.member_sb_ids) >= 2 and card.stretch_summary:
@@ -865,19 +909,21 @@ def _commit_stretch_cards(
             st.slot_rupture = card.slot_rupture
             st.slot_diagnosis = card.slot_diagnosis
             st.slot_operator = card.slot_operator
+        updated_stretches.append(st)
 
     stretch_repo = SQLiteStretchStore(service.sqlite_path)
     stale_dropped = 0
     persisted = 0
     with service._state_lock:
         valid_ids, _ = _collect_live_valid_stretches(
-            service, list(stretches_by_id.values()), as_of_ep=as_of_ep
+            service, updated_stretches, as_of_ep=as_of_ep
         )
-        validated = [st for st in stretches_by_id.values() if st.stretch_id in valid_ids]
-        stale_dropped = len(stretches_by_id) - len(validated)
+        validated = [st for st in updated_stretches if st.stretch_id in valid_ids]
+        stale_dropped = len(updated_stretches) - len(validated)
         if validated:
             stretch_repo.upsert_stretches(validated)
             persisted = len(validated)
+            service._sleep_protocol_cards_upgraded = True
 
     return {
         "ok": True,
@@ -885,7 +931,7 @@ def _commit_stretch_cards(
         "persisted_stretches": persisted,
         "stale_stretches_dropped": stale_dropped,
         "sanitized_count": sanitized_count,
-        "fallback_count": fallback_count,
+        "omitted_stretches": omitted_count,
         "next_action": "call_sleep_prepare",
     }
 
@@ -996,6 +1042,7 @@ def _commit_stretch_links(
             service.get_inspiration_store().set_stretch_consolidation_watermark_sb_ids(
                 active_sb_ids_snap, now=now_dt
             )
+            service._sleep_protocol_cards_upgraded = False
 
     return {
         "ok": True,

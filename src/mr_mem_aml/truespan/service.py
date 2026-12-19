@@ -4170,6 +4170,7 @@ class TrueSpanV41Service:
             build_stretches_from_store,
             consolidate_sleep_stretches,
             extract_stretch_cards,
+            is_deterministic_fallback_card,
         )
 
         stretch_repo = SQLiteStretchStore(self.sqlite_path)
@@ -4218,9 +4219,23 @@ class TrueSpanV41Service:
                     extract_stretch_cards(store_snap, fresh, llm_fn=None)
             else:
                 extract_stretch_cards(store_snap, fresh, llm_fn=None)
-            effective_stretches = [*live_stored, *fresh]
-        else:
-            effective_stretches = live_stored
+        upgraded_fallback: list[Any] = []
+        if self.sleep_llm_fn is not None:
+            fb_candidates = [
+                st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)
+            ][:36]
+            if fb_candidates:
+                try:
+                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn)
+                    upgraded_fallback = [
+                        st for st in fb_candidates if not is_deterministic_fallback_card(st)
+                    ]
+                except Exception as exc:  # noqa: BLE001 — fail-soft on legacy card upgrade
+                    log.warning(
+                        "sleep fallback-card re-extraction failed (fail-soft): %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+        effective_stretches = [*live_stored, *fresh] if fresh else live_stored
 
         new_stretch_links = []
         new_rejected_pairs = []
@@ -4294,9 +4309,10 @@ class TrueSpanV41Service:
                 ):
                     live_valid_stretch_ids.add(st.stretch_id)
                     live_valid_stretch_shas.add(st.stretch_sha256)
-            if fresh:
+            to_persist_stretches = [*fresh, *upgraded_fallback]
+            if to_persist_stretches:
                 validated_fresh = []
-                for st in fresh:
+                for st in to_persist_stretches:
                     if st.member_sb_ids and all(
                         _is_sb_live_canonical(mid, live_store_now, as_of_ep=as_of_ep)[0]
                         for mid in st.member_sb_ids

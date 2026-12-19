@@ -1048,3 +1048,168 @@ def test_omitted_ids_under_http_200_never_poison_rejection_ledgers_and_tail_purg
         assert r_after["touched_ids"] == ["N4"]
     finally:
         svc2.close()
+
+
+def test_fallback_cards_excluded_from_analogy_frontier_not_starved_and_reextracted(
+    tmp_path: Path,
+) -> None:
+    """Verify historical discovery root-cause fixes:
+    1. Deterministic placeholder fallback cards are excluded from Lane 1 SURFACE2_ANALOGY
+       and SURFACE3_RECURRENCE_UPGRADE (no cos=1.0 boilerplate hijack).
+    2. `_select_frontier` skips `skip_shas` BEFORE applying `cap` (zero frontier starvation).
+    3. `sleep_prepare` queues stored fallback cards for LLM re-extraction while preserving
+       `stretch_id`/`stretch_sha256`, then triggers Stage 3 once upgraded.
+    """
+    from mr_mem_aml.truespan.stretch import (
+        _deterministic_fallback_card,
+        is_deterministic_fallback_card,
+        prescreen_stretch_pairs,
+    )
+
+    db_path = tmp_path / "fallback_and_frontier.sqlite"
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        sb_ids = []
+        topics = [
+            "海港浮标声呐链路探针失真导致静默漏报，后来改用独立回执对账修好。",
+            "冷链温控清算队列状态码假绿引发静默丢单，最终加了下游独立回执核验。",
+            "矿井通风传感网关假绿探针静默丢数据，采用独立回执对账修补门禁。",
+            "机场行李分拣扫码探针漏报阻塞，引入独立回执对账拦截假健康。",
+        ]
+        for idx, txt in enumerate(topics, start=1):
+            sb_ids.append(
+                _inline_add(
+                    svc,
+                    req_id=f"fb-{idx}",
+                    session_id=f"sess-fb-{idx}",
+                    text=txt,
+                    ts=f"2026-12-0{idx}T10:00:00Z",
+                )["touched_ids"][0]
+            )
+
+        # Build 2 real cards + 2 legacy deterministic fallback placeholder cards
+        st_real_1 = _make_process_stretch(
+            stretch_id="ST_REAL_1",
+            sb_id=sb_ids[0],
+            session_id="sess-fb-1",
+            ts="2026-12-01T10:00:00Z",
+            summary="海港浮标探针失真采用独立回执对账",
+            rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+            operator="引入下游独立回执对账守卫拦截假健康信号",
+            sha="sha_real_1",
+        )
+        st_real_2 = _make_process_stretch(
+            stretch_id="ST_REAL_2",
+            sb_id=sb_ids[1],
+            session_id="sess-fb-2",
+            ts="2026-12-02T10:00:00Z",
+            summary="冷链仓储队列假绿采用独立回执核验",
+            rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+            operator="引入下游独立回执对账守卫拦截假健康信号",
+            sha="sha_real_2",
+        )
+        st_fb_1 = _make_process_stretch(
+            stretch_id="ST_FB_1",
+            sb_id=sb_ids[2],
+            session_id="sess-fb-3",
+            ts="2026-12-03T10:00:00Z",
+            summary="矿井通风探针排查",
+            rupture="x",
+            operator="y",
+            sha="sha_fb_1",
+        )
+        st_fb_2 = _make_process_stretch(
+            stretch_id="ST_FB_2",
+            sb_id=sb_ids[3],
+            session_id="sess-fb-4",
+            ts="2026-12-04T10:00:00Z",
+            summary="机场分拣探针排查",
+            rupture="x",
+            operator="y",
+            sha="sha_fb_2",
+        )
+        for st_fb in (st_fb_1, st_fb_2):
+            c_fb = _deterministic_fallback_card(svc.runtime.store, st_fb, [])
+            st_fb.arc_type = c_fb.arc_type
+            st_fb.operator_tags = list(c_fb.operator_tags)
+            st_fb.slot_expectation = c_fb.slot_expectation
+            st_fb.slot_rupture = c_fb.slot_rupture
+            st_fb.slot_diagnosis = c_fb.slot_diagnosis
+            st_fb.slot_operator = c_fb.slot_operator
+            assert is_deterministic_fallback_card(st_fb) is True
+        assert is_deterministic_fallback_card(st_real_1) is False
+
+        # 1) Fallback cards MUST NOT enter Lane 1 SURFACE2_ANALOGY
+        cands, stats = prescreen_stretch_pairs(
+            svc.runtime.store,
+            [st_real_1, st_real_2, st_fb_1, st_fb_2],
+            _enc,
+            rupture_min_cos=-1.0,
+            operator_min_cos=-1.0,
+        )
+        assert stats["fallback_excluded_from_analogy"] == 2
+        analogy_pairs = [
+            (c["stretch_a"].stretch_id, c["stretch_b"].stretch_id)
+            for c in cands
+            if c["link_kind"] == "SURFACE2_ANALOGY"
+        ]
+        assert analogy_pairs == [("ST_REAL_1", "ST_REAL_2")]
+
+        # 2) Frontier starvation test: with 3 real stretches -> 3 pairs; cap=1; rejecting pair #1
+        # MUST let pair #2 enter the frontier on the next call!
+        st_real_3 = _make_process_stretch(
+            stretch_id="ST_REAL_3",
+            sb_id=sb_ids[2],
+            session_id="sess-fb-3",
+            ts="2026-12-03T10:00:00Z",
+            summary="矿井通风传感网关假绿探针静默丢数据采用独立回执对账",
+            rupture="表层代理探针与真实下游积压状态脱节引发静默漏报",
+            operator="引入下游独立回执对账守卫拦截假健康信号",
+            sha="sha_real_3",
+        )
+        c1, st1 = prescreen_stretch_pairs(
+            svc.runtime.store,
+            [st_real_1, st_real_2, st_real_3],
+            _enc,
+            max_analogy_pairs=1,
+            max_total_pairs=1,
+            rupture_min_cos=-1.0,
+            operator_min_cos=-1.0,
+        )
+        assert len(c1) == 1
+        assert st1["remaining_analogy_unscreened"] >= 1
+        c2, _ = prescreen_stretch_pairs(
+            svc.runtime.store,
+            [st_real_1, st_real_2, st_real_3],
+            _enc,
+            rejected_pair_shas={c1[0]["pair_sha256"]},
+            max_analogy_pairs=1,
+            max_total_pairs=1,
+            rupture_min_cos=-1.0,
+            operator_min_cos=-1.0,
+        )
+        assert len(c2) == 1
+        assert c2[0]["pair_sha256"] != c1[0]["pair_sha256"]
+
+        # 3) sleep_prepare queues stored fallback cards for re-extraction preserving stretch_id
+        stretch_repo = SQLiteStretchStore(db_path)
+        stretch_repo.upsert_stretches([st_real_1, st_real_2, st_fb_1, st_fb_2])
+        svc.get_inspiration_store().set_stretch_consolidation_watermark_sb_ids(
+            sb_ids, now="2026-12-05T00:00:00Z"
+        )
+        prep = svc.sleep_prepare(
+            {"discover_inspirations": True, "run_phase1": False, "now": "2026-12-09T00:00:00Z"}
+        )
+        assert prep["stage"] == "stretch_cards"
+        assert prep["fallback_cards_pending"] == 2
+        assert set(prep["tasks"][0]["stretch_ids"]) == {"ST_FB_1", "ST_FB_2"}
+    finally:
+        svc.close()
