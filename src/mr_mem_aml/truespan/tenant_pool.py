@@ -1003,6 +1003,29 @@ class TenantTrueSpanPool:
         with self.lease(uid) as svc:
             return svc.sleep(req)
 
+    def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.sleep_prepare(payload)
+        req = payload if isinstance(payload, Mapping) else {}
+        uid = extract_tenant_id(req, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            return {"ok": True, "stage": "done", "healthy": True, "user_id": uid, "tasks": []}
+        with self.lease(uid) as svc:
+            return svc.sleep_prepare(req)
+
+    def sleep_commit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.sleep_commit(payload)
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            raise InvalidRequest(f"Unknown tenant for sleep_commit: {uid!r}")
+        with self.lease(uid) as svc:
+            return svc.sleep_commit(payload)
+
     def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")

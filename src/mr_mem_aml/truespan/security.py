@@ -843,12 +843,18 @@ class PrincipalAuthPolicy:
             "/v1/memory/add",
             "/v1/memory/search",
             "/v1/memory/sleep",
+            "/v1/memory/sleep/prepare",
+            "/v1/memory/sleep/commit",
             "/v1/export/memories",
             "/v1/export/segments",
             "/v1/export/evidence",
         ):
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
-                if route == "/v1/memory/sleep":
+                if route in (
+                    "/v1/memory/sleep",
+                    "/v1/memory/sleep/prepare",
+                    "/v1/memory/sleep/commit",
+                ):
                     if (
                         "memory.sleep" not in principal.capabilities
                         and "admin" not in principal.capabilities
@@ -871,7 +877,11 @@ class PrincipalAuthPolicy:
 
             if route in ("/add", "/v1/memory/add"):
                 cap_ok = "memory.write" in principal.capabilities
-            elif route == "/v1/memory/sleep":
+            elif route in (
+                "/v1/memory/sleep",
+                "/v1/memory/sleep/prepare",
+                "/v1/memory/sleep/commit",
+            ):
                 cap_ok = (
                     "memory.sleep" in principal.capabilities
                     or "admin" in principal.capabilities
@@ -1119,6 +1129,8 @@ VALID_EVENT_TYPES = frozenset(
         "add",
         "search",
         "sleep",
+        "sleep_prepare",
+        "sleep_commit",
         "discover",
         "flush",
         "purge",
