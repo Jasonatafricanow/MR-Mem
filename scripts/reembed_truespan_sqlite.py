@@ -111,8 +111,8 @@ def main() -> int:
                 if args.encoder == "gemini"
                 else "qwen3.7-text-embedding-flash"
             )
-        PaidApiBudgetGuard(label=f"reembed_truespan_sqlite:{args.encoder}:{model_name}")
-        encode_fn, eff_dim = _make_cloud_embedding_encoder(
+        guard = PaidApiBudgetGuard(label=f"reembed_truespan_sqlite:{args.encoder}:{model_name}")
+        raw_encode_fn, eff_dim = _make_cloud_embedding_encoder(
             provider=args.encoder,
             model=model_name,
             dimension=args.embed_dim,
@@ -122,6 +122,13 @@ def main() -> int:
             batch_size=10 if args.encoder == "dashscope" else 64,
             workers=args.workers,
         )
+
+        def encode_fn(texts: list[str]):
+            guard.before_call()
+            vecs = raw_encode_fn(texts)
+            guard.record_embed_texts(model_name, texts)
+            return vecs
+
         enc_id = args.encoder_id or f"{model_name}:{eff_dim}d"
     else:
         dim_ng = int(args.ngram_dim)
