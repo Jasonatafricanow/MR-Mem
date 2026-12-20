@@ -2229,6 +2229,14 @@ def prescreen_stretch_pairs(
         for s in eligible
     ]
     stretch_sess = [set(s.session_ids) for s in eligible]
+    stretch_ws_prefixes = [
+        {
+            sid.rsplit(":", 1)[0]
+            for sid in s.session_ids
+            if sid.count(":") >= 2 and sid.rsplit(":", 1)[0].strip()
+        }
+        for s in eligible
+    ]
     stretch_tags = [set(s.operator_tags) for s in eligible]
     stretch_time_key = [
         (
@@ -2240,18 +2248,58 @@ def prescreen_stretch_pairs(
         for s in eligible
     ]
 
+    def _intervals_overlap_and_gap(
+        a_start: float, a_end: float, b_start: float, b_end: float
+    ) -> tuple[bool, float]:
+        """Detect forked/nested overlapping time windows and compute temporal gap in seconds."""
+        if a_start <= 0.0 or b_start <= 0.0:
+            return False, float("inf")
+        ae = a_end if a_end > 0.0 else a_start
+        be = b_end if b_end > 0.0 else b_start
+        a0, a1 = (a_start, ae) if a_start <= ae else (ae, a_start)
+        b0, b1 = (b_start, be) if b_start <= be else (be, b_start)
+        dur_a = max(0.0, a1 - a0)
+        dur_b = max(0.0, b1 - b0)
+        gap = max(0.0, max(a0, b0) - min(a1, b1))
+        if dur_a < 1.0 and dur_b < 1.0:
+            return abs(a0 - b0) <= 5.0, gap
+        if dur_a < 1.0:
+            return (b0 - 5.0 <= a0 <= b1 + 5.0), gap
+        if dur_b < 1.0:
+            return (a0 - 5.0 <= b0 <= a1 + 5.0), gap
+        inter = max(0.0, min(a1, b1) - max(a0, b0))
+        if inter <= 0.0:
+            return False, gap
+        containment = inter / min(dur_a, dur_b)
+        return (containment >= 0.50 or abs(a0 - b0) <= 60.0), gap
+
     bm25_st = build_stretch_bm25(store, stretches)
     rare_idf_vecs = _build_stretch_rare_idf_weights(store, eligible, bm25_st)
 
     analogy_raw: list[dict[str, Any]] = []
     bridge_raw: list[dict[str, Any]] = []
+    filtered_same_session = 0
+    filtered_time_overlap = 0
+    filtered_analogy_same_domain = 0
 
     for i in range(n_elig):
         si = eligible[i]
+        ti = stretch_time_key[i]
         for j in range(i + 1, n_elig):
             sj = eligible[j]
             dag_disconnected = stretch_comps[i].isdisjoint(stretch_comps[j])
             if not dag_disconnected:
+                continue
+
+            disjoint_sess = stretch_sess[i].isdisjoint(stretch_sess[j])
+            if not disjoint_sess:
+                filtered_same_session += 1
+                continue
+
+            tj = stretch_time_key[j]
+            is_time_overlap, time_gap_sec = _intervals_overlap_and_gap(ti[0], ti[1], tj[0], tj[1])
+            if is_time_overlap:
+                filtered_time_overlap += 1
                 continue
 
             p_sha = compute_pair_sha256(si.stretch_sha256, sj.stretch_sha256)
@@ -2262,8 +2310,23 @@ def prescreen_stretch_pairs(
             dc = float(dia_sim[i, j])
             tag_ov = len(stretch_tags[i] & stretch_tags[j])
             mech_overlap = 1.0 if tag_ov > 0 else 0.0
+            idf_ov = _rare_idf_cosine(rare_idf_vecs[i], rare_idf_vecs[j])
+            same_ws = bool(
+                stretch_ws_prefixes[i]
+                and stretch_ws_prefixes[j]
+                and not stretch_ws_prefixes[i].isdisjoint(stretch_ws_prefixes[j])
+            )
 
             if mc < matter_analogy_max_cos and not is_fallback[i] and not is_fallback[j]:
+                # Suppress same-project/same-day incident echoes in SURFACE2_ANALOGY so genuinely
+                # cross-domain structural isomorphisms win the top frontier slots.
+                if time_gap_sec < 7200.0 and (same_ws or idf_ov >= 0.08):
+                    filtered_analogy_same_domain += 1
+                    continue
+                if n_elig >= 8 and idf_ov >= 0.28:
+                    filtered_analogy_same_domain += 1
+                    continue
+
                 score_iso = max(
                     min(rc, oc),
                     0.35 * rc + 0.65 * oc + 0.35 * mech_overlap,
@@ -2272,6 +2335,11 @@ def prescreen_stretch_pairs(
                 # with shared canonical operator tag, operator must clear floor (cross-arc rupture allowed).
                 slot_ok = (oc >= eff_an_op) if mech_overlap > 0.0 else (rc >= eff_an_rup and oc >= eff_an_op)
                 if slot_ok and score_iso >= eff_iso_floor:
+                    domain_factor = 1.0
+                    if n_elig >= 8 and idf_ov > 0.08:
+                        domain_factor *= max(0.55, 1.0 - 1.5 * (idf_ov - 0.08))
+                    if same_ws and time_gap_sec < 86400.0:
+                        domain_factor *= 0.85
                     analogy_raw.append(
                         {
                             "pair_sha256": p_sha,
@@ -2283,15 +2351,13 @@ def prescreen_stretch_pairs(
                             "operator_cos": round(oc, 4),
                             "expectation_cos": round(ec, 4),
                             "diagnosis_cos": round(dc, 4),
+                            "idf_overlap": round(idf_ov, 4),
                             "tag_overlap": tag_ov,
-                            "score": round(score_iso + 0.02 * max(0, tag_ov - 1), 4),
+                            "score": round(domain_factor * (score_iso + 0.02 * max(0, tag_ov - 1)), 4),
                         }
                     )
             elif mc <= matter_bridge_max_cos:
-                disjoint_sess = stretch_sess[i].isdisjoint(stretch_sess[j])
-                if not disjoint_sess:
-                    continue
-                if stretch_time_key[i] <= stretch_time_key[j]:
+                if ti <= tj:
                     early_idx, late_idx = i, j
                 else:
                     early_idx, late_idx = j, i
@@ -2300,14 +2366,14 @@ def prescreen_stretch_pairs(
                     float(rup_sim[early_idx, late_idx]),
                     float(m_sim[early_idx, late_idx]),
                 )
-                idf_ov = _rare_idf_cosine(rare_idf_vecs[i], rare_idf_vecs[j])
                 if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
                     # Skip near-verbatim duplicate recaps (e.g. adjacent wake-* status clones)
                     # and gently discount high-overlap recaps so genuine multi-day evolutions win.
                     if mc >= 0.94:
                         continue
                     dup_discount = 0.55 if mc > 0.88 else 1.0
-                    score_bridge = dup_discount * (0.45 * idf_ov + 0.55 * cont_sim)
+                    time_bonus = 1.05 if time_gap_sec >= 3600.0 else 1.0
+                    score_bridge = dup_discount * time_bonus * (0.45 * idf_ov + 0.55 * cont_sim)
                     bridge_raw.append(
                         {
                             "pair_sha256": p_sha,
@@ -2372,6 +2438,9 @@ def prescreen_stretch_pairs(
     return combined, {
         "eligible_pool": n_elig,
         "fallback_excluded_from_analogy": sum(1 for fb in is_fallback if fb),
+        "filtered_same_session": filtered_same_session,
+        "filtered_time_overlap": filtered_time_overlap,
+        "filtered_analogy_same_domain": filtered_analogy_same_domain,
         "skipped_existing_or_rejected": skipped_checked,
         "analogy_raw_count": len(analogy_raw),
         "bridge_raw_count": len(bridge_raw),

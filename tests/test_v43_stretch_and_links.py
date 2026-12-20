@@ -806,6 +806,133 @@ class V43StretchAndLinksTests(unittest.TestCase):
         )
         self.assertEqual(cands_2, [])
 
+    def test_10_prescreen_blocks_overlapping_forks_and_same_session_analogies(
+        self,
+    ) -> None:
+        store = TrueSpanStore()
+        spans = [
+            # Forked session A & B with identical/nested time window
+            _mk_span(
+                1,
+                "量化行情排查第一节点",
+                session_id="cc:projects:aaa111",
+                ts="2026-10-30T19:18:48Z",
+            ),
+            _mk_span(
+                2,
+                "量化行情排查收口结论",
+                session_id="cc:projects:aaa111",
+                ts="2026-10-30T20:01:25Z",
+            ),
+            _mk_span(
+                3,
+                "量化行情分叉会话第一节点",
+                session_id="cc:projects:bbb222",
+                ts="2026-10-30T19:20:00Z",
+            ),
+            _mk_span(
+                4,
+                "量化行情分叉会话收口结论",
+                session_id="cc:projects:bbb222",
+                ts="2026-10-30T19:59:00Z",
+            ),
+            # Same-session later stretch (same session_id as A -> must NOT form SURFACE2_ANALOGY)
+            _mk_span(
+                5,
+                "不同主题但同会话事件",
+                session_id="cc:projects:aaa111",
+                ts="2026-10-31T10:00:00Z",
+            ),
+            # Same workspace within 1 hour of A -> same-domain burst suppressed from analogy
+            _mk_span(
+                6,
+                "同目录紧邻一小时事件",
+                session_id="cc:projects:ccc333",
+                ts="2026-10-30T20:30:00Z",
+            ),
+            # Genuinely distinct later cross-domain session (days later, different workspace)
+            _mk_span(
+                7, "独立健康记账回执修复", session_id="telegram:chat:999", ts="2026-11-05T09:00:00Z"
+            ),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], "量化排查发现静默丢包", session_id="cc:projects:aaa111"),
+            _mk_sb(
+                "B2",
+                ["M2.1"],
+                "量化排查加回执修复",
+                session_id="cc:projects:aaa111",
+                after=["B1"],
+            ),
+            _mk_sb("B3", ["M3.1"], "量化分叉排查发现丢包", session_id="cc:projects:bbb222"),
+            _mk_sb(
+                "B4",
+                ["M4.1"],
+                "量化分叉排查加回执修复",
+                session_id="cc:projects:bbb222",
+                after=["B3"],
+            ),
+            _mk_sb("B5", ["M5.1"], "同会话另一事项加回执修复", session_id="cc:projects:aaa111"),
+            _mk_sb("B6", ["M6.1"], "同目录紧邻事件加回执修复", session_id="cc:projects:ccc333"),
+            _mk_sb(
+                "B7",
+                ["M7.1"],
+                "健康记账表层校验失真加独立回执修复",
+                session_id="telegram:chat:999",
+            ),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        self.assertEqual(len(stretches), 5)
+        # Assign distinct summaries & shared structural slots
+        sum_vecs = [
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),  # s0: quant A
+            np.array([0.85, 0.52, 0.0, 0.0], dtype=np.float32),  # s1: forked quant B
+            np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),  # s2: same session as s0
+            np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),  # s3: same ws <2h from s0/s1
+            np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),  # s4: cross-domain days later
+        ]
+        vec_map: dict[str, np.ndarray] = {
+            "R_SHARED": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            "O_SHARED": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            "E_SHARED": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+            "D_SHARED": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        }
+        for idx, st in enumerate(stretches):
+            st.is_closed = True
+            st.is_process_bearing = True
+            st.stretch_summary = f"SUMMARY_{idx}"
+            st.arc_type = "SILENT_BLINDSPOT"
+            st.operator_tags = ["INDEPENDENT_RECEIPT_AUDIT"]
+            st.slot_expectation = "E_SHARED"
+            st.slot_rupture = "R_SHARED"
+            st.slot_diagnosis = "D_SHARED"
+            st.slot_operator = "O_SHARED"
+            vec_map[st.stretch_summary] = sum_vecs[idx]
+
+        def enc(texts: list[str]) -> np.ndarray:
+            return np.stack([vec_map[t] for t in texts], axis=0)
+
+        cands, stats = prescreen_stretch_pairs(
+            store, stretches, enc, corpus_matter_mean=None
+        )
+        pair_ids = {
+            tuple(sorted((c["stretch_a"].stretch_id, c["stretch_b"].stretch_id))): c["link_kind"]
+            for c in cands
+        }
+        s0, s1, s2, s3, s4 = [st.stretch_id for st in stretches]
+        # Forked overlapping sessions (s0, s1) MUST NOT appear as bridge or analogy
+        self.assertNotIn(tuple(sorted((s0, s1))), pair_ids)
+        self.assertGreaterEqual(stats["filtered_time_overlap"], 1)
+        # Same-session pair (s0, s2) MUST NOT appear as analogy
+        self.assertNotIn(tuple(sorted((s0, s2))), pair_ids)
+        self.assertGreaterEqual(stats["filtered_same_session"], 1)
+        # Same-workspace <2h burst (s0, s3) MUST be suppressed from analogy
+        self.assertNotIn(tuple(sorted((s0, s3))), pair_ids)
+        self.assertGreaterEqual(stats["filtered_analogy_same_domain"], 1)
+        # Genuine cross-domain pair (s0, s4) MUST survive cleanly
+        self.assertEqual(pair_ids.get(tuple(sorted((s0, s4)))), "SURFACE2_ANALOGY")
+
 
 if __name__ == "__main__":
     unittest.main()
