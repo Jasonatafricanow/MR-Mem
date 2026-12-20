@@ -343,6 +343,18 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - `gitleaks git`（`446` commits）：零泄露；
    - 配套 `Mind-Runtime`（`v0.3.4` 读出保真、规范出口、水位线与 `session_search`）与 `xiyue-service-work`（防预刷雪崩、`defer_compile` 压缩屏障、`COMPACTED_SPAN_WINDOW` 锚点与 `memory_session_search`）同批合流并滚动升级飞牛 NAS。
 
+### 12-20 `ProjectTree ↔ Stretch` 融合与零 LLM 结构化时间线导出（`export_timeline`）
+
+打通 Surface-1 涌现项目树与深睡眠 `Stretch` / `StretchLink` 的只读融合，并为 `Agent-WorkBench` 双流开发演进时间线导出提供非截断直查出口（全程 `0` LLM 调用、严格守护防毛球与双时间红线）：
+
+1. **核心改动**：
+   - **项目树与认知段只读融合（`project_tree.py` / `service.py` / `sleep_protocol.py`）**：`build_emergent_project_trees` 新增可选 `stretches` / `stretch_links` / `as_of` 参数（不传时 100% 退化为原零 LLM 基线）：严格按 `as_of` 过滤 `known_at` 与 `derived_known_at`（零未来泄露）；仅将高置信度同域 `CROSS_SESSION_BRIDGE` 注入 `bridge_adj` / `explicit_adj`（仍受 `<=20%` 单树容量红线与凝聚陡降门禁保护）；`SURFACE2_ANALOGY` 严禁参与树聚类，单独投影在 `ProjectTreeForest.cross_tree_analogies`；各 `ProjectNode` 挂载按时间排序的 `stretch_ids` 与树内 `bridge_link_ids`，并接入宏观概览与睡眠管线。
+   - **零 LLM 结构化时间线导出端点 `POST /v1/memory/export_timeline`（`service.py` / `tenant_pool.py` / `server.py` / `security.py`）**：绕过问答 12,000 字符截断，支持按 `sb_ids`、`tree_id`、时间窗、`as_of` 与 `expand_hops (0..2)` 批量返回精确 `blocks`、经 `scrub_egress_text` 凭据脱敏的原始 `spans`（`abstract_only` 强制空 `spans`）、4 槽位 `stretches`、`stretch_links` 与融合后的 `project_trees` / `cross_tree_analogies`；复用 `memory.read` 权限与多租户路由并写入审计日志。
+2. **门禁验证**：
+   - 新增 `tests/test_v43_tree_stretch_fusion_and_export.py`（覆盖 `CROSS_SESSION_BRIDGE` 融合、`SURFACE2_ANALOGY` 跨项目不合树、`as_of` 零泄露、HTTP `export_timeline` 脱敏/`abstract_only`/403）；
+   - `pytest`（`test_v43_tree_stretch_fusion_and_export`、`test_v43_project_tree`、`test_truespan_sleep_protocol`、`test_truespan_v43_security_multitenant`、`test_truespan_v41_service_and_mcp`、`test_truespan_p0_id_alloc_stage_d_and_sleep_wiring`）：**36/36 全绿**；
+   - 配套 `Agent-WorkBench`（Schema v30 `task_memory_links` + `pipeline_export_timeline`）真 HTTP 零 Mock 跨仓联调全绿（6/6 命中 `body_inline_zero_llm`，`compiler_fallback = 0`）。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。

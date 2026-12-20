@@ -5,7 +5,7 @@ code relies on, and the mistakes this repository has already made once. The full
 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [ADR-0001](docs/ADR-0001-SIDECAR-MEMORY-BOUNDARY.md);
 this file does not repeat it.
 
-Checked against `main` (`v0.4.2`) on 2026-12-15.
+Checked against `main` (`v0.4.6+`) on 2026-12-20.
 
 ## 1. Core module dependencies
 
@@ -65,7 +65,8 @@ Package extras in [`pyproject.toml`](pyproject.toml): the core has **no** requir
 | `GET /health` | Liveness and config report; no auth |
 | `POST /add` | Write messages for one `user_id` |
 | `POST /search` | Readout for one question; optional header `X-MRMem-Search-Mode` |
-| `POST /v1/memory/add`, `/v1/memory/search`, `/v1/memory/sleep`, `/v1/memory/purge` | Gen-2 `TrueSpan v0.4.2` full-managed & inline `<mr_mem_proposal>` routes (plus `/v1/memory/inspirations/{reserve,consume,release,dismiss}`) |
+| `POST /v1/memory/add`, `/v1/memory/search`, `/v1/memory/sleep`, `/v1/memory/purge` | Gen-2 `TrueSpan v0.4.6+` full-managed & inline `<mr_mem_proposal>` routes (plus `/v1/memory/sleep/{prepare,commit}`, `/v1/memory/session_search`, and `/v1/memory/inspirations/{reserve,consume,release,dismiss}`) |
+| `POST /v1/memory/export_timeline` | Zero-LLM, non-truncated read-only export of exact `SB`s (`sb_ids` / `tree_id` / time window / `as_of`), credential-scrubbed raw spans (`abstract_only` hides spans), 4-slot `Stretch` cards, `StretchLink`s, and `CROSS_SESSION_BRIDGE`-fused `ProjectTree`s |
 | `POST /admin/flush` | Compile what is still open (legacy AML route) |
 
 Auth: `Authorization: Bearer <t>`, `Authorization: Token <t>` or `X-Api-Key: <t>` (constant-time
