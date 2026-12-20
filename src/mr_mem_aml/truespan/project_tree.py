@@ -1214,7 +1214,36 @@ def build_emergent_project_trees(
       `ProjectTreeForest.cross_tree_analogies` and mounts chronological `stretch_ids` onto each `ProjectNode`.
     """
     cfg = config or ProjectTreeConfig()
-    active_blocks = [b for b in store.blocks if b.lifecycle == "active"]
+
+    # Filter active blocks, stretches & stretch_links by bitemporal `as_of` cutoff (zero future leak).
+    as_of_ep: float | None = None
+    if as_of:
+        dt_ao = parse_iso_utc(as_of)
+        if dt_ao is not None:
+            as_of_ep = dt_ao.timestamp()
+
+    def _visible_at_as_of(iso_ts: str | None) -> bool:
+        if as_of_ep is None or not iso_ts:
+            return True
+        dt = parse_iso_utc(str(iso_ts))
+        return dt is None or dt.timestamp() <= as_of_ep + 1e-6
+
+    def _block_visible_at_as_of(blk: StoredSB) -> bool:
+        if as_of_ep is None:
+            return True
+        if blk.timestamp:
+            return _visible_at_as_of(blk.timestamp)
+        for sid in blk.spans:
+            sp = store.span_by_id.get(sid)
+            if sp is not None and sp.timestamp and not _visible_at_as_of(sp.timestamp):
+                return False
+        return True
+
+    active_blocks = [
+        b
+        for b in store.blocks
+        if b.lifecycle == "active" and not b.forgets and _block_visible_at_as_of(b)
+    ]
     n_active = len(active_blocks)
     if n_active == 0:
         return ProjectTreeForest(
@@ -1233,19 +1262,7 @@ def build_emergent_project_trees(
             cross_tree_analogies=(),
         )
 
-    # Filter optional stretches & stretch_links by bitemporal `as_of` cutoff (zero future leak).
-    as_of_ep: float | None = None
-    if as_of:
-        dt_ao = parse_iso_utc(as_of)
-        if dt_ao is not None:
-            as_of_ep = dt_ao.timestamp()
-
-    def _visible_at_as_of(iso_ts: str | None) -> bool:
-        if as_of_ep is None or not iso_ts:
-            return True
-        dt = parse_iso_utc(str(iso_ts))
-        return dt is None or dt.timestamp() <= as_of_ep
-
+    active_ids_as_of = {b.global_id for b in active_blocks}
     visible_stretches: list[Any] = []
     stretch_by_id: dict[str, Any] = {}
     if stretches:
@@ -1254,6 +1271,9 @@ def build_emergent_project_trees(
             if not sid:
                 continue
             if not _visible_at_as_of(getattr(st, "known_at", None)):
+                continue
+            mids = getattr(st, "member_sb_ids", ())
+            if mids and not any(m in active_ids_as_of for m in mids):
                 continue
             visible_stretches.append(st)
             stretch_by_id[sid] = st

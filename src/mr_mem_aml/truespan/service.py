@@ -4550,10 +4550,24 @@ class TrueSpanV41Service:
             store = self.runtime.store
             vis_by_id: dict[str, Any] = {}
             for blk in store.blocks:
-                if blk.lifecycle != "active" or blk.forgets:
+                if (
+                    blk.lifecycle != "active"
+                    or blk.forgets
+                    or _FORGET_DIRECTIVE_GUARD_RE.search(blk.text or "")
+                ):
                     continue
-                if as_of_ep is not None and not _ts_le_as_of(blk.timestamp):
-                    continue
+                if as_of_ep is not None:
+                    if blk.timestamp:
+                        if not _ts_le_as_of(blk.timestamp):
+                            continue
+                    else:
+                        if any(
+                            store.span_by_id[s].timestamp
+                            and not _ts_le_as_of(store.span_by_id[s].timestamp)
+                            for s in blk.spans
+                            if s in store.span_by_id
+                        ):
+                            continue
                 vis_by_id[blk.global_id] = blk
 
             pre_vecs: dict[str, np.ndarray] = {}
@@ -4711,47 +4725,31 @@ class TrueSpanV41Service:
             )[:max_blocks]
             ordered_set = set(ordered_gids)
 
-            blocks_out: list[dict[str, Any]] = []
-            span_id_order: list[str] = []
-            seen_span_ids: set[str] = set()
-            for gid in ordered_gids:
-                blk = vis_by_id[gid]
-                blocks_out.append(
-                    {
-                        "global_id": blk.global_id,
-                        "session_id": blk.session_id,
-                        "text": blk.text,
-                        "timestamp": blk.timestamp,
-                        "occurred_at_hint": blk.occurred_at_hint,
-                        "standing": bool(blk.standing),
-                        "facets": list(blk.facets),
-                        "spans": list(blk.spans),
-                        "after": [x for x in blk.after if x in vis_by_id],
-                        "updates": [x for x in blk.updates if x in vis_by_id],
-                        "updated_by": [x for x in blk.updated_by if x in vis_by_id],
-                        "contradicts": [x for x in blk.contradicts if x in vis_by_id],
-                        "contradicted_by": [x for x in blk.contradicted_by if x in vis_by_id],
-                        "is_seed": gid in seed_ids,
-                    }
-                )
-                if include_spans:
-                    for sid in blk.spans:
-                        if sid not in seen_span_ids and sid in store.span_by_id:
-                            seen_span_ids.add(sid)
-                            span_id_order.append(sid)
-
+            redact_span_text = build_colocated_span_redactor(store) if include_spans else None
+            sealed_sids = store.sealed_span_ids
+            spans_by_out_id: dict[str, dict[str, Any]] = {}
             spans_out: list[dict[str, Any]] = []
-            if include_spans:
-                for sid in span_id_order:
-                    sp = store.span_by_id[sid]
-                    clean_txt = scrub_egress_text(
-                        sp.full_text,
-                        trust_zone="cloud",
-                        redact_credentials=True,
-                        redact_pii=False,
-                    )
-                    spans_out.append(
-                        {
+            if include_spans and redact_span_text is not None:
+                seen_span_ids: set[str] = set()
+                for gid in ordered_gids:
+                    blk = vis_by_id[gid]
+                    for sid in blk.spans:
+                        if sid in seen_span_ids or sid in sealed_sids or sid not in store.span_by_id:
+                            continue
+                        seen_span_ids.add(sid)
+                        sp = store.span_by_id[sid]
+                        if as_of_ep is not None and sp.timestamp and not _ts_le_as_of(sp.timestamp):
+                            continue
+                        redacted_txt = (redact_span_text(sp) or "").strip()
+                        if not redacted_txt or _FORGET_DIRECTIVE_GUARD_RE.search(redacted_txt):
+                            continue
+                        clean_txt = scrub_egress_text(
+                            redacted_txt,
+                            trust_zone="cloud",
+                            redact_credentials=True,
+                            redact_pii=False,
+                        )
+                        sp_entry = {
                             "span_id": sp.span_id,
                             "msg_id": sp.msg_id,
                             "session_id": sp.session_id,
@@ -4761,7 +4759,35 @@ class TrueSpanV41Service:
                             "source_kind": sp.source_kind,
                             "full_text": clean_txt,
                         }
-                    )
+                        spans_by_out_id[sid] = sp_entry
+                        spans_out.append(sp_entry)
+
+            blocks_out: list[dict[str, Any]] = []
+            for gid in ordered_gids:
+                blk = vis_by_id[gid]
+                visible_blk_spans = (
+                    [sid for sid in blk.spans if sid in spans_by_out_id]
+                    if include_spans
+                    else [sid for sid in blk.spans if sid not in sealed_sids]
+                )
+                blocks_out.append(
+                    {
+                        "global_id": blk.global_id,
+                        "session_id": blk.session_id,
+                        "text": blk.text,
+                        "timestamp": blk.timestamp,
+                        "occurred_at_hint": blk.occurred_at_hint,
+                        "standing": bool(blk.standing),
+                        "facets": list(blk.facets),
+                        "spans": visible_blk_spans,
+                        "after": [x for x in blk.after if x in vis_by_id],
+                        "updates": [x for x in blk.updates if x in vis_by_id],
+                        "updated_by": [x for x in blk.updated_by if x in vis_by_id],
+                        "contradicts": [x for x in blk.contradicts if x in vis_by_id],
+                        "contradicted_by": [x for x in blk.contradicted_by if x in vis_by_id],
+                        "is_seed": gid in seed_ids,
+                    }
+                )
 
             stretches_out: list[dict[str, Any]] = []
             selected_stretch_ids: set[str] = set()

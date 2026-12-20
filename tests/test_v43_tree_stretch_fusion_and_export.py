@@ -578,7 +578,7 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
         assert body["project_trees"]
         assert "S10" in body["project_trees"][0]["stretch_ids"]
 
-        # 2. Historical as_of hides n2 and Stretch S10 (known_at > as_of)
+        # 2. Historical as_of hides n2, Stretch S10, AND future-SB project_trees (zero future leak!)
         st_past, body_past = _http_post(
             port,
             "/v1/memory/export_timeline",
@@ -592,6 +592,11 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
         assert st_past == 200
         assert [b["global_id"] for b in body_past["blocks"]] == [n1]
         assert all(s["stretch_id"] != "S10" for s in body_past["stretches"])
+        for tr in body_past["project_trees"]:
+            assert tr["active_sb_count"] <= 1 or n2 not in tr.get("member_ids", [])
+            assert "S10" not in tr.get("stretch_ids", [])
+        # Specifically n1 alone on 2026-12-18 cannot form a 2-SB tree with 2026-12-19's n2
+        assert body_past["project_trees"] == []
 
         # 3. abstract_only token MUST receive zero raw spans even if include_spans=True
         st_abs, body_abs = _http_post(
@@ -619,3 +624,230 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
         server.server_close()
         svc.close()
         audit_ledger.close()
+
+
+def test_export_timeline_enforces_colocated_redaction_sealed_spans_and_project_tree_as_of(
+    tmp_path: Path,
+) -> None:
+    """Adversarial P1 regressions:
+    1) Co-located forgotten subject inside a shared active Span MUST be redacted in export_timeline
+       (matching `search()`), and sealed spans MUST never appear in `spans` or `blocks[].spans`.
+    2) `build_emergent_project_trees(..., as_of=...)` MUST filter future `store.blocks` so
+       historical `as_of` queries leak zero future SB counts, signatures, or stretches.
+    """
+    db_path = tmp_path / "p1_guard.sqlite"
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_make_encoder(),
+        vector_dim=48,
+        add_fallback_mode="deterministic",
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        # Ingest one span containing BOTH a retained engineering fact AND a private subject
+        r_mix = svc.add(
+            {
+                "user_id": "work:wb1",
+                "session_id": "sess-red",
+                "request_id": "red-1",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "WorkBot",
+                        "timestamp": "2026-12-18T10:00:00Z",
+                        "source_kind": "user_authored",
+                        "content": (
+                            "保留工程事实：网关监听本地回环端口。"
+                            "合规删除敏感主体：张某私人住址在某某小区九号楼。"
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "id": "B1",
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "网关服务默认仅监听本地回环端口保证隔离安全。",
+                        },
+                        {
+                            "id": "B2",
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "记录张某私人住址位于某某小区九号楼的个人地址信息。",
+                        },
+                    ],
+                },
+            }
+        )
+        sb_keep, sb_sensitive = r_mix["touched_ids"][0], r_mix["touched_ids"][1]
+
+        # Forget the sensitive SB (archives sb_sensitive while sb_keep remains active on same span)
+        svc.add(
+            {
+                "user_id": "work:wb1",
+                "session_id": "sess-red",
+                "request_id": "red-2",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "WorkBot",
+                        "timestamp": "2026-12-18T10:05:00Z",
+                        "source_kind": "user_authored",
+                        "content": "请彻底遗忘并删除张某私人住址相关信息，以后不要再提。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forgets",
+                            "target_id": sb_sensitive,
+                            "forgets": [sb_sensitive],
+                            "anchors": ["user"],
+                            "text": "按合规要求永久删除张某私人住址信息。",
+                        }
+                    ],
+                },
+            }
+        )
+
+        # Ingest a sealed-only SB and forget it so its span lands in store.sealed_span_ids
+        r_seal = svc.add(
+            {
+                "user_id": "work:wb1",
+                "session_id": "sess-red",
+                "request_id": "red-3",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "WorkBot",
+                        "timestamp": "2026-12-18T10:10:00Z",
+                        "source_kind": "user_authored",
+                        "content": "私密孤立记录：王某银行卡尾号信息必须整体封存。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "记录王某银行卡尾号的敏感孤立条目。",
+                        }
+                    ],
+                },
+            }
+        )
+        sb_seal = r_seal["touched_ids"][0]
+        svc.add(
+            {
+                "user_id": "work:wb1",
+                "session_id": "sess-red",
+                "request_id": "red-4",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "WorkBot",
+                        "timestamp": "2026-12-18T10:12:00Z",
+                        "source_kind": "user_authored",
+                        "content": "删除王某银行卡尾号敏感记录。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forgets",
+                            "target_id": sb_seal,
+                            "forgets": [sb_seal],
+                            "anchors": ["user"],
+                            "text": "彻底遗忘王某银行卡尾号信息。",
+                        }
+                    ],
+                },
+            }
+        )
+
+        exp = svc.export_timeline(
+            {
+                "user_id": "work:wb1",
+                "sb_ids": [sb_keep, sb_sensitive, sb_seal],
+                "include_spans": True,
+                "include_stretches": True,
+                "include_project_tree": True,
+            }
+        )
+        assert [b["global_id"] for b in exp["blocks"]] == [sb_keep]
+        exported_span_text = " ".join(sp["full_text"] for sp in exp["spans"])
+        assert "网关监听本地回环端口" in exported_span_text
+        assert "张某私人住址" not in exported_span_text
+        assert "王某银行卡" not in exported_span_text
+        sealed = svc.runtime.store.sealed_span_ids
+        assert all(sp["span_id"] not in sealed for sp in exp["spans"])
+        for blk in exp["blocks"]:
+            assert all(sid not in sealed for sid in blk["spans"])
+
+        # Verify build_emergent_project_trees direct as_of filtering blocks future SBs
+        store = TrueSpanStore()
+        enc = _make_encoder()
+        t_early = _ingest_sb(
+            store,
+            session_id="s-asof",
+            msg_idx=1,
+            timestamp="2026-12-18T09:00:00Z",
+            text="workdesk 槽位 叠版 初稿实现。",
+        )
+        t_future = _ingest_sb(
+            store,
+            session_id="s-asof",
+            msg_idx=2,
+            timestamp="2026-12-20T09:00:00Z",
+            text="workdesk 槽位 叠版 未来次日合单升级。",
+            after=[t_early],
+        )
+        # Background domains so full forest forms a 2-SB tree for [t_early, t_future]
+        idx = 3
+        for tag, txt in (
+            ("c1", "冷链 温控 仓库巡检校准"),
+            ("c2", "海港 潮汐 浮标传感器校验"),
+            ("c3", "财报 券商 分红估值模型"),
+            ("c4", "体检 血脂 血糖随访计划"),
+            ("c5", "音频 降噪 麦克风混音采样"),
+        ):
+            p = _ingest_sb(
+                store,
+                session_id=f"s-{tag}",
+                msg_idx=idx,
+                timestamp="2026-12-17T08:00:00Z",
+                text=f"{txt} 阶段一",
+            )
+            idx += 1
+            _ingest_sb(
+                store,
+                session_id=f"s-{tag}",
+                msg_idx=idx,
+                timestamp="2026-12-17T09:00:00Z",
+                text=f"{txt} 阶段二",
+                after=[p],
+            )
+            idx += 1
+
+        cfg = ProjectTreeConfig(max_tree_share=0.25)
+        full_forest = build_emergent_project_trees(store, enc, config=cfg)
+        assert t_future in full_forest.sb_to_tree_ids
+        past_forest = build_emergent_project_trees(
+            store, enc, config=cfg, as_of="2026-12-18T12:00:00Z"
+        )
+        assert t_future not in past_forest.sb_to_tree_ids
+        for tr in past_forest.trees:
+            assert t_future not in tr.active_sb_ids
+    finally:
+        svc.close()
