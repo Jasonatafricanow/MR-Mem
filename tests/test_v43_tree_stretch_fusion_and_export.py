@@ -18,6 +18,7 @@ from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.contract import CompiledSB
 from mr_mem_aml.truespan.engine import TrueSpanStore
 from mr_mem_aml.truespan.project_tree import ProjectTreeConfig, build_emergent_project_trees
+from mr_mem_aml.truespan.security import AuditLedger
 from mr_mem_aml.truespan.segmenter import Span
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.stretch import SQLiteStretchStore, Stretch, StretchLink
@@ -374,6 +375,9 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
         compile_fn=None,
         sleep_llm_fn=None,
     )
+    audit_path = tmp_path / "audit.sqlite"
+    audit_ledger = AuditLedger(audit_path)
+    svc.audit = audit_ledger
     cfg = RuntimeConfig(
         data_dir=tmp_path / "srv_data",
         compiler={"type": "command", "argv": ["true"]},
@@ -609,7 +613,9 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
             other_tok,
         )
         assert st_forb == 403
+        assert audit_ledger.verify_chain()[0] is True
     finally:
         server.shutdown()
         server.server_close()
         svc.close()
+        audit_ledger.close()

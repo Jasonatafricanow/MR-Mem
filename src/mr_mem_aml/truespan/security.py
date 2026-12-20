@@ -1141,6 +1141,7 @@ VALID_EVENT_TYPES = frozenset(
         "export_memories",
         "export_segments",
         "export_evidence",
+        "export_timeline",
         "inspiration_reserve",
         "inspiration_consume",
         "inspiration_release",
