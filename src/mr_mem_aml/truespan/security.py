@@ -842,6 +842,7 @@ class PrincipalAuthPolicy:
             "/admin/consolidate_sleep",
             "/v1/memory/add",
             "/v1/memory/search",
+            "/v1/memory/export_timeline",
             "/v1/memory/sleep",
             "/v1/memory/sleep/prepare",
             "/v1/memory/sleep/commit",
@@ -865,6 +866,7 @@ class PrincipalAuthPolicy:
                         return False, "forbidden: scope or capability denied"
                 elif route in (
                     "/v1/memory/search",
+                    "/v1/memory/export_timeline",
                     "/search",
                     "/discover",
                     "/v1/export/memories",

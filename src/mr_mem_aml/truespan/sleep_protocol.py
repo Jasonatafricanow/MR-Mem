@@ -565,13 +565,6 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     ) from exc
             else:
                 eff_cap = MODE_PACKAGE_CAPS[mode_norm]
-            project_forest = (
-                build_emergent_project_trees(
-                    store_snap, service.encode_fn, precomputed_sb_vecs=pre_vecs
-                )
-                if store_snap.blocks
-                else None
-            )
             visible_stretches = [
                 st
                 for st in live_stored
@@ -586,6 +579,18 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 or not lk.derived_known_at
                 or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
             ]
+            project_forest = (
+                build_emergent_project_trees(
+                    store_snap,
+                    service.encode_fn,
+                    precomputed_sb_vecs=pre_vecs,
+                    stretches=visible_stretches,
+                    stretch_links=visible_links,
+                    as_of=as_of_clean,
+                )
+                if store_snap.blocks
+                else None
+            )
             cands_prefix = _discover_prefix_hazard_candidates(
                 store_snap,
                 visible_stretches,

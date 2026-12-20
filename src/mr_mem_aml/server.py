@@ -1167,6 +1167,7 @@ def make_handler(
                     "/v1/memory/inspirations/release",
                     "/v1/memory/inspirations/dismiss",
                     "/v1/memory/session_search",
+                    "/v1/memory/export_timeline",
                 ) or (route == "/admin/purge" and host is None and truespan_service is not None)
                 if is_truespan_route:
                     if truespan_service is None:
@@ -1420,6 +1421,36 @@ def make_handler(
                                 "window_count": len(res.get("windows", [])),
                                 "returned_turns": int(res.get("returned_turns", 0)),
                                 "query_sha256_16": q_hash,
+                                "read_tier": principal.read_tier,
+                                "ms": elapsed_ms,
+                            },
+                        )
+                        return self._send(200, res)
+                    if route == "/v1/memory/export_timeline":
+                        allowed_et, deny_et = policy.authorize(
+                            principal,
+                            route="/v1/memory/export_timeline",
+                            target_user_id=user_str or None,
+                            target_scope=scope_str or None,
+                        )
+                        if not allowed_et:
+                            raise ForbiddenRequest(
+                                deny_et or "forbidden: scope or capability denied"
+                            )
+                        res = truespan_service.export_timeline(
+                            payload, enforced_read_tier=principal.read_tier
+                        )
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        self._audit(
+                            "export_timeline",
+                            principal.principal_id,
+                            user_str,
+                            200,
+                            {
+                                "block_count": len(res.get("blocks", [])),
+                                "span_count": len(res.get("spans", [])),
+                                "stretch_count": len(res.get("stretches", [])),
+                                "tree_count": len(res.get("project_trees", [])),
                                 "read_tier": principal.read_tier,
                                 "ms": elapsed_ms,
                             },

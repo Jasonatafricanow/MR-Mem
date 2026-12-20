@@ -1148,3 +1148,36 @@ class TenantTrueSpanPool:
             return empty_session_search_response(params)
         with self.lease(uid) as svc:
             return svc.session_search(payload, enforced_read_tier=enforced_read_tier)
+
+    def export_timeline(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """Multi-tenant router for POST /v1/memory/export_timeline (zero-LLM structured timeline export)."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("JSON object required")
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.export_timeline(
+                payload, enforced_read_tier=enforced_read_tier
+            )
+        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        if not self._tenant_exists(uid):
+            return {
+                "engine_mode": "truespan_v41",
+                "user_id": uid,
+                "as_of": payload.get("as_of"),
+                "requested_sb_ids": list(payload.get("sb_ids") or ()),
+                "matched_seed_count": 0,
+                "blocks": [],
+                "spans": [],
+                "stretches": [],
+                "stretch_links": [],
+                "project_trees": [],
+                "cross_tree_analogies": [],
+                "read_tier": enforced_read_tier or "full",
+            }
+        with self.lease(uid) as svc:
+            return svc.export_timeline(payload, enforced_read_tier=enforced_read_tier)

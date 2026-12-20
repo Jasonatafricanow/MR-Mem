@@ -321,6 +321,8 @@ class ProjectNode:
     start_ts: float | None
     end_ts: float | None
     overview: str | None = None
+    stretch_ids: tuple[str, ...] = ()
+    bridge_link_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -336,6 +338,8 @@ class ProjectNode:
             "active_sb_share": round(self.active_sb_share, 4),
             "mean_cohesion": round(self.mean_cohesion, 4),
             "overview": self.overview,
+            "stretch_ids": list(self.stretch_ids),
+            "bridge_link_ids": list(self.bridge_link_ids),
         }
 
 
@@ -354,6 +358,8 @@ class ProjectTreeForest:
     shared_subline_count: int
     blocked_merges_capacity: int
     blocked_merges_csls_cliff: int
+    bridge_edges_injected: int = 0
+    cross_tree_analogies: tuple[dict[str, Any], ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -366,6 +372,8 @@ class ProjectTreeForest:
             "shared_subline_count": self.shared_subline_count,
             "blocked_merges_capacity": self.blocked_merges_capacity,
             "blocked_merges_csls_cliff": self.blocked_merges_csls_cliff,
+            "bridge_edges_injected": self.bridge_edges_injected,
+            "cross_tree_analogies": list(self.cross_tree_analogies),
             "trees": [t.to_dict() for t in self.trees],
         }
 
@@ -1188,10 +1196,22 @@ def build_emergent_project_trees(
     corpus_mean_vec: np.ndarray | None = None,
     span_timestamps: Mapping[str, str] | None = None,
     overview_fn: Callable[[ProjectNode, Mapping[str, StoredSB]], str] | None = None,
+    stretches: Sequence[Any] | None = None,
+    stretch_links: Sequence[Any] | None = None,
+    as_of: str | None = None,
+    min_bridge_confidence: float = 0.72,
 ) -> ProjectTreeForest:
     """
     Build bottom-up emergent Surface-1 nested Project Trees (`ProjectNode -> SubLineNodes -> SBs`)
     strictly read-only over `TrueSpanStore` with zero LLM calls and hard September anti-hairball redlines.
+
+    Optional read-only cognitive overlay (`stretches`, `stretch_links`, `as_of`):
+    - Strictly filters stretches (`known_at <= as_of`) and links (`derived_known_at <= as_of`) so
+      historical `as_of` views never leak future sleep consolidations.
+    - Injects ONLY verified `CROSS_SESSION_BRIDGE` edges (`confidence >= min_bridge_confidence`)
+      into agglomeration while keeping hard `<=20%` capacity and cohesion steep-drop guardrails intact.
+    - NEVER feeds `SURFACE2_ANALOGY` cross-domain links into clustering; instead preserves them on
+      `ProjectTreeForest.cross_tree_analogies` and mounts chronological `stretch_ids` onto each `ProjectNode`.
     """
     cfg = config or ProjectTreeConfig()
     active_blocks = [b for b in store.blocks if b.lifecycle == "active"]
@@ -1209,7 +1229,41 @@ def build_emergent_project_trees(
             shared_subline_count=0,
             blocked_merges_capacity=0,
             blocked_merges_csls_cliff=0,
+            bridge_edges_injected=0,
+            cross_tree_analogies=(),
         )
+
+    # Filter optional stretches & stretch_links by bitemporal `as_of` cutoff (zero future leak).
+    as_of_ep: float | None = None
+    if as_of:
+        dt_ao = parse_iso_utc(as_of)
+        if dt_ao is not None:
+            as_of_ep = dt_ao.timestamp()
+
+    def _visible_at_as_of(iso_ts: str | None) -> bool:
+        if as_of_ep is None or not iso_ts:
+            return True
+        dt = parse_iso_utc(str(iso_ts))
+        return dt is None or dt.timestamp() <= as_of_ep
+
+    visible_stretches: list[Any] = []
+    stretch_by_id: dict[str, Any] = {}
+    if stretches:
+        for st in stretches:
+            sid = str(getattr(st, "stretch_id", "") or "").strip()
+            if not sid:
+                continue
+            if not _visible_at_as_of(getattr(st, "known_at", None)):
+                continue
+            visible_stretches.append(st)
+            stretch_by_id[sid] = st
+
+    visible_links: list[Any] = []
+    if stretch_links:
+        for lk in stretch_links:
+            if not _visible_at_as_of(getattr(lk, "derived_known_at", None)):
+                continue
+            visible_links.append(lk)
 
     _, centered_vecs = _encode_active_blocks_centered(
         store,
@@ -1293,6 +1347,11 @@ def build_emergent_project_trees(
         i: _cluster_time_bounds([i]) for i in range(m)
     }
     sl_id_to_idx = {sublines[i].subline_id: i for i in range(m)}
+    sb_to_sl_idx: dict[str, int] = {}
+    for i, sl in enumerate(sublines):
+        for gid in sl.active_sb_ids:
+            sb_to_sl_idx[gid] = i
+
     explicit_adj: dict[int, set[int]] = defaultdict(set)
     for i in range(m):
         for nb_sl_id in cross_sl_links.get(sublines[i].subline_id, ()):
@@ -1300,6 +1359,31 @@ def build_emergent_project_trees(
             if j_idx is not None and j_idx != i:
                 explicit_adj[i].add(j_idx)
                 explicit_adj[j_idx].add(i)
+
+    # Inject ONLY verified same-domain `CROSS_SESSION_BRIDGE` stretch_links into `bridge_adj`
+    # (never `SURFACE2_ANALOGY`, which is strictly cross-project Surface-2).
+    bridge_adj: dict[int, set[int]] = defaultdict(set)
+    bridge_edges_injected = 0
+    if visible_links and stretch_by_id:
+        for lk in visible_links:
+            if str(getattr(lk, "link_kind", "") or "") != "CROSS_SESSION_BRIDGE":
+                continue
+            if float(getattr(lk, "confidence", 0.0) or 0.0) < float(min_bridge_confidence):
+                continue
+            sa = stretch_by_id.get(str(getattr(lk, "stretch_a_id", "") or ""))
+            sb = stretch_by_id.get(str(getattr(lk, "stretch_b_id", "") or ""))
+            if sa is None or sb is None:
+                continue
+            sls_a = {sb_to_sl_idx[g] for g in getattr(sa, "member_sb_ids", ()) if g in sb_to_sl_idx}
+            sls_b = {sb_to_sl_idx[g] for g in getattr(sb, "member_sb_ids", ()) if g in sb_to_sl_idx}
+            for ia in sls_a:
+                for ib in sls_b:
+                    if ia != ib and ib not in bridge_adj[ia]:
+                        bridge_adj[ia].add(ib)
+                        bridge_adj[ib].add(ia)
+                        explicit_adj[ia].add(ib)
+                        explicit_adj[ib].add(ia)
+                        bridge_edges_injected += 1
 
     def _fast_anchor_cos(cid1: int, cid2: int) -> tuple[float, int]:
         w1 = anchor_cache[cid1]
@@ -1381,10 +1465,12 @@ def build_emergent_project_trees(
         # greedy disjoint top-band matching for large graphs (k_cur > 200) to avoid O(N^3) blowup.
         valid_pairs: list[tuple[float, int, int, int, int, float]] = []
 
+        min_bridge_cos = min(cfg.min_centered_cos, 0.25)
         for i in range(k_cur):
             cid_i = active_cids[i]
             adm_i = admissible[i]
             exp_nbs = explicit_adj.get(cid_i)
+            br_nbs = bridge_adj.get(cid_i)
             cand_js: set[int] = {j for j in adm_i if j > i and i in admissible[j]}
             if exp_nbs:
                 for nb_cid in exp_nbs:
@@ -1397,12 +1483,14 @@ def build_emergent_project_trees(
             ca = clusters[cid_i]
             tb_i = time_cache[cid_i]
             for j in sorted(cand_js):
-                cij = float(c_cos[i, j])
-                if cij < cfg.min_centered_cos:
-                    continue
                 cid_j = active_cids[j]
-                cb = clusters[cid_j]
                 has_explicit = bool(exp_nbs and cid_j in exp_nbs)
+                has_bridge = bool(br_nbs and cid_j in br_nbs)
+                cij = float(c_cos[i, j])
+                eff_min_cos = min_bridge_cos if has_bridge else cfg.min_centered_cos
+                if cij < eff_min_cos:
+                    continue
+                cb = clusters[cid_j]
 
                 # Hard <= 20% single-tree capacity guardrail
                 if len(ca.active_sb_set | cb.active_sb_set) > max_tree_cap:
@@ -1426,9 +1514,9 @@ def build_emergent_project_trees(
                 if min_cos < cfg.min_complete_cos and not has_explicit:
                     continue
 
-                # High-IDF domain entity anchor sharing gate
+                # High-IDF domain entity anchor sharing gate (verified CROSS_SESSION_BRIDGE may bridge vocabulary drift)
                 a_cos, shared_cnt = _fast_anchor_cos(cid_i, cid_j)
-                if shared_cnt < cfg.min_shared_anchors or a_cos < cfg.min_anchor_cos:
+                if not has_bridge and (shared_cnt < cfg.min_shared_anchors or a_cos < cfg.min_anchor_cos):
                     continue
 
                 # Merge cohesion steep-drop gate (blocks bridging two distinct tight projects)
@@ -1539,6 +1627,16 @@ def build_emergent_project_trees(
                 explicit_adj[nb].add(next_cid)
             if merged_nbs:
                 explicit_adj[next_cid] = merged_nbs
+
+            br_a = bridge_adj.pop(cid_a, set())
+            br_b = bridge_adj.pop(cid_b, set())
+            merged_br = (br_a | br_b) - {cid_a, cid_b}
+            for nb in merged_br:
+                bridge_adj[nb].discard(cid_a)
+                bridge_adj[nb].discard(cid_b)
+                bridge_adj[nb].add(next_cid)
+            if merged_br:
+                bridge_adj[next_cid] = merged_br
 
             next_cid += 1
 
@@ -1730,6 +1828,28 @@ def build_emergent_project_trees(
                         )
                     )
         depth = 3 if child_nodes else 2
+        uniq_sb_set = set(uniq_sbs)
+        matched_stretches = [
+            st
+            for st in visible_stretches
+            if any(gid in uniq_sb_set for gid in getattr(st, "member_sb_ids", ()))
+        ]
+        matched_stretches.sort(
+            key=lambda s: (
+                str(getattr(s, "occurred_start", "") or ""),
+                str(getattr(s, "occurred_end", "") or ""),
+                str(getattr(s, "stretch_id", "") or ""),
+            )
+        )
+        node_stretch_ids = tuple(str(getattr(s, "stretch_id", "")) for s in matched_stretches)
+        node_st_set = set(node_stretch_ids)
+        node_bridge_ids = tuple(
+            str(getattr(lk, "link_id", ""))
+            for lk in visible_links
+            if str(getattr(lk, "link_kind", "") or "") == "CROSS_SESSION_BRIDGE"
+            and str(getattr(lk, "stretch_a_id", "") or "") in node_st_set
+            and str(getattr(lk, "stretch_b_id", "") or "") in node_st_set
+        )
         node = ProjectNode(
             tree_id=node_id,
             depth=depth,
@@ -1744,6 +1864,8 @@ def build_emergent_project_trees(
             start_ts=t0,
             end_ts=t1,
             overview=None,
+            stretch_ids=node_stretch_ids,
+            bridge_link_ids=node_bridge_ids,
         )
         if is_root and overview_fn is not None:
             ov = overview_fn(node, sb_by_id)
@@ -1761,6 +1883,8 @@ def build_emergent_project_trees(
                 start_ts=node.start_ts,
                 end_ts=node.end_ts,
                 overview=ov,
+                stretch_ids=node.stretch_ids,
+                bridge_link_ids=node.bridge_link_ids,
             )
         return node
 
@@ -1783,6 +1907,40 @@ def build_emergent_project_trees(
         for gid in node.active_sb_ids:
             sb_to_trees[gid].append(tid)
 
+    # Project `SURFACE2_ANALOGY` links as cross-tree annotations (strictly outside tree clustering).
+    stretch_to_trees: dict[str, list[str]] = {}
+    for st in visible_stretches:
+        sid = str(getattr(st, "stretch_id", "") or "")
+        t_list: list[str] = []
+        for gid in getattr(st, "member_sb_ids", ()):
+            for tid in sb_to_trees.get(gid, ()):
+                if tid not in t_list:
+                    t_list.append(tid)
+        if t_list:
+            stretch_to_trees[sid] = t_list
+
+    cross_tree_analogies: list[dict[str, Any]] = []
+    for lk in visible_links:
+        if str(getattr(lk, "link_kind", "") or "") != "SURFACE2_ANALOGY":
+            continue
+        sa_id = str(getattr(lk, "stretch_a_id", "") or "")
+        sb_id = str(getattr(lk, "stretch_b_id", "") or "")
+        ta = stretch_to_trees.get(sa_id, [])
+        tb = stretch_to_trees.get(sb_id, [])
+        cross_tree_analogies.append(
+            {
+                "link_id": str(getattr(lk, "link_id", "") or ""),
+                "stretch_a_id": sa_id,
+                "stretch_b_id": sb_id,
+                "tree_a_ids": ta,
+                "tree_b_ids": tb,
+                "confidence": round(float(getattr(lk, "confidence", 0.0) or 0.0), 4),
+                "slot_alignment": dict(getattr(lk, "slot_alignment", None) or {}),
+                "rationale": str(getattr(lk, "rationale", "") or ""),
+                "derived_known_at": str(getattr(lk, "derived_known_at", "") or ""),
+            }
+        )
+
     max_share = max((t.active_sb_share for t in trees), default=0.0)
     shared_count = sum(1 for tids in sl_to_trees.values() if len(tids) >= 2)
 
@@ -1800,6 +1958,8 @@ def build_emergent_project_trees(
         shared_subline_count=shared_count,
         blocked_merges_capacity=blocked_capacity,
         blocked_merges_csls_cliff=blocked_csls_cliff,
+        bridge_edges_injected=bridge_edges_injected,
+        cross_tree_analogies=tuple(cross_tree_analogies),
     )
 
 
