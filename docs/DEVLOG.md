@@ -355,6 +355,21 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
    - `pytest`（`test_v43_tree_stretch_fusion_and_export`、`test_v43_project_tree`、`test_truespan_sleep_protocol`、`test_truespan_v43_security_multitenant`、`test_truespan_v41_service_and_mcp`、`test_truespan_p0_id_alloc_stage_d_and_sleep_wiring`）：**36/36 全绿**；
    - 配套 `Agent-WorkBench`（Schema v30 `task_memory_links` + `pipeline_export_timeline`）真 HTTP 零 Mock 跨仓联调全绿（6/6 命中 `body_inline_zero_llm`，`compiler_fallback = 0`）。
 
+### 12-20 深睡眠协议化、发掘瓶颈清零与 684 万字现网双库零现金大清洗
+
+围绕现网工作库（`:8882`）与个人库（`:8883`）“跨段连边长期接近归零、历史发掘偏弱、Stage-4 动辄耗时 800–1,071s”与合规调用要求，连续完成内核修复、性能提速与双库全量历史清洗（`4a50e84` → `440e43d` → `e1c1ec8` → `7f9fd6e` → `adfd205` → `53937cd` → `1dd6a6f`）：
+
+1. **核心改动**：
+   - **Agent 主动拉取/提交睡眠协议与合规专员闭环（`sleep_protocol.py` / `service.py` / `server.py`）**：新增 `POST /v1/memory/sleep/{prepare,commit}`，由 Pi 原生子代理（`sleep-specialist.mjs`，默认 `gemini-4-helium` + 零 LLM 快路径 + 随机时间抖动）主动拉取脱敏任务包并经服务端严格解析/脱域门禁落盘，物理删除 `xiyue-pi` 反代入口；修补 HTTP 200 漏项误入拒绝负账本、放宽睡眠 `MAX_TOKENS=8192`、在 `schema_meta` 持久化 `max_allocated_sb_num` 与防 `S<k>` 编号碰撞覆盖。
+   - **彻底解除历史发掘 4+2 项死锁（`stretch.py` / `inspiration_trigger.py` / `sleep_protocol.py`）**：新增 `is_deterministic_fallback_card()` 将占存量 90%–96% 的旧零 LLM 模板假卡彻底排除出四槽位质心、Lane-1 `SURFACE2_ANALOGY` 与复现/前缀风险触发器，并支持保留原 `stretch_id` / `stretch_sha256` 就地重抽；修复 Stage-3 `_select_frontier` 与 Stage-4 `_select_balanced_frontier` 被已检/已入池条目永久饿死的前沿截断缺陷；在预筛中新增同 `session_id` 硬拦截、分叉/嵌套时间窗口重叠过滤（包含系数 `>= 0.50` 或同起点 `<= 60s` 且有交集）、近原文复述克隆过滤（`matter_cos >= 0.94`）与同工作区/高稀缺词重合的同域近时段类比抑制。
+   - **`project_tree.py` 层次凝聚向量化（实测提速 >110×）**：消除 `build_emergent_project_trees` 在 3,000+ 节点下每轮纯 Python `O(k^2)` 双重循环（原 12-17/12-18 耗时 808s/1,071s 及 240s RPC 超时元凶），改为 `np.argpartition` Top-K 抽取 + 增量余弦更新 + 大图（`k > 200`）互为近邻高分带分批合并（严格守护 `<= 20%` 单树容量、完全连接底线与陡降门禁），**3,200 节点压测仅 `9.53s`**，线上 `:8883` Stage-4 实测由 `>240s` 超时降至 **`18.9s`**。
+2. **684 万字现网双库零现金大清洗战绩（2026-12-20，5 项 SQLite 完整性全 `0`）**：
+   - **覆盖语料与实际处理字符规模**：双库底层覆盖 **`77,120` 条原话切片 / `6,842,214` 字符（~684.2 万字）**（工作库 `:8882` `34,965` 条 `3,714,346` 字符；溪月库 `:8883` `42,155` 条 `3,127,868` 字符），经 TrueSpan 编译压缩为 `5,074` 个活跃 SB / `507,042` 字符（**`13.5×`** 语义压缩）。本次经 `/v1/memory/sleep/{prepare,commit}` 重抽 `1,397` 张历史假/旧套话卡、成对复核 `360` 对候选边、评判 `69` 条灵感候选，**实际喂入任务 Prompt `1,277,729` 字符**（含 `497,314` 纯汉字）、**生成结构化 JSON `781,771` 字符**（净任务吞吐 **`2,059,500` 字符**，含子代理推理链达 **`2,555,847` 字符**），最终落库结构化卡片文本 `513,617` 字符。
+   - **清洗前后发掘能力对比**：
+     - **工作库 `:8882`**：真实非日常结构卡 `58 → 347`（`6.0×`）、诚实降噪 `ROUTINE_LINEAR` `268 → 516`、活跃假卡与 47 张早期套话卡全部归零；跨领域 `SURFACE2_ANALOGY` `0 → 4`、跨会话演进 `CROSS_SESSION_BRIDGE` `10 → 18`（预筛优化上线后单次前置零 LLM 滤除 `2,907` 对分叉/同域噪声，桥接命中率由 `0/16 [0%]` 跃升至 **`7/8 [87.5%]`**）、`PENDING` 灵感 `24 → 47`（`+23`）。
+     - **溪月库 `:8883`**：真实非日常结构卡 `37 → 390`（`10.5×`）、`ROUTINE_LINEAR` `1,499 → 1,959`、活跃假卡 `1,009 → 0`；跨领域 `SURFACE2_ANALOGY` **`1 → 16`（`16.0×`**，挖出如“编码代理暗改验收标准 ↔ 伴侣助手记忆缺失迎合编造”“睡眠主观评分偏差 ↔ 量化理想移动止损滞后偏差”等深度跨域同构）、`CROSS_SESSION_BRIDGE` `14 → 32`（`2.3×`）、`PENDING` 灵感 `14 → 29`（`+15`）。
+   - **高缓存 Agent 编排实测基准（可复用范式）**：5 名清洗子代理（`gemini-4-neon-xhigh`，共 `249` 次调用）API 实报仅消耗 **`2,057,891` 未缓存新增输入 + `979,090` 输出 Token**，前缀缓存命中 **`45,366,295` Token（缓存命中率 `95.7%`）**；DeepSeek API 现金花费 **`$0.00`**（0 次调用，NAS `model-gateway` 核验）。核心编排三要素：① 固定系统前缀与工具 Schema、用 `commit-next` 合并提交与拉新批并纯追加会话；② 按中等轮次（6–15 轮）切片换手，吃满前缀缓存红利且在触发上下文压缩改写历史前主动收口，避免缓存归零失血；③ 鉴权/SSH/拆包/校验全下沉本地与 NAS 确定性脚本，模型上下文零噪音字节。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
