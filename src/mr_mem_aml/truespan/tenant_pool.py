@@ -775,15 +775,31 @@ class TenantTrueSpanPool:
         with self.lease(uid) as svc:
             return svc.search(payload, enforced_read_tier=enforced_read_tier, options=options)
 
-    def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
+    def _dispatch_tenant_call(
+        self,
+        call_fn: Callable[[TrueSpanV41Service, Any], dict[str, Any]],
+        payload: Mapping[str, Any] | None,
+        *,
+        require_mapping: bool = True,
+        precheck_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+        empty_fn: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if require_mapping and not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
+        req = payload if isinstance(payload, Mapping) else {}
+        if precheck_fn is not None:
+            precheck_fn(req)
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None
-            return self._shared_service.prepare_turn_context(payload)
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
+            return call_fn(self._shared_service, payload)
+        uid = extract_tenant_id(req, tenant_isolation="per_user")
+        if empty_fn is not None and not self._tenant_exists(uid):
+            return empty_fn(uid, req)
         with self.lease(uid) as svc:
-            return svc.prepare_turn_context(payload)
+            return call_fn(svc, payload if require_mapping else req)
+
+    def prepare_turn_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.prepare_turn_context(r), payload)
 
     def proposal_telemetry(self) -> dict[str, Any]:
         if self.tenant_isolation == "shared":
@@ -839,116 +855,82 @@ class TenantTrueSpanPool:
                 "forbidden: abstract_only / disallow_raw_spans cannot access inspirations"
             )
 
-    def reserve_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
-    ) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.reserve_inspiration(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        wake_id = payload.get("wake_id")
+    @staticmethod
+    def _require_wake_id(req: Mapping[str, Any], *, check_ttl: bool = False) -> None:
+        wake_id = req.get("wake_id")
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
-        raw_ttl = payload.get("lease_ttl_minutes", 30)
-        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
-            raise InvalidRequest("lease_ttl_minutes must be a positive integer")
-        if not self._tenant_exists(uid):
-            return {"ok": True, "material": None}
-        with self.lease(uid) as svc:
-            return svc.reserve_inspiration(payload, enforced_read_tier=enforced_read_tier)
+        if check_ttl:
+            raw_ttl = req.get("lease_ttl_minutes", 30)
+            if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
+                raise InvalidRequest("lease_ttl_minutes must be a positive integer")
+
+    @staticmethod
+    def _empty_wake_settlement() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "consumed": False,
+            "valid": False,
+            "invalidated_by_support": False,
+            "material_id": None,
+            "status": None,
+            "reason": "tenant_not_found",
+        }
+
+    def reserve_inspiration(
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+    ) -> dict[str, Any]:
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.reserve_inspiration(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            precheck_fn=lambda r: (
+                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+                self._require_wake_id(r, check_ttl=True),
+            ),
+            empty_fn=lambda _u, _r: {"ok": True, "material": None},
+        )
 
     def consume_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.consume_inspiration(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        wake_id = payload.get("wake_id")
-        if not isinstance(wake_id, str) or not wake_id.strip():
-            raise InvalidRequest("wake_id must be a nonempty string")
-        if not self._tenant_exists(uid):
-            return {
-                "ok": True,
-                "consumed": False,
-                "valid": False,
-                "invalidated_by_support": False,
-                "material_id": None,
-                "status": None,
-                "reason": "tenant_not_found",
-            }
-        with self.lease(uid) as svc:
-            return svc.consume_inspiration(payload, enforced_read_tier=enforced_read_tier)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.consume_inspiration(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            precheck_fn=lambda r: (
+                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+                self._require_wake_id(r),
+            ),
+            empty_fn=lambda _u, _r: self._empty_wake_settlement(),
+        )
 
     def release_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.release_inspiration(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        wake_id = payload.get("wake_id")
-        if not isinstance(wake_id, str) or not wake_id.strip():
-            raise InvalidRequest("wake_id must be a nonempty string")
-        if not self._tenant_exists(uid):
-            return {
-                "ok": True,
-                "consumed": False,
-                "valid": False,
-                "invalidated_by_support": False,
-                "material_id": None,
-                "status": None,
-                "reason": "tenant_not_found",
-            }
-        with self.lease(uid) as svc:
-            return svc.release_inspiration(payload, enforced_read_tier=enforced_read_tier)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.release_inspiration(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            precheck_fn=lambda r: (
+                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+                self._require_wake_id(r),
+            ),
+            empty_fn=lambda _u, _r: self._empty_wake_settlement(),
+        )
 
     def dismiss_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.dismiss_inspiration(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        material_id = payload.get("material_id")
-        if not isinstance(material_id, str) or not material_id.strip():
-            raise InvalidRequest("material_id must be a nonempty string")
-        if not self._tenant_exists(uid):
-            return {"ok": True, "dismissed": False, "pair_sig": None}
-        with self.lease(uid) as svc:
-            return svc.dismiss_inspiration(payload, enforced_read_tier=enforced_read_tier)
+        def _check(r: Mapping[str, Any]) -> None:
+            self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier)
+            mid = r.get("material_id")
+            if not isinstance(mid, str) or not mid.strip():
+                raise InvalidRequest("material_id must be a nonempty string")
+
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.dismiss_inspiration(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            precheck_fn=_check,
+            empty_fn=lambda _u, _r: {"ok": True, "dismissed": False, "pair_sig": None},
+        )
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self.tenant_isolation == "shared":
@@ -1004,27 +986,24 @@ class TenantTrueSpanPool:
             return svc.sleep(req)
 
     def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.sleep_prepare(payload)
-        req = payload if isinstance(payload, Mapping) else {}
-        uid = extract_tenant_id(req, tenant_isolation="per_user")
-        if not self._tenant_exists(uid):
-            return {"ok": True, "stage": "done", "healthy": True, "user_id": uid, "tasks": []}
-        with self.lease(uid) as svc:
-            return svc.sleep_prepare(req)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.sleep_prepare(r),
+            payload,
+            require_mapping=False,
+            empty_fn=lambda uid, _r: {
+                "ok": True,
+                "stage": "done",
+                "healthy": True,
+                "user_id": uid,
+                "tasks": [],
+            },
+        )
 
     def sleep_commit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.sleep_commit(payload)
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        if not self._tenant_exists(uid):
+        def _missing(uid: str, _r: Mapping[str, Any]) -> dict[str, Any]:
             raise InvalidRequest(f"Unknown tenant for sleep_commit: {uid!r}")
-        with self.lease(uid) as svc:
-            return svc.sleep_commit(payload)
+
+        return self._dispatch_tenant_call(lambda svc, r: svc.sleep_commit(r), payload, empty_fn=_missing)
 
     def purge(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
@@ -1129,46 +1108,28 @@ class TenantTrueSpanPool:
             self.audit.close()
 
     def session_search(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
         """Multi-tenant router for POST /v1/memory/session_search (zero-LLM raw-span recall)."""
         from .session_search import empty_session_search_response, parse_session_search_params
 
         params = parse_session_search_params(payload, enforced_read_tier=enforced_read_tier)
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.session_search(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        if not self._tenant_exists(uid):
-            return empty_session_search_response(params)
-        with self.lease(uid) as svc:
-            return svc.session_search(payload, enforced_read_tier=enforced_read_tier)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.session_search(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            empty_fn=lambda _u, _r: empty_session_search_response(params),
+        )
 
     def export_timeline(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
         """Multi-tenant router for POST /v1/memory/export_timeline (zero-LLM structured timeline export)."""
-        if not isinstance(payload, Mapping):
-            raise ValueError("JSON object required")
-        if self.tenant_isolation == "shared":
-            assert self._shared_service is not None
-            return self._shared_service.export_timeline(
-                payload, enforced_read_tier=enforced_read_tier
-            )
-        uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        if not self._tenant_exists(uid):
-            from .timeline_export import empty_timeline_export_response
+        from .timeline_export import empty_timeline_export_response
 
-            return empty_timeline_export_response(
-                uid, payload, enforced_read_tier=enforced_read_tier
-            )
-        with self.lease(uid) as svc:
-            return svc.export_timeline(payload, enforced_read_tier=enforced_read_tier)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.export_timeline(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            empty_fn=lambda uid, req: empty_timeline_export_response(
+                uid, req, enforced_read_tier=enforced_read_tier
+            ),
+        )

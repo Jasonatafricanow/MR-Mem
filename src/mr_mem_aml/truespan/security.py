@@ -842,6 +842,7 @@ class PrincipalAuthPolicy:
             "/admin/consolidate_sleep",
             "/v1/memory/add",
             "/v1/memory/search",
+            "/v1/memory/session_search",
             "/v1/memory/export_timeline",
             "/v1/memory/sleep",
             "/v1/memory/sleep/prepare",

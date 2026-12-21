@@ -28,10 +28,12 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 from mr_mem_aml.audit import AuditLedger
 from mr_mem_aml.config import POLICY_PROFILES, RuntimeConfig, tenant_data_dir
@@ -47,6 +49,7 @@ from mr_mem_aml.runtime import (
 from mr_mem_aml.truespan.security import (
     VALID_CAPABILITIES as VALID_CAPABILITIES,
 )
+from mr_mem_aml.truespan.security import VALID_EVENT_TYPES as _VALID_AUDIT_EVENTS
 from mr_mem_aml.truespan.security import (
     ForbiddenRequest,
     Principal,
@@ -932,6 +935,181 @@ class RuntimeHost:
 _parse_scoped_tokens = parse_scoped_tokens
 
 
+def _query_sha16(payload: object) -> str:
+    raw_q = payload.get("query", "") if isinstance(payload, dict) else ""
+    return hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
+
+
+def _int_field(res: Mapping[str, object], key: str) -> int:
+    val = res.get(key, 0)
+    return int(val) if isinstance(val, (int, float, str)) and not isinstance(val, bool) else 0
+
+
+def _len_field(res: Mapping[str, object], key: str) -> int:
+    val = res.get(key)
+    if isinstance(val, (Sequence, Mapping)) and not isinstance(val, (str, bytes)):
+        return len(val)
+    return 0
+
+
+def _material_id_field(res: Mapping[str, object]) -> str:
+    mat = res.get("material")
+    return str(mat.get("material_id") or "") if isinstance(mat, Mapping) else ""
+
+
+@dataclass(frozen=True)
+class _TrueSpanRouteSpec:
+    dispatch: Callable[[Any, Any, str], dict[str, Any]]
+    audit_event: str
+    forbid_abstract_only: bool = False
+    forbid_disallow_raw_spans: bool = False
+    fallback_audit_user_from_res: bool = False
+    audit_meta_fn: Callable[[object, Mapping[str, object], str, int], dict[str, object]] = (
+        lambda _p, _r, _rt, ms: {"ms": ms}
+    )
+
+
+_TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
+    "/v1/memory/add": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt: svc.add(p),
+        audit_event="add",
+        fallback_audit_user_from_res=True,
+        audit_meta_fn=lambda _p, res, _rt, ms: {
+            "window_id": str(res.get("window_id") or ""),
+            "span_count": _int_field(res, "span_count"),
+            "idempotent_hit": bool(res.get("idempotent_hit", False)),
+            "deferred_compile": bool(res.get("deferred_compile", False)),
+            "admission_path": str(res.get("admission_path") or ""),
+            "compiler_llm_calls": _int_field(res, "compiler_llm_calls"),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/search": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.search(p, enforced_read_tier=rt),
+        audit_event="search",
+        audit_meta_fn=lambda p, res, rt, ms: {
+            "summary_count": _len_field(res, "summaries"),
+            "span_count": _len_field(res, "spans"),
+            "query_sha256_16": _query_sha16(p),
+            "read_tier": str(res.get("read_tier") or rt),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/session_search": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.session_search(p, enforced_read_tier=rt),
+        audit_event="search",
+        audit_meta_fn=lambda p, res, rt, ms: {
+            "mode": "session_search",
+            "window_count": _len_field(res, "windows"),
+            "returned_turns": _int_field(res, "returned_turns"),
+            "query_sha256_16": _query_sha16(p),
+            "read_tier": rt,
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/export_timeline": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.export_timeline(p, enforced_read_tier=rt),
+        audit_event="export_timeline",
+        audit_meta_fn=lambda _p, res, rt, ms: {
+            "block_count": _len_field(res, "blocks"),
+            "span_count": _len_field(res, "spans"),
+            "stretch_count": _len_field(res, "stretches"),
+            "tree_count": _len_field(res, "project_trees"),
+            "read_tier": rt,
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/sleep": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt: svc.sleep(p),
+        audit_event="sleep",
+        audit_meta_fn=lambda _p, res, _rt, ms: {
+            "healthy": bool(res.get("healthy", True)),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/sleep/prepare": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt: svc.sleep_prepare(p),
+        audit_event="sleep_prepare",
+        forbid_abstract_only=True,
+        audit_meta_fn=lambda _p, res, _rt, ms: {
+            "stage": str(res.get("stage") or ""),
+            "task_count": _len_field(res, "tasks"),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/sleep/commit": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt: svc.sleep_commit(p),
+        audit_event="sleep_commit",
+        forbid_abstract_only=True,
+        audit_meta_fn=lambda _p, res, _rt, ms: {
+            "stage": str(res.get("stage") or ""),
+            "ok": bool(res.get("ok", False)),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/purge": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt: svc.purge(p),
+        audit_event="purge",
+        fallback_audit_user_from_res=True,
+        audit_meta_fn=lambda _p, res, _rt, ms: {
+            "purged_spans": _int_field(res, "purged_spans"),
+            "purged_sbs": _int_field(res, "purged_sbs"),
+            "trimmed_sbs": _int_field(res, "trimmed_sbs"),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/inspirations/reserve": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.reserve_inspiration(p, enforced_read_tier=rt),
+        audit_event="inspiration_reserve",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "wake_id": str(p.get("wake_id") or "") if isinstance(p, dict) else "",
+            "reserved": res.get("material") is not None,
+            "material_id": _material_id_field(res),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/inspirations/consume": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.consume_inspiration(p, enforced_read_tier=rt),
+        audit_event="inspiration_consume",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "wake_id": str(p.get("wake_id") or "") if isinstance(p, dict) else "",
+            "material_id": str(res.get("material_id") or ""),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/inspirations/release": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.release_inspiration(p, enforced_read_tier=rt),
+        audit_event="inspiration_release",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "wake_id": str(p.get("wake_id") or "") if isinstance(p, dict) else "",
+            "material_id": str(res.get("material_id") or ""),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/inspirations/dismiss": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.dismiss_inspiration(p, enforced_read_tier=rt),
+        audit_event="inspiration_dismiss",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "material_id": str(p.get("material_id") or "") if isinstance(p, dict) else "",
+            "dismissed": bool(res.get("dismissed", False)),
+            "pair_sig": str(res.get("pair_sig") or ""),
+            "ms": ms,
+        },
+    ),
+}
+
+if not ({spec.audit_event for spec in _TRUESPAN_POST_ROUTES.values()} <= _VALID_AUDIT_EVENTS):
+    raise AssertionError("Unregistered AuditLedger event in _TRUESPAN_POST_ROUTES")
+
+
 def make_handler(
     host: RuntimeHost | None,
     token: str | None,
@@ -1155,136 +1333,42 @@ def make_handler(
                 self._send(200, body)
 
             try:
-                is_truespan_route = route in (
-                    "/v1/memory/add",
-                    "/v1/memory/search",
-                    "/v1/memory/sleep",
-                    "/v1/memory/sleep/prepare",
-                    "/v1/memory/sleep/commit",
-                    "/v1/memory/purge",
-                    "/v1/memory/inspirations/reserve",
-                    "/v1/memory/inspirations/consume",
-                    "/v1/memory/inspirations/release",
-                    "/v1/memory/inspirations/dismiss",
-                    "/v1/memory/session_search",
-                    "/v1/memory/export_timeline",
-                ) or (route == "/admin/purge" and host is None and truespan_service is not None)
-                if is_truespan_route:
+                is_admin_ts_purge = (
+                    route == "/admin/purge" and host is None and truespan_service is not None
+                )
+                ts_spec = _TRUESPAN_POST_ROUTES.get(route) or (
+                    _TRUESPAN_POST_ROUTES["/v1/memory/purge"] if is_admin_ts_purge else None
+                )
+                if ts_spec is not None:
                     if truespan_service is None:
                         return self._send(
                             404,
                             {"error": "truespan_v41 engine mode is not enabled on this server"},
                         )
-                    if route in (
-                        "/v1/memory/inspirations/reserve",
-                        "/v1/memory/inspirations/consume",
-                        "/v1/memory/inspirations/release",
-                        "/v1/memory/inspirations/dismiss",
-                    ):
-                        disallow_raw = isinstance(payload, dict) and bool(
-                            payload.get("disallow_raw_spans", False)
-                        )
-                        if principal.read_tier == "abstract_only" or disallow_raw:
-                            self._audit(
-                                "auth_denied",
-                                principal.principal_id,
-                                user_str,
-                                403,
-                                {
-                                    "route": route,
-                                    "read_tier": principal.read_tier,
-                                    "disallow_raw_spans": disallow_raw,
-                                },
-                            )
-                            return self._send(
-                                403,
-                                {
-                                    "error": (
-                                        "forbidden: abstract_only / disallow_raw_spans "
-                                        "cannot access inspirations"
-                                    )
-                                },
-                            )
-                        if route == "/v1/memory/inspirations/reserve":
-                            res = truespan_service.reserve_inspiration(
-                                payload, enforced_read_tier=principal.read_tier
-                            )
-                            elapsed_ms = int((time.monotonic() - started) * 1000)
-                            mat = res.get("material")
-                            self._audit(
-                                "inspiration_reserve",
-                                principal.principal_id,
-                                user_str,
-                                200,
-                                {
-                                    "wake_id": str(payload.get("wake_id") or "")
-                                    if isinstance(payload, dict)
-                                    else "",
-                                    "reserved": mat is not None,
-                                    "material_id": str(mat.get("material_id") or "")
-                                    if isinstance(mat, dict)
-                                    else "",
-                                    "ms": elapsed_ms,
-                                },
-                            )
-                            return self._send(200, res)
-                        if route == "/v1/memory/inspirations/consume":
-                            res = truespan_service.consume_inspiration(
-                                payload, enforced_read_tier=principal.read_tier
-                            )
-                            elapsed_ms = int((time.monotonic() - started) * 1000)
-                            self._audit(
-                                "inspiration_consume",
-                                principal.principal_id,
-                                user_str,
-                                200,
-                                {
-                                    "wake_id": str(payload.get("wake_id") or "")
-                                    if isinstance(payload, dict)
-                                    else "",
-                                    "material_id": str(res.get("material_id") or ""),
-                                    "ms": elapsed_ms,
-                                },
-                            )
-                            return self._send(200, res)
-                        if route == "/v1/memory/inspirations/release":
-                            res = truespan_service.release_inspiration(
-                                payload, enforced_read_tier=principal.read_tier
-                            )
-                            elapsed_ms = int((time.monotonic() - started) * 1000)
-                            self._audit(
-                                "inspiration_release",
-                                principal.principal_id,
-                                user_str,
-                                200,
-                                {
-                                    "wake_id": str(payload.get("wake_id") or "")
-                                    if isinstance(payload, dict)
-                                    else "",
-                                    "material_id": str(res.get("material_id") or ""),
-                                    "ms": elapsed_ms,
-                                },
-                            )
-                            return self._send(200, res)
-                        res = truespan_service.dismiss_inspiration(
-                            payload, enforced_read_tier=principal.read_tier
-                        )
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                    disallow_raw = ts_spec.forbid_disallow_raw_spans and (
+                        isinstance(payload, dict) and bool(payload.get("disallow_raw_spans", False))
+                    )
+                    if (
+                        ts_spec.forbid_abstract_only and principal.read_tier == "abstract_only"
+                    ) or disallow_raw:
+                        deny_info: dict[str, object] = {
+                            "route": route,
+                            "read_tier": principal.read_tier,
+                        }
+                        if ts_spec.forbid_disallow_raw_spans:
+                            deny_info["disallow_raw_spans"] = disallow_raw
                         self._audit(
-                            "inspiration_dismiss",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "material_id": str(payload.get("material_id") or "")
-                                if isinstance(payload, dict)
-                                else "",
-                                "dismissed": bool(res.get("dismissed", False)),
-                                "pair_sig": str(res.get("pair_sig") or ""),
-                                "ms": elapsed_ms,
-                            },
+                            "auth_denied", principal.principal_id, user_str, 403, deny_info
                         )
-                        return self._send(200, res)
+                        err_msg = (
+                            (
+                                "forbidden: abstract_only / disallow_raw_spans "
+                                "cannot access inspirations"
+                            )
+                            if ts_spec.forbid_disallow_raw_spans
+                            else "forbidden: abstract_only cannot access sleep protocol"
+                        )
+                        return self._send(403, {"error": err_msg})
                     if route == "/v1/memory/add":
                         cp_hdr = self.headers.get("X-MRMem-Compile-Profile")
                         if (
@@ -1300,175 +1384,20 @@ def make_handler(
                             else False
                         )
                         res = truespan_service.add(payload, defer_compile=req_defer)
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self._audit(
-                            "add",
-                            principal.principal_id,
-                            user_str or str(res.get("user_id") or ""),
-                            200,
-                            {
-                                "window_id": str(res.get("window_id") or ""),
-                                "span_count": int(res.get("span_count", 0)),
-                                "idempotent_hit": bool(res.get("idempotent_hit", False)),
-                                "deferred_compile": bool(res.get("deferred_compile", False)),
-                                "admission_path": str(res.get("admission_path") or ""),
-                                "compiler_llm_calls": int(res.get("compiler_llm_calls", 0)),
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    if route == "/v1/memory/search":
-                        res = truespan_service.search(
-                            payload, enforced_read_tier=principal.read_tier
-                        )
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        raw_q = payload.get("query", "") if isinstance(payload, dict) else ""
-                        q_hash = hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
-                        self._audit(
-                            "search",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "summary_count": len(res.get("summaries", [])),
-                                "span_count": len(res.get("spans", [])),
-                                "query_sha256_16": q_hash,
-                                "read_tier": str(res.get("read_tier") or principal.read_tier),
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    if route == "/v1/memory/sleep":
-                        res = truespan_service.sleep(payload)
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self._audit(
-                            "sleep",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "healthy": bool(res.get("healthy", True)),
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    if route in ("/v1/memory/sleep/prepare", "/v1/memory/sleep/commit"):
-                        if principal.read_tier == "abstract_only":
-                            self._audit(
-                                "auth_denied",
-                                principal.principal_id,
-                                user_str,
-                                403,
-                                {"route": route, "read_tier": principal.read_tier},
-                            )
-                            return self._send(
-                                403,
-                                {"error": "forbidden: abstract_only cannot access sleep protocol"},
-                            )
-                        if route == "/v1/memory/sleep/prepare":
-                            res = truespan_service.sleep_prepare(payload)
-                            elapsed_ms = int((time.monotonic() - started) * 1000)
-                            self._audit(
-                                "sleep_prepare",
-                                principal.principal_id,
-                                user_str,
-                                200,
-                                {
-                                    "stage": str(res.get("stage") or ""),
-                                    "task_count": len(res.get("tasks") or ()),
-                                    "ms": elapsed_ms,
-                                },
-                            )
-                            return self._send(200, res)
-                        res = truespan_service.sleep_commit(payload)
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self._audit(
-                            "sleep_commit",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "stage": str(res.get("stage") or ""),
-                                "ok": bool(res.get("ok", False)),
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    if route == "/v1/memory/session_search":
-                        allowed_ss, deny_ss = policy.authorize(
-                            principal,
-                            route="/v1/memory/search",
-                            target_user_id=user_str or None,
-                            target_scope=scope_str or None,
-                        )
-                        if not allowed_ss:
-                            raise ForbiddenRequest(
-                                deny_ss or "forbidden: scope or capability denied"
-                            )
-                        res = truespan_service.session_search(
-                            payload, enforced_read_tier=principal.read_tier
-                        )
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        raw_q = payload.get("query", "") if isinstance(payload, dict) else ""
-                        q_hash = hashlib.sha256(str(raw_q).encode("utf-8")).hexdigest()[:16]
-                        self._audit(
-                            "search",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "mode": "session_search",
-                                "window_count": len(res.get("windows", [])),
-                                "returned_turns": int(res.get("returned_turns", 0)),
-                                "query_sha256_16": q_hash,
-                                "read_tier": principal.read_tier,
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    if route == "/v1/memory/export_timeline":
-                        allowed_et, deny_et = policy.authorize(
-                            principal,
-                            route="/v1/memory/export_timeline",
-                            target_user_id=user_str or None,
-                            target_scope=scope_str or None,
-                        )
-                        if not allowed_et:
-                            raise ForbiddenRequest(
-                                deny_et or "forbidden: scope or capability denied"
-                            )
-                        res = truespan_service.export_timeline(
-                            payload, enforced_read_tier=principal.read_tier
-                        )
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        self._audit(
-                            "export_timeline",
-                            principal.principal_id,
-                            user_str,
-                            200,
-                            {
-                                "block_count": len(res.get("blocks", [])),
-                                "span_count": len(res.get("spans", [])),
-                                "stretch_count": len(res.get("stretches", [])),
-                                "tree_count": len(res.get("project_trees", [])),
-                                "read_tier": principal.read_tier,
-                                "ms": elapsed_ms,
-                            },
-                        )
-                        return self._send(200, res)
-                    res = truespan_service.purge(payload)
+                    else:
+                        res = ts_spec.dispatch(truespan_service, payload, principal.read_tier)
                     elapsed_ms = int((time.monotonic() - started) * 1000)
+                    audit_uid = (
+                        user_str or str(res.get("user_id") or "")
+                        if ts_spec.fallback_audit_user_from_res
+                        else user_str
+                    )
                     self._audit(
-                        "purge",
+                        ts_spec.audit_event,
                         principal.principal_id,
-                        user_str or str(res.get("user_id") or ""),
+                        audit_uid,
                         200,
-                        {
-                            "purged_spans": int(res.get("purged_spans", 0)),
-                            "purged_sbs": int(res.get("purged_sbs", 0)),
-                            "trimmed_sbs": int(res.get("trimmed_sbs", 0)),
-                            "ms": elapsed_ms,
-                        },
+                        ts_spec.audit_meta_fn(payload, res, principal.read_tier, elapsed_ms),
                     )
                     return self._send(200, res)
                 if host is None:
