@@ -57,8 +57,9 @@ import re
 import sqlite3
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,6 +76,7 @@ from mr_mem_aml.truespan.engine import (
     compute_whitened_null_z,
     tokenize_mixed,
 )
+from mr_mem_aml.truespan.storage_sqlite import open_wal_sqlite, sqlite_write_tx
 
 ARC_TYPES: tuple[str, ...] = (
     "ROUTINE_LINEAR",
@@ -1088,119 +1090,90 @@ class SQLiteStretchStore:
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 15000;")
-        conn.execute("PRAGMA temp_store = MEMORY;")
-        return conn
+        return open_wal_sqlite(self.db_path)
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_write_tx(self._connect, self._write_lock) as conn:
+            yield conn
 
     def init_schema(self) -> None:
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for stmt in self.DDL_STATEMENTS:
-                    conn.execute(stmt)
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            for stmt in self.DDL_STATEMENTS:
+                conn.execute(stmt)
 
     def clear_derived_tables(self, *, keep_rejected: bool = True) -> None:
         """Clear rebuildable derived projection tables (optionally keeping permanent rejection ledger)."""
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute("DELETE FROM stretch_links;")
-                conn.execute("DELETE FROM stretches;")
-                if not keep_rejected:
-                    conn.execute("DELETE FROM rejected_stretch_pairs;")
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            conn.execute("DELETE FROM stretch_links;")
+            conn.execute("DELETE FROM stretches;")
+            if not keep_rejected:
+                conn.execute("DELETE FROM rejected_stretch_pairs;")
 
     def upsert_stretches(self, stretches: Sequence[Stretch], *, replace_all: bool = False) -> None:
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                if replace_all:
-                    conn.execute("DELETE FROM stretch_links;")
-                    conn.execute("DELETE FROM stretches;")
-                for st in stretches:
-                    if not replace_all:
-                        # Avoid dual-UNIQUE collision when a mutated stretch keeps the same stretch_id
-                        # with a new stretch_sha256 (or vice versa) across incremental sleep() rounds.
-                        conn.execute(
-                            "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
-                            (st.stretch_id, st.stretch_sha256),
-                        )
+        with self._tx() as conn:
+            if replace_all:
+                conn.execute("DELETE FROM stretch_links;")
+                conn.execute("DELETE FROM stretches;")
+            for st in stretches:
+                if not replace_all:
+                    # Avoid dual-UNIQUE collision when a mutated stretch keeps the same stretch_id
+                    # with a new stretch_sha256 (or vice versa) across incremental sleep() rounds.
                     conn.execute(
-                        """
-                        INSERT INTO stretches(
-                            stretch_id, stretch_sha256, head_sb_id, tail_sb_id,
-                            member_sb_ids_json, revises_sb_ids_json, session_ids_json,
-                            is_closed, is_process_bearing, stretch_summary, arc_type,
-                            operator_tags_json, slot_expectation, slot_rupture,
-                            slot_diagnosis, slot_operator, occurred_start, occurred_end, known_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(stretch_sha256) DO UPDATE SET
-                            stretch_id = excluded.stretch_id,
-                            head_sb_id = excluded.head_sb_id,
-                            tail_sb_id = excluded.tail_sb_id,
-                            member_sb_ids_json = excluded.member_sb_ids_json,
-                            revises_sb_ids_json = excluded.revises_sb_ids_json,
-                            session_ids_json = excluded.session_ids_json,
-                            is_closed = excluded.is_closed,
-                            is_process_bearing = excluded.is_process_bearing,
-                            stretch_summary = excluded.stretch_summary,
-                            arc_type = excluded.arc_type,
-                            operator_tags_json = excluded.operator_tags_json,
-                            slot_expectation = excluded.slot_expectation,
-                            slot_rupture = excluded.slot_rupture,
-                            slot_diagnosis = excluded.slot_diagnosis,
-                            slot_operator = excluded.slot_operator,
-                            occurred_start = excluded.occurred_start,
-                            occurred_end = excluded.occurred_end,
-                            known_at = excluded.known_at;
-                        """,
-                        (
-                            st.stretch_id,
-                            st.stretch_sha256,
-                            st.head_sb_id,
-                            st.tail_sb_id,
-                            json.dumps(st.member_sb_ids, ensure_ascii=False),
-                            json.dumps(st.revises_sb_ids, ensure_ascii=False),
-                            json.dumps(st.session_ids, ensure_ascii=False),
-                            1 if st.is_closed else 0,
-                            1 if st.is_process_bearing else 0,
-                            st.stretch_summary,
-                            st.arc_type,
-                            json.dumps(st.operator_tags, ensure_ascii=False),
-                            st.slot_expectation,
-                            st.slot_rupture,
-                            st.slot_diagnosis,
-                            st.slot_operator,
-                            st.occurred_start,
-                            st.occurred_end,
-                            st.known_at,
-                        ),
+                        "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
+                        (st.stretch_id, st.stretch_sha256),
                     )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+                conn.execute(
+                    """
+                    INSERT INTO stretches(
+                        stretch_id, stretch_sha256, head_sb_id, tail_sb_id,
+                        member_sb_ids_json, revises_sb_ids_json, session_ids_json,
+                        is_closed, is_process_bearing, stretch_summary, arc_type,
+                        operator_tags_json, slot_expectation, slot_rupture,
+                        slot_diagnosis, slot_operator, occurred_start, occurred_end, known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(stretch_sha256) DO UPDATE SET
+                        stretch_id = excluded.stretch_id,
+                        head_sb_id = excluded.head_sb_id,
+                        tail_sb_id = excluded.tail_sb_id,
+                        member_sb_ids_json = excluded.member_sb_ids_json,
+                        revises_sb_ids_json = excluded.revises_sb_ids_json,
+                        session_ids_json = excluded.session_ids_json,
+                        is_closed = excluded.is_closed,
+                        is_process_bearing = excluded.is_process_bearing,
+                        stretch_summary = excluded.stretch_summary,
+                        arc_type = excluded.arc_type,
+                        operator_tags_json = excluded.operator_tags_json,
+                        slot_expectation = excluded.slot_expectation,
+                        slot_rupture = excluded.slot_rupture,
+                        slot_diagnosis = excluded.slot_diagnosis,
+                        slot_operator = excluded.slot_operator,
+                        occurred_start = excluded.occurred_start,
+                        occurred_end = excluded.occurred_end,
+                        known_at = excluded.known_at;
+                    """,
+                    (
+                        st.stretch_id,
+                        st.stretch_sha256,
+                        st.head_sb_id,
+                        st.tail_sb_id,
+                        json.dumps(st.member_sb_ids, ensure_ascii=False),
+                        json.dumps(st.revises_sb_ids, ensure_ascii=False),
+                        json.dumps(st.session_ids, ensure_ascii=False),
+                        1 if st.is_closed else 0,
+                        1 if st.is_process_bearing else 0,
+                        st.stretch_summary,
+                        st.arc_type,
+                        json.dumps(st.operator_tags, ensure_ascii=False),
+                        st.slot_expectation,
+                        st.slot_rupture,
+                        st.slot_diagnosis,
+                        st.slot_operator,
+                        st.occurred_start,
+                        st.occurred_end,
+                        st.known_at,
+                    ),
+                )
 
     def load_stretches(self, *, as_of: str | None = None) -> list[Stretch]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
@@ -1242,41 +1215,32 @@ class SQLiteStretchStore:
     def upsert_stretch_links(self, links: Sequence[StretchLink]) -> None:
         if not links:
             return
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for lk in links:
-                    conn.execute(
-                        """
-                        INSERT INTO stretch_links(
-                            link_id, stretch_a_id, stretch_b_id, link_kind,
-                            confidence, slot_alignment_json, rationale, derived_known_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(stretch_a_id, stretch_b_id, link_kind) DO UPDATE SET
-                            link_id = excluded.link_id,
-                            confidence = excluded.confidence,
-                            slot_alignment_json = excluded.slot_alignment_json,
-                            rationale = excluded.rationale,
-                            derived_known_at = excluded.derived_known_at;
-                        """,
-                        (
-                            lk.link_id,
-                            lk.stretch_a_id,
-                            lk.stretch_b_id,
-                            lk.link_kind,
-                            float(lk.confidence),
-                            json.dumps(lk.slot_alignment, ensure_ascii=False),
-                            lk.rationale,
-                            lk.derived_known_at,
-                        ),
-                    )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            for lk in links:
+                conn.execute(
+                    """
+                    INSERT INTO stretch_links(
+                        link_id, stretch_a_id, stretch_b_id, link_kind,
+                        confidence, slot_alignment_json, rationale, derived_known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(stretch_a_id, stretch_b_id, link_kind) DO UPDATE SET
+                        link_id = excluded.link_id,
+                        confidence = excluded.confidence,
+                        slot_alignment_json = excluded.slot_alignment_json,
+                        rationale = excluded.rationale,
+                        derived_known_at = excluded.derived_known_at;
+                    """,
+                    (
+                        lk.link_id,
+                        lk.stretch_a_id,
+                        lk.stretch_b_id,
+                        lk.link_kind,
+                        float(lk.confidence),
+                        json.dumps(lk.slot_alignment, ensure_ascii=False),
+                        lk.rationale,
+                        lk.derived_known_at,
+                    ),
+                )
 
     def load_stretch_links(self, *, as_of: str | None = None) -> list[StretchLink]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
@@ -1308,31 +1272,22 @@ class SQLiteStretchStore:
         if not pairs:
             return
         now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for p in pairs:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO rejected_stretch_pairs(
-                            pair_sha256, stretch_a_sha256, stretch_b_sha256, reject_reason, checked_at
-                        ) VALUES (?, ?, ?, ?, ?);
-                        """,
-                        (
-                            p.pair_sha256,
-                            p.stretch_a_sha256,
-                            p.stretch_b_sha256,
-                            p.reject_reason,
-                            p.checked_at or now,
-                        ),
-                    )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            for p in pairs:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO rejected_stretch_pairs(
+                        pair_sha256, stretch_a_sha256, stretch_b_sha256, reject_reason, checked_at
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (
+                        p.pair_sha256,
+                        p.stretch_a_sha256,
+                        p.stretch_b_sha256,
+                        p.reject_reason,
+                        p.checked_at or now,
+                    ),
+                )
 
     def load_rejected_pair_shas(self) -> set[str]:
         conn = self._connect()

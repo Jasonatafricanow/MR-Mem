@@ -6,7 +6,8 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.engine import TrueSpanStore
+from mr_mem_aml.truespan.storage_sqlite import open_wal_sqlite, sqlite_write_tx
 from mr_mem_aml.truespan.stretch import _resolve_sb_timestamps
 
 DEFAULT_INSPIRATION_TTL_DAYS = 14
@@ -178,46 +180,34 @@ class SQLiteInspirationStore:
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 15000;")
-        conn.execute("PRAGMA temp_store = MEMORY;")
-        return conn
+        return open_wal_sqlite(self.db_path)
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_write_tx(self._connect, self._write_lock) as conn:
+            yield conn
 
     def init_schema(self) -> None:
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for stmt in self.DDL_STATEMENTS:
-                    conn.execute(stmt)
-                existing_cols = {
-                    str(r["name"])
-                    for r in conn.execute("PRAGMA table_info(inspiration_materials);").fetchall()
-                }
-                for col_name, col_ddl in (
-                    ("reserved_wake_id", "TEXT"),
-                    ("reserved_at", "TEXT"),
-                    ("consumed_at", "TEXT"),
-                ):
-                    if col_name not in existing_cols:
-                        conn.execute(
-                            f"ALTER TABLE inspiration_materials ADD COLUMN {col_name} {col_ddl};"
-                        )
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_insp_materials_wake "
-                    "ON inspiration_materials(reserved_wake_id, status);"
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            for stmt in self.DDL_STATEMENTS:
+                conn.execute(stmt)
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(inspiration_materials);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("reserved_wake_id", "TEXT"),
+                ("reserved_at", "TEXT"),
+                ("consumed_at", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE inspiration_materials ADD COLUMN {col_name} {col_ddl};"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_insp_materials_wake "
+                "ON inspiration_materials(reserved_wake_id, status);"
+            )
 
     @staticmethod
     def _row_to_record(r: sqlite3.Row) -> InspirationRecord:
@@ -255,42 +245,32 @@ class SQLiteInspirationStore:
             raise ValueError(f"Unsupported trigger_kind: {record.trigger_kind!r}")
         if record.status not in VALID_INSPIRATION_STATUSES:
             raise ValueError(f"Unsupported status: {record.status!r}")
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO inspiration_materials(
-                        material_id, pair_sig, trigger_kind, content,
-                        anchor_tree_ids_json, support_sb_ids_json, priority_score,
-                        created_at, expires_at, status,
-                        reserved_wake_id, reserved_at, consumed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        record.material_id,
-                        record.pair_sig,
-                        record.trigger_kind,
-                        record.content,
-                        json.dumps(list(record.anchor_tree_ids), ensure_ascii=False),
-                        json.dumps(list(record.support_sb_ids), ensure_ascii=False),
-                        float(record.priority_score),
-                        record.created_at,
-                        record.expires_at,
-                        record.status,
-                        record.reserved_wake_id,
-                        record.reserved_at,
-                        record.consumed_at,
-                    ),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO inspiration_materials(
+                    material_id, pair_sig, trigger_kind, content,
+                    anchor_tree_ids_json, support_sb_ids_json, priority_score,
+                    created_at, expires_at, status,
+                    reserved_wake_id, reserved_at, consumed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    record.material_id,
+                    record.pair_sig,
+                    record.trigger_kind,
+                    record.content,
+                    json.dumps(list(record.anchor_tree_ids), ensure_ascii=False),
+                    json.dumps(list(record.support_sb_ids), ensure_ascii=False),
+                    float(record.priority_score),
+                    record.created_at,
+                    record.expires_at,
+                    record.status,
+                    record.reserved_wake_id,
+                    record.reserved_at,
+                    record.consumed_at,
+                ),
+            )
 
     def get_material(self, material_id: str) -> InspirationRecord | None:
         conn = self._connect()
@@ -346,39 +326,29 @@ class SQLiteInspirationStore:
     ) -> bool:
         if new_status not in VALID_INSPIRATION_STATUSES:
             raise ValueError(f"Unsupported status: {new_status!r}")
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                if new_status in ("PENDING", "DISMISSED", "EXPIRED", "INVALIDATED_BY_SUPPORT"):
-                    cur = conn.execute(
-                        "UPDATE inspiration_materials "
-                        "SET status = ?, reserved_wake_id = NULL, reserved_at = NULL "
-                        "WHERE material_id = ?;",
-                        (new_status, material_id),
-                    )
-                elif new_status == "CONSUMED":
-                    now_iso = _iso_utc(_utc_now(now))
-                    cur = conn.execute(
-                        "UPDATE inspiration_materials "
-                        "SET status = ?, reserved_at = NULL, "
-                        "    consumed_at = COALESCE(consumed_at, ?) "
-                        "WHERE material_id = ?;",
-                        (new_status, now_iso, material_id),
-                    )
-                else:
-                    cur = conn.execute(
-                        "UPDATE inspiration_materials SET status = ? WHERE material_id = ?;",
-                        (new_status, material_id),
-                    )
-                conn.execute("COMMIT;")
-                return cur.rowcount > 0
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            if new_status in ("PENDING", "DISMISSED", "EXPIRED", "INVALIDATED_BY_SUPPORT"):
+                cur = conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = ?, reserved_wake_id = NULL, reserved_at = NULL "
+                    "WHERE material_id = ?;",
+                    (new_status, material_id),
+                )
+            elif new_status == "CONSUMED":
+                now_iso = _iso_utc(_utc_now(now))
+                cur = conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = ?, reserved_at = NULL, "
+                    "    consumed_at = COALESCE(consumed_at, ?) "
+                    "WHERE material_id = ?;",
+                    (new_status, now_iso, material_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE inspiration_materials SET status = ? WHERE material_id = ?;",
+                    (new_status, material_id),
+                )
+            return cur.rowcount > 0
 
     def _revalidate_in_tx(
         self,
@@ -473,108 +443,94 @@ class SQLiteInspirationStore:
         as_of_ep = _parse_epoch(as_of)
         ttl_seconds = float(lease_ttl_minutes) * 60.0
 
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                # 1. Revalidate pending & reserved inspirations inside the transaction
-                self._revalidate_in_tx(
-                    conn,
-                    store=store,
-                    now_ep=now_ep,
-                    as_of_ep=as_of_ep,
-                    span_timestamps=span_timestamps,
-                )
-                # 2. Reclaim timed-out zombie RESERVED leases back to PENDING
-                reserved_rows = conn.execute(
-                    "SELECT material_id, reserved_at FROM inspiration_materials "
-                    "WHERE status = 'RESERVED';"
-                ).fetchall()
-                for rrow in reserved_rows:
-                    res_ep = _parse_epoch(rrow["reserved_at"])
-                    if res_ep is None or (now_ep - res_ep) > ttl_seconds:
-                        conn.execute(
-                            "UPDATE inspiration_materials "
-                            "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
-                            "WHERE material_id = ? AND status = 'RESERVED';",
-                            (str(rrow["material_id"]),),
-                        )
-
-                # 3. Idempotency check for wake_id
-                held = conn.execute(
-                    "SELECT material_id, content, status, reserved_at FROM inspiration_materials "
-                    "WHERE reserved_wake_id = ? "
-                    "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
-                    "         created_at DESC LIMIT 1;",
-                    (clean_wake,),
-                ).fetchone()
-                if held is not None:
-                    held_status = str(held["status"])
-                    held_mid = str(held["material_id"])
-                    if held_status == "RESERVED":
-                        conn.execute("COMMIT;")
-                        return InspirationMaterial(
-                            material_id=held_mid,
-                            content=str(held["content"]),
-                        )
-                    if held_status == "CONSUMED":
-                        if held["reserved_at"] is not None:
-                            conn.execute(
-                                "UPDATE inspiration_materials SET reserved_at = NULL "
-                                "WHERE material_id = ?;",
-                                (held_mid,),
-                            )
-                        conn.execute("COMMIT;")
-                        return None
+        with self._tx() as conn:
+            # 1. Revalidate pending & reserved inspirations inside the transaction
+            self._revalidate_in_tx(
+                conn,
+                store=store,
+                now_ep=now_ep,
+                as_of_ep=as_of_ep,
+                span_timestamps=span_timestamps,
+            )
+            # 2. Reclaim timed-out zombie RESERVED leases back to PENDING
+            reserved_rows = conn.execute(
+                "SELECT material_id, reserved_at FROM inspiration_materials "
+                "WHERE status = 'RESERVED';"
+            ).fetchall()
+            for rrow in reserved_rows:
+                res_ep = _parse_epoch(rrow["reserved_at"])
+                if res_ep is None or (now_ep - res_ep) > ttl_seconds:
                     conn.execute(
                         "UPDATE inspiration_materials "
-                        "SET reserved_wake_id = NULL, reserved_at = NULL "
-                        "WHERE material_id = ?;",
-                        (held_mid,),
+                        "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ? AND status = 'RESERVED';",
+                        (str(rrow["material_id"]),),
                     )
-                    conn.execute("COMMIT;")
-                    return None
 
-                # 4. Atomically lock top non-expired PENDING material
-                cand_rows = conn.execute(
-                    "SELECT material_id, content, expires_at FROM inspiration_materials "
-                    "WHERE status = 'PENDING' "
-                    "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
-                ).fetchall()
-                chosen: sqlite3.Row | None = None
-                for crow in cand_rows:
-                    exp_ep = _parse_epoch(crow["expires_at"])
-                    if exp_ep is not None and now_ep > exp_ep:
+            # 3. Idempotency check for wake_id
+            held = conn.execute(
+                "SELECT material_id, content, status, reserved_at FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? "
+                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
+                "         created_at DESC LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if held is not None:
+                held_status = str(held["status"])
+                held_mid = str(held["material_id"])
+                if held_status == "RESERVED":
+                    return InspirationMaterial(
+                        material_id=held_mid,
+                        content=str(held["content"]),
+                    )
+                if held_status == "CONSUMED":
+                    if held["reserved_at"] is not None:
                         conn.execute(
-                            "UPDATE inspiration_materials "
-                            "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                            "UPDATE inspiration_materials SET reserved_at = NULL "
                             "WHERE material_id = ?;",
-                            (str(crow["material_id"]),),
+                            (held_mid,),
                         )
-                        continue
-                    chosen = crow
-                    break
-
-                if chosen is None:
-                    conn.execute("COMMIT;")
                     return None
-
-                chosen_mid = str(chosen["material_id"])
-                chosen_content = str(chosen["content"])
                 conn.execute(
                     "UPDATE inspiration_materials "
-                    "SET status = 'RESERVED', reserved_wake_id = ?, reserved_at = ? "
-                    "WHERE material_id = ? AND status = 'PENDING';",
-                    (clean_wake, now_iso, chosen_mid),
+                    "SET reserved_wake_id = NULL, reserved_at = NULL "
+                    "WHERE material_id = ?;",
+                    (held_mid,),
                 )
-                conn.execute("COMMIT;")
-                return InspirationMaterial(material_id=chosen_mid, content=chosen_content)
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+                return None
+
+            # 4. Atomically lock top non-expired PENDING material
+            cand_rows = conn.execute(
+                "SELECT material_id, content, expires_at FROM inspiration_materials "
+                "WHERE status = 'PENDING' "
+                "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
+            ).fetchall()
+            chosen: sqlite3.Row | None = None
+            for crow in cand_rows:
+                exp_ep = _parse_epoch(crow["expires_at"])
+                if exp_ep is not None and now_ep > exp_ep:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ?;",
+                        (str(crow["material_id"]),),
+                    )
+                    continue
+                chosen = crow
+                break
+
+            if chosen is None:
+                return None
+
+            chosen_mid = str(chosen["material_id"])
+            chosen_content = str(chosen["content"])
+            conn.execute(
+                "UPDATE inspiration_materials "
+                "SET status = 'RESERVED', reserved_wake_id = ?, reserved_at = ? "
+                "WHERE material_id = ? AND status = 'PENDING';",
+                (clean_wake, now_iso, chosen_mid),
+            )
+            return InspirationMaterial(material_id=chosen_mid, content=chosen_content)
 
     def consume_for_wake(
         self,
@@ -618,198 +574,170 @@ class SQLiteInspirationStore:
                 return detail
             return detail["material_id"] if detail["consumed"] else None
 
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                row = conn.execute(
-                    "SELECT * FROM inspiration_materials "
-                    "WHERE reserved_wake_id = ? "
-                    "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
-                    "         created_at DESC "
-                    "LIMIT 1;",
-                    (clean_wake,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT;")
-                    return _finish(
-                        {
-                            "consumed": False,
-                            "valid": False,
-                            "invalidated_by_support": False,
-                            "material_id": None,
-                            "rejected_material_id": None,
-                            "status": None,
-                            "reason": "not_found",
-                        }
-                    )
-                rec = self._row_to_record(row)
-                mat_id = rec.material_id
-                st = rec.status
-                if st == "RESERVED":
-                    exp_ep = _parse_epoch(rec.expires_at)
-                    if exp_ep is not None and now_ep > exp_ep:
-                        conn.execute(
-                            "UPDATE inspiration_materials "
-                            "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
-                            "WHERE material_id = ? AND status = 'RESERVED';",
-                            (mat_id,),
-                        )
-                        conn.execute("COMMIT;")
-                        return _finish(
-                            {
-                                "consumed": False,
-                                "valid": False,
-                                "invalidated_by_support": False,
-                                "material_id": None,
-                                "rejected_material_id": mat_id,
-                                "status": "EXPIRED",
-                                "reason": "expired",
-                            }
-                        )
-                    if store is not None:
-                        support_ok = bool(rec.support_sb_ids)
-                        fail_why = "" if support_ok else "empty_support_sb_ids"
-                        if support_ok:
-                            for sb_id in rec.support_sb_ids:
-                                ok_sb, why_sb = _is_sb_live_canonical(
-                                    sb_id,
-                                    store,
-                                    as_of_ep=as_of_ep,
-                                    span_timestamps=span_timestamps,
-                                )
-                                if not ok_sb:
-                                    support_ok = False
-                                    fail_why = why_sb or f"stale_support:{sb_id}"
-                                    break
-                        if not support_ok:
-                            conn.execute(
-                                "UPDATE inspiration_materials "
-                                "SET status = 'INVALIDATED_BY_SUPPORT', "
-                                "    reserved_wake_id = NULL, reserved_at = NULL "
-                                "WHERE material_id = ? AND status = 'RESERVED';",
-                                (mat_id,),
-                            )
-                            conn.execute("COMMIT;")
-                            return _finish(
-                                {
-                                    "consumed": False,
-                                    "valid": False,
-                                    "invalidated_by_support": True,
-                                    "material_id": None,
-                                    "rejected_material_id": mat_id,
-                                    "status": "INVALIDATED_BY_SUPPORT",
-                                    "reason": fail_why,
-                                }
-                            )
-                    if verify_only:
-                        conn.execute("COMMIT;")
-                        return _finish(
-                            {
-                                "consumed": True,
-                                "valid": True,
-                                "invalidated_by_support": False,
-                                "material_id": mat_id,
-                                "rejected_material_id": None,
-                                "status": "RESERVED",
-                                "reason": "",
-                            }
-                        )
-                    conn.execute(
-                        "UPDATE inspiration_materials "
-                        "SET status = 'CONSUMED', reserved_at = NULL, consumed_at = ? "
-                        "WHERE material_id = ? AND status = 'RESERVED';",
-                        (now_iso, mat_id),
-                    )
-                    conn.execute("COMMIT;")
-                    return _finish(
-                        {
-                            "consumed": True,
-                            "valid": True,
-                            "invalidated_by_support": False,
-                            "material_id": mat_id,
-                            "rejected_material_id": None,
-                            "status": "CONSUMED",
-                            "reason": "",
-                        }
-                    )
-                if st == "CONSUMED":
-                    conn.execute("COMMIT;")
-                    return _finish(
-                        {
-                            "consumed": True,
-                            "valid": True,
-                            "invalidated_by_support": False,
-                            "material_id": mat_id,
-                            "rejected_material_id": None,
-                            "status": "CONSUMED",
-                            "reason": "already_consumed",
-                        }
-                    )
-                if st == "INVALIDATED_BY_SUPPORT":
-                    conn.execute("COMMIT;")
-                    return _finish(
-                        {
-                            "consumed": False,
-                            "valid": False,
-                            "invalidated_by_support": True,
-                            "material_id": None,
-                            "rejected_material_id": mat_id,
-                            "status": "INVALIDATED_BY_SUPPORT",
-                            "reason": "already_invalidated_by_support",
-                        }
-                    )
-                conn.execute("COMMIT;")
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? "
+                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
+                "         created_at DESC "
+                "LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if row is None:
                 return _finish(
                     {
                         "consumed": False,
                         "valid": False,
                         "invalidated_by_support": False,
                         "material_id": None,
-                        "rejected_material_id": mat_id,
-                        "status": st,
-                        "reason": f"status_{st.lower()}",
+                        "rejected_material_id": None,
+                        "status": None,
+                        "reason": "not_found",
                     }
                 )
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+            rec = self._row_to_record(row)
+            mat_id = rec.material_id
+            st = rec.status
+            if st == "RESERVED":
+                exp_ep = _parse_epoch(rec.expires_at)
+                if exp_ep is not None and now_ep > exp_ep:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ? AND status = 'RESERVED';",
+                        (mat_id,),
+                    )
+                    return _finish(
+                        {
+                            "consumed": False,
+                            "valid": False,
+                            "invalidated_by_support": False,
+                            "material_id": None,
+                            "rejected_material_id": mat_id,
+                            "status": "EXPIRED",
+                            "reason": "expired",
+                        }
+                    )
+                if store is not None:
+                    support_ok = bool(rec.support_sb_ids)
+                    fail_why = "" if support_ok else "empty_support_sb_ids"
+                    if support_ok:
+                        for sb_id in rec.support_sb_ids:
+                            ok_sb, why_sb = _is_sb_live_canonical(
+                                sb_id,
+                                store,
+                                as_of_ep=as_of_ep,
+                                span_timestamps=span_timestamps,
+                            )
+                            if not ok_sb:
+                                support_ok = False
+                                fail_why = why_sb or f"stale_support:{sb_id}"
+                                break
+                    if not support_ok:
+                        conn.execute(
+                            "UPDATE inspiration_materials "
+                            "SET status = 'INVALIDATED_BY_SUPPORT', "
+                            "    reserved_wake_id = NULL, reserved_at = NULL "
+                            "WHERE material_id = ? AND status = 'RESERVED';",
+                            (mat_id,),
+                        )
+                        return _finish(
+                            {
+                                "consumed": False,
+                                "valid": False,
+                                "invalidated_by_support": True,
+                                "material_id": None,
+                                "rejected_material_id": mat_id,
+                                "status": "INVALIDATED_BY_SUPPORT",
+                                "reason": fail_why,
+                            }
+                        )
+                if verify_only:
+                    return _finish(
+                        {
+                            "consumed": True,
+                            "valid": True,
+                            "invalidated_by_support": False,
+                            "material_id": mat_id,
+                            "rejected_material_id": None,
+                            "status": "RESERVED",
+                            "reason": "",
+                        }
+                    )
+                conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = 'CONSUMED', reserved_at = NULL, consumed_at = ? "
+                    "WHERE material_id = ? AND status = 'RESERVED';",
+                    (now_iso, mat_id),
+                )
+                return _finish(
+                    {
+                        "consumed": True,
+                        "valid": True,
+                        "invalidated_by_support": False,
+                        "material_id": mat_id,
+                        "rejected_material_id": None,
+                        "status": "CONSUMED",
+                        "reason": "",
+                    }
+                )
+            if st == "CONSUMED":
+                return _finish(
+                    {
+                        "consumed": True,
+                        "valid": True,
+                        "invalidated_by_support": False,
+                        "material_id": mat_id,
+                        "rejected_material_id": None,
+                        "status": "CONSUMED",
+                        "reason": "already_consumed",
+                    }
+                )
+            if st == "INVALIDATED_BY_SUPPORT":
+                return _finish(
+                    {
+                        "consumed": False,
+                        "valid": False,
+                        "invalidated_by_support": True,
+                        "material_id": None,
+                        "rejected_material_id": mat_id,
+                        "status": "INVALIDATED_BY_SUPPORT",
+                        "reason": "already_invalidated_by_support",
+                    }
+                )
+            return _finish(
+                {
+                    "consumed": False,
+                    "valid": False,
+                    "invalidated_by_support": False,
+                    "material_id": None,
+                    "rejected_material_id": mat_id,
+                    "status": st,
+                    "reason": f"status_{st.lower()}",
+                }
+            )
 
     def release_for_wake(self, wake_id: str) -> str | None:
         """Release a ``RESERVED`` lease owned by ``wake_id`` back to ``PENDING``."""
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise ValueError("wake_id must be a nonempty string")
         clean_wake = wake_id.strip()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                row = conn.execute(
-                    "SELECT material_id FROM inspiration_materials "
-                    "WHERE reserved_wake_id = ? AND status = 'RESERVED' LIMIT 1;",
-                    (clean_wake,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT;")
-                    return None
-                mat_id = str(row["material_id"])
-                conn.execute(
-                    "UPDATE inspiration_materials "
-                    "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
-                    "WHERE material_id = ? AND status = 'RESERVED';",
-                    (mat_id,),
-                )
-                conn.execute("COMMIT;")
-                return mat_id
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT material_id FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? AND status = 'RESERVED' LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if row is None:
+                return None
+            mat_id = str(row["material_id"])
+            conn.execute(
+                "UPDATE inspiration_materials "
+                "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
+                "WHERE material_id = ? AND status = 'RESERVED';",
+                (mat_id,),
+            )
+            return mat_id
 
     def _get_meta_sb_id_set(self, meta_key: str) -> set[str]:
         conn = self._connect()
@@ -836,27 +764,17 @@ class SQLiteInspirationStore:
     ) -> None:
         clean = sorted({str(x).strip() for x in sb_ids if str(x).strip()})
         now_iso = _iso_utc(_utc_now(now))
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT INTO inspiration_meta(meta_key, meta_value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(meta_key) DO UPDATE SET
-                        meta_value = excluded.meta_value,
-                        updated_at = excluded.updated_at;
-                    """,
-                    (meta_key, json.dumps(clean, ensure_ascii=False), now_iso),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO inspiration_meta(meta_key, meta_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(meta_key) DO UPDATE SET
+                    meta_value = excluded.meta_value,
+                    updated_at = excluded.updated_at;
+                """,
+                (meta_key, json.dumps(clean, ensure_ascii=False), now_iso),
+            )
 
     def get_discovery_watermark_sb_ids(self) -> set[str]:
         """Return the set of active SB global_ids already scanned by sleep inspiration discovery."""
@@ -886,33 +804,23 @@ class SQLiteInspirationStore:
 
     def record_rejection(self, rej: RejectedInspiration) -> None:
         now_s = rej.rejected_at or _iso_utc(_utc_now())
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO rejected_inspirations(
-                        pair_sig, trigger_kind, root_anchors_json,
-                        dismissed_material_id, reason, rejected_at
-                    ) VALUES (?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        rej.pair_sig,
-                        rej.trigger_kind,
-                        json.dumps(list(rej.root_anchors), ensure_ascii=False),
-                        rej.dismissed_material_id,
-                        rej.reason,
-                        now_s,
-                    ),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rejected_inspirations(
+                    pair_sig, trigger_kind, root_anchors_json,
+                    dismissed_material_id, reason, rejected_at
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    rej.pair_sig,
+                    rej.trigger_kind,
+                    json.dumps(list(rej.root_anchors), ensure_ascii=False),
+                    rej.dismissed_material_id,
+                    rej.reason,
+                    now_s,
+                ),
+            )
 
     def load_rejected_sigs(self) -> set[str]:
         conn = self._connect()

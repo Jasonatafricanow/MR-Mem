@@ -38,6 +38,40 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def open_wal_sqlite(db_path: Path, *, secure_delete: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    if secure_delete:
+        conn.execute("PRAGMA secure_delete = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    return conn
+
+
+@contextmanager
+def sqlite_write_tx(
+    connect_fn: Callable[[], sqlite3.Connection],
+    lock: threading.RLock,
+) -> Iterator[sqlite3.Connection]:
+    """Single-writer BEGIN IMMEDIATE transaction with automatic commit/rollback/close."""
+    with lock:
+        conn = connect_fn()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            if conn.in_transaction:
+                conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+
 class SQLiteTrueSpanRepository:
     """
     Production single-writer WAL SQLite repository for `TrueSpanStore` and `DynamicSessionRuntime`:
@@ -209,31 +243,13 @@ class SQLiteTrueSpanRepository:
         set_secure_permissions(self.db_path, is_dir=False)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA secure_delete = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 15000;")
-        conn.execute("PRAGMA temp_store = MEMORY;")
-        return conn
+        return open_wal_sqlite(self.db_path, secure_delete=True)
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Minimal single-writer IMMEDIATE transaction helper for maintenance / purge."""
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                yield conn
-                conn.execute("COMMIT;")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with sqlite_write_tx(self._connect, self._write_lock) as conn:
+            yield conn
 
     def checkpoint_truncate(self, *, vacuum: bool = False) -> None:
         """Zero/truncate WAL frames and optionally VACUUM after destructive purge."""
@@ -328,28 +344,19 @@ class SQLiteTrueSpanRepository:
 
     def init_schema(self) -> None:
         now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for stmt in self.DDL_STATEMENTS:
-                    conn.execute(stmt)
-                for stmt in self.ASSET_DDL_STATEMENTS:
-                    conn.execute(stmt)
-                conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
-                    ("schema_version", SCHEMA_VERSION, now),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
-                    ("encoder_id", self.encoder_id, now),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self.write_transaction() as conn:
+            for stmt in self.DDL_STATEMENTS:
+                conn.execute(stmt)
+            for stmt in self.ASSET_DDL_STATEMENTS:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
+                ("schema_version", SCHEMA_VERSION, now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
+                ("encoder_id", self.encoder_id, now),
+            )
 
     @staticmethod
     def compute_window_sha256(
@@ -1031,40 +1038,10 @@ class SQLiteTrueSpanRepository:
             f"{window_id}:{len(store.spans)}:{len(store.blocks)}:{sorted(store.sealed_span_ids)}"
         )
         snap_sha = _sha256_text(snap_payload)
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                db_span_cnt = int(conn.execute("SELECT COUNT(*) FROM spans;").fetchone()[0])
-                db_sb_cnt = int(conn.execute("SELECT COUNT(*) FROM semantic_blocks;").fetchone()[0])
-                if db_span_cnt != len(store.spans) or db_sb_cnt != len(store.blocks):
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO window_commits(
-                            window_id, window_sha256, mode, compile_profile, span_count,
-                            touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
-                        ) VALUES (?, ?, 'sleep_patch', ?, ?, ?, ?, '', ?);
-                        """,
-                        (
-                            window_id,
-                            snap_sha,
-                            compile_profile,
-                            0,
-                            json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
-                            json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
-                            now,
-                        ),
-                    )
-                    self._sync_store_to_conn(
-                        conn,
-                        store,
-                        window_id=window_id,
-                        encode_fn=encode_fn,
-                        stage_d_siblings=stage_d_siblings,
-                    )
-                    conn.execute("COMMIT;")
-                    return snap_sha
-
+        with self.write_transaction() as conn:
+            db_span_cnt = int(conn.execute("SELECT COUNT(*) FROM spans;").fetchone()[0])
+            db_sb_cnt = int(conn.execute("SELECT COUNT(*) FROM semantic_blocks;").fetchone()[0])
+            if db_span_cnt != len(store.spans) or db_sb_cnt != len(store.blocks):
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO window_commits(
@@ -1077,69 +1054,88 @@ class SQLiteTrueSpanRepository:
                         snap_sha,
                         compile_profile,
                         0,
-                        json.dumps(list(mutated_sb_ids), ensure_ascii=False),
+                        json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
                         json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
                         now,
                     ),
                 )
-
-                mut_set = set(mutated_sb_ids)
-                if mut_set:
-                    reembed_items: list[tuple[int, str, str]] = []
-                    for sb_ord, b in enumerate(store.blocks):
-                        if b.global_id not in mut_set:
-                            continue
-                        conn.execute("DELETE FROM sb_facets WHERE global_id = ?;", (b.global_id,))
-                        for f_ord, fc in enumerate(b.facets):
-                            conn.execute(
-                                "INSERT INTO sb_facets(global_id, facet_ord, facet_label, raw_facet_label) VALUES (?, ?, ?, ?);",
-                                (b.global_id, f_ord, fc, fc),
-                            )
-                        conn.execute(
-                            "DELETE FROM governance_edges WHERE src_id = ? AND edge_kind = 'after';",
-                            (b.global_id,),
-                        )
-                        for e_ord, dst in enumerate(b.after):
-                            if dst in store.block_by_id and dst != b.global_id:
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'after', ?, 'compiler', ?);",
-                                    (b.global_id, dst, e_ord, now),
-                                )
-                        reembed_items.append(
-                            (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
-                        )
-                    if encode_fn is not None and reembed_items:
-                        vecs_sb = encode_fn([x[2] for x in reembed_items]).astype("<f4", copy=False)
-                        dim = int(vecs_sb.shape[1])
-                        for (sb_ord, gid, fmt_t), v in zip(reembed_items, vecs_sb, strict=True):
-                            conn.execute(
-                                "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('sb', ?, ?, ?, ?, ?);",
-                                (gid, sb_ord, dim, _sha256_text(fmt_t), v.tobytes()),
-                            )
-
-                conn.execute("DELETE FROM governance_edges WHERE edge_kind = 'stage_d_sibling';")
-                if stage_d_siblings:
-                    edge_rows: list[tuple[str, str, int, str]] = []
-                    for src_bi, sib_bis in stage_d_siblings.items():
-                        if 0 <= src_bi < len(store.blocks):
-                            src_gid = store.blocks[src_bi].global_id
-                            for e_ord, dst_bi in enumerate(sorted(sib_bis)):
-                                if 0 <= dst_bi < len(store.blocks) and dst_bi != src_bi:
-                                    dst_gid = store.blocks[dst_bi].global_id
-                                    edge_rows.append((src_gid, dst_gid, e_ord, now))
-                    if edge_rows:
-                        conn.executemany(
-                            "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
-                            edge_rows,
-                        )
-                conn.execute("COMMIT;")
+                self._sync_store_to_conn(
+                    conn,
+                    store,
+                    window_id=window_id,
+                    encode_fn=encode_fn,
+                    stage_d_siblings=stage_d_siblings,
+                )
                 return snap_sha
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO window_commits(
+                    window_id, window_sha256, mode, compile_profile, span_count,
+                    touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
+                ) VALUES (?, ?, 'sleep_patch', ?, ?, ?, ?, '', ?);
+                """,
+                (
+                    window_id,
+                    snap_sha,
+                    compile_profile,
+                    0,
+                    json.dumps(list(mutated_sb_ids), ensure_ascii=False),
+                    json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
+                    now,
+                ),
+            )
+
+            mut_set = set(mutated_sb_ids)
+            if mut_set:
+                reembed_items: list[tuple[int, str, str]] = []
+                for sb_ord, b in enumerate(store.blocks):
+                    if b.global_id not in mut_set:
+                        continue
+                    conn.execute("DELETE FROM sb_facets WHERE global_id = ?;", (b.global_id,))
+                    for f_ord, fc in enumerate(b.facets):
+                        conn.execute(
+                            "INSERT INTO sb_facets(global_id, facet_ord, facet_label, raw_facet_label) VALUES (?, ?, ?, ?);",
+                            (b.global_id, f_ord, fc, fc),
+                        )
+                    conn.execute(
+                        "DELETE FROM governance_edges WHERE src_id = ? AND edge_kind = 'after';",
+                        (b.global_id,),
+                    )
+                    for e_ord, dst in enumerate(b.after):
+                        if dst in store.block_by_id and dst != b.global_id:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'after', ?, 'compiler', ?);",
+                                (b.global_id, dst, e_ord, now),
+                            )
+                    reembed_items.append(
+                        (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
+                    )
+                if encode_fn is not None and reembed_items:
+                    vecs_sb = encode_fn([x[2] for x in reembed_items]).astype("<f4", copy=False)
+                    dim = int(vecs_sb.shape[1])
+                    for (sb_ord, gid, fmt_t), v in zip(reembed_items, vecs_sb, strict=True):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('sb', ?, ?, ?, ?, ?);",
+                            (gid, sb_ord, dim, _sha256_text(fmt_t), v.tobytes()),
+                        )
+
+            conn.execute("DELETE FROM governance_edges WHERE edge_kind = 'stage_d_sibling';")
+            if stage_d_siblings:
+                edge_rows: list[tuple[str, str, int, str]] = []
+                for src_bi, sib_bis in stage_d_siblings.items():
+                    if 0 <= src_bi < len(store.blocks):
+                        src_gid = store.blocks[src_bi].global_id
+                        for e_ord, dst_bi in enumerate(sorted(sib_bis)):
+                            if 0 <= dst_bi < len(store.blocks) and dst_bi != src_bi:
+                                dst_gid = store.blocks[dst_bi].global_id
+                                edge_rows.append((src_gid, dst_gid, e_ord, now))
+                if edge_rows:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
+                        edge_rows,
+                    )
+            return snap_sha
 
     def commit_window(
         self,
@@ -1168,103 +1164,92 @@ class SQLiteTrueSpanRepository:
             compile_profile=compile_profile,
         )
         now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                row = conn.execute(
-                    "SELECT window_id, touched_sb_ids_json FROM window_commits WHERE window_sha256 = ?;",
-                    (win_sha,),
-                ).fetchone()
-                if row is not None:
-                    conn.execute("COMMIT;")
-                    return {
-                        "idempotent_hit": True,
-                        "window_id": str(row["window_id"]),
-                        "window_sha256": win_sha,
-                        "touched_ids": json.loads(row["touched_sb_ids_json"]),
-                    }
-
-                prev_span_count = len(store.spans)
-                prev_sb_count = len(store.blocks)
-                prev_sealed = set(store.sealed_span_ids)
-                prev_noop = set(store.noop_span_ids)
-                prev_sb_snapshots = {
-                    b.global_id: (
-                        b.lifecycle,
-                        b.text,
-                        tuple(b.spans),
-                        tuple(b.facets),
-                        tuple(b.after),
-                        tuple(b.updates),
-                        tuple(b.forgets),
-                        tuple(getattr(b, "contradicts", ())),
-                        bool(b.standing),
-                        b.occurred_at_hint,
-                    )
-                    for b in store.blocks
+        with self.write_transaction() as conn:
+            row = conn.execute(
+                "SELECT window_id, touched_sb_ids_json FROM window_commits WHERE window_sha256 = ?;",
+                (win_sha,),
+            ).fetchone()
+            if row is not None:
+                return {
+                    "idempotent_hit": True,
+                    "window_id": str(row["window_id"]),
+                    "window_sha256": win_sha,
+                    "touched_ids": json.loads(row["touched_sb_ids_json"]),
                 }
 
-                eff_wid = window_id or f"W_{win_sha[:12]}"
-                touched_ids = store.ingest_window(
-                    window_spans,
-                    compiled_blocks,
-                    noop_span_ids=noop_span_ids,
-                    compile_profile=compile_profile,
-                    max_cumulative_spans=max_cumulative_spans,
-                    span_assets=span_assets,
+            prev_span_count = len(store.spans)
+            prev_sb_count = len(store.blocks)
+            prev_sealed = set(store.sealed_span_ids)
+            prev_noop = set(store.noop_span_ids)
+            prev_sb_snapshots = {
+                b.global_id: (
+                    b.lifecycle,
+                    b.text,
+                    tuple(b.spans),
+                    tuple(b.facets),
+                    tuple(b.after),
+                    tuple(b.updates),
+                    tuple(b.forgets),
+                    tuple(getattr(b, "contradicts", ())),
+                    bool(b.standing),
+                    b.occurred_at_hint,
                 )
-                conn.execute(
-                    """
-                    INSERT INTO window_commits(
-                        window_id, window_sha256, mode, compile_profile, span_count,
-                        touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        eff_wid,
-                        win_sha,
-                        mode,
-                        compile_profile,
-                        len(window_spans),
-                        json.dumps(touched_ids, ensure_ascii=False),
-                        json.dumps(sorted(set(noop_span_ids)), ensure_ascii=False),
-                        raw_compiler_response,
-                        now,
-                    ),
-                )
-                did_inc = self._sync_incremental_window_to_conn(
+                for b in store.blocks
+            }
+
+            eff_wid = window_id or f"W_{win_sha[:12]}"
+            touched_ids = store.ingest_window(
+                window_spans,
+                compiled_blocks,
+                noop_span_ids=noop_span_ids,
+                compile_profile=compile_profile,
+                max_cumulative_spans=max_cumulative_spans,
+                span_assets=span_assets,
+            )
+            conn.execute(
+                """
+                INSERT INTO window_commits(
+                    window_id, window_sha256, mode, compile_profile, span_count,
+                    touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    eff_wid,
+                    win_sha,
+                    mode,
+                    compile_profile,
+                    len(window_spans),
+                    json.dumps(touched_ids, ensure_ascii=False),
+                    json.dumps(sorted(set(noop_span_ids)), ensure_ascii=False),
+                    raw_compiler_response,
+                    now,
+                ),
+            )
+            did_inc = self._sync_incremental_window_to_conn(
+                conn,
+                store,
+                window_id=eff_wid,
+                prev_span_count=prev_span_count,
+                prev_sb_count=prev_sb_count,
+                prev_sealed=prev_sealed,
+                prev_noop=prev_noop,
+                prev_sb_snapshots=prev_sb_snapshots,
+                encode_fn=encode_fn,
+            )
+            if not did_inc:
+                self._sync_store_to_conn(
                     conn,
                     store,
                     window_id=eff_wid,
-                    prev_span_count=prev_span_count,
-                    prev_sb_count=prev_sb_count,
-                    prev_sealed=prev_sealed,
-                    prev_noop=prev_noop,
-                    prev_sb_snapshots=prev_sb_snapshots,
                     encode_fn=encode_fn,
+                    preserve_stage_d_siblings=True,
                 )
-                if not did_inc:
-                    self._sync_store_to_conn(
-                        conn,
-                        store,
-                        window_id=eff_wid,
-                        encode_fn=encode_fn,
-                        preserve_stage_d_siblings=True,
-                    )
-                conn.execute("COMMIT;")
-                return {
-                    "idempotent_hit": False,
-                    "window_id": eff_wid,
-                    "window_sha256": win_sha,
-                    "touched_ids": touched_ids,
-                }
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+            return {
+                "idempotent_hit": False,
+                "window_id": eff_wid,
+                "window_sha256": win_sha,
+                "touched_ids": touched_ids,
+            }
 
     def save_store(
         self,
@@ -1283,42 +1268,33 @@ class SQLiteTrueSpanRepository:
             f"{window_id}:{len(store.spans)}:{len(store.blocks)}:{sorted(store.sealed_span_ids)}"
         )
         snap_sha = _sha256_text(snap_payload)
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO window_commits(
-                        window_id, window_sha256, mode, compile_profile, span_count,
-                        touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?);
-                    """,
-                    (
-                        window_id,
-                        snap_sha,
-                        mode,
-                        compile_profile,
-                        len(store.spans),
-                        json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
-                        json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
-                        now,
-                    ),
-                )
-                self._sync_store_to_conn(
-                    conn,
-                    store,
-                    window_id=window_id,
-                    encode_fn=encode_fn,
-                    stage_d_siblings=stage_d_siblings,
-                )
-                conn.execute("COMMIT;")
-                return snap_sha
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO window_commits(
+                    window_id, window_sha256, mode, compile_profile, span_count,
+                    touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?);
+                """,
+                (
+                    window_id,
+                    snap_sha,
+                    mode,
+                    compile_profile,
+                    len(store.spans),
+                    json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
+                    json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
+                    now,
+                ),
+            )
+            self._sync_store_to_conn(
+                conn,
+                store,
+                window_id=window_id,
+                encode_fn=encode_fn,
+                stage_d_siblings=stage_d_siblings,
+            )
+            return snap_sha
 
     def load_store(self) -> tuple[TrueSpanStore, dict[int, set[int]]]:
         """Reconstruct `TrueSpanStore` + `stage_d_siblings` 100% losslessly from SQLite WAL tables."""
@@ -1552,49 +1528,40 @@ class SQLiteTrueSpanRepository:
             )
 
         now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute("DELETE FROM embed_vectors;")
-                for ord_i, (sp, fmt_t, vec) in enumerate(zip(store.spans, sp_texts, v_sp, strict=True)):
-                    conn.execute(
-                        "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
-                        "VALUES ('span', ?, ?, ?, ?, ?);",
-                        (sp.span_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
-                    )
-                for ord_i, (b, fmt_t, vec) in enumerate(zip(store.blocks, sb_texts, v_sb, strict=True)):
-                    conn.execute(
-                        "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
-                        "VALUES ('sb', ?, ?, ?, ?, ?);",
-                        (b.global_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
-                    )
+        with self.write_transaction() as conn:
+            conn.execute("DELETE FROM embed_vectors;")
+            for ord_i, (sp, fmt_t, vec) in enumerate(zip(store.spans, sp_texts, v_sp, strict=True)):
+                conn.execute(
+                    "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                    "VALUES ('span', ?, ?, ?, ?, ?);",
+                    (sp.span_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
+                )
+            for ord_i, (b, fmt_t, vec) in enumerate(zip(store.blocks, sb_texts, v_sb, strict=True)):
+                conn.execute(
+                    "INSERT INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                    "VALUES ('sb', ?, ?, ?, ?, ?);",
+                    (b.global_id, ord_i, dim, _sha256_text(fmt_t), vec.astype("<f4", copy=False).tobytes()),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                "VALUES ('encoder_id', ?, NULL, ?);",
+                (str(encoder_id), now),
+            )
+            if dim > 0:
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
-                    "VALUES ('encoder_id', ?, NULL, ?);",
-                    (str(encoder_id), now),
+                    "VALUES ('vector_dim', ?, NULL, ?);",
+                    (str(dim), now),
                 )
-                if dim > 0:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
-                        "VALUES ('vector_dim', ?, NULL, ?);",
-                        (str(dim), now),
-                    )
-                if len(sp_texts) > 0:
-                    mean_vec = np.mean(v_sp, axis=0, keepdims=True).astype("<f4")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
-                        "VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
-                        (mean_vec.tobytes(), now),
-                    )
-                else:
-                    conn.execute("DELETE FROM schema_meta WHERE meta_key = 'corpus_mean_f32';")
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+            if len(sp_texts) > 0:
+                mean_vec = np.mean(v_sp, axis=0, keepdims=True).astype("<f4")
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                    "VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
+                    (mean_vec.tobytes(), now),
+                )
+            else:
+                conn.execute("DELETE FROM schema_meta WHERE meta_key = 'corpus_mean_f32';")
 
         integrity = self.verify_integrity()
         return {
@@ -1637,56 +1604,46 @@ class SQLiteTrueSpanRepository:
             )
         else:
             all_sessions = sorted({str(s).strip() for s in touched_sessions if str(s).strip()})
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                rt_meta = {
-                    "domain": runtime.domain,
-                    "scene": runtime.scene,
-                    "compile_profile": runtime.compile_profile,
-                    "max_frontier": runtime.max_frontier,
-                    "max_open_frontier_spans": runtime.max_open_frontier_spans,
-                    "max_spans_per_sb": runtime.max_spans_per_sb,
-                    "wakeup_z_sig": runtime.wakeup_z_sig,
-                    "canonical_facets": runtime.canonical_facets,
-                    "facet_alias_map": runtime.facet_alias_map,
-                    "next_msg_idx": runtime.next_msg_idx,
-                    "last_consolidated_sb_idx": runtime._last_consolidated_sb_idx,
-                }
+        with self.write_transaction() as conn:
+            rt_meta = {
+                "domain": runtime.domain,
+                "scene": runtime.scene,
+                "compile_profile": runtime.compile_profile,
+                "max_frontier": runtime.max_frontier,
+                "max_open_frontier_spans": runtime.max_open_frontier_spans,
+                "max_spans_per_sb": runtime.max_spans_per_sb,
+                "wakeup_z_sig": runtime.wakeup_z_sig,
+                "canonical_facets": runtime.canonical_facets,
+                "facet_alias_map": runtime.facet_alias_map,
+                "next_msg_idx": runtime.next_msg_idx,
+                "last_consolidated_sb_idx": runtime._last_consolidated_sb_idx,
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('runtime_config_json', ?, NULL, ?);",
+                (json.dumps(rt_meta, ensure_ascii=False), now),
+            )
+            if touched_sessions is None:
+                conn.execute("DELETE FROM session_frontiers;")
+            for sid in all_sessions:
+                _, open_ids = runtime._open_frontier_blocks(sid)
+                pend_ids = [sp.span_id for sp in runtime._pending_frontier_spans(sid)]
+                rolled_ids = list(runtime._rolled_over_by_session.get(sid, ()))
+                last_midx = int(runtime._session_last_msg_idx.get(sid, 0))
                 conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('runtime_config_json', ?, NULL, ?);",
-                    (json.dumps(rt_meta, ensure_ascii=False), now),
+                    """
+                    INSERT OR REPLACE INTO session_frontiers(
+                        session_id, last_msg_idx, open_frontier_ids_json, rolled_over_ids_json, pending_span_ids_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        sid,
+                        last_midx,
+                        json.dumps(sorted(open_ids), ensure_ascii=False),
+                        json.dumps(rolled_ids, ensure_ascii=False),
+                        json.dumps(pend_ids, ensure_ascii=False),
+                        now,
+                    ),
                 )
-                if touched_sessions is None:
-                    conn.execute("DELETE FROM session_frontiers;")
-                for sid in all_sessions:
-                    _, open_ids = runtime._open_frontier_blocks(sid)
-                    pend_ids = [sp.span_id for sp in runtime._pending_frontier_spans(sid)]
-                    rolled_ids = list(runtime._rolled_over_by_session.get(sid, ()))
-                    last_midx = int(runtime._session_last_msg_idx.get(sid, 0))
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO session_frontiers(
-                            session_id, last_msg_idx, open_frontier_ids_json, rolled_over_ids_json, pending_span_ids_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?);
-                        """,
-                        (
-                            sid,
-                            last_midx,
-                            json.dumps(sorted(open_ids), ensure_ascii=False),
-                            json.dumps(rolled_ids, ensure_ascii=False),
-                            json.dumps(pend_ids, ensure_ascii=False),
-                            now,
-                        ),
-                    )
-                conn.execute("COMMIT;")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
 
     def restore_runtime(
         self,
