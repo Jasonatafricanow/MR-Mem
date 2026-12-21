@@ -18,7 +18,7 @@ Code and frozen submission configuration live on branch [`feat/aml-20261013`](ht
 
 | Dimension | Score | Position |
 | --- | ---: | --- |
-| **Overall** | **59.78** | 26th (5th place is 62.28, +2.50 ahead) |
+| **Overall** | **59.78** | 26th — tight first-tier pack: **1.44 pts** off Open-Source #1 (`Resurface 61.22`), **2.50 pts** off #5 / Commercial #3 (`Gedo Memory 62.28`), **4.54 pts** off overall #2 (`AIDBS-Groundata 64.32`; only #1 `MemoraX 69.26` pulled away) |
 | A — Explicit fact recall | 61.93 | — |
 | B — Relations & multi-hop reasoning | 57.68 | — |
 | C — Time & event sequence | 56.59 | — |
@@ -31,10 +31,10 @@ Code and frozen submission configuration live on branch [`feat/aml-20261013`](ht
 
 | Item | Submitted Configuration (`feat/aml-20261013`) |
 | --- | --- |
-| Suite size | Textual Memory track: 6,000+ evaluation instances, ~300M tokens ([AML repo](https://github.com/AML-memory/agent-memory-leaderboard)) |
+| Suite size | Textual Memory track (`ldbd-textual-official-suite-v1`): 6,000+ evaluation instances, 32 data sources, **~300M raw input corpus tokens** ingested via `Add` (uncached dataset scale, not prompt-cache-inflated API totals; [AML repo](https://github.com/AML-memory/agent-memory-leaderboard)) |
 | Compiler | DeepSeek v4.1 flash (1017), at most 2 calls per window |
 | Embeddings | `qwen3.7-text-embedding-flash`, locally cached by text hash |
-| Total spend | Compiler ~¥130 + embeddings ~¥5 ≈ **¥135** (~¥0.45 / 1M tokens; dev estimate was ¥3,000–5,000) |
+| Total spend | Compiler ~¥130 + embeddings ~¥5 ≈ **¥135** (~¥0.45 / 1M raw input corpus tokens; dev estimate was ¥3,000–5,000) |
 | Compute | One free cloud VM (7.8 GB RAM), 31 h 39 min |
 
 Why the cost stays low structurally:

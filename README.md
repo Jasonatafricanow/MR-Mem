@@ -58,7 +58,7 @@ Runs 100% locally in embedded SQLite WAL mode with zero API keys needed for raw 
 | **Silent overwrites & hidden conflicts** | **Explicit temporal & conflict governance.** Newer statements win without deleting history (**D1**); genuine self-contradictions surface **both original quotes** with a disagreement note (**D2**). |
 | **Assistant plans pollute user memory** | **Strict speaker isolation.** Assistant verbosity is down-weighted before retrieval truncation and never promoted as user fact. |
 | **Forgetting leaks in adjacent chunks** | **Physical sealing & co-located redaction.** Forgotten spans are sealed (`is_sealed=1`) with inline `[REDACTED]` redaction (`18/18` zero-leak probes) and cascading byte-zeroing `/v1/memory/purge`. |
-| **Black-box cloud lock-in & high LLM bills** | **100% local SQLite WAL (`per_user` isolated), zero search-time compiler calls.** Compiled once at natural breakpoints — full AML 2026 benchmark (~300M tokens) cost **¥135** total. |
+| **Black-box cloud lock-in & high LLM bills** | **100% local SQLite WAL (`per_user` isolated), zero search-time compiler calls.** Compiled once at natural breakpoints — full AML 2026 Textual track (**~300M raw input corpus tokens** across 32 data sources / 6,000+ instances, not cache-inflated API totals) cost **¥135** total (~¥0.45 / 1M raw input tokens) on one free 7.8 GB VM. |
 
 ### One Concrete Example (End to End)
 
@@ -83,7 +83,7 @@ Full tables, methodology, ablations, billing math, and honest open boundaries ar
 
 | Benchmark / Audit | Key Measured Result |
 | --- | --- |
-| **Official AML 2026 Round 2 (Full Track)** | **59.78** overall (rank **#26**, 2.5 pts from top 5); memory governance **D1 `77.6` & D2 `76.4` both tied #4**; **¥135** total spend across ~300M tokens ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)) |
+| **Official AML 2026 Cycle 2 (Full Track)** | **59.78** overall inside the tight first-tier pack — **only 1.44 pts behind Open-Source #1** (`Resurface 61.22`), **2.50 pts behind #5 / Commercial #3** (`Gedo Memory 62.28`), and **4.54 pts behind overall #2** (`AIDBS-Groundata 64.32`; only #1 `MemoraX 69.26` pulled away); memory governance **D1 `77.6` & D2 `76.4` both tied #4**; **¥135** total spend (~¥0.45/1M) across **~300M raw input corpus tokens** (32 sources, 6,000+ instances) on one free 7.8 GB VM ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)) |
 | **Verbatim Source Recovery (Post-AML)** | BEAM 100K gold raw delivery `51.8% →` **`89.4%`**; PersonaMem-v2 32K `65.9% →` **`98.2%`** |
 | **Double-Blind QA (`SLQ-60`, `n=60`)** | **`82.76%`** vs `P1+ 69.64%` (`+13.12 ± 4.19 pp`), `0/60` stale-claim errors |
 | **Zero-Leak Forgetting & Concurrency (`v0.4.4–v0.4.6`)** | **`18/18` (`100%`)** co-located `[REDACTED]` zero-leak probes; **`17.8×`** concurrent search P50 speedup under `sleep()` load; **`93.36%`** context compression on `Real-30` |
