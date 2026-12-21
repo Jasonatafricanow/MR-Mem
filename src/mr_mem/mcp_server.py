@@ -356,34 +356,34 @@ class _EmbeddedBackend:
         self.host.close()
 
 
-class _TrueSpanV41EmbeddedBackend:
-    """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
+def _omit_none(base: dict[str, Any], **optional: Any) -> dict[str, Any]:
+    return {**base, **{k: v for k, v in optional.items() if v is not None}}
 
-    mode = "truespan_v41_embedded"
 
-    def __init__(
-        self,
-        *,
-        sqlite_path: str | None = None,
-        data_dir: str | None = None,
-        compile_profile: str | None = None,
-        scope_compile_profiles: dict[str, str] | None = None,
-    ) -> None:
-        from mr_mem_aml.truespan.service import TrueSpanV41Service
+def _tool_text_reply(
+    req_id: Any, payload: dict[str, Any], *, is_error: bool = False
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+            "isError": is_error,
+        },
+    }
 
-        self.compiler_configured: bool | None = False
-        if sqlite_path:
-            self.service = TrueSpanV41Service(
-                sqlite_path=sqlite_path,
-                compile_profile=compile_profile or "legacy",
-                scope_compile_profiles=scope_compile_profiles,
-            )
-        else:
-            self.service = TrueSpanV41Service.from_env(
-                data_dir=data_dir,
-                compile_profile=compile_profile,
-                scope_compile_profiles=scope_compile_profiles,
-            )
+
+class _TrueSpanV41BackendBase:
+    """Shared TrueSpan v4.1+ payload builder & dispatch for embedded and remote MCP backends."""
+
+    mode: str = ""
+    compile_profile: str | None = None
+    compiler_configured: bool | None = None
+
+    def _dispatch(
+        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
+    ) -> dict[str, Any]:
+        raise NotImplementedError
 
     def add(
         self,
@@ -397,22 +397,17 @@ class _TrueSpanV41EmbeddedBackend:
         window_sha256: str | None = None,
         defer_compile: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": messages,
-        }
-        if request_id is not None:
-            payload["request_id"] = request_id
-        if compile_profile is not None:
-            payload["compile_profile"] = compile_profile
-        if source_kind is not None:
-            payload["source_kind"] = source_kind
-        if window_sha256 is not None:
-            payload["window_sha256"] = window_sha256
+        eff_prof = compile_profile if compile_profile is not None else self.compile_profile
+        payload = _omit_none(
+            {"user_id": user_id, "session_id": session_id, "messages": messages},
+            request_id=request_id,
+            compile_profile=eff_prof,
+            source_kind=source_kind,
+            window_sha256=window_sha256,
+        )
         if defer_compile:
             payload["defer_compile"] = True
-        return self.service.add(payload, defer_compile=bool(defer_compile))
+        return self._dispatch("add", payload, defer_compile=bool(defer_compile))
 
     def search(
         self,
@@ -431,36 +426,81 @@ class _TrueSpanV41EmbeddedBackend:
         include_standing: bool = True,
         standing_max_chars: int | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "query": query,
-            "preset": preset,
-            "include_spans": include_spans,
-            "include_noop": include_noop,
-            "include_standing": include_standing,
-        }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        if time_from is not None:
-            payload["time_from"] = time_from
-        if time_to is not None:
-            payload["time_to"] = time_to
-        if filter_session_id is not None:
-            payload["filter_session_id"] = filter_session_id
-        if overview_mode is not None:
-            payload["overview_mode"] = overview_mode
-        if standing_max_chars is not None:
-            payload["standing_max_chars"] = standing_max_chars
-        return self.service.search(payload)
+        payload = _omit_none(
+            {
+                "user_id": user_id,
+                "query": query,
+                "preset": preset,
+                "include_spans": include_spans,
+                "include_noop": include_noop,
+                "include_standing": include_standing,
+            },
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            filter_session_id=filter_session_id,
+            overview_mode=overview_mode,
+            standing_max_chars=standing_max_chars,
+        )
+        return self._dispatch("search", payload)
 
     def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"user_id": user_id}
-        if as_of is not None:
-            payload["as_of"] = as_of
-        return self.service.sleep(payload)
+        return self._dispatch("sleep", _omit_none({"user_id": user_id}, as_of=as_of))
 
     def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
         return self.sleep(user_id=user_id, as_of=as_of)
+
+    def session_search(self, **kwargs: Any) -> dict[str, Any]:
+        return self._dispatch("session_search", _omit_none({}, **kwargs))
+
+    def health(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+
+class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
+    """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
+
+    mode = "truespan_v41_embedded"
+
+    def __init__(
+        self,
+        *,
+        sqlite_path: str | None = None,
+        data_dir: str | None = None,
+        compile_profile: str | None = None,
+        scope_compile_profiles: dict[str, str] | None = None,
+    ) -> None:
+        from mr_mem_aml.truespan.service import TrueSpanV41Service
+
+        self.compiler_configured = False
+        if sqlite_path:
+            self.service = TrueSpanV41Service(
+                sqlite_path=sqlite_path,
+                compile_profile=compile_profile or "legacy",
+                scope_compile_profiles=scope_compile_profiles,
+            )
+        else:
+            self.service = TrueSpanV41Service.from_env(
+                data_dir=data_dir,
+                compile_profile=compile_profile,
+                scope_compile_profiles=scope_compile_profiles,
+            )
+
+    def _dispatch(
+        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
+    ) -> dict[str, Any]:
+        if op == "add":
+            return self.service.add(payload, defer_compile=defer_compile)
+        if op == "search":
+            return self.service.search(payload)
+        if op == "sleep":
+            return self.service.sleep(payload)
+        if op == "session_search":
+            return self.service.session_search(payload)
+        raise KeyError(f"unsupported truespan op: {op}")
 
     def health(self) -> dict[str, Any]:
         return self.service.health()
@@ -468,12 +508,8 @@ class _TrueSpanV41EmbeddedBackend:
     def close(self) -> None:
         self.service.close()
 
-    def session_search(self, **kwargs: Any) -> dict[str, Any]:
-        payload = {k: v for k, v in kwargs.items() if v is not None}
-        return self.service.session_search(payload)
 
-
-class _TrueSpanV41RemoteBackend:
+class _TrueSpanV41RemoteBackend(_TrueSpanV41BackendBase):
     """Remote HTTP proxy targeting MR-Mem TrueSpan v4.1.1 (`/v1/memory/{add,search,sleep}`)."""
 
     mode = "truespan_v41_remote"
@@ -492,7 +528,7 @@ class _TrueSpanV41RemoteBackend:
             parse_compile_profile(compile_profile).value if compile_profile is not None else None
         )
         self.timeout = float(timeout)
-        self.compiler_configured: bool | None = None
+        self.compiler_configured = None
 
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         headers = {"Accept": "application/json"}
@@ -514,93 +550,13 @@ class _TrueSpanV41RemoteBackend:
         except urllib.error.URLError as exc:
             raise MrMemError(f"Request to {path} failed: {exc.reason}") from exc
 
-    def add(
-        self,
-        *,
-        user_id: str,
-        session_id: str,
-        messages: list[dict[str, Any]],
-        request_id: str | None = None,
-        compile_profile: str | None = None,
-        source_kind: str | None = None,
-        window_sha256: str | None = None,
-        defer_compile: bool = False,
+    def _dispatch(
+        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
     ) -> dict[str, Any]:
-        eff_prof = compile_profile if compile_profile is not None else self.compile_profile
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": messages,
-        }
-        if request_id is not None:
-            payload["request_id"] = request_id
-        if eff_prof is not None:
-            payload["compile_profile"] = eff_prof
-        if source_kind is not None:
-            payload["source_kind"] = source_kind
-        if window_sha256 is not None:
-            payload["window_sha256"] = window_sha256
-        if defer_compile:
-            payload["defer_compile"] = True
-        return self._req("POST", "/v1/memory/add", payload)
-
-    def search(
-        self,
-        *,
-        user_id: str,
-        query: str,
-        top_k: int = 8,
-        as_of: str | None = None,
-        preset: str = "v4.1_interactive",
-        include_spans: bool = True,
-        include_noop: bool = False,
-        time_from: str | None = None,
-        time_to: str | None = None,
-        filter_session_id: str | None = None,
-        overview_mode: str | None = None,
-        include_standing: bool = True,
-        standing_max_chars: int | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "query": query,
-            "preset": preset,
-            "include_spans": include_spans,
-            "include_noop": include_noop,
-            "include_standing": include_standing,
-        }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        if time_from is not None:
-            payload["time_from"] = time_from
-        if time_to is not None:
-            payload["time_to"] = time_to
-        if filter_session_id is not None:
-            payload["filter_session_id"] = filter_session_id
-        if overview_mode is not None:
-            payload["overview_mode"] = overview_mode
-        if standing_max_chars is not None:
-            payload["standing_max_chars"] = standing_max_chars
-        return self._req("POST", "/v1/memory/search", payload)
-
-    def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"user_id": user_id}
-        if as_of is not None:
-            payload["as_of"] = as_of
-        return self._req("POST", "/v1/memory/sleep", payload)
-
-    def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        return self.sleep(user_id=user_id, as_of=as_of)
+        return self._req("POST", f"/v1/memory/{op}", payload)
 
     def health(self) -> dict[str, Any]:
         return self._req("GET", "/health")
-
-    def close(self) -> None:
-        return None
-
-    def session_search(self, **kwargs: Any) -> dict[str, Any]:
-        payload = {k: v for k, v in kwargs.items() if v is not None}
-        return self._req("POST", "/v1/memory/session_search", payload)
 
 
 class MrMemMcpServer:
@@ -625,9 +581,7 @@ class MrMemMcpServer:
         self.allow_multi_user = bool(allow_multi_user)
         self.enable_purge = bool(enable_purge)
         self.enable_sleep_consolidation = bool(enable_sleep_consolidation)
-        self._is_truespan_v41 = isinstance(
-            backend, (_TrueSpanV41EmbeddedBackend, _TrueSpanV41RemoteBackend)
-        )
+        self._is_truespan_v41 = isinstance(backend, _TrueSpanV41BackendBase)
 
     def _resolve_user(self, arguments: dict[str, Any]) -> str:
         if "user_id" in arguments and arguments["user_id"] is not None:
@@ -1463,20 +1417,7 @@ class MrMemMcpServer:
                     "error": {"code": -32602, "message": "Invalid tool call params"},
                 }
             try:
-                result = self._call_tool(tool_name, arguments)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(result, ensure_ascii=False),
-                            }
-                        ],
-                        "isError": False,
-                    },
-                }
+                return _tool_text_reply(req_id, self._call_tool(tool_name, arguments))
             except KeyError as exc:
                 return {
                     "jsonrpc": "2.0",
@@ -1484,37 +1425,12 @@ class MrMemMcpServer:
                     "error": {"code": -32601, "message": str(exc)},
                 }
             except (MrMemError, ValueError) as exc:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps({"error": str(exc)}, ensure_ascii=False),
-                            }
-                        ],
-                        "isError": True,
-                    },
-                }
+                return _tool_text_reply(req_id, {"error": str(exc)}, is_error=True)
             except Exception as exc:  # noqa: BLE001 - MCP tool boundary
                 log.exception("tool %s failed", tool_name)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(
-                                    {"error": f"{type(exc).__name__}: {exc}"},
-                                    ensure_ascii=False,
-                                ),
-                            }
-                        ],
-                        "isError": True,
-                    },
-                }
+                return _tool_text_reply(
+                    req_id, {"error": f"{type(exc).__name__}: {exc}"}, is_error=True
+                )
 
         if req_id is None:
             return None
