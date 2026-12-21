@@ -851,34 +851,6 @@ class PrincipalAuthPolicy:
             "/v1/export/segments",
             "/v1/export/evidence",
         ):
-            if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
-                if route in (
-                    "/v1/memory/sleep",
-                    "/v1/memory/sleep/prepare",
-                    "/v1/memory/sleep/commit",
-                ):
-                    if (
-                        "memory.sleep" not in principal.capabilities
-                        and "admin" not in principal.capabilities
-                    ):
-                        return False, "forbidden: scope or capability denied"
-                elif route in ("/v1/memory/add", "/add"):
-                    if "memory.write" not in principal.capabilities:
-                        return False, "forbidden: scope or capability denied"
-                elif route in (
-                    "/v1/memory/search",
-                    "/v1/memory/session_search",
-                    "/v1/memory/export_timeline",
-                    "/search",
-                    "/discover",
-                    "/v1/export/memories",
-                    "/v1/export/segments",
-                    "/v1/export/evidence",
-                ):
-                    if "memory.read" not in principal.capabilities:
-                        return False, "forbidden: scope or capability denied"
-                return True, None
-
             if route in ("/add", "/v1/memory/add"):
                 cap_ok = "memory.write" in principal.capabilities
             elif route in (
@@ -896,8 +868,24 @@ class PrincipalAuthPolicy:
                     or "memory.write" in principal.capabilities
                     or "admin" in principal.capabilities
                 )
-            else:
+            elif route in (
+                "/v1/memory/search",
+                "/v1/memory/session_search",
+                "/v1/memory/export_timeline",
+                "/search",
+                "/discover",
+                "/v1/export/memories",
+                "/v1/export/segments",
+                "/v1/export/evidence",
+            ):
                 cap_ok = "memory.read" in principal.capabilities
+            else:
+                cap_ok = False
+
+            if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
+                if not cap_ok:
+                    return False, "forbidden: scope or capability denied"
+                return True, None
 
             user_ok = (
                 isinstance(target_user_id, str)

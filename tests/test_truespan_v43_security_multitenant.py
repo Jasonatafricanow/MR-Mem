@@ -1598,4 +1598,12 @@ def test_session_search_requires_memory_read_for_wildcard_principal() -> None:
     assert allowed_ok is True
     assert reason_ok is None
 
+    for sleep_route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
+        denied, deny_reason = policy.authorize(reader, route=sleep_route, target_user_id="alice")
+        assert denied is False
+        assert deny_reason == "forbidden: scope or capability denied"
+        ok_w, reason_w = policy.authorize(write_only, route=sleep_route, target_user_id="alice")
+        assert ok_w is True
+        assert reason_w is None
+
 
