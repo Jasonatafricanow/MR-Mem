@@ -273,7 +273,7 @@ class RuntimeHost:
                         return row[0]
             finally:
                 con.close()
-        except Exception:  # noqa: BLE001
+        except (sqlite3.Error, OSError):
             return None
         return None
 

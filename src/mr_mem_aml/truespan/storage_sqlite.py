@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 from collections import Counter, defaultdict
@@ -26,6 +27,7 @@ from .security import set_secure_permissions
 from .segmenter import Span, segment_single_message
 
 SCHEMA_VERSION = "v4.1.1"
+log = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -255,7 +257,8 @@ class SQLiteTrueSpanRepository:
             return {}
         try:
             data = json.loads(str(row["meta_value"]))
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            log.warning("corrupt truespan_scope_index_json in schema_meta (%s)", exc.msg)
             return {}
         if not isinstance(data, dict):
             return {}

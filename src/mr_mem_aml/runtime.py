@@ -805,16 +805,24 @@ class MemoryRuntime:
                     try:
                         pruned_ptr = _prune_pointer_dict(json.loads(v), target_records)
                         v = json.dumps(pruned_ptr, ensure_ascii=False, sort_keys=True)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
+                        log.warning(
+                            "purge skipped malformed pointers attribute on %s (%s)",
+                            mem.memory_id,
+                            type(exc).__name__,
+                        )
                 elif k == "spans":
                     try:
                         pruned_sp = {
                             r: p for r, p in json.loads(v).items() if r not in target_records
                         }
                         v = json.dumps(pruned_sp, ensure_ascii=False, sort_keys=True)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
+                        log.warning(
+                            "purge skipped malformed spans attribute on %s (%s)",
+                            mem.memory_id,
+                            type(exc).__name__,
+                        )
                 new_attrs.append((k, v))
             trimmed_mem = replace(
                 mem,

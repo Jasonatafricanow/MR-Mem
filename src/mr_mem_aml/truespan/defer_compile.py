@@ -24,6 +24,7 @@ with `defer_compile=True`) by splitting ingestion into two safe, idempotent stag
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -671,10 +672,8 @@ class DeferredCompileQueue:
             worker = self._worker
             self._idle_cond.notify_all()
         if worker is not None and worker.is_alive():
-            try:
+            with contextlib.suppress(queue.Full):
                 self._queue.put_nowait(None)
-            except Exception:
-                pass
             worker.join(timeout=max(0.1, float(wait_timeout)))
 
 

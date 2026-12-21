@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -450,8 +451,8 @@ def build_macro_overview_locked(
             as_of_raw=as_of_raw,
             vis_ids=vis_ids,
         )
-    except Exception:
-        log.debug("stretch overlay load failed during macro overview", exc_info=True)
+    except (sqlite3.Error, ValueError, OSError):
+        log.warning("stretch overlay load failed during macro overview", exc_info=True)
         effective_stretches = []
         stored_links = []
 
@@ -481,34 +482,30 @@ def build_macro_overview_locked(
                     "bridge_link_ids": list(node.bridge_link_ids),
                 }
             )
-    except Exception:
-        log.debug("build_emergent_project_trees failed during macro overview", exc_info=True)
+    except Exception:  # noqa: BLE001 - fail-soft macro overview projection
+        log.warning("build_emergent_project_trees failed during macro overview", exc_info=True)
         trees_out = []
 
     stretches_out: list[dict[str, Any]] = []
-    try:
-        for st_rec in effective_stretches:
-            vis_members = [gid for gid in st_rec.member_sb_ids if gid in vis_ids]
-            if len(vis_members) < 2:
-                continue
-            chain_texts = [
-                store.block_by_id[gid].text
-                for gid in vis_members
-                if gid in store.block_by_id
-            ]
-            stretches_out.append(
-                {
-                    "stretch_id": st_rec.stretch_id,
-                    "session_ids": list(st_rec.session_ids),
-                    "occurred_start": st_rec.occurred_start,
-                    "occurred_end": st_rec.occurred_end,
-                    "member_ids": vis_members,
-                    "summary": st_rec.stretch_summary or " -> ".join(chain_texts[:4]),
-                }
-            )
-    except Exception:
-        log.debug("build_stretches_from_store failed during macro overview", exc_info=True)
-        stretches_out = []
+    for st_rec in effective_stretches:
+        vis_members = [gid for gid in st_rec.member_sb_ids if gid in vis_ids]
+        if len(vis_members) < 2:
+            continue
+        chain_texts = [
+            store.block_by_id[gid].text
+            for gid in vis_members
+            if gid in store.block_by_id
+        ]
+        stretches_out.append(
+            {
+                "stretch_id": st_rec.stretch_id,
+                "session_ids": list(st_rec.session_ids),
+                "occurred_start": st_rec.occurred_start,
+                "occurred_end": st_rec.occurred_end,
+                "member_ids": vis_members,
+                "summary": st_rec.stretch_summary or " -> ".join(chain_texts[:4]),
+            }
+        )
 
     # Chronological active SB milestone timeline (strictly respecting visibility)
     def _sb_sort_key(bi: int) -> tuple[str, int]:
