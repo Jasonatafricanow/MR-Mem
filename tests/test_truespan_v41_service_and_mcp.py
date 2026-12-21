@@ -249,6 +249,7 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
             "memory_sleep",
             "memory_status",
             "memory_session_search",
+            "memory_tree",
         ]
         search_body = json.loads(replies[1]["result"]["content"][0]["text"])
         assert search_body["engine_mode"] == "truespan_v41"
@@ -323,6 +324,7 @@ def test_mcp_embedded_truespan_v41_roundtrip(tmp_path: Path) -> None:
         "memory_sleep",
         "memory_status",
         "memory_session_search",
+        "memory_tree",
     ]
     add_res = json.loads(replies[1]["result"]["content"][0]["text"])
     assert add_res["compile_profile"] == "work"

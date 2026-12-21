@@ -2597,6 +2597,21 @@ class TrueSpanV41Service:
             enforced_read_tier=enforced_read_tier,
         )
 
+    def tree_mount(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/tree & MCP memory_tree: prefix-cache-aligned subtree mount (0 LLM)."""
+        from mr_mem_aml.truespan.tree_mount import execute_tree_mount
+
+        return execute_tree_mount(
+            self,
+            payload,
+            enforced_read_tier=enforced_read_tier,
+        )
+
     def drain_deferred_compile(
         self,
         *,

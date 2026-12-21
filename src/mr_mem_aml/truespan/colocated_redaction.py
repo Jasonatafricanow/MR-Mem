@@ -341,3 +341,80 @@ def build_colocated_span_redactor(store: Any) -> Callable[[Any], str]:
         return lambda sp: sp.full_text
 
     return lambda sp: redacted_cache.get(sp.span_id, sp.full_text)
+
+
+def build_forgets_text_redactor(store: Any) -> Callable[[str], str]:
+    """Return a fast text-level redactor masking forgotten-only entity phrases with `[REDACTED]`.
+
+    Used by derived tree summaries, scars, and SOPs (whereas `build_colocated_span_redactor`
+    operates on `Span` objects). Zero overhead when the store has no archived `forgets` targets.
+    """
+    forgotten_pairs: list[tuple[Any, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for blk in store.blocks:
+        for tid in getattr(blk, "forgets", ()):
+            if tid in store.block_by_id:
+                tb = store.block_by_id[tid]
+                if tb.lifecycle == "archived" and (tid, blk.global_id) not in seen_pairs:
+                    seen_pairs.add((tid, blk.global_id))
+                    forgotten_pairs.append((tb, blk))
+
+    if not forgotten_pairs:
+        return lambda txt: txt
+
+    f_parts: list[str] = []
+    explicit_terms: list[str] = []
+    seen_fids: set[str] = set()
+    for fb, cmd_blk in forgotten_pairs:
+        fb_chunks: list[str] = []
+        if fb.text:
+            fb_chunks.append(fb.text)
+        for fsid in fb.spans:
+            if fsid in store.sealed_span_ids and fsid in store.span_by_id:
+                txt = store.span_by_id[fsid].full_text
+                if txt:
+                    fb_chunks.append(txt)
+        fb_src = "\n".join(fb_chunks)
+        if fb.global_id not in seen_fids:
+            seen_fids.add(fb.global_id)
+            if fb_src:
+                f_parts.append(fb_src)
+
+        cmd_chunks: list[str] = []
+        if cmd_blk.text:
+            cmd_chunks.append(cmd_blk.text)
+        for csid in cmd_blk.spans:
+            sp = store.span_by_id.get(csid)
+            if sp is not None and sp.full_text:
+                cmd_chunks.append(sp.full_text)
+        cmd_src = "\n".join(cmd_chunks)
+        if fb_src and cmd_src:
+            explicit_terms.extend(_extract_forgotten_terms(fb_src, cmd_src, ""))
+
+    forgotten_src = "\n".join(f_parts)
+    explicit_src = "\n".join(sorted(set(explicit_terms), key=lambda x: (-len(x), x)))
+    if not forgotten_src.strip() and not explicit_src.strip():
+        return lambda txt: txt
+
+    active_protected = "\n".join(
+        f"{b.text} {' '.join(b.facets)}"
+        for b in store.blocks
+        if b.lifecycle == "active" and not b.forgets
+    )
+    standing_protected = "\n".join(
+        f"{b.text} {' '.join(b.facets)}"
+        for b in store.blocks
+        if b.lifecycle == "active" and b.standing and not b.forgets
+    )
+
+    def _redact(text: str) -> str:
+        if not text:
+            return text
+        out = text
+        if explicit_src:
+            out = _mask_span_text(out, explicit_src, standing_protected)
+        if forgotten_src:
+            out = _mask_span_text(out, forgotten_src, active_protected)
+        return out
+
+    return _redact

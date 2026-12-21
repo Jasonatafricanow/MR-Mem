@@ -453,6 +453,9 @@ class _TrueSpanV41BackendBase:
     def session_search(self, **kwargs: Any) -> dict[str, Any]:
         return self._dispatch("session_search", _omit_none({}, **kwargs))
 
+    def tree(self, **kwargs: Any) -> dict[str, Any]:
+        return self._dispatch("tree", _omit_none({}, **kwargs))
+
     def health(self) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -500,6 +503,8 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
             return self.service.sleep(payload)
         if op == "session_search":
             return self.service.session_search(payload)
+        if op == "tree":
+            return self.service.tree_mount(payload)
         raise KeyError(f"unsupported truespan op: {op}")
 
     def health(self) -> dict[str, Any]:
@@ -960,6 +965,62 @@ class MrMemMcpServer:
                         "additionalProperties": False,
                     },
                 },
+                {
+                    "name": "memory_tree",
+                    "description": (
+                        "Mount a prefix-cache-aligned ProjectTree v2 subtree for a repo/module: "
+                        "trunk_contracts, repo_guardrails_and_analogies, module_guardrails "
+                        "(SOPs + scars), and active_frontier (0 LLM, read-only)."
+                    ),
+                    "annotations": {
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                    },
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": _with_user(
+                            {
+                                "scope": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional project scope filter (e.g. work:mr-mem)."
+                                    ),
+                                },
+                                "profile_mode": {
+                                    "type": "string",
+                                    "enum": ["auto", "work", "companion"],
+                                    "default": "auto",
+                                },
+                                "stable_key": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional stable tree key (e.g. pt_work_mr_mem)."
+                                    ),
+                                },
+                                "module_hints": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "File paths or symbols for module guardrail matching."
+                                    ),
+                                },
+                                "query": {"type": "string", "default": ""},
+                                "include_analogies": {"type": "boolean", "default": True},
+                                "include_frontier": {"type": "boolean", "default": True},
+                                "include_tentative_run_id": {"type": "string"},
+                                "max_contracts": {"type": "integer", "minimum": 0, "maximum": 64},
+                                "max_scars": {"type": "integer", "minimum": 0, "maximum": 64},
+                                "max_frontier": {"type": "integer", "minimum": 0, "maximum": 64},
+                                "as_of": {"type": "string"},
+                                "disallow_raw_spans": {"type": "boolean", "default": False},
+                            }
+                        ),
+                        "required": [],
+                        "additionalProperties": False,
+                    },
+                },
             ]
 
         tools: list[dict[str, Any]] = [
@@ -1319,6 +1380,30 @@ class MrMemMcpServer:
                 session_id=session_id,
                 record_ids=record_ids,
             )
+
+        if name == "memory_tree":
+            if not self._is_truespan_v41 or not hasattr(self.backend, "tree"):
+                raise MrMemValidationError("memory_tree requires truespan_v41 engine mode")
+            uid = self._resolve_user(arguments)
+            tm_kwargs: dict[str, Any] = {"user_id": uid}
+            for key in (
+                "scope",
+                "profile_mode",
+                "stable_key",
+                "module_hints",
+                "query",
+                "include_analogies",
+                "include_frontier",
+                "include_tentative_run_id",
+                "max_contracts",
+                "max_scars",
+                "max_frontier",
+                "as_of",
+                "disallow_raw_spans",
+            ):
+                if key in arguments and arguments[key] is not None:
+                    tm_kwargs[key] = arguments[key]
+            return self.backend.tree(**tm_kwargs)
 
         if name == "memory_session_search":
             if not self._is_truespan_v41 or not hasattr(self.backend, "session_search"):

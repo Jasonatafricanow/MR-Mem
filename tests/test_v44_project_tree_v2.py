@@ -1057,3 +1057,437 @@ def test_pt4_sleep_prepare_readonly_and_commit_rejects_stale_support(tmp_path: P
     assert commit2["committed_sops"] == 0
     assert commit2["stale_support_dropped"] == 1
     svc.close()
+
+
+def test_pt5_http_tree_mount_auth_abstract_only_redaction_and_prefix_cache(
+    tmp_path: Path,
+) -> None:
+    """PT-5: POST /v1/memory/tree enforces 401/403/scope ACL, abstract_only URI+PII redaction,
+    forgets [REDACTED] masking, empty-tenant safety, MCP memory_tree, and 10-way prefix-cache
+    byte alignment (2-segment across modules, 3-segment within same module)."""
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from mr_mem.mcp_server import MrMemMcpServer, _TrueSpanV41EmbeddedBackend
+    from mr_mem_aml.server import make_handler
+    from mr_mem_aml.truespan import (
+        AuditLedger,
+        PrincipalAuthPolicy,
+        TenantTrueSpanPool,
+        tenant_sqlite_path,
+    )
+
+    audit = AuditLedger(tmp_path / "audit.sqlite")
+    pool = TenantTrueSpanPool(
+        data_dir=tmp_path / "tenants",
+        tenant_isolation="per_user",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        audit_ledger=audit,
+    )
+    policy = PrincipalAuthPolicy(
+        scoped_tokens={
+            "tok-mr-full": {
+                "principal_id": "mr-full",
+                "user_ids": ["u_swarm"],
+                "allowed_scopes": ["work:mr-mem"],
+                "capabilities": ["memory.read", "memory.write", "memory.sleep"],
+                "read_tier": "full",
+            },
+            "tok-mr-abstract": {
+                "principal_id": "mr-abstract",
+                "user_ids": ["u_swarm"],
+                "allowed_scopes": ["work:mr-mem"],
+                "capabilities": ["memory.read"],
+                "read_tier": "abstract_only",
+            },
+            "tok-write-only": {
+                "principal_id": "write-only",
+                "user_ids": ["u_swarm"],
+                "allowed_scopes": ["work:mr-mem"],
+                "capabilities": ["memory.write"],
+                "read_tier": "full",
+            },
+            "tok-other-scope": {
+                "principal_id": "other-scope",
+                "user_ids": ["u_swarm"],
+                "allowed_scopes": ["work:other-proj"],
+                "capabilities": ["memory.read", "memory.write"],
+                "read_tier": "full",
+            },
+            "tok-ghost": {
+                "principal_id": "ghost-user",
+                "user_ids": ["u_nonexistent"],
+                "allowed_scopes": ["*"],
+                "capabilities": ["memory.read"],
+                "read_tier": "full",
+            },
+        }
+    )
+
+    # Seed work:mr-mem (contracts, scars across 2 modules, 2 subagent tentative drafts, forgets)
+    r_c1 = pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_init",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T09:00:00Z",
+                    "content": (
+                        "src/mr_mem_aml/truespan/security.py 契约：鉴权默认 fail-closed，"
+                        "参考 https://internal.corp/spec 联系 sec@example.com"
+                    ),
+                }
+            ],
+            "inline_proposal": {
+                "v": 1,
+                "items": [
+                    {
+                        "action": "new",
+                        "anchors": ["user"],
+                        "text": (
+                            "src/mr_mem_aml/truespan/security.py 契约：鉴权默认 fail-closed，"
+                            "参考 https://internal.corp/spec 联系 sec@example.com"
+                        ),
+                        "standing": True,
+                    }
+                ],
+            },
+        }
+    )
+    assert r_c1["status"] == "committed"
+
+    r_w_sec = pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_sec",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py 错路：跳过 scope 校验直接放行",
+                }
+            ],
+        }
+    )
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_sec",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:10:00Z",
+                    "content": (
+                        "证伪 src/mr_mem_aml/truespan/security.py 跳过校验：强制 match_scope"
+                    ),
+                }
+            ],
+            "contradicts": [r_w_sec["touched_ids"][0]],
+        }
+    )
+
+    r_w_srv = pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_srv",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T11:00:00Z",
+                    "content": "src/mr_mem_aml/server.py 错路：绕过 _TRUESPAN_POST_ROUTES 手写路由",
+                }
+            ],
+        }
+    )
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_srv",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T11:10:00Z",
+                    "content": "证伪 src/mr_mem_aml/server.py 手写路由：统一走路由表并核对审计事件",
+                }
+            ],
+            "contradicts": [r_w_srv["touched_ids"][0]],
+        }
+    )
+
+    # Two parallel subagent tentative drafts (must never bleed into each other!)
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_sub_a",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py Subagent-A 本地草稿 A_ONLY",
+                }
+            ],
+            "facets": [format_tentative_branch_facet("run_alpha")],
+        }
+    )
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_sub_b",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T10:05:00Z",
+                    "content": "src/mr_mem_aml/server.py Subagent-B 本地草稿 B_ONLY",
+                }
+            ],
+            "facets": [format_tentative_branch_facet("run_beta")],
+        }
+    )
+
+    # Seed another scope under the SAME tenant to verify strict cross-scope zero leak
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:other-proj",
+            "session_id": "s_other",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T12:00:00Z",
+                    "content": "src/other_proj/secret.py 绝密项目 OTHER_PROJ_SECRET 契约",
+                }
+            ],
+        }
+    )
+
+    # Seed a forgotten entity + active block mentioning it to verify text-level [REDACTED] masking
+    r_fgt_target = pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_fgt",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T13:00:00Z",
+                    "content": "临时记下废弃调试暗语 ZEBRA_FORGET_TOKEN 备用",
+                }
+            ],
+        }
+    )
+    fgt_tid = r_fgt_target["touched_ids"][0]
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_fgt",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T13:05:00Z",
+                    "content": (
+                        "src/mr_mem_aml/truespan/security.py 保留活跃守卫并顺带提及 "
+                        "ZEBRA_FORGET_TOKEN"
+                    ),
+                }
+            ],
+        }
+    )
+    pool.add(
+        {
+            "user_id": "u_swarm",
+            "scope": "work:mr-mem",
+            "session_id": "s_fgt",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T13:10:00Z",
+                    "content": "请彻底遗忘 ZEBRA_FORGET_TOKEN",
+                }
+            ],
+            "inline_proposal": {
+                "v": 1,
+                "items": [
+                    {
+                        "action": "forgets",
+                        "forgets": [fgt_tid],
+                        "anchors": ["user"],
+                        "text": "用户要求遗忘废弃调试暗语 ZEBRA_FORGET_TOKEN",
+                    }
+                ],
+            },
+        }
+    )
+
+    handler_cls = make_handler(None, None, truespan_service=pool, auth_policy=policy)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = httpd.server_address[1]
+    t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t_srv.start()
+
+    def _post(path: str, body: dict, token: str | None) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        hdrs = {"Content-Type": "application/json"}
+        if token is not None:
+            hdrs["Authorization"] = f"Bearer {token}"
+        conn.request("POST", path, body=json.dumps(body).encode("utf-8"), headers=hdrs)
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        return resp.status, data
+
+    try:
+        base_req = {"user_id": "u_swarm", "scope": "work:mr-mem", "profile_mode": "work"}
+        # 1. 401 unauthenticated
+        st_401, _ = _post("/v1/memory/tree", base_req, None)
+        assert st_401 == 401
+        # 2. 403 missing memory.read capability
+        st_403_cap, _ = _post("/v1/memory/tree", base_req, "tok-write-only")
+        assert st_403_cap == 403
+        # 3. 403 cross-scope access denied
+        st_403_sc, _ = _post("/v1/memory/tree", base_req, "tok-other-scope")
+        assert st_403_sc == 403
+
+        # 4. Non-existent tenant returns clean empty mount without creating SQLite file
+        st_empty, empty_body = _post(
+            "/v1/memory/tree",
+            {"user_id": "u_nonexistent", "scope": "work:mr-mem"},
+            "tok-ghost",
+        )
+        assert st_empty == 200
+        assert empty_body["matched"] is False
+        assert not tenant_sqlite_path(tmp_path / "tenants", "u_nonexistent").exists()
+
+        # 5. Full read: cross-scope zero leak + forgets [REDACTED] masking
+        st_ok, full_body = _post(
+            "/v1/memory/tree",
+            {**base_req, "module_hints": ["src/mr_mem_aml/truespan/security.py"]},
+            "tok-mr-full",
+        )
+        assert st_ok == 200
+        assert full_body["matched"] is True
+        assert full_body["stable_key"] == "pt_work_mr_mem"
+        raw_full_dump = json.dumps(full_body, ensure_ascii=False)
+        assert "OTHER_PROJ_SECRET" not in raw_full_dump
+        assert "ZEBRA_FORGET_TOKEN" not in raw_full_dump
+        assert "[REDACTED]" in raw_full_dump
+        assert "A_ONLY" not in raw_full_dump and "B_ONLY" not in raw_full_dump
+
+        # 6. abstract_only principal: strips URIs, emails, raw paths & sets read_tier=abstract_only
+        st_abs, abs_body = _post("/v1/memory/tree", base_req, "tok-mr-abstract")
+        assert st_abs == 200
+        assert abs_body["read_tier"] == "abstract_only"
+        raw_abs_dump = json.dumps(abs_body, ensure_ascii=False)
+        assert "https://internal.corp/spec" not in raw_abs_dump
+        assert "sec@example.com" not in raw_abs_dump
+        assert "[REDACTED_URI]" in raw_abs_dump
+
+        # 7. 10 concurrent cross-module queries share byte-identical Block 0 + Block 1
+        cross_prefix_b0: set[bytes] = set()
+        cross_prefix_b1: set[bytes] = set()
+        for idx in range(10):
+            hint = (
+                ["src/mr_mem_aml/truespan/security.py"]
+                if idx % 2 == 0
+                else ["src/mr_mem_aml/server.py"]
+            )
+            run_id = "run_alpha" if idx % 2 == 0 else "run_beta"
+            st_i, body_i = _post(
+                "/v1/memory/tree",
+                {
+                    **base_req,
+                    "module_hints": hint,
+                    "query": f"dynamic subagent question #{idx}",
+                    "include_tentative_run_id": run_id,
+                },
+                "tok-mr-full",
+            )
+            assert st_i == 200
+            blocks = body_i["cache_aligned_blocks"]
+            assert [b["section"] for b in blocks] == [
+                "trunk_contracts",
+                "repo_guardrails_and_analogies",
+                "module_guardrails",
+                "active_frontier",
+            ]
+            cross_prefix_b0.add(blocks[0]["text"].encode("utf-8"))
+            cross_prefix_b1.add(blocks[1]["text"].encode("utf-8"))
+            tent_dump = json.dumps(body_i["tentative_drafts"], ensure_ascii=False)
+            if idx % 2 == 0:
+                assert "A_ONLY" in tent_dump and "B_ONLY" not in tent_dump
+            else:
+                assert "B_ONLY" in tent_dump and "A_ONLY" not in tent_dump
+        assert len(cross_prefix_b0) == 1
+        assert len(cross_prefix_b1) == 1
+
+        # 8. 10 same-module queries share byte-identical Block 0 + Block 1 + Block 2
+        same_mod_prefix: set[bytes] = set()
+        for idx in range(10):
+            st_i, body_i = _post(
+                "/v1/memory/tree",
+                {
+                    **base_req,
+                    "module_hints": ["src/mr_mem_aml/truespan/security.py"],
+                    "query": f"same-module subagent query #{idx}",
+                },
+                "tok-mr-full",
+            )
+            assert st_i == 200
+            blocks = body_i["cache_aligned_blocks"]
+            joined_3 = "\n---\n".join(blocks[k]["text"] for k in range(3)).encode("utf-8")
+            same_mod_prefix.add(joined_3)
+        assert len(same_mod_prefix) == 1
+
+        # 9. Audit ledger recorded tree_mount with valid hash chain
+        chain_ok, total_entries, chain_err = audit.verify_chain()
+        assert chain_ok is True, f"audit chain invalid: {chain_err}"
+        assert total_entries > 0
+        rows = audit._conn.execute(
+            "SELECT event_type, status_code FROM audit_events"
+        ).fetchall()
+        assert any(ev == "tree_mount" and st == 200 for ev, st in rows)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        pool.close()
+        audit.close()
+
+    # 10. MCP read-only `memory_tree` tool smoke test on embedded backend
+    mcp_db = tmp_path / "mcp_tree.sqlite"
+    backend = _TrueSpanV41EmbeddedBackend(sqlite_path=str(mcp_db), compile_profile="work")
+    try:
+        mcp = MrMemMcpServer(backend, user_id="u_mcp")
+        tool_names = {t["name"]: t for t in mcp._tool_definitions()}
+        assert "memory_tree" in tool_names
+        assert tool_names["memory_tree"]["annotations"]["readOnlyHint"] is True
+        mcp._call_tool(
+            "memory_add",
+            {
+                "session_id": "s_mcp",
+                "content": "src/mr_mem_aml/truespan/tree_mount.py 注册 MCP memory_tree 只读工具",
+            },
+        )
+        mcp._call_tool(
+            "memory_add",
+            {
+                "session_id": "s_mcp",
+                "content": "src/mr_mem_aml/truespan/tree_mount.py 校验 4 段前缀缓存块输出",
+            },
+        )
+        res_mcp = mcp._call_tool("memory_tree", {"profile_mode": "work"})
+        assert res_mcp["matched"] is True
+        assert len(res_mcp["cache_aligned_blocks"]) == 4
+    finally:
+        backend.close()

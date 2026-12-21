@@ -1,0 +1,655 @@
+"""Prefix-Cache-Aligned Subtree Mount Endpoint (`POST /v1/memory/tree` & MCP `memory_tree`).
+
+Parses untrusted payloads once into `TreeMountRequest`, resolves scope-isolated & bitemporally
+safe trees via `TrueSpanV41Service.get_or_build_project_forest`, applies text-level `forgets`
+entity redaction, and renders 4 strictly volatility-monotonic segments:
+1. `trunk_contracts` (repo-wide static contracts, ascending `(sb_num, global_id)`)
+2. `repo_guardrails_and_analogies` (repo-wide `*` SOPs + `SURFACE2_ANALOGY`, static across all
+   concurrent subagents in the repo regardless of `module_hints`)
+3. `module_guardrails` (module-scoped SOPs + `scars` filtered by `module_hints`)
+4. `active_frontier` (dynamic tail + opt-in local tentative draft for `include_tentative_run_id`)
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from mr_mem.contracts.compile_profile import CompileProfile
+
+from ._utils import (
+    extract_path_repo_and_module,
+    extract_scope_repo_slug,
+    normalize_branch_run_key,
+    parse_branch_state,
+    sb_num_sort_key,
+)
+from .colocated_redaction import build_forgets_text_redactor
+from .project_tree import ProjectNode, ProjectTreeForest
+from .security import InvalidRequest, redact_pii_text, redact_secrets
+from .stretch import SQLiteStretchStore
+from .tree_anchors import _extract_module_identifiers
+from .tree_store import ModuleSOP
+
+_URI_OR_ABS_PATH_RE = re.compile(
+    r"(?:https?|file|workdesk|ssh|s3)://[^\s\"'<>）)】\]]+"
+    r"|[A-Za-z]:\\[^\s\"'<>）)】\]]+"
+    r"|(?<![A-Za-z0-9_])/(?:[A-Za-z0-9_.-]+/){2,}[A-Za-z0-9_.-]+",
+    re.IGNORECASE,
+)
+
+
+def _parse_bounded_int(
+    payload: Mapping[str, Any], key: str, *, default: int, lo: int, hi: int
+) -> int:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise InvalidRequest(f"{key} must be an integer between {lo} and {hi}")
+    if raw < lo or raw > hi:
+        raise InvalidRequest(f"{key} must be an integer between {lo} and {hi}")
+    return raw
+
+
+def _parse_bool_flag(payload: Mapping[str, Any], key: str, *, default: bool) -> bool:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise InvalidRequest(f"{key} must be a boolean")
+    return raw
+
+
+@dataclass(frozen=True)
+class TreeMountRequest:
+    """Validated request envelope for `POST /v1/memory/tree`."""
+
+    user_id: str
+    scope: str | None
+    profile_mode: str  # "auto" | "work" | "companion"
+    stable_key: str | None
+    module_hints: tuple[str, ...]
+    query: str
+    include_analogies: bool
+    include_frontier: bool
+    include_tentative_run_id: str | None
+    max_contracts: int
+    max_scars: int
+    max_frontier: int
+    as_of: str | None
+    disallow_raw_spans: bool
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> TreeMountRequest:
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        raw_uid = payload.get("user_id")
+        if raw_uid is not None and not isinstance(raw_uid, str):
+            raise InvalidRequest("user_id must be a string")
+        user_id = (raw_uid or "default").strip() or "default"
+
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+
+        raw_prof = payload.get("profile_mode", "auto")
+        if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in (
+            "auto",
+            "work",
+            "companion",
+        ):
+            raise InvalidRequest("profile_mode must be 'auto', 'work', or 'companion'")
+        profile_mode = raw_prof.strip().lower()
+
+        raw_sk = payload.get("stable_key")
+        if raw_sk is not None and not isinstance(raw_sk, str):
+            raise InvalidRequest("stable_key must be a string or null")
+        stable_key = raw_sk.strip() if isinstance(raw_sk, str) and raw_sk.strip() else None
+
+        raw_hints = payload.get("module_hints")
+        hints: list[str] = []
+        if raw_hints is not None:
+            if isinstance(raw_hints, (str, bytes)) or not isinstance(raw_hints, (list, tuple)):
+                raise InvalidRequest("module_hints must be a list of strings")
+            for h in raw_hints:
+                if not isinstance(h, str):
+                    raise InvalidRequest("module_hints must contain only strings")
+                hs = h.strip()
+                if hs and hs not in hints:
+                    hints.append(hs)
+
+        raw_q = payload.get("query", "")
+        if raw_q is None:
+            raw_q = ""
+        if not isinstance(raw_q, str):
+            raise InvalidRequest("query must be a string")
+
+        raw_tent = payload.get("include_tentative_run_id")
+        if raw_tent is not None and not isinstance(raw_tent, str):
+            raise InvalidRequest("include_tentative_run_id must be a string or null")
+        tent_run = raw_tent.strip() if isinstance(raw_tent, str) and raw_tent.strip() else None
+
+        raw_as_of = payload.get("as_of")
+        if raw_as_of is not None and not isinstance(raw_as_of, str):
+            raise InvalidRequest("as_of must be an ISO-8601 string or null")
+        as_of = raw_as_of.strip() if isinstance(raw_as_of, str) and raw_as_of.strip() else None
+
+        disallow_raw = _parse_bool_flag(payload, "disallow_raw_spans", default=False) or (
+            enforced_read_tier == "abstract_only"
+        )
+        return cls(
+            user_id=user_id,
+            scope=scope,
+            profile_mode=profile_mode,
+            stable_key=stable_key,
+            module_hints=tuple(hints),
+            query=raw_q.strip(),
+            include_analogies=_parse_bool_flag(payload, "include_analogies", default=True),
+            include_frontier=_parse_bool_flag(payload, "include_frontier", default=True),
+            include_tentative_run_id=tent_run,
+            max_contracts=_parse_bounded_int(payload, "max_contracts", default=12, lo=0, hi=64),
+            max_scars=_parse_bounded_int(payload, "max_scars", default=8, lo=0, hi=64),
+            max_frontier=_parse_bounded_int(payload, "max_frontier", default=6, lo=0, hi=64),
+            as_of=as_of,
+            disallow_raw_spans=disallow_raw,
+        )
+
+
+def _render_cache_aligned_blocks(
+    *,
+    stable_key: str,
+    trunk_contracts: list[dict[str, Any]],
+    repo_sops: list[dict[str, Any]],
+    cross_tree_analogies: list[dict[str, Any]],
+    module_sops: list[dict[str, Any]],
+    module_scars: list[dict[str, Any]],
+    active_frontier: list[dict[str, Any]],
+    tentative_drafts: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Render 4 strictly volatility-monotonic text blocks with zero request timestamps/queries."""
+    b1_lines = [f"[TRUNK_CONTRACTS:{stable_key}]"]
+    for c in trunk_contracts:
+        tag = "STANDING" if c.get("standing") else "CLOSED"
+        b1_lines.append(f"- {c['global_id']} [{tag}] {c['text']}")
+
+    b2_lines = [f"[REPO_GUARDRAILS_AND_ANALOGIES:{stable_key}]"]
+    for sop in repo_sops:
+        rtag = " [RATCHET]" if sop.get("ratchet_candidate") else ""
+        b2_lines.append(
+            f"- {sop['sop_id']}{rtag} avoid={sop['anti_pattern']} -> guard={sop['required_guard']}"
+        )
+    for an in cross_tree_analogies:
+        b2_lines.append(f"- {an['link_id']} analogy={an['rationale']}")
+
+    b3_lines = [f"[MODULE_GUARDRAILS:{stable_key}]"]
+    for sop in module_sops:
+        rtag = " [RATCHET]" if sop.get("ratchet_candidate") else ""
+        b3_lines.append(
+            f"- {sop['sop_id']} ({sop['module_glob']}){rtag} "
+            f"avoid={sop['anti_pattern']} -> guard={sop['required_guard']}"
+        )
+    for sc in module_scars:
+        b3_lines.append(
+            f"- {sc['scar_id']} ({sc['kind']}) rupture={sc['rupture_summary']} -> guard={sc['guard_summary']}"
+        )
+
+    b4_lines = [f"[ACTIVE_FRONTIER:{stable_key}]"]
+    for fr in active_frontier:
+        b4_lines.append(f"- {fr['global_id']} {fr['text']}")
+    for td in tentative_drafts:
+        b4_lines.append(f"- {td['global_id']} [TENTATIVE] {td['text']}")
+
+    return [
+        {"section": "trunk_contracts", "text": "\n".join(b1_lines)},
+        {"section": "repo_guardrails_and_analogies", "text": "\n".join(b2_lines)},
+        {"section": "module_guardrails", "text": "\n".join(b3_lines)},
+        {"section": "active_frontier", "text": "\n".join(b4_lines)},
+    ]
+
+
+def _scrub_abstract_only_text(text: str) -> str:
+    cleaned = _URI_OR_ABS_PATH_RE.sub("[REDACTED_URI]", str(text or ""))
+    return redact_pii_text(redact_secrets(cleaned))
+
+
+def project_tree_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed abstract-only projection for `/v1/memory/tree` (zero raw spans, URIs, or PII)."""
+    out = dict(result)
+    out["read_tier"] = "abstract_only"
+    out["root_signature"] = _scrub_abstract_only_text(str(out.get("root_signature") or ""))
+
+    clean_contracts = [
+        {
+            "global_id": c["global_id"],
+            "standing": bool(c.get("standing")),
+            "text": _scrub_abstract_only_text(c.get("text", "")),
+        }
+        for c in (out.get("trunk_contracts") or ())
+        if isinstance(c, Mapping)
+    ]
+    rga = out.get("repo_guardrails_and_analogies") or {}
+    clean_repo_sops = [
+        {
+            "sop_id": s["sop_id"],
+            "module_glob": s.get("module_glob", "*"),
+            "trigger_condition": _scrub_abstract_only_text(s.get("trigger_condition", "")),
+            "anti_pattern": _scrub_abstract_only_text(s.get("anti_pattern", "")),
+            "required_guard": _scrub_abstract_only_text(s.get("required_guard", "")),
+            "ratchet_candidate": bool(s.get("ratchet_candidate")),
+            "recurrence_count": int(s.get("recurrence_count", 1)),
+        }
+        for s in (rga.get("repo_sops") or ())
+        if isinstance(s, Mapping)
+    ]
+    clean_analogies = [
+        {
+            "link_id": a["link_id"],
+            "confidence": a.get("confidence", 0.0),
+            "rationale": _scrub_abstract_only_text(a.get("rationale", "")),
+        }
+        for a in (rga.get("cross_tree_analogies") or ())
+        if isinstance(a, Mapping)
+    ]
+
+    mg = out.get("module_guardrails") or {}
+    clean_mod_sops = [
+        {
+            "sop_id": s["sop_id"],
+            "module_glob": s.get("module_glob", "*"),
+            "trigger_condition": _scrub_abstract_only_text(s.get("trigger_condition", "")),
+            "anti_pattern": _scrub_abstract_only_text(s.get("anti_pattern", "")),
+            "required_guard": _scrub_abstract_only_text(s.get("required_guard", "")),
+            "ratchet_candidate": bool(s.get("ratchet_candidate")),
+            "recurrence_count": int(s.get("recurrence_count", 1)),
+        }
+        for s in (mg.get("sops") or ())
+        if isinstance(s, Mapping)
+    ]
+    clean_scars = [
+        {
+            "scar_id": s["scar_id"],
+            "kind": s.get("kind", "contradiction"),
+            "falsified_sb_id": s.get("falsified_sb_id"),
+            "refuting_sb_ids": list(s.get("refuting_sb_ids") or ()),
+            "module_ids": [],
+            "rupture_summary": _scrub_abstract_only_text(s.get("rupture_summary", "")),
+            "guard_summary": _scrub_abstract_only_text(s.get("guard_summary", "")),
+        }
+        for s in (mg.get("scars") or ())
+        if isinstance(s, Mapping)
+    ]
+
+    clean_frontier = [
+        {
+            "global_id": f["global_id"],
+            "text": _scrub_abstract_only_text(f.get("text", "")),
+        }
+        for f in (out.get("active_frontier") or ())
+        if isinstance(f, Mapping)
+    ]
+    clean_tentative = [
+        {
+            "global_id": t["global_id"],
+            "text": _scrub_abstract_only_text(t.get("text", "")),
+        }
+        for t in (out.get("tentative_drafts") or ())
+        if isinstance(t, Mapping)
+    ]
+
+    out["trunk_contracts"] = clean_contracts
+    out["repo_guardrails_and_analogies"] = {
+        "repo_sops": clean_repo_sops,
+        "cross_tree_analogies": clean_analogies,
+    }
+    out["module_guardrails"] = {
+        "sops": clean_mod_sops,
+        "scars": clean_scars,
+    }
+    out["active_frontier"] = clean_frontier
+    out["tentative_drafts"] = clean_tentative
+    out["cache_aligned_blocks"] = _render_cache_aligned_blocks(
+        stable_key=str(out.get("stable_key") or ""),
+        trunk_contracts=clean_contracts,
+        repo_sops=clean_repo_sops,
+        cross_tree_analogies=clean_analogies,
+        module_sops=clean_mod_sops,
+        module_scars=clean_scars,
+        active_frontier=clean_frontier,
+        tentative_drafts=clean_tentative,
+    )
+    return out
+
+
+def empty_tree_mount_response(req: TreeMountRequest) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "engine_mode": "truespan_v41",
+        "user_id": req.user_id,
+        "scope": req.scope,
+        "profile_mode": "work" if req.profile_mode == "work" else "companion",
+        "read_tier": "abstract_only" if req.disallow_raw_spans else "full",
+        "matched": False,
+        "tree_id": "",
+        "stable_key": req.stable_key or "",
+        "root_signature": "",
+        "children": [],
+        "trunk_contracts": [],
+        "repo_guardrails_and_analogies": {
+            "repo_sops": [],
+            "cross_tree_analogies": [],
+        },
+        "module_guardrails": {
+            "sops": [],
+            "scars": [],
+        },
+        "active_frontier": [],
+        "tentative_drafts": [],
+        "cache_aligned_blocks": _render_cache_aligned_blocks(
+            stable_key=req.stable_key or "",
+            trunk_contracts=[],
+            repo_sops=[],
+            cross_tree_analogies=[],
+            module_sops=[],
+            module_scars=[],
+            active_frontier=[],
+            tentative_drafts=[],
+        ),
+    }
+    return project_tree_abstract_only(res) if req.disallow_raw_spans else res
+
+
+def _normalize_hint_tokens(module_hints: tuple[str, ...]) -> set[str]:
+    toks: set[str] = set()
+    for h in module_hints:
+        low = h.strip().lower()
+        if not low:
+            continue
+        toks.add(low)
+        _, mk = extract_path_repo_and_module(low)
+        if mk:
+            toks.add(mk)
+            toks.add(mk.replace(".", "_"))
+            for part in mk.split("."):
+                if len(part) >= 3:
+                    toks.add(part)
+        for ident in _extract_module_identifiers(low):
+            toks.add(ident)
+    return toks
+
+
+def _matches_module_hints(candidates: tuple[str, ...], hint_tokens: set[str]) -> bool:
+    if not hint_tokens:
+        return True
+    for raw in candidates:
+        c = raw.strip().lower()
+        if not c:
+            continue
+        if c == "*":
+            return True
+        _, mk = extract_path_repo_and_module(c)
+        c_forms = {c}
+        if mk:
+            c_forms.add(mk)
+            c_forms.update(p for p in mk.split(".") if len(p) >= 3)
+        for cf in c_forms:
+            for ht in hint_tokens:
+                if cf == ht or ht in cf or cf in ht or fnmatch.fnmatch(ht, cf) or fnmatch.fnmatch(cf, ht):
+                    return True
+    return False
+
+
+def _select_target_root(
+    forest: ProjectTreeForest,
+    req: TreeMountRequest,
+    hint_tokens: set[str],
+) -> ProjectNode | None:
+    if not forest.trees:
+        return None
+    if req.stable_key:
+        for t in forest.trees:
+            if t.stable_key == req.stable_key:
+                return t
+            for ch in t.children:
+                if ch.stable_key == req.stable_key:
+                    return t
+        return None
+    if req.scope:
+        rslug = extract_scope_repo_slug(req.scope)
+        if rslug:
+            expected = f"pt_work_{rslug}"
+            for t in forest.trees:
+                if t.stable_key == expected:
+                    return t
+    if hint_tokens or req.query:
+        q_low = req.query.lower()
+        scored: list[tuple[int, str, ProjectNode]] = []
+        for t in forest.trees:
+            score = 0
+            sig_low = t.root_signature.lower()
+            for ht in hint_tokens:
+                if ht in sig_low or ht in t.stable_key:
+                    score += 3
+            for ch in t.children:
+                for ht in hint_tokens:
+                    if ht in ch.stable_key or ht in ch.root_signature.lower():
+                        score += 2
+            for sc in t.scars:
+                if _matches_module_hints(sc.module_ids, hint_tokens):
+                    score += 1
+            if q_low and any(tok in sig_low for tok in q_low.split() if len(tok) >= 2):
+                score += 2
+            scored.append((score, t.stable_key, t))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return scored[0][2]
+    return forest.trees[0]
+
+
+def _sop_has_live_support(sop: ModuleSOP, store: Any) -> bool:
+    if not sop.support_sb_ids:
+        return False
+    for gid in sop.support_sb_ids:
+        blk = store.block_by_id.get(gid)
+        if blk is None or blk.lifecycle != "active" or blk.forgets:
+            return False
+    return True
+
+
+def _serialize_sop(sop: ModuleSOP, redact: Callable[[str], str]) -> dict[str, Any]:
+    return {
+        "sop_id": sop.sop_id,
+        "module_glob": sop.module_glob,
+        "trigger_condition": redact(sop.trigger_condition),
+        "anti_pattern": redact(sop.anti_pattern),
+        "required_guard": redact(sop.required_guard),
+        "ratchet_candidate": bool(sop.ratchet_candidate),
+        "recurrence_count": int(sop.recurrence_count),
+    }
+
+
+def execute_tree_mount(
+    service: Any,
+    payload: Mapping[str, Any],
+    *,
+    enforced_read_tier: str | None = None,
+) -> dict[str, Any]:
+    """Execute `POST /v1/memory/tree` with prefix-cache byte alignment and fail-closed redaction."""
+    req = TreeMountRequest.from_payload(payload, enforced_read_tier=enforced_read_tier)
+    if req.profile_mode == "auto":
+        resolved = service._resolve_profile(user_id=req.user_id, scope=req.scope)
+        eff_mode = "work" if resolved is CompileProfile.WORK else "companion"
+    else:
+        eff_mode = req.profile_mode
+
+    with service._state_lock:
+        store = service.runtime.store
+        if not store.blocks:
+            return empty_tree_mount_response(req)
+        st_repo = SQLiteStretchStore(service.sqlite_path)
+        stretches = st_repo.load_stretches()
+        links = st_repo.load_stretch_links()
+        forest = service.get_or_build_project_forest(
+            profile_mode=eff_mode,
+            scope=req.scope,
+            as_of=req.as_of,
+            stretches=stretches or None,
+            stretch_links=links or None,
+        )
+        hint_tokens = _normalize_hint_tokens(req.module_hints)
+        target = _select_target_root(forest, req, hint_tokens)
+        if target is None:
+            return empty_tree_mount_response(req)
+
+        redact = build_forgets_text_redactor(store)
+        sb_by_id = store.block_by_id
+        visible_sb_set = set(target.active_sb_ids)
+
+        # 1. `trunk_contracts`: ascending `(sb_num, global_id)`
+        trunk_contracts: list[dict[str, Any]] = []
+        for gid in sorted(target.contracts, key=sb_num_sort_key)[: req.max_contracts]:
+            blk = sb_by_id.get(gid)
+            if blk is None or blk.lifecycle != "active" or blk.forgets:
+                continue
+            trunk_contracts.append(
+                {
+                    "global_id": gid,
+                    "standing": bool(blk.standing),
+                    "text": redact(blk.text),
+                }
+            )
+
+        # 2. `repo_guardrails_and_analogies`: strictly repo-wide static (module_glob == '*' + analogies)
+        all_sops = [
+            s
+            for s in service.get_project_tree_store().load_sops(
+                stable_key=target.stable_key, as_of=req.as_of
+            )
+            if _sop_has_live_support(s, store)
+            and set(s.support_sb_ids) <= (visible_sb_set | set(sb_by_id.keys()))
+        ]
+        if req.scope is not None:
+            # Fail-closed: drop any SOP referencing an SB outside the scoped tree's active set
+            all_sops = [s for s in all_sops if set(s.support_sb_ids) <= visible_sb_set]
+
+        repo_sops = [
+            _serialize_sop(s, redact)
+            for s in sorted(all_sops, key=lambda x: x.sop_id)
+            if s.module_glob == "*"
+        ]
+        analogies_out: list[dict[str, Any]] = []
+        if req.include_analogies:
+            for an in sorted(forest.cross_tree_analogies, key=lambda x: str(x.get("link_id") or "")):
+                if target.tree_id in (an.get("tree_a_ids") or ()) or target.tree_id in (
+                    an.get("tree_b_ids") or ()
+                ):
+                    analogies_out.append(
+                        {
+                            "link_id": str(an.get("link_id") or ""),
+                            "confidence": float(an.get("confidence") or 0.0),
+                            "rationale": redact(str(an.get("rationale") or "")),
+                        }
+                    )
+
+        # 3. `module_guardrails`: module-scoped SOPs + module-matched scars (sorted by ID)
+        mod_sops = [
+            _serialize_sop(s, redact)
+            for s in sorted(all_sops, key=lambda x: x.sop_id)
+            if s.module_glob != "*" and _matches_module_hints((s.module_glob,), hint_tokens)
+        ]
+        mod_scars: list[dict[str, Any]] = []
+        for sc in sorted(target.scars, key=lambda x: x.scar_id):
+            if hint_tokens and not _matches_module_hints(sc.module_ids, hint_tokens):
+                continue
+            mod_scars.append(
+                {
+                    "scar_id": sc.scar_id,
+                    "kind": sc.kind,
+                    "falsified_sb_id": sc.falsified_sb_id,
+                    "refuting_sb_ids": list(sc.refuting_sb_ids),
+                    "module_ids": list(sc.module_ids),
+                    "rupture_summary": redact(sc.rupture_summary),
+                    "guard_summary": redact(sc.guard_summary),
+                }
+            )
+            if len(mod_scars) >= req.max_scars:
+                break
+
+        # 4. `active_frontier` + opt-in local tentative drafts
+        frontier_out: list[dict[str, Any]] = []
+        if req.include_frontier:
+            for gid in sorted(target.frontier, key=sb_num_sort_key)[: req.max_frontier]:
+                blk = sb_by_id.get(gid)
+                if blk is None or blk.lifecycle != "active" or blk.forgets:
+                    continue
+                frontier_out.append({"global_id": gid, "text": redact(blk.text)})
+
+        tentative_out: list[dict[str, Any]] = []
+        if req.include_tentative_run_id:
+            want_key = normalize_branch_run_key(req.include_tentative_run_id)
+            for gid in sorted(target.tentative_sb_ids, key=sb_num_sort_key):
+                blk = sb_by_id.get(gid)
+                if blk is None or blk.lifecycle != "active":
+                    continue
+                br_state, run_key = parse_branch_state(blk.facets)
+                if br_state == "tentative" and run_key == want_key:
+                    tentative_out.append({"global_id": gid, "text": redact(blk.text)})
+
+        result: dict[str, Any] = {
+            "engine_mode": "truespan_v41",
+            "user_id": req.user_id,
+            "scope": req.scope,
+            "profile_mode": eff_mode,
+            "read_tier": "abstract_only" if req.disallow_raw_spans else "full",
+            "matched": True,
+            "tree_id": target.tree_id,
+            "stable_key": target.stable_key,
+            "root_signature": redact(target.root_signature),
+            "children": [
+                {
+                    "tree_id": c.tree_id,
+                    "stable_key": c.stable_key,
+                    "root_signature": redact(c.root_signature),
+                    "active_sb_count": len(c.active_sb_ids),
+                }
+                for c in target.children
+            ],
+            "trunk_contracts": trunk_contracts,
+            "repo_guardrails_and_analogies": {
+                "repo_sops": repo_sops,
+                "cross_tree_analogies": analogies_out,
+            },
+            "module_guardrails": {
+                "sops": mod_sops,
+                "scars": mod_scars,
+            },
+            "active_frontier": frontier_out,
+            "tentative_drafts": tentative_out,
+            "cache_aligned_blocks": _render_cache_aligned_blocks(
+                stable_key=target.stable_key,
+                trunk_contracts=trunk_contracts,
+                repo_sops=repo_sops,
+                cross_tree_analogies=analogies_out,
+                module_sops=mod_sops,
+                module_scars=mod_scars,
+                active_frontier=frontier_out,
+                tentative_drafts=tentative_out,
+            ),
+        }
+
+    return project_tree_abstract_only(result) if req.disallow_raw_spans else result
+
+
+__all__ = [
+    "TreeMountRequest",
+    "empty_tree_mount_response",
+    "execute_tree_mount",
+    "project_tree_abstract_only",
+]
