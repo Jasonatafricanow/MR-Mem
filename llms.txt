@@ -11,14 +11,14 @@ MR-Mem is designed for developers building AI assistants, personal companions, o
 - **Explicit governance (`updates` / `contradicts` / `forgets`)**: Newer statements supersede stale ones without overwriting history; genuine self-contradictions surface both original quotes instead of silently picking a winner; forgotten entities are physically sealed (`is_sealed = 1`) and redacted (`[REDACTED]`) even inside co-located spans.
 - **Dual integration modes**:
   - **Mode A (Host-Inline)**: Host LLM emits `<mr_mem_proposal>` alongside its turn reply for deterministic admission with zero extra compiler LLM calls on the fast path.
-  - **Mode B (Full-Managed Sidecar / MCP)**: Standalone HTTP (`mr-mem-aml` on `:8765`) or stdio MCP (`mr-mem-mcp`) executing the full TrueSpan v0.4.4 pipeline.
+  - **Mode B (Full-Managed Sidecar / MCP)**: Standalone HTTP (`mr-mem-aml` on `:8765`) or stdio MCP (`mr-mem-mcp`) executing the full TrueSpan v0.4.6 pipeline.
 - **Public benchmark baseline**: AML 2026 Round 2 Full track official leaderboard score **59.78** (rank 26, D1 & D2 memory governance tied 4th) at **¥135** total track spend (`feat/aml-20261013` frozen baseline).
 
 ## Quick Install & MCP Setup
 
 - Install core package + stdio MCP server + Python SDK: `pip install git+https://github.com/Jasonatafricanow/MR-Mem.git`
 - Run stdio MCP server (embedded SQLite, zero API keys required for raw search): `mr-mem-mcp` or `python -m mr_mem`
-- Official MCP Registry ID: `io.github.Jasonatafricanow/mr-mem` (`ghcr.io/jasonatafricanow/mr-mem:0.4.4`)
+- Official MCP Registry ID: `io.github.Jasonatafricanow/mr-mem` (`ghcr.io/jasonatafricanow/mr-mem:0.4.6`)
 - M8ven Trust Index: https://m8ven.ai/mcp/jasonatafricanow/mr-mem
 - Glama Listing: https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem
 
@@ -28,6 +28,7 @@ MR-Mem is designed for developers building AI assistants, personal companions, o
 - `memory_search`: Query memory using whitened Null-Z readout with optional bitemporal `as_of`, `time_from`, `time_to`, and `include_spans`.
 - `memory_sleep`: Run zero-LLM consolidation and SQLite integrity checks.
 - `memory_status`: Inspect engine mode, scope, and SQLite health.
+- `memory_session_search`: Native zero-LLM literal / hybrid / regex raw-span search and coordinate replay over unsealed turns (fail-closed on `is_sealed=1` and `abstract_only`).
 - `memory_discover`: Orthogonal structural retrieval (`V_logic`) for cross-domain troubleshooting and causal pattern recall.
 - `memory_consolidate_sleep` *(opt-in)*: Explicit consolidation pass.
 - `memory_purge` *(opt-in, destructive)*: Irreversible six-layer physical cascade purge by `session_id`.
@@ -35,7 +36,7 @@ MR-Mem is designed for developers building AI assistants, personal companions, o
 ## Empirical Scope & Known Limits
 
 - Default local embeddings (`BAAI/bge-small-zh-v1.5`) and mixed CJK/ASCII BM25 are tuned for Chinese and mixed Chinese/English engineering and daily-dialogue corpora; pure-English deployments should switch to a multilingual encoder (e.g., `BAAI/bge-m3`) and run `scripts/reembed_truespan_sqlite.py`.
-- Path A (retrieval, bitemporal governance, forget redaction, abstention gate) is sealed and production-verified through `v0.4.4`; Path B (cross-session active inspiration) is hard-gated and under silent natural-traffic observation.
+- Path A (retrieval, bitemporal governance, forget redaction, abstention gate) is sealed and production-verified through `v0.4.6`; Path B (cross-session active inspiration) is hard-gated and under silent natural-traffic observation.
 
 ## Documentation
 
@@ -43,6 +44,6 @@ MR-Mem is designed for developers building AI assistants, personal companions, o
 - [README (中文)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/README.zh-CN.md)
 - [One-Page Architecture Map](https://github.com/Jasonatafricanow/MR-Mem/blob/main/ARCHITECTURE.md)
 - [Architecture & Trust Boundaries](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/ARCHITECTURE.md)
-- [TrueSpan v0.4.4 Configuration Guide](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/CONFIG_GUIDE_V41.md)
+- [TrueSpan v0.4.x Configuration Guide](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/CONFIG_GUIDE_V41.md)
 - [Technical Report](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/TECHNICAL_REPORT.md)
 - [Research Log (What Was Built & Dropped)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/DEVLOG.md)

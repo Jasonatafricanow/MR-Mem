@@ -1,6 +1,6 @@
 {
   "name": "@mr-mem/client",
-  "version": "0.4.4",
+  "version": "0.4.6",
   "description": "Zero-dependency official JavaScript/TypeScript client SDK for MR-Mem",
   "type": "module",
   "main": "./index.mjs",
