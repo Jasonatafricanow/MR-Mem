@@ -724,7 +724,7 @@ def _make_sleep_llm(
     def _sleep_with_fallback(prompt: str) -> str:
         try:
             return primary_fn(prompt)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail over to secondary sleep LLM
             log.warning(
                 "Sleep LLM primary (%s) failed (%s); falling back to %s",
                 primary_model,

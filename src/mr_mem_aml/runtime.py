@@ -5942,7 +5942,7 @@ class MemoryRuntime:
                     zip(records, self.decision.rank(text, cards, total=900.0), strict=True)
                 )
                 records = [r for r in records if score[r] >= policy.judge] or records[:1]
-            except Exception as exc:  # degrade to the search's own hits
+            except Exception as exc:  # noqa: BLE001 - degrade to the search's own hits
                 log.warning("decision judge skipped (%s)", type(exc).__name__)
         sb_search = None if self.index is None else self.index.retrieval()
         # HyDE: a hypothetical passage searched beside the question

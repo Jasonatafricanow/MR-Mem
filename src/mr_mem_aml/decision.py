@@ -239,7 +239,7 @@ class DecisionBypass:
             note = future.result(timeout=max(0, deadline - time.monotonic()))
         except TimeoutError:
             outcome = "timeout"
-        except Exception as exc:  # no source text, URL or credential in degradation logs
+        except Exception as exc:  # noqa: BLE001 - external decision API fail-soft; no PII/URL logged
             outcome = "failure"
             log.warning("decision bypass skipped (%s)", type(exc).__name__)
         finally:

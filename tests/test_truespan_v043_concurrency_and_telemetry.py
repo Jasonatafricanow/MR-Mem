@@ -117,7 +117,7 @@ def test_lock_split_online_compile_does_not_block_search(tmp_path: Path) -> None
                 }
             )
             add_result.update(res)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
             add_err.append(exc)
 
     t = threading.Thread(target=_run_slow_add, daemon=True)
@@ -250,7 +250,7 @@ def test_lock_split_sleep_discovery_concurrent_search_add_optimistic_h1(
             sleep_out.update(
                 svc.sleep({"discover_inspirations": True, "inspiration_mode": "dream"})
             )
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
             sleep_err.append(exc)
 
     t = threading.Thread(target=_run_sleep, daemon=True)

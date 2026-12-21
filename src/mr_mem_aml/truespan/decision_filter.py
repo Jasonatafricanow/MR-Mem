@@ -655,7 +655,7 @@ class GeminiDecisionFilter:
 
         try:
             response = self._call_decisions_api("\n".join(lines), questions)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - external decision API fail-soft fallback
             elapsed_ms = round((time.monotonic() - t0) * 1000)
             is_timeout = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
             outcome = "timeout" if is_timeout else "failure"

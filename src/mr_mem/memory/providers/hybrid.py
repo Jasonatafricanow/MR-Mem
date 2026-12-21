@@ -210,7 +210,7 @@ class HyDEFallbackProvider:
             hypothetical = self._provider.search(
                 MemoryRetrievalQuery(query.scope, expansion, expanded_limit)
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - optional HyDE expansion fail-soft fallback
             return original[: query.limit]
 
         return _fuse(

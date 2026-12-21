@@ -736,7 +736,7 @@ class _AgyWorkerSlot:
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 try:
                     data = json.loads(proc.stdout)
-                except Exception as exc:
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
                     last_err = f"agy json parse error: {exc}"
                     self.reset()
                     send_prompt = self.preamble + scrubbed_full
