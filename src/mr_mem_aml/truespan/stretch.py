@@ -50,7 +50,6 @@ Gen-1 (`mr_mem_aml`, `10-31` Stretch & `11-08` Precision Layered Readout) -> Gen
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -61,13 +60,21 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from mr_mem_aml.redaction import scrub_egress_text
+from mr_mem_aml.truespan._utils import (
+    extract_json_array as _extract_json_array,
+)
+from mr_mem_aml.truespan._utils import (
+    sha256_text as _sha256_text,
+)
+from mr_mem_aml.truespan._utils import (
+    utc_now_iso as _utc_now_iso,
+)
 from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.engine import (
     SaturatedBM25,
@@ -524,14 +531,6 @@ _CROSS_EXPERIENCE_INTENT_RE = re.compile(
     r"isomorphic|structural\s+analogy)",
     re.IGNORECASE,
 )
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _parse_iso_epoch(ts: str | None) -> float:
@@ -1652,22 +1651,6 @@ def build_stretch_extraction_prompt(
         if retry_feedback and sid in retry_feedback:
             lines.append(f"  [上次违规，务必改写为纯抽象角色变量]: {'; '.join(retry_feedback[sid][:6])}")
     return "\n".join(lines)
-
-
-def _extract_json_array(raw: str) -> list[dict[str, Any]]:
-    s = (raw or "").strip()
-    if "```" in s:
-        m = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", s, re.DOTALL)
-        if m:
-            s = m.group(1)
-    lo, hi = s.find("["), s.rfind("]")
-    if lo == -1 or hi <= lo:
-        return []
-    try:
-        arr = json.loads(s[lo : hi + 1])
-        return [x for x in arr if isinstance(x, dict)] if isinstance(arr, list) else []
-    except json.JSONDecodeError:
-        return []
 
 
 def parse_stretch_extraction_response(

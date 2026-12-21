@@ -9,9 +9,9 @@ import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any
 
+from ._utils import utc_now_iso as _utc_now_iso
 from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore
 from .runtime_modes import DynamicSessionRuntime
 from .security import (
@@ -169,10 +169,6 @@ _CONTAMINATION_STOPWORDS: frozenset[str] = frozenset(
         "原文",
     }
 )
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _extract_content_tokens(text: str) -> set[str]:

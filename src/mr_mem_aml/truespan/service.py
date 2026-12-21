@@ -22,6 +22,7 @@ from mr_mem.contracts.compile_profile import (
     resolve_scope_compile_profile,
     scrub_forbidden_numbers_lossless,
 )
+from mr_mem_aml.truespan._utils import utc_now_iso as _utc_now_iso
 from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_FALLBACK,
     ADMISSION_PATH_FAST,
@@ -57,6 +58,13 @@ from mr_mem_aml.truespan.inspiration_trigger import (
     revalidate_pending_inspirations,
     select_preturn_inspiration_piggyback,
     settle_inspiration_feedback,
+)
+from mr_mem_aml.truespan.options import (  # noqa: F401
+    _UNSET,
+    _UNSET_DECISION_FILTER,
+    VALID_ADD_FALLBACK_MODES,
+    TrueSpanRuntimeOptions,
+    _resolve_add_fallback_mode,
 )
 from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.providers import (  # noqa: F401
@@ -103,10 +111,6 @@ from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRep
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
 
 log = logging.getLogger(__name__)
-_UNSET_DECISION_FILTER: Any = object()
-
-VALID_ADD_FALLBACK_MODES: tuple[str, ...] = ("deterministic", "online_llm")
-_UNSET: Any = object()
 
 
 def span_content_sha256(text: str) -> str:
@@ -154,45 +158,7 @@ def _renumber_spans(spans: Sequence[Span], *, start_msg_idx: int) -> list[Span]:
 
 
 
-def _resolve_add_fallback_mode(
-    mode: str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-    explicit_compile_fn: bool = False,
-) -> str:
-    """Resolve `/v1/memory/add` no-inline fallback policy (`deterministic` by default for env/prod)."""
-    if mode is not None:
-        norm = str(mode).strip().lower()
-        if norm not in VALID_ADD_FALLBACK_MODES:
-            raise ValueError(
-                f"add_fallback_mode must be one of {VALID_ADD_FALLBACK_MODES}, got {mode!r}"
-            )
-        return norm
-    src = os.environ if env is None else env
-    raw_mode = (src.get("MR_MEM_TRUESPAN_ADD_FALLBACK_MODE") or "").strip().lower()
-    if raw_mode:
-        if raw_mode not in VALID_ADD_FALLBACK_MODES:
-            raise ValueError(
-                "MR_MEM_TRUESPAN_ADD_FALLBACK_MODE must be one of "
-                f"{VALID_ADD_FALLBACK_MODES}, got {raw_mode!r}"
-            )
-        return raw_mode
-    raw_allow = src.get("MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK")
-    if raw_allow is not None and str(raw_allow).strip():
-        allow = parse_env_bool(
-            raw_allow,
-            default=False,
-            name="MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK",
-        )
-        return "online_llm" if allow else "deterministic"
-    if explicit_compile_fn:
-        return "online_llm"
-    return "deterministic"
-
 _FORGET_DIRECTIVE_GUARD_RE = FORGET_DIRECTIVE_GUARD_RE
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _normalize_timestamp_str(val: Any) -> str:
@@ -514,6 +480,40 @@ class TrueSpanV41Service:
         _extend_clean(dismissed, payload.get("dismissed_inspiration_ids"))
         return consumed, dismissed
 
+    def _settle_inline_inspirations(
+        self,
+        inline_proposal: Any,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        consumed_ids, dismissed_ids = self._extract_inspiration_settlement_ids(
+            inline_proposal, payload
+        )
+        if not consumed_ids and not dismissed_ids:
+            return None
+        insp_store = self.get_inspiration_store()
+        dismissed_set = set(dismissed_ids)
+        settled_dismissed = [
+            settle_inspiration_feedback(
+                insp_store,
+                mid,
+                "DISMISSED",
+                reason="turn_proposal_dismissed",
+                store=self.runtime.store,
+            )
+            for mid in dismissed_ids
+        ]
+        settled_consumed = [
+            settle_inspiration_feedback(
+                insp_store,
+                mid,
+                "CONSUMED",
+                reason="turn_proposal_consumed",
+            )
+            for mid in consumed_ids
+            if mid not in dismissed_set
+        ]
+        return {"consumed": settled_consumed, "dismissed": settled_dismissed}
+
     @classmethod
     def from_env(
         cls,
@@ -532,93 +532,25 @@ class TrueSpanV41Service:
         audit_ledger: AuditLedger | None = None,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> TrueSpanV41Service:
-        src = os.environ if env is None else env
-        raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
-        if raw_db:
-            db_path = Path(raw_db)
-        else:
-            root = Path(data_dir) if data_dir is not None else Path(
-                (src.get("MR_MEM_DATA_DIR") or "").strip() or (Path.home() / ".mr-mem")
-            )
-            db_path = root / "truespan_v41.sqlite"
-
-        prof = compile_profile
-        if prof is None:
-            raw_prof = (src.get("MR_MEM_COMPILE_PROFILE") or "").strip()
-            prof = raw_prof if raw_prof else "legacy"
-
-        scopes: dict[str, str] = dict(scope_compile_profiles or {})
-        raw_scopes = (src.get("MR_MEM_SCOPE_PROFILES_JSON") or "").strip()
-        if raw_scopes and not scope_compile_profiles:
-            parsed = json.loads(raw_scopes)
-            if not isinstance(parsed, dict):
-                raise ValueError("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
-            scopes = {str(k): str(v) for k, v in parsed.items()}
-
-        if encode_fn is None:
-            resolved_encode, resolved_enc_id, resolved_dim = _resolve_encoder(src)
-        else:
-            resolved_encode = encode_fn
-            resolved_enc_id = None
-            resolved_dim = 512
-
-        if compile_fn is None:
-            resolved_compile, resolved_compiler_model = _make_online_compiler(src)
-        else:
-            resolved_compile = compile_fn
-            resolved_compiler_model = None
-
-        eff_fallback_mode = _resolve_add_fallback_mode(
-            add_fallback_mode,
-            env=src,
-            explicit_compile_fn=(compile_fn is not None),
+        opts = TrueSpanRuntimeOptions.from_env(
+            env,
+            data_dir=data_dir,
+            compile_profile=compile_profile,
+            scope_compile_profiles=scope_compile_profiles,
+            encode_fn=encode_fn,
+            compile_fn=compile_fn,
+            add_fallback_mode=add_fallback_mode,
+            sleep_llm_fn=sleep_llm_fn,
+            sleep_llm_model=sleep_llm_model,
+            span_dedup_enabled=span_dedup_enabled,
+            privacy=privacy,
+            decision_filter=decision_filter,
         )
-        if sleep_llm_fn is _UNSET:
-            resolved_sleep_fn, resolved_sleep_model = _make_sleep_llm(src)
-            if resolved_sleep_fn is None and compile_fn is not None:
-                resolved_sleep_fn = compile_fn
-                resolved_sleep_model = sleep_llm_model or "custom-compiler"
-        else:
-            resolved_sleep_fn = sleep_llm_fn
-            resolved_sleep_model = sleep_llm_model
-
-        eff_span_dedup = (
-            bool(span_dedup_enabled)
-            if span_dedup_enabled is not None
-            else parse_env_bool(
-                src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
-                default=True,
-                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
-            )
-        )
-
-        eff_privacy = (
-            privacy
-            if isinstance(privacy, PrivacyPolicy)
-            else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
-        )
-        eff_decision = (
-            GeminiDecisionFilter.from_env(src, privacy=eff_privacy)
-            if decision_filter is _UNSET_DECISION_FILTER
-            else decision_filter
-        )
-
+        db_path = opts.sqlite_path or (opts.data_dir / "truespan_v41.sqlite")
         return cls(
             sqlite_path=db_path,
-            compile_profile=prof,
-            scope_compile_profiles=scopes,
-            encode_fn=resolved_encode,
-            encoder_id=resolved_enc_id,
-            vector_dim=resolved_dim,
-            compile_fn=resolved_compile,
-            compiler_model=resolved_compiler_model,
-            add_fallback_mode=eff_fallback_mode,
-            sleep_llm_fn=resolved_sleep_fn,
-            sleep_llm_model=sleep_llm_model or resolved_sleep_model,
-            span_dedup_enabled=eff_span_dedup,
-            privacy=eff_privacy,
             audit_ledger=audit_ledger,
-            decision_filter=eff_decision,
+            **opts.common_kwargs(),
         )
 
     def _resolve_profile(
@@ -1304,37 +1236,9 @@ class TrueSpanV41Service:
                         if not kept_raw:
                             self._proposal_telemetry["span_dedup_hits"] += 1
                             self._proposal_telemetry["idempotent_hits"] += 1
-                            consumed_insp_ids, dismissed_insp_ids = (
-                                self._extract_inspiration_settlement_ids(inline_proposal, payload)
+                            insp_settlement = self._settle_inline_inspirations(
+                                inline_proposal, payload
                             )
-                            insp_settlement: dict[str, Any] | None = None
-                            if consumed_insp_ids or dismissed_insp_ids:
-                                insp_store = self.get_inspiration_store()
-                                dismissed_set = set(dismissed_insp_ids)
-                                settled_dismissed = [
-                                    settle_inspiration_feedback(
-                                        insp_store,
-                                        mid,
-                                        "DISMISSED",
-                                        reason="turn_proposal_dismissed",
-                                        store=self.runtime.store,
-                                    )
-                                    for mid in dismissed_insp_ids
-                                ]
-                                settled_consumed = [
-                                    settle_inspiration_feedback(
-                                        insp_store,
-                                        mid,
-                                        "CONSUMED",
-                                        reason="turn_proposal_consumed",
-                                    )
-                                    for mid in consumed_insp_ids
-                                    if mid not in dismissed_set
-                                ]
-                                insp_settlement = {
-                                    "consumed": settled_consumed,
-                                    "dismissed": settled_dismissed,
-                                }
                             skip_resp: dict[str, Any] = {
                                 "status": "duplicate_replayed",
                                 "idempotent_hit": True,
@@ -1555,40 +1459,7 @@ class TrueSpanV41Service:
                     touched_sessions=sessions_in_batch,
                 )
 
-                consumed_insp_ids, dismissed_insp_ids = self._extract_inspiration_settlement_ids(
-                    inline_proposal, payload
-                )
-                insp_settlement: dict[str, Any] | None = None
-                if consumed_insp_ids or dismissed_insp_ids:
-                    insp_store = self.get_inspiration_store()
-                    dismissed_set = set(dismissed_insp_ids)
-                    settled_dismissed: list[dict[str, Any]] = []
-                    settled_consumed: list[dict[str, Any]] = []
-                    for mid in dismissed_insp_ids:
-                        settled_dismissed.append(
-                            settle_inspiration_feedback(
-                                insp_store,
-                                mid,
-                                "DISMISSED",
-                                reason="turn_proposal_dismissed",
-                                store=self.runtime.store,
-                            )
-                        )
-                    for mid in consumed_insp_ids:
-                        if mid in dismissed_set:
-                            continue
-                        settled_consumed.append(
-                            settle_inspiration_feedback(
-                                insp_store,
-                                mid,
-                                "CONSUMED",
-                                reason="turn_proposal_consumed",
-                            )
-                        )
-                    insp_settlement = {
-                        "consumed": settled_consumed,
-                        "dismissed": settled_dismissed,
-                    }
+                insp_settlement = self._settle_inline_inspirations(inline_proposal, payload)
 
                 resp: dict[str, Any] = {
                     "status": "committed",

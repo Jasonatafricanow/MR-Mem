@@ -6,7 +6,6 @@ Implements the exact 9-table DDL and 5 invariant integrity checks specified in `
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import sqlite3
@@ -14,12 +13,13 @@ import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from ._utils import sha256_text as _sha256_text
+from ._utils import utc_now_iso as _utc_now_iso
 from .contract import CompiledSB
 from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
 from .runtime_modes import DynamicSessionRuntime
@@ -28,14 +28,6 @@ from .segmenter import Span, segment_single_message
 
 SCHEMA_VERSION = "v4.1.1"
 log = logging.getLogger(__name__)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def open_wal_sqlite(db_path: Path, *, secure_delete: bool = False) -> sqlite3.Connection:

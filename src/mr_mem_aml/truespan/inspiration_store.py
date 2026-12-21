@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from mr_mem_aml.truespan._utils import parse_epoch as _parse_epoch
 from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.engine import TrueSpanStore
 from mr_mem_aml.truespan.storage_sqlite import open_wal_sqlite, sqlite_write_tx
@@ -50,13 +51,6 @@ def _utc_now(now: str | datetime | None = None) -> datetime:
 
 def _iso_utc(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_epoch(ts: str | None) -> float | None:
-    if not ts or not str(ts).strip():
-        return None
-    dt = parse_iso_utc(str(ts).strip())
-    return dt.timestamp() if dt is not None else None
 
 
 def _sb_numeric_key(sb_id: str) -> tuple[int, str]:

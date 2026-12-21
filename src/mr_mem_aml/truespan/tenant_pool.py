@@ -27,11 +27,23 @@ from typing import TYPE_CHECKING, Any
 
 from .body_proposal import build_inline_proposal_telemetry
 from .decision_filter import GeminiDecisionFilter
+from .options import (
+    _UNSET,
+    _UNSET_DECISION_FILTER,
+    TrueSpanRuntimeOptions,
+    _resolve_add_fallback_mode,
+)
+from .providers import (
+    _make_online_compiler,
+    _make_sleep_llm,
+    _resolve_encoder,
+)
 from .security import (
     AuditLedger,
     ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
+    parse_env_bool,
     project_search_abstract_only,
     scrub_ingest_payload,
     set_secure_permissions,
@@ -44,8 +56,6 @@ if TYPE_CHECKING:
 
 VALID_TENANT_ISOLATION_MODES = ("shared", "per_user")
 DEFAULT_MAX_LOADED_TENANTS = 16
-_UNSET_DECISION_FILTER: Any = object()
-_UNSET: Any = object()
 
 
 def tenant_dir(data_dir: Path | str, user_id: str) -> Path:
@@ -145,14 +155,7 @@ class TenantTrueSpanPool:
         enable_audit: bool = True,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> None:
-        from .security import parse_env_bool
-        from .service import (
-            TrueSpanV41Service,
-            _make_online_compiler,
-            _make_sleep_llm,
-            _resolve_add_fallback_mode,
-            _resolve_encoder,
-        )
+        from .service import TrueSpanV41Service
 
         if tenant_isolation not in VALID_TENANT_ISOLATION_MODES:
             raise ValueError(
@@ -343,30 +346,26 @@ class TenantTrueSpanPool:
         enable_audit: bool = True,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> TenantTrueSpanPool:
-        import json
-
-        from .security import parse_env_bool
-        from .service import (
-            _make_online_compiler,
-            _make_sleep_llm,
-            _resolve_add_fallback_mode,
-            _resolve_encoder,
-        )
-
         src = os.environ if env is None else env
+        opts = TrueSpanRuntimeOptions.from_env(
+            src,
+            data_dir=data_dir,
+            compile_profile=compile_profile,
+            scope_compile_profiles=scope_compile_profiles,
+            encode_fn=encode_fn,
+            compile_fn=compile_fn,
+            add_fallback_mode=add_fallback_mode,
+            sleep_llm_fn=sleep_llm_fn,
+            sleep_llm_model=sleep_llm_model,
+            span_dedup_enabled=span_dedup_enabled,
+            privacy=privacy,
+            decision_filter=decision_filter,
+        )
         iso = (
             tenant_isolation
             if tenant_isolation is not None
             else ((src.get("MR_MEM_TENANT_ISOLATION") or "shared").strip().lower() or "shared")
         )
-        root = (
-            Path(data_dir)
-            if data_dir is not None
-            else Path((src.get("MR_MEM_DATA_DIR") or "").strip() or (Path.home() / ".mr-mem"))
-        )
-        raw_db = (src.get("MR_MEM_SQLITE_PATH") or "").strip()
-        sqlite_path = Path(raw_db) if raw_db else None
-
         if max_loaded_tenants is None:
             raw_max = (src.get("MR_MEM_MAX_LOADED_TENANTS") or "").strip()
             eff_max = int(raw_max) if raw_max else DEFAULT_MAX_LOADED_TENANTS
@@ -376,88 +375,15 @@ class TenantTrueSpanPool:
         raw_conc = (src.get("MRMEM_COMPILE_CONCURRENCY") or "").strip()
         compile_conc = int(raw_conc) if raw_conc else 4
 
-        prof = compile_profile
-        if prof is None:
-            raw_prof = (src.get("MR_MEM_COMPILE_PROFILE") or "").strip()
-            prof = raw_prof if raw_prof else "legacy"
-
-        scopes: dict[str, str] = dict(scope_compile_profiles or {})
-        raw_scopes = (src.get("MR_MEM_SCOPE_PROFILES_JSON") or "").strip()
-        if raw_scopes and not scope_compile_profiles:
-            parsed = json.loads(raw_scopes)
-            if not isinstance(parsed, dict):
-                raise ValueError("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
-            scopes = {str(k): str(v) for k, v in parsed.items()}
-
-        if encode_fn is None:
-            resolved_encode, resolved_enc_id, resolved_dim = _resolve_encoder(src)
-        else:
-            resolved_encode = encode_fn
-            resolved_enc_id = None
-            resolved_dim = 512
-
-        if compile_fn is None:
-            resolved_compile, resolved_compiler_model = _make_online_compiler(src)
-        else:
-            resolved_compile = compile_fn
-            resolved_compiler_model = None
-
-        eff_fallback_mode = _resolve_add_fallback_mode(
-            add_fallback_mode,
-            env=src,
-            explicit_compile_fn=(compile_fn is not None),
-        )
-        if sleep_llm_fn is _UNSET:
-            resolved_sleep_fn, resolved_sleep_model = _make_sleep_llm(src)
-            if resolved_sleep_fn is None and compile_fn is not None:
-                resolved_sleep_fn = compile_fn
-                resolved_sleep_model = sleep_llm_model or "custom-compiler"
-        else:
-            resolved_sleep_fn = sleep_llm_fn
-            resolved_sleep_model = sleep_llm_model
-
-        eff_span_dedup = (
-            bool(span_dedup_enabled)
-            if span_dedup_enabled is not None
-            else parse_env_bool(
-                src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
-                default=True,
-                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
-            )
-        )
-
-        eff_privacy = (
-            privacy
-            if isinstance(privacy, PrivacyPolicy)
-            else PrivacyPolicy.from_env(src, privacy=privacy if isinstance(privacy, Mapping) else None)
-        )
-        eff_decision = (
-            GeminiDecisionFilter.from_env(src, privacy=eff_privacy)
-            if decision_filter is _UNSET_DECISION_FILTER
-            else decision_filter
-        )
-
         return cls(
-            data_dir=root,
+            data_dir=opts.data_dir,
             tenant_isolation=iso,
-            sqlite_path=sqlite_path,
+            sqlite_path=opts.sqlite_path,
             max_loaded_tenants=eff_max,
             compile_concurrency=compile_conc,
-            compile_profile=prof,
-            scope_compile_profiles=scopes,
-            encode_fn=resolved_encode,
-            encoder_id=resolved_enc_id,
-            vector_dim=resolved_dim,
-            compile_fn=resolved_compile,
-            compiler_model=resolved_compiler_model,
-            add_fallback_mode=eff_fallback_mode,
-            sleep_llm_fn=resolved_sleep_fn,
-            sleep_llm_model=sleep_llm_model or resolved_sleep_model,
-            span_dedup_enabled=eff_span_dedup,
-            privacy=eff_privacy,
             audit_ledger=audit_ledger,
             enable_audit=enable_audit,
-            decision_filter=eff_decision,
+            **opts.common_kwargs(),
         )
 
     def _create_tenant_service(self, user_id: str, db_path: Path) -> TrueSpanV41Service:

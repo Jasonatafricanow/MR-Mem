@@ -32,16 +32,13 @@ from typing import Any
 
 import numpy as np
 
+from ._utils import utc_now_iso as _utc_now_iso
 from .engine import StoredSB, TrueSpanReadout, TrueSpanStore
 from .segmenter import Span
 from .service import span_content_sha256, span_dedup_key
 from .storage_sqlite import SQLiteTrueSpanRepository
 
 MIGRATION_LEDGER_META_KEY = "mrmem_vector_migration_ledger_json"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_iso_epoch(ts: str | None, *, end_of_day: bool = False) -> float | None:

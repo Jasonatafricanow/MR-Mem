@@ -25,7 +25,6 @@ with `defer_compile=True`) by splitting ingestion into two safe, idempotent stag
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import queue
@@ -34,12 +33,13 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
-from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 
 from mr_mem.contracts.compile_profile import CompileProfile, parse_compile_profile
+from mr_mem_aml.truespan._utils import sha256_text as _sha256_text
+from mr_mem_aml.truespan._utils import utc_now_iso as _utc_now_iso
 from mr_mem_aml.truespan.contract import CompiledSB, build_window_prompt
 from mr_mem_aml.truespan.engine import SpanAssetRef, TrueSpanReadout, normalize_span_asset
 from mr_mem_aml.truespan.security import (
@@ -53,14 +53,6 @@ from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 log = logging.getLogger(__name__)
 
 PENDING_DEFERRED_META_KEY = "deferred_compile_pending_json"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def parse_defer_compile_flag(payload: Mapping[str, Any], explicit_flag: bool = False) -> bool:

@@ -26,19 +26,23 @@ Implements:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
 
-from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
+from mr_mem_aml.truespan._utils import (
+    extract_json_array as _extract_json_array,
+)
+from mr_mem_aml.truespan._utils import (
+    parse_epoch as _parse_epoch,
+)
 from mr_mem_aml.truespan.engine import (
     StoredSB,
     TrueSpanReadout,
@@ -52,6 +56,9 @@ from mr_mem_aml.truespan.inspiration_store import (  # noqa: F401
     RejectedInspiration,
     SQLiteInspirationStore,
     _is_sb_live_canonical,
+    _iso_utc,
+    _sb_numeric_key,
+    _utc_now,
 )
 from mr_mem_aml.truespan.project_tree import ProjectTreeForest
 from mr_mem_aml.truespan.security import (
@@ -112,37 +119,6 @@ _INTERNAL_ID_LEAK_RE = re.compile(
 _INTERNAL_SCORE_LEAK_RE = re.compile(
     r"(?i)(?:conf(?:idence)?|score|max_z|z_score|rup_cos|op_cos|matter_cos)\s*[:=]\s*[-+]?\d+(?:\.\d+)?"
 )
-_SB_NUM_RE = re.compile(r"^[A-Za-z]+(\d+)$")
-
-
-def _utc_now(now: str | datetime | None = None) -> datetime:
-    if isinstance(now, datetime):
-        return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
-    if isinstance(now, str) and now.strip():
-        dt = parse_iso_utc(now)
-        if dt is not None:
-            return dt.astimezone(UTC)
-    return datetime.now(UTC)
-
-
-def _iso_utc(dt: datetime) -> str:
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_epoch(ts: str | None) -> float | None:
-    if not ts or not str(ts).strip():
-        return None
-    dt = parse_iso_utc(str(ts).strip())
-    return dt.timestamp() if dt is not None else None
-
-
-def _sb_numeric_key(sb_id: str) -> tuple[int, str]:
-    m = _SB_NUM_RE.match(sb_id.strip())
-    if m:
-        return (int(m.group(1)), sb_id.strip())
-    return (10**9, sb_id.strip())
-
-
 def _normalize_center_rows(vecs: np.ndarray, *, shrink_alpha: float = 1.0) -> np.ndarray:
     arr = np.asarray(vecs, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0:
@@ -152,26 +128,6 @@ def _normalize_center_rows(vecs: np.ndarray, *, shrink_alpha: float = 1.0) -> np
         arr = arr - float(shrink_alpha) * mean_v
     norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
     return (arr / norms).astype(np.float32)
-
-
-def _extract_json_array(raw_output: str) -> list[dict[str, Any]]:
-    text = (raw_output or "").strip()
-    if not text:
-        return []
-    m_fence = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-    if m_fence:
-        text = m_fence.group(1).strip()
-    lo = text.find("[")
-    hi = text.rfind("]")
-    if lo == -1 or hi < lo:
-        return []
-    try:
-        parsed = json.loads(text[lo : hi + 1])
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [row for row in parsed if isinstance(row, dict)]
 
 
 # ---------------------------------------------------------------------------
