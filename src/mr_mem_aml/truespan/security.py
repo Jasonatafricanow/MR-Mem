@@ -867,6 +867,7 @@ class PrincipalAuthPolicy:
                         return False, "forbidden: scope or capability denied"
                 elif route in (
                     "/v1/memory/search",
+                    "/v1/memory/session_search",
                     "/v1/memory/export_timeline",
                     "/search",
                     "/discover",
