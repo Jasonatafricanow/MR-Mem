@@ -479,3 +479,23 @@ def test_truespan_bge_onnx_encoder_local_parity_if_cached() -> None:
     assert sim_related > 0.55
     assert sim_related > sim_unrelated + 0.15
 
+
+def test_search_request_validates_flags_without_short_circuit() -> None:
+    from mr_mem_aml.truespan.read_queries import SearchRequest
+    from mr_mem_aml.truespan.security import InvalidRequest
+
+    with pytest.raises(InvalidRequest, match="include_spans"):
+        SearchRequest.from_payload(
+            {"query": "hello", "include_spans": "yes"},
+            enforced_read_tier="abstract_only",
+        )
+    with pytest.raises(InvalidRequest, match="standing_max_chars"):
+        SearchRequest.from_payload(
+            {"query": "hello", "include_standing": False, "standing_max_chars": "bad"}
+        )
+    req = SearchRequest.from_payload(
+        {"query": "hello", "small_corpus_min_cos": "deferred-parse"}
+    )
+    assert req.raw_small_corpus_min_cos == "deferred-parse"
+
+

@@ -703,7 +703,7 @@ class SearchRequest:
     max_window_spans: int
     preset: str
     preset_cfg: Mapping[str, Any]
-    small_corpus_min_cos: float
+    raw_small_corpus_min_cos: Any
     as_of_raw: Any
     as_of_ep: float | None
     include_proposal_ctx: bool
@@ -765,18 +765,18 @@ class SearchRequest:
         is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
             payload.get("disallow_raw_spans", False)
         )
-        include_spans = (not is_abstract_only) and _parse_bool_flag(payload, "include_spans", True)
+        raw_inc_spans = _parse_bool_flag(payload, "include_spans", True)
+        include_spans = (not is_abstract_only) and raw_inc_spans
         raw_inc_noop = _parse_bool_flag(payload, "include_noop", False)
         if raw_inc_noop and not has_time_window:
             raise InvalidRequest(
                 "include_noop=True is only allowed when time_from or time_to is specified"
             )
         raw_inc_standing = _parse_bool_flag(payload, "include_standing", True)
-        standing_max_chars = (
-            _parse_clamped_int(payload, "standing_max_chars", DEFAULT_STANDING_MAX_CHARS, 0, 8000)
-            if raw_inc_standing
-            else 0
+        parsed_standing_max = _parse_clamped_int(
+            payload, "standing_max_chars", DEFAULT_STANDING_MAX_CHARS, 0, 8000
         )
+        standing_max_chars = parsed_standing_max if raw_inc_standing else 0
 
         overview_mode = str(payload.get("overview_mode") or "auto").strip().lower()
         if overview_mode not in VALID_OVERVIEW_MODES:
@@ -852,7 +852,7 @@ class SearchRequest:
             max_window_spans=max_window_spans,
             preset=preset,
             preset_cfg=preset_cfg,
-            small_corpus_min_cos=float(payload.get("small_corpus_min_cos") or 0.55),
+            raw_small_corpus_min_cos=payload.get("small_corpus_min_cos"),
             as_of_raw=as_of_raw,
             as_of_ep=as_of_ep,
             include_proposal_ctx=include_proposal_ctx,
@@ -1138,7 +1138,7 @@ def _run_hybrid_retrieval(
                     if (si := ro.span_id_to_idx.get(sid)) is not None and eff_sp_mask[si] > 0
                 ]
             )
-            if best_c >= req.small_corpus_min_cos:
+            if best_c >= float(req.raw_small_corpus_min_cos or 0.55):
                 scored_small.append((best_c, bi))
         scored_small.sort(key=lambda x: -x[0])
         visible_sb_indices = [bi for _, bi in scored_small]
@@ -1171,7 +1171,8 @@ def _run_hybrid_retrieval(
             sel_set = set(selected_span_indices)
             for si in unbound_vis:
                 if si not in sel_set and (
-                    float(sp_cos_fb[si]) >= req.small_corpus_min_cos or float(bm_sp_fb[si]) >= 0.8
+                    float(sp_cos_fb[si]) >= float(req.raw_small_corpus_min_cos or 0.55)
+                    or float(bm_sp_fb[si]) >= 0.8
                 ):
                     selected_span_indices.append(si)
                     raw_fb_set.add(si)
