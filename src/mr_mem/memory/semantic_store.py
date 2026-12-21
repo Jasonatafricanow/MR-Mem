@@ -3,11 +3,10 @@
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Protocol
 
 from mr_mem.contracts import Scope, ScopeDomain
 from mr_mem.contracts.common import require_non_empty
-from mr_mem.memory.source import SourceRef, SourceRefReader
+from mr_mem.memory.source import SourceRef
 
 SEMANTIC_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS semantic_compilations (
@@ -38,12 +37,6 @@ class SemanticSourceBinding:
             raise ValueError("system Scope and SourceRef required")
         if not (self.source_ref.revision or self.source_ref.fingerprint):
             raise ValueError("native delta source requires revision or fingerprint")
-
-
-class SemanticDeltaSourceReader(SourceRefReader, Protocol):
-    def current_user_source(self, scope: Scope, interaction_id: str) -> SourceRef | None:
-        """Resolve the exact current durable USER record associated with this turn."""
-        ...
 
 
 @dataclass(frozen=True, slots=True)

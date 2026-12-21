@@ -442,11 +442,6 @@ def _resolve_encoder(
     return (lambda texts: local_ngram_encode(texts, dim=512)), "local-ngram-512", 512
 
 
-def _default_encoder(env: Mapping[str, str] | None = None) -> Callable[[list[str]], np.ndarray]:
-    fn, _, _ = _resolve_encoder(env)
-    return fn
-
-
 def _split_prompt_for_egress(
     prompt: str,
     *,

@@ -8,7 +8,6 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
 
 from mr_mem.contracts import Scope
 from mr_mem.memory.contracts import MemoryLifecycle
@@ -44,12 +43,6 @@ class CanonicalSemanticBlockView:
     incoming_relations: tuple[CanonicalSemanticRelationView, ...]
     source_interaction_id: str | None = None
     transition_known_at: datetime | None = None
-
-
-class CanonicalSemanticBlockReader(Protocol):
-    def get_semantic_block_view(self, memory_id: str) -> CanonicalSemanticBlockView | None: ...
-
-    def semantic_relations(self, memory_id: str) -> tuple[CanonicalSemanticRelationView, ...]: ...
 
 
 class SqliteCanonicalSemanticBlockReader:

@@ -55,7 +55,6 @@ from mr_mem_aml.truespan.security import (
     Principal,
     PrincipalAuthPolicy,
     PrivacyPolicy,
-    parse_scoped_tokens,
 )
 
 log = logging.getLogger("mr_mem_aml.http")
@@ -930,9 +929,6 @@ class RuntimeHost:
                 self._owner.shutdown(wait=True)
             if self.audit is not None:
                 self.audit.close()
-
-
-_parse_scoped_tokens = parse_scoped_tokens
 
 
 def _query_sha16(payload: object) -> str:

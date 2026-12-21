@@ -4,9 +4,10 @@ Upstream repository: https://github.com/Jasonatafricanow/LCE-Longitudinal-Cognit
 Pinned commit: 5228475d4cce7403078963695e2a98776f4fec24
 License: MIT (Copyright (c) Jasonatafricanow)
 
-Contains only the 10 pure standard-library leaf modules required by
-``mr_mem.integrations.lce_path_a`` (contracts, reference_memory.contracts,
-store, core, cognition.worktree, cognition.external).
+Contains only the curated pure standard-library leaf slice required by
+``mr_mem.integrations.lce_path_a`` (contracts, ``reference_memory.contracts``
+trimmed to ``AuthorizedSelectedSupport``, store, core, cognition.worktree,
+cognition.external).
 """
 
 from __future__ import annotations

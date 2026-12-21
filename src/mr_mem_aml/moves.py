@@ -419,13 +419,6 @@ def _line(lang: str, label: str, message: dict, limit: int | None, tag: str = ""
     return f"[{label}{when}{tag} {who}] {message['text'][:limit]}"
 
 
-_WORK_CONTINUATION_ACK_RE = re.compile(
-    r"^(?:继续|接着(?:写|改|跑|做|弄)?|往下(?:写|推进)?|好[，, ]*继续|行[，, ]*继续|"
-    r"可以[，, ]*继续|按这个(?:来|改|推进)|"
-    r"go ahead|continue|proceed|keep going|looks good,? continue|lgtm,? continue|"
-    r"run (?:it|tests)|next)[,!.，。！？\s]*$",
-    re.IGNORECASE,
-)
 _COMPANION_GREETING_RE = re.compile(
     r"^(?:hi|hello|hey|thanks|thank you|ok|okay|got it|sure|bye|good morning|"
     r"好的|收到|谢谢|好|明白|没问题)[,!.，。！？\s]*$",
@@ -530,10 +523,6 @@ COMPANION_PROFILE_NOTE = {
 class NumericOnlyViolation(ValueError):
     """Raised when SB validation fails solely because SB text embeds forbidden numeric/date
     literals."""
-
-
-def is_work_continuation_ack(text: str) -> bool:
-    return bool(_WORK_CONTINUATION_ACK_RE.match((text or "").strip()))
 
 
 def find_forbidden_number_violations(texts: Sequence[str], *, technical: bool = True) -> list[str]:
@@ -1825,36 +1814,6 @@ def parse_step1_chat(
                 if sb.get(field):
                     sb[field] = []
     return out
-
-
-def extract_step1_chat(
-    raw_answer: str,
-    roles: list[str],
-    paras: list[int] | None = None,
-    texts: list[str] | None = None,
-    n_steps: int = 0,
-    invalid: list | None = None,
-    trimmed: list[dict] | None = None,
-    *,
-    speakers: Sequence[str] | None = None,
-    interleaved: bool = False,
-) -> list[dict]:
-    """Parse raw Step 1 chat output (ANALYSIS + JSON + optional STOP), applying deterministic
-    ANALYSIS breakpoint propagation."""
-    data = extract_after_json(raw_answer.split("STOP:")[0])
-    analysis_breaks = extract_analysis_break_ms(raw_answer)
-    return parse_step1_chat(
-        data,
-        roles,
-        paras,
-        texts,
-        n_steps=n_steps,
-        invalid=invalid,
-        analysis_breaks=analysis_breaks,
-        trimmed=trimmed,
-        speakers=speakers,
-        interleaved=interleaved,
-    )
 
 
 def _cut_clean(sbs: list[dict], texts: list[str], roles: list[str] | None = None) -> None:

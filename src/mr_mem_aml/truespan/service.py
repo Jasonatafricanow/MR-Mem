@@ -61,7 +61,6 @@ from mr_mem_aml.truespan.inspiration_trigger import (
 from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.providers import (  # noqa: F401
     _build_single_sleep_llm,
-    _default_encoder,
     _is_local_http_url,
     _make_bge_onnx_encoder,
     _make_cloud_embedding_encoder,
