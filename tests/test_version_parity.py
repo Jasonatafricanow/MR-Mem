@@ -26,3 +26,6 @@ def test_manifest_versions_stay_in_sync() -> None:
 
     js_pkg = json.loads((ROOT / "sdk" / "js" / "package.json").read_text(encoding="utf-8"))
     assert js_pkg["version"] == version
+
+    gemini_ext = json.loads((ROOT / "gemini-extension.json").read_text(encoding="utf-8"))
+    assert gemini_ext["version"] == version

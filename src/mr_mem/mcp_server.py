@@ -660,8 +660,11 @@ class MrMemMcpServer:
                 {
                     "name": "memory_add",
                     "description": (
-                        "Commit a micro-window into TrueSpan v4.1.1 SQLite WAL with scope "
-                        "CompileProfile routing, source_kind passthrough, and window_sha256."
+                        "Persist conversation turns or a single note into MR-Mem TrueSpan SQLite "
+                        "WAL with scope-aware CompileProfile routing, source_kind tagging, and "
+                        "idempotent window_sha256 deduplication. Supports defer_compile for "
+                        "<50ms zero-LLM fast persistence immediately searchable via "
+                        "memory_session_search."
                     ),
                     "annotations": {
                         "readOnlyHint": False,
@@ -676,17 +679,60 @@ class MrMemMcpServer:
                                 "messages": {
                                     "type": "array",
                                     "items": {"type": "object"},
+                                    "description": (
+                                        "Ordered list of {role, content, timestamp?, speaker?} "
+                                        "turns to persist."
+                                    ),
                                 },
-                                "content": {"type": "string"},
-                                "role": {"type": "string", "default": "user"},
-                                "timestamp": {},
-                                "speaker": {"type": "string"},
-                                "session_id": {"type": "string", "default": "mcp"},
-                                "request_id": {"type": "string"},
-                                "window_sha256": {"type": "string"},
+                                "content": {
+                                    "type": "string",
+                                    "description": (
+                                        "Single-message text shortcut when omitting messages."
+                                    ),
+                                },
+                                "role": {
+                                    "type": "string",
+                                    "default": "user",
+                                    "description": (
+                                        "Speaker role for single-message shortcut (default: user)."
+                                    ),
+                                },
+                                "timestamp": {
+                                    "description": (
+                                        "Optional Unix ms integer or timezone-aware ISO-8601 "
+                                        "timestamp for the single-message shortcut."
+                                    )
+                                },
+                                "speaker": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional named speaker label for multi-speaker chats."
+                                    ),
+                                },
+                                "session_id": {
+                                    "type": "string",
+                                    "default": "mcp",
+                                    "description": (
+                                        "Logical conversation/session identifier (default: mcp)."
+                                    ),
+                                },
+                                "request_id": {
+                                    "type": "string",
+                                    "description": "Optional caller-supplied idempotency key.",
+                                },
+                                "window_sha256": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional content digest for idempotent micro-window dedup."
+                                    ),
+                                },
                                 "compile_profile": {
                                     "type": "string",
                                     "enum": ["work", "companion", "legacy"],
+                                    "description": (
+                                        "Optional compile profile override "
+                                        "(work, companion, legacy)."
+                                    ),
                                 },
                                 "source_kind": {
                                     "type": "string",
@@ -696,6 +742,10 @@ class MrMemMcpServer:
                                         "tool_log",
                                         "longform_essay",
                                     ],
+                                    "description": (
+                                        "Origin classification controlling span slicing "
+                                        "and provenance."
+                                    ),
                                 },
                                 "defer_compile": {
                                     "type": "boolean",
@@ -713,8 +763,9 @@ class MrMemMcpServer:
                 {
                     "name": "memory_search",
                     "description": (
-                        "Query TrueSpan v4.1.1 whitened Null-Z pure-mechanism readout with "
-                        "v4.1_benchmark / v4.1_interactive presets and bitemporal as_of cutoff."
+                        "Search MR-Mem TrueSpan long-term semantic memory with verbatim raw-span "
+                        "grounding, whitened Null-Z scoring, standing preferences, bitemporal "
+                        "as_of cutoffs, and episodic time-window replay."
                     ),
                     "annotations": {
                         "readOnlyHint": True,
@@ -726,25 +777,71 @@ class MrMemMcpServer:
                         "type": "object",
                         "properties": _with_user(
                             {
-                                "query": {"type": "string"},
+                                "query": {
+                                    "type": "string",
+                                    "description": (
+                                        "Natural-language query (optional for time-window replay)."
+                                    ),
+                                },
                                 "preset": {
                                     "type": "string",
                                     "enum": ["v4.1_benchmark", "v4.1_interactive"],
                                     "default": "v4.1_interactive",
+                                    "description": (
+                                        "Readout preset: v4.1_interactive (chat) "
+                                        "or v4.1_benchmark (eval)."
+                                    ),
                                 },
-                                "as_of": {"type": "string"},
-                                "include_spans": {"type": "boolean", "default": True},
-                                "include_noop": {"type": "boolean", "default": False},
-                                "time_from": {"type": "string"},
-                                "time_to": {"type": "string"},
-                                "filter_session_id": {"type": "string"},
+                                "as_of": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional timezone-aware ISO-8601 bitemporal cutoff."
+                                    ),
+                                },
+                                "include_spans": {
+                                    "type": "boolean",
+                                    "default": True,
+                                    "description": (
+                                        "Return exact raw source spans alongside compiled blocks."
+                                    ),
+                                },
+                                "include_noop": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": "Include uncompiled/no-op spans during replay.",
+                                },
+                                "time_from": {
+                                    "type": "string",
+                                    "description": "Optional inclusive ISO-8601 replay start.",
+                                },
+                                "time_to": {
+                                    "type": "string",
+                                    "description": "Optional inclusive ISO-8601 replay end.",
+                                },
+                                "filter_session_id": {
+                                    "type": "string",
+                                    "description": "Restrict results to a single session_id.",
+                                },
                                 "overview_mode": {
                                     "type": "string",
                                     "enum": ["auto", "always", "off"],
                                     "default": "auto",
+                                    "description": (
+                                        "Whether to prepend a compact project/timeline overview."
+                                    ),
                                 },
-                                "include_standing": {"type": "boolean", "default": True},
-                                "standing_max_chars": {"type": "integer", "minimum": 0},
+                                "include_standing": {
+                                    "type": "boolean",
+                                    "default": True,
+                                    "description": "Include active standing user preferences slot.",
+                                },
+                                "standing_max_chars": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": (
+                                        "Optional character cap for the standing preferences slot."
+                                    ),
+                                },
                             }
                         ),
                         "required": [],
@@ -765,13 +862,25 @@ class MrMemMcpServer:
                     },
                     "inputSchema": {
                         "type": "object",
-                        "properties": _with_user({"as_of": {"type": "string"}}),
+                        "properties": _with_user(
+                            {
+                                "as_of": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional timezone-aware ISO-8601 consolidation timestamp."
+                                    ),
+                                }
+                            }
+                        ),
                         "additionalProperties": False,
                     },
                 },
                 {
                     "name": "memory_status",
-                    "description": "Inspect MR-Mem TrueSpan v4.1.1 mode, scope, and SQLite health.",
+                    "description": (
+                        "Inspect MR-Mem TrueSpan runtime mode (embedded or remote), active "
+                        "tenant scope, SQLite WAL health, and compiler/decision gate telemetry."
+                    ),
                     "annotations": {
                         "readOnlyHint": True,
                         "destructiveHint": False,
@@ -787,9 +896,10 @@ class MrMemMcpServer:
                 {
                     "name": "memory_session_search",
                     "description": (
-                        "在未封存的原始会话历史（含日常未入块细节与近期刚折叠对话）中执行"
-                        "逐字子串、关键词、时间窗或消息坐标回溯并带出紧邻问答上下文，"
-                        "无需外部宿主另备本地会话搜索。"
+                        "Zero-LLM literal, keyword, regex, time-window, or message-coordinate "
+                        "search over unsealed raw session history (including uncompiled details "
+                        "and recent turns) with adjacent Q&A context turns "
+                        "(无需外部宿主另备本地会话搜索)."
                     ),
                     "annotations": {
                         "readOnlyHint": True,
@@ -801,31 +911,59 @@ class MrMemMcpServer:
                         "type": "object",
                         "properties": _with_user(
                             {
-                                "query": {"type": "string", "default": ""},
+                                "query": {
+                                    "type": "string",
+                                    "default": "",
+                                    "description": (
+                                        "Substring, keyword, or regex pattern "
+                                        "(empty allowed with time/recent filters)."
+                                    ),
+                                },
                                 "match_mode": {
                                     "type": "string",
                                     "enum": ["hybrid", "literal", "regex"],
                                     "default": "hybrid",
+                                    "description": (
+                                        "Matching mode: hybrid (BM25 + literal), "
+                                        "exact literal, or regex."
+                                    ),
                                 },
-                                "session_id": {"type": "string"},
-                                "time_from": {"type": "string"},
-                                "time_to": {"type": "string"},
+                                "session_id": {
+                                    "type": "string",
+                                    "description": "Restrict recall to a specific session_id.",
+                                },
+                                "time_from": {
+                                    "type": "string",
+                                    "description": "Optional inclusive ISO-8601 start timestamp.",
+                                },
+                                "time_to": {
+                                    "type": "string",
+                                    "description": "Optional inclusive ISO-8601 end timestamp.",
+                                },
                                 "msg_from": {
-                                    "oneOf": [{"type": "string"}, {"type": "integer"}]
+                                    "oneOf": [{"type": "string"}, {"type": "integer"}],
+                                    "description": "Optional starting message coordinate or ID.",
                                 },
                                 "msg_to": {
-                                    "oneOf": [{"type": "string"}, {"type": "integer"}]
+                                    "oneOf": [{"type": "string"}, {"type": "integer"}],
+                                    "description": "Optional ending message coordinate or ID.",
                                 },
                                 "recent_turns": {
                                     "type": "integer",
                                     "minimum": 1,
                                     "maximum": 200,
+                                    "description": (
+                                        "Return the N most recent raw turns for latest context."
+                                    ),
                                 },
                                 "context_turns": {
                                     "type": "integer",
                                     "minimum": 0,
                                     "maximum": 3,
                                     "default": 1,
+                                    "description": (
+                                        "Adjacent turns to include before/after each match (0-3)."
+                                    ),
                                 },
                                 "roles": {
                                     "type": "array",
@@ -833,19 +971,35 @@ class MrMemMcpServer:
                                         "type": "string",
                                         "enum": ["user", "assistant", "system", "tool"],
                                     },
+                                    "description": (
+                                        "Optional speaker role filter "
+                                        "(user, assistant, system, tool)."
+                                    ),
                                 },
-                                "as_of": {"type": "string"},
+                                "as_of": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional timezone-aware ISO-8601 bitemporal cutoff."
+                                    ),
+                                },
                                 "limit": {
                                     "type": "integer",
                                     "minimum": 1,
                                     "maximum": 100,
                                     "default": 12,
+                                    "description": (
+                                        "Maximum matched context windows to return (default 12)."
+                                    ),
                                 },
                                 "max_chars": {
                                     "type": "integer",
                                     "minimum": 200,
                                     "maximum": 64000,
                                     "default": 8000,
+                                    "description": (
+                                        "Total character budget across returned windows "
+                                        "(default 8000)."
+                                    ),
                                 },
                             }
                         ),

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mr-mem": {
+      "command": "uvx",
+      "args": ["--from", "mr-mem", "mr-mem-mcp"],
+      "env": {
+        "MR_MEM_DATA_DIR": "~/.mr-mem"
+      }
+    }
+  }
+}

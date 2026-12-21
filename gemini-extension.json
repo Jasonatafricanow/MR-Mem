@@ -1,0 +1,14 @@
+{
+  "name": "mr-mem",
+  "version": "0.4.6",
+  "description": "Local-first MCP memory for AI agents where raw chat stays the source of truth — auditable, zero silent overwrite, no black-box RAG.",
+  "mcpServers": {
+    "mr-mem": {
+      "command": "uvx",
+      "args": ["--from", "mr-mem", "mr-mem-mcp"],
+      "env": {
+        "MR_MEM_DATA_DIR": "${MR_MEM_DATA_DIR:-~/.mr-mem}"
+      }
+    }
+  }
+}

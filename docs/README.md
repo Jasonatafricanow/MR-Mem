@@ -8,6 +8,8 @@
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
+| [BENCHMARKS.md](BENCHMARKS.md) | 完整论文级评测数据、AML 2026 / SLQ-60 / 122Q / 并发审计、`V_matter`/`V_logic` 机制、计费拐点与开放边界汇总（英文） | 现行 |
+| [COMPARISON.md](COMPARISON.md) | 客观横向对比（MR-Mem vs Mem0 / Zep / 本地 RAG / 宿主内置记忆）、FAQ 与适用/不适用边界（英文） | 现行 |
 | [LCE_FROZEN.md](LCE_FROZEN.md) | LCE 的冻结定义：原文权威、SB 最小完整单元与 `V_matter`/`V_logic` 双子空间、Line 与段、双时间轴、双向精准索引。改动要先改这里 | 现行 |
 | [LCE_DESIGN.md](LCE_DESIGN.md) | 设计稿 v8：核心模型、读出（图书馆双向索引、助手降权）、容易犯的错，每条设计都标了实现状态 | 现行 |
 | [DEVLOG.md](DEVLOG.md) | 研究开发日志：每个阶段做了什么、放弃了什么、为什么 | 现行 |
