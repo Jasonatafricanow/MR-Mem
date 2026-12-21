@@ -803,3 +803,257 @@ def test_pt3_fine_grained_purge_cascade_and_binary_zero_residual(tmp_path: Path)
         assert int(conn.execute("PRAGMA secure_delete;").fetchone()[0]) == 1
     finally:
         conn.close()
+
+
+def test_pt4_offline_sleep_induces_sop_and_triggers_ratchet_at_3(tmp_path: Path) -> None:
+    """PT-4: 0-LLM sleep() induces a single canonical ModuleSOP at 2 scars and upgrades
+    in-place to ratchet_candidate=True at recurrence_count=3 (paid_api: forbidden)."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt4_sleep_sop.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+
+    def _add_pitfall(idx: int, wrong_txt: str, fix_txt: str) -> None:
+        r_w = svc.add(
+            {
+                "user_id": "u_sop",
+                "scope": "work:mr-mem",
+                "session_id": f"s_pit_{idx}",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": f"2026-12-0{idx}T10:00:00Z",
+                        "content": wrong_txt,
+                    }
+                ],
+            }
+        )
+        wid = r_w["touched_ids"][0]
+        svc.add(
+            {
+                "user_id": "u_sop",
+                "scope": "work:mr-mem",
+                "session_id": f"s_pit_{idx}",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": f"2026-12-0{idx}T10:15:00Z",
+                        "content": fix_txt,
+                    }
+                ],
+                "contradicts": [wid],
+            }
+        )
+
+    _add_pitfall(
+        1,
+        "src/mr_mem_aml/truespan/purge.py 踩坑一：删行后未开 secure_delete 留下残影",
+        "证伪 src/mr_mem_aml/truespan/purge.py 踩坑一：必须开启 secure_delete=True",
+    )
+    _add_pitfall(
+        2,
+        "src/mr_mem_aml/truespan/purge.py 踩坑二：在 checkpoint_truncate 之后再删树表",
+        "证伪 src/mr_mem_aml/truespan/purge.py 踩坑二：必须在同一写事务内先清树表",
+    )
+
+    s1 = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+    rep1 = s1["tree_sop_report"]
+    assert rep1["discovered_sops"] == 1
+    assert rep1["ratchet_candidates"] == 0
+    sops_after_2 = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")
+    assert len(sops_after_2) == 1
+    sop2 = sops_after_2[0]
+    assert sop2.recurrence_count == 2
+    assert sop2.ratchet_candidate is False
+    assert "purge" in sop2.module_glob
+
+    # 3rd recurrence on the same module upgrades the SAME SOP in place to ratchet_candidate=True
+    _add_pitfall(
+        3,
+        "src/mr_mem_aml/truespan/purge.py 踩坑三：漏清 trimmed_sbs 关联的 SOP 缓存",
+        "证伪 src/mr_mem_aml/truespan/purge.py 踩坑三：trimmed_sbs 与 purged_sb_ids 均需级联清理",
+    )
+    s2 = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+    rep2 = s2["tree_sop_report"]
+    assert rep2["discovered_sops"] == 1
+    assert rep2["ratchet_candidates"] == 1
+    sops_after_3 = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")
+    assert len(sops_after_3) == 1
+    sop3 = sops_after_3[0]
+    assert sop3.sop_id == sop2.sop_id
+    assert sop3.recurrence_count == 3
+    assert sop3.ratchet_candidate is True
+    svc.close()
+
+
+def test_pt4_sleep_prepare_readonly_and_commit_rejects_stale_support(tmp_path: Path) -> None:
+    """PT-4: sleep_prepare emits scrubbed `tree_scar_sop` tasks with zero write side effects;
+    sleep_commit persists refined JSON and rejects tasks whose support was archived/purged."""
+    import json
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt4_protocol.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+    )
+    r1 = svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": (
+                        "src/mr_mem_aml/truespan/security.py 错误方案一："
+                        "联系 ops@example.com 允许未鉴权放行"
+                    ),
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:10:00Z",
+                    "content": (
+                        "证伪 src/mr_mem_aml/truespan/security.py 未鉴权放行：必须 fail-closed"
+                    ),
+                }
+            ],
+            "contradicts": [r1["touched_ids"][0]],
+        }
+    )
+    r2 = svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p2",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T10:00:00Z",
+                    "content": (
+                        "src/mr_mem_aml/truespan/security.py 错误方案二：abstract_only 返回原 span"
+                    ),
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p2",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T10:10:00Z",
+                    "content": (
+                        "证伪 src/mr_mem_aml/truespan/security.py 原 span 返回：必须脱敏投影"
+                    ),
+                }
+            ],
+            "contradicts": [r2["touched_ids"][0]],
+        }
+    )
+
+    prep = svc.sleep_prepare(
+        {"discover_inspirations": False, "discover_tree_sops": True, "run_phase1": True}
+    )
+    assert prep["stage"] == "tree_scar_sop"
+    assert len(prep["tasks"]) == 1
+    task = prep["tasks"][0]
+    assert task["task_type"] == "tree_scar_sop"
+    assert "ops@example.com" not in task["prompt"]
+    # Strict read-only prepare: ZERO rows written to project_tree_sops yet!
+    assert svc.get_project_tree_store().load_sops() == []
+
+    commit = svc.sleep_commit(
+        {
+            "job_id": prep["job_id"],
+            "results": [
+                {
+                    "task_id": task["task_id"],
+                    "output": json.dumps(
+                        {
+                            "trigger_condition": (
+                                "Editing truespan/security.py auth or readout projection"
+                            ),
+                            "anti_pattern": (
+                                "Bypassing fail-closed auth or returning raw spans to abstract_only"
+                            ),
+                            "required_guard": (
+                                "Enforce PrincipalAuthPolicy and project_tree_abstract_only"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            ],
+        }
+    )
+    assert commit["stage"] == "tree_scar_sop"
+    assert commit["committed_sops"] == 1
+    sops = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")
+    assert len(sops) == 1
+    assert sops[0].required_guard == "Enforce PrincipalAuthPolicy and project_tree_abstract_only"
+
+    # Add 3rd scar, prepare upgrade job, then purge one support span BEFORE commit -> must drop!
+    r3 = svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p3",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-03T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py 错误方案三：跳过审计事件注册",
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_proto",
+            "scope": "work:mr-mem",
+            "session_id": "s_p3",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-03T10:10:00Z",
+                    "content": (
+                        "证伪 src/mr_mem_aml/truespan/security.py 跳过审计：必须注册 tree_mount"
+                    ),
+                }
+            ],
+            "contradicts": [r3["touched_ids"][0]],
+        }
+    )
+    prep2 = svc.sleep_prepare(
+        {"discover_inspirations": False, "discover_tree_sops": True, "run_phase1": False}
+    )
+    assert prep2["stage"] == "tree_scar_sop"
+    svc.purge({"user_id": "u_proto", "span_ids": [r3["span_ids"][0]]})
+
+    commit2 = svc.sleep_commit(
+        {
+            "job_id": prep2["job_id"],
+            "results": [{"task_id": prep2["tasks"][0]["task_id"], "output": "USE_DRAFT"}],
+        }
+    )
+    assert commit2["committed_sops"] == 0
+    assert commit2["stale_support_dropped"] == 1
+    svc.close()

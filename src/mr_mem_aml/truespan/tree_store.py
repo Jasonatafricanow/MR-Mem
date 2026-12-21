@@ -30,10 +30,12 @@ from ._utils import (
     parse_branch_state,
     parse_epoch,
     sb_num_sort_key,
+    sha256_text,
     utc_now_iso,
 )
 from .engine import StoredSB, TrueSpanStore
 from .project_tree import ProjectNode, ProjectTreeForest
+from .security import scrub_egress_text
 from .storage_sqlite import open_wal_sqlite, sqlite_write_tx
 from .tree_anchors import _extract_module_identifiers
 from .tree_slots import ScarRecord, StretchOverlay, derive_four_slots
@@ -829,10 +831,203 @@ def purge_project_tree_tables_in_tx(
     return stats
 
 
+# ---------------------------------------------------------------------------
+# Trace2Skill Offline Multi-Trajectory `+Error` SOP Induction (0 online LLM)
+# ---------------------------------------------------------------------------
+
+
+def _truncate_sop_text(text: str, limit: int = 220) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(16, limit - 1)].rstrip(" ,;，；、") + "…"
+
+
+def _scar_module_keys(scar: ScarRecord) -> list[str]:
+    keys: list[str] = []
+    for mid in scar.module_ids:
+        _, mk = extract_path_repo_and_module(mid)
+        cand = mk or mid.strip().lower()
+        if cand and cand not in keys:
+            keys.append(cand)
+    return keys
+
+
+def discover_scar_sop_clusters(
+    forest: ProjectTreeForest,
+    *,
+    existing_by_sha: Mapping[str, ModuleSOP] | None = None,
+    known_at: str = "",
+) -> list[tuple[ModuleSOP, list[ScarRecord]]]:
+    """Scan `ProjectNode.scars` for recurring hard failures (`>= 2`) needing SOP induction/upgrade."""
+    existing = existing_by_sha or {}
+    eff_known = known_at or utc_now_iso()
+    candidates: list[tuple[ModuleSOP, list[ScarRecord]]] = []
+
+    for root in forest.trees:
+        if not root.stable_key or len(root.scars) < 2:
+            continue
+        uniq_scars: list[ScarRecord] = []
+        seen_ids: set[str] = set()
+        for sc in root.scars:
+            if sc.scar_id not in seen_ids:
+                seen_ids.add(sc.scar_id)
+                uniq_scars.append(sc)
+        if len(uniq_scars) < 2:
+            continue
+
+        # Count shared module keys across scars in this tree so aliases coalesce into one bucket
+        mod_freq: dict[str, int] = {}
+        scar_keys: list[list[str]] = []
+        for sc in uniq_scars:
+            ks = _scar_module_keys(sc)
+            scar_keys.append(ks)
+            for k in ks:
+                mod_freq[k] = mod_freq.get(k, 0) + 1
+
+        buckets: dict[str, list[ScarRecord]] = {}
+        for sc, ks in zip(uniq_scars, scar_keys, strict=True):
+            shared = [k for k in ks if mod_freq.get(k, 0) >= 2]
+            if shared:
+                shared.sort(key=lambda k: (-mod_freq[k], -len(k), k))
+                bkey = shared[0]
+            else:
+                bkey = "*"
+            buckets.setdefault(bkey, []).append(sc)
+
+        for mod_glob in sorted(buckets.keys()):
+            group = sorted(buckets[mod_glob], key=lambda s: s.scar_id)
+            if len(group) < 2:
+                continue
+            sup_set: set[str] = set()
+            for sc in group:
+                if sc.falsified_sb_id:
+                    sup_set.add(sc.falsified_sb_id)
+                sup_set.update(sc.refuting_sb_ids)
+            support_sbs = tuple(sorted(sup_set, key=sb_num_sort_key))
+            if not support_sbs:
+                continue
+
+            sop_sha = sha256_text(f"sop_v1|{root.stable_key}|{mod_glob}")
+            prev = existing.get(sop_sha)
+            if (
+                prev is not None
+                and len(group) <= prev.recurrence_count
+                and set(support_sbs) <= set(prev.support_sb_ids)
+            ):
+                continue
+
+            anti_parts = list(dict.fromkeys(sc.rupture_summary.strip() for sc in group if sc.rupture_summary.strip()))
+            guard_parts = list(dict.fromkeys(sc.guard_summary.strip() for sc in group if sc.guard_summary.strip()))
+            draft = ModuleSOP(
+                sop_id=f"SOP_{sop_sha[:10]}",
+                sop_sha256=sop_sha,
+                stable_key=root.stable_key,
+                module_glob=mod_glob,
+                trigger_condition=_truncate_sop_text(
+                    f"Modifying or debugging {mod_glob} in {root.stable_key}", 200
+                ),
+                anti_pattern=_truncate_sop_text(" ; ".join(anti_parts), 220),
+                required_guard=_truncate_sop_text(
+                    " ; ".join(guard_parts) or "Verify guard against prior falsified runs", 220
+                ),
+                ratchet_candidate=(len(group) >= 3),
+                recurrence_count=len(group),
+                support_sb_ids=support_sbs,
+                known_at=eff_known,
+            )
+            candidates.append((draft, group))
+
+    return candidates
+
+
+def induce_tree_sops_offline(
+    forest: ProjectTreeForest,
+    tree_store: SQLiteProjectTreeStore,
+    *,
+    known_at: str = "",
+) -> dict[str, Any]:
+    """Pure offline zero-LLM deterministic SOP induction for single-stage `sleep()`."""
+    existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
+    clusters = discover_scar_sop_clusters(
+        forest, existing_by_sha=existing_by_sha, known_at=known_at
+    )
+    sops = [draft for draft, _ in clusters]
+    if sops:
+        tree_store.upsert_sops(sops)
+    return {
+        "discovered_sops": len(sops),
+        "ratchet_candidates": sum(1 for s in sops if s.ratchet_candidate),
+        "sop_ids": [s.sop_id for s in sops],
+    }
+
+
+def build_tree_scar_sop_prompt(draft_sop: ModuleSOP, scars: Sequence[ScarRecord]) -> str:
+    """Build an egress-scrubbed `+Error` error-analyst prompt for host subscription refinement."""
+    lines = [
+        "You are an engineering error analyst. Synthesize ONE concise (<240 chars per field) "
+        "operational SOP JSON object with keys `trigger_condition`, `anti_pattern`, `required_guard` "
+        "(or reply `USE_DRAFT` if the deterministic draft is already crisp).",
+        f"Scope: stable_key={draft_sop.stable_key} module_glob={draft_sop.module_glob} "
+        f"recurrence={draft_sop.recurrence_count}",
+        "Observed failure trajectories:",
+    ]
+    for idx, sc in enumerate(scars, start=1):
+        lines.append(
+            f"{idx}. [{sc.kind}] rupture={sc.rupture_summary} -> guard={sc.guard_summary}"
+        )
+    lines.append(
+        "Draft JSON: "
+        + json.dumps(
+            {
+                "trigger_condition": draft_sop.trigger_condition,
+                "anti_pattern": draft_sop.anti_pattern,
+                "required_guard": draft_sop.required_guard,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return scrub_egress_text(
+        "\n".join(lines),
+        trust_zone="cloud",
+        redact_credentials=True,
+        redact_pii=True,
+    )
+
+
+def parse_tree_scar_sop_response(raw_output: str, draft_sop: ModuleSOP) -> ModuleSOP:
+    """Parse host-refined JSON `{trigger_condition, anti_pattern, required_guard}` with draft fallback."""
+    txt = (raw_output or "").strip()
+    if not txt or txt.upper() == "USE_DRAFT":
+        return draft_sop
+    lo, hi = txt.find("{"), txt.rfind("}")
+    if lo == -1 or hi < lo:
+        return draft_sop
+    try:
+        obj = json.loads(txt[lo : hi + 1])
+    except json.JSONDecodeError:
+        return draft_sop
+    if not isinstance(obj, Mapping):
+        return draft_sop
+    trig = _truncate_sop_text(str(obj.get("trigger_condition") or draft_sop.trigger_condition), 240)
+    anti = _truncate_sop_text(str(obj.get("anti_pattern") or draft_sop.anti_pattern), 240)
+    guard = _truncate_sop_text(str(obj.get("required_guard") or draft_sop.required_guard), 240)
+    return dc_replace(
+        draft_sop,
+        trigger_condition=trig or draft_sop.trigger_condition,
+        anti_pattern=anti or draft_sop.anti_pattern,
+        required_guard=guard or draft_sop.required_guard,
+    )
+
+
 __all__ = [
     "ORPHAN_REBUILD_THRESHOLD",
     "ModuleSOP",
     "PersistedTreeNode",
     "SQLiteProjectTreeStore",
+    "build_tree_scar_sop_prompt",
+    "discover_scar_sop_clusters",
+    "induce_tree_sops_offline",
+    "parse_tree_scar_sop_response",
     "purge_project_tree_tables_in_tx",
 ]

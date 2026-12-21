@@ -119,6 +119,7 @@ from mr_mem_aml.truespan.tree_slots import StretchLinkOverlay, StretchOverlay
 from mr_mem_aml.truespan.tree_store import (
     ORPHAN_REBUILD_THRESHOLD,
     SQLiteProjectTreeStore,
+    induce_tree_sops_offline,
 )
 
 log = logging.getLogger(__name__)
@@ -2164,6 +2165,7 @@ class TrueSpanV41Service:
         as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
         auto_wire = bool(req.get("auto_wire_high_conf_after", False))
         discover_insp = bool(req.get("discover_inspirations", False))
+        discover_tree_sops = bool(req.get("discover_tree_sops", True))
         insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
         if discover_insp and insp_mode_raw not in ("daydream", "dream"):
             raise InvalidRequest(
@@ -2181,6 +2183,36 @@ class TrueSpanV41Service:
             )
             body = self._consolidate_phase1_unlocked(as_of=as_of, auto_wire=auto_wire)
             body["deferred_compile"] = deferred_report
+
+            # Phase 1.5: Offline zero-LLM Trace2Skill SOP induction from recurring tree scars
+            if discover_tree_sops and self.runtime.store.blocks:
+                eff_as_of = (
+                    str(explicit_as_of).strip()
+                    if isinstance(explicit_as_of, str) and explicit_as_of.strip()
+                    else None
+                )
+                eff_tree_mode = (
+                    "work"
+                    if (
+                        self.runtime.compile_profile == "work"
+                        or self.default_compile_profile == "work"
+                    )
+                    else "companion"
+                )
+                from mr_mem_aml.truespan.stretch import SQLiteStretchStore
+
+                st_repo = SQLiteStretchStore(self.sqlite_path)
+                tree_forest = self.get_or_build_project_forest(
+                    profile_mode=eff_tree_mode,
+                    as_of=eff_as_of,
+                    stretches=st_repo.load_stretches() or None,
+                    stretch_links=st_repo.load_stretch_links() or None,
+                )
+                body["tree_sop_report"] = induce_tree_sops_offline(
+                    tree_forest,
+                    self.get_project_tree_store(),
+                    known_at=eff_as_of or _utc_now_iso(),
+                )
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
             if discover_insp:
