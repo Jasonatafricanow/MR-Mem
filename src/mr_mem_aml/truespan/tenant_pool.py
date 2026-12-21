@@ -1165,19 +1165,10 @@ class TenantTrueSpanPool:
             )
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         if not self._tenant_exists(uid):
-            return {
-                "engine_mode": "truespan_v41",
-                "user_id": uid,
-                "as_of": payload.get("as_of"),
-                "requested_sb_ids": list(payload.get("sb_ids") or ()),
-                "matched_seed_count": 0,
-                "blocks": [],
-                "spans": [],
-                "stretches": [],
-                "stretch_links": [],
-                "project_trees": [],
-                "cross_tree_analogies": [],
-                "read_tier": enforced_read_tier or "full",
-            }
+            from .timeline_export import empty_timeline_export_response
+
+            return empty_timeline_export_response(
+                uid, payload, enforced_read_tier=enforced_read_tier
+            )
         with self.lease(uid) as svc:
             return svc.export_timeline(payload, enforced_read_tier=enforced_read_tier)
