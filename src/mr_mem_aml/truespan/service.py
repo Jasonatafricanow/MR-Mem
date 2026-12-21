@@ -128,6 +128,45 @@ def span_dedup_key(session_id: str, role: str, text: str) -> tuple[str, str, str
     )
 
 
+_GOV_ACTIONS = frozenset(
+    {"updates", "update", "revise", "forgets", "forget", "retract", "contradicts", "contradict", "extend"}
+)
+_GOV_LIST_FIELDS = (("contradicts", True), ("updates", True), ("forgets", True), ("facets", False))
+
+
+def _extract_inline_governance_ops(inline_proposal: Any) -> list[dict[str, Any]]:
+    """Extract canonical governance-mutating directives from an inline_proposal payload."""
+    if not isinstance(inline_proposal, Mapping):
+        return []
+    raw_items = inline_proposal.get("items")
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        return []
+    ops: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        act = str(item.get("action") or "").strip().lower()
+        op: dict[str, Any] = {}
+        for key, upper in _GOV_LIST_FIELDS:
+            vals = sorted(
+                {
+                    (s.upper() if upper else s)
+                    for x in (item.get(key) or ())
+                    if (s := str(x).strip())
+                }
+            )
+            if vals:
+                op[key] = vals
+        for key, upper in (("target_id", True), ("occurred_at_hint", False)):
+            raw_v = str(item.get(key) or "").strip()
+            if raw_v:
+                op[key] = raw_v.upper() if upper else raw_v
+        if op or act in _GOV_ACTIONS:
+            op["action"] = act
+            ops.append(op)
+    return ops
+
+
 def _renumber_spans(spans: Sequence[Span], *, start_msg_idx: int) -> list[Span]:
     """Renumber surviving spans contiguously from ``start_msg_idx`` while preserving message grouping."""
     if not spans:
@@ -1101,6 +1140,7 @@ class TrueSpanV41Service:
             payload, session_id=session_id
         )
 
+        inline_gov_ops = _extract_inline_governance_ops(inline_proposal)
         req_sha_override = payload.get("window_sha256")
         if req_sha_override is not None and str(req_sha_override).strip():
             win_sha = str(req_sha_override).strip()
@@ -1117,6 +1157,16 @@ class TrueSpanV41Service:
                 canon_obj["attachments"] = attachments_by_idx
             if scope is not None:
                 canon_obj["scope"] = scope
+            if contradicts:
+                canon_obj["contradicts"] = sorted(set(contradicts))
+            if facets:
+                canon_obj["facets"] = sorted(set(facets))
+            if occurred_at_hint is not None:
+                canon_obj["occurred_at_hint"] = occurred_at_hint
+            if inline_gov_ops:
+                canon_obj["inline_governance_ops"] = inline_gov_ops
+            elif payload.get("request_id") is None and isinstance(inline_proposal, Mapping):
+                canon_obj["inline_proposal"] = inline_proposal
             canon = json.dumps(
                 canon_obj,
                 ensure_ascii=False,
@@ -1213,6 +1263,7 @@ class TrueSpanV41Service:
                     spans = adjusted
 
                 skip_span_dedup = bool(payload.get("skip_span_dedup", False))
+                has_gov_mutation = bool(contradicts or facets or inline_gov_ops)
                 if self.span_dedup_enabled and not skip_span_dedup and spans:
                     existing_dedup = self._get_span_dedup_index_locked()
                     seen_in_batch: set[tuple[str, str, str]] = set()
@@ -1232,50 +1283,55 @@ class TrueSpanV41Service:
                         kept_raw.append(sp)
 
                     if deduped_span_count > 0:
-                        self._proposal_telemetry["deduped_spans_total"] += deduped_span_count
-                        if not kept_raw:
-                            self._proposal_telemetry["span_dedup_hits"] += 1
-                            self._proposal_telemetry["idempotent_hits"] += 1
-                            insp_settlement = self._settle_inline_inspirations(
-                                inline_proposal, payload
-                            )
-                            skip_resp: dict[str, Any] = {
-                                "status": "duplicate_replayed",
-                                "idempotent_hit": True,
-                                "span_dedup_hit": True,
-                                "deduped_span_count": deduped_span_count,
-                                "deduped_existing_span_ids": deduped_existing_span_ids,
-                                "engine_mode": "truespan_v41",
-                                "compiler_used": "none",
-                                "admission_path": "span_dedup_skip",
-                                "compiler_llm_calls": 0,
-                                "fallback_reason": None,
-                                "user_id": user_id,
-                                "session_id": session_id,
-                                "compile_profile": resolved.value,
-                                "window_id": "",
-                                "window_sha256": win_sha,
-                                "span_count": 0,
-                                "touched_ids": [],
-                                "active_sbs_total": sum(
-                                    1
-                                    for b in self.runtime.store.blocks
-                                    if b.lifecycle == "active"
-                                ),
+                        if not kept_raw and has_gov_mutation:
+                            # Do not swallow explicit conflict/facet/governance mutations via span dedup
+                            deduped_span_count = 0
+                            deduped_existing_span_ids = []
+                        else:
+                            self._proposal_telemetry["deduped_spans_total"] += deduped_span_count
+                            if not kept_raw:
+                                self._proposal_telemetry["span_dedup_hits"] += 1
+                                self._proposal_telemetry["idempotent_hits"] += 1
+                                insp_settlement = self._settle_inline_inspirations(
+                                    inline_proposal, payload
+                                )
+                                skip_resp: dict[str, Any] = {
+                                    "status": "duplicate_replayed",
+                                    "idempotent_hit": True,
+                                    "span_dedup_hit": True,
+                                    "deduped_span_count": deduped_span_count,
+                                    "deduped_existing_span_ids": deduped_existing_span_ids,
+                                    "engine_mode": "truespan_v41",
+                                    "compiler_used": "none",
+                                    "admission_path": "span_dedup_skip",
+                                    "compiler_llm_calls": 0,
+                                    "fallback_reason": None,
+                                    "user_id": user_id,
+                                    "session_id": session_id,
+                                    "compile_profile": resolved.value,
+                                    "window_id": "",
+                                    "window_sha256": win_sha,
+                                    "span_count": 0,
+                                    "touched_ids": [],
+                                    "active_sbs_total": sum(
+                                        1
+                                        for b in self.runtime.store.blocks
+                                        if b.lifecycle == "active"
+                                    ),
+                                }
+                                if insp_settlement is not None:
+                                    skip_resp["inspiration_settlement"] = insp_settlement
+                                return skip_resp
+                            self._proposal_telemetry["span_dedup_partial_hits"] += 1
+                            kept_orig_rels = [
+                                orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
+                                for sp in kept_raw
+                            ]
+                            spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
+                            orig_rel_by_sid = {
+                                sp.span_id: rel_i
+                                for sp, rel_i in zip(spans, kept_orig_rels, strict=True)
                             }
-                            if insp_settlement is not None:
-                                skip_resp["inspiration_settlement"] = insp_settlement
-                            return skip_resp
-                        self._proposal_telemetry["span_dedup_partial_hits"] += 1
-                        kept_orig_rels = [
-                            orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
-                            for sp in kept_raw
-                        ]
-                        spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
-                        orig_rel_by_sid = {
-                            sp.span_id: rel_i
-                            for sp, rel_i in zip(spans, kept_orig_rels, strict=True)
-                        }
 
                 sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
                 frontier_ids_set: set[str] = set()

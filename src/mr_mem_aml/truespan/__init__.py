@@ -117,20 +117,29 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ProjectTreeConfig": ("mr_mem_aml.truespan.project_tree", "ProjectTreeConfig"),
     "ProjectTreeForest": ("mr_mem_aml.truespan.project_tree", "ProjectTreeForest"),
     "SubLineNode": ("mr_mem_aml.truespan.project_tree", "SubLineNode"),
-    "Surface3DiscoveryConfig": ("mr_mem_aml.truespan.project_tree", "Surface3DiscoveryConfig"),
-    "Surface3DiscoveryResult": ("mr_mem_aml.truespan.project_tree", "Surface3DiscoveryResult"),
-    "UnlabeledSurface3Cohort": ("mr_mem_aml.truespan.project_tree", "UnlabeledSurface3Cohort"),
+    "Surface3DiscoveryConfig": (
+        "mr_mem_aml.truespan.surface3_cohorts",
+        "Surface3DiscoveryConfig",
+    ),
+    "Surface3DiscoveryResult": (
+        "mr_mem_aml.truespan.surface3_cohorts",
+        "Surface3DiscoveryResult",
+    ),
+    "UnlabeledSurface3Cohort": (
+        "mr_mem_aml.truespan.surface3_cohorts",
+        "UnlabeledSurface3Cohort",
+    ),
     "build_emergent_project_trees": ("mr_mem_aml.truespan.project_tree", "build_emergent_project_trees"),
     "classify_domain_surface_orthogonality": (
-        "mr_mem_aml.truespan.project_tree",
+        "mr_mem_aml.truespan.surface3_cohorts",
         "classify_domain_surface_orthogonality",
     ),
     "discover_unlabeled_surface3_cohorts": (
-        "mr_mem_aml.truespan.project_tree",
+        "mr_mem_aml.truespan.surface3_cohorts",
         "discover_unlabeled_surface3_cohorts",
     ),
-    "extract_event_frame": ("mr_mem_aml.truespan.project_tree", "extract_event_frame"),
-    "merge_surface3_groups": ("mr_mem_aml.truespan.project_tree", "merge_surface3_groups"),
+    "extract_event_frame": ("mr_mem_aml.truespan.tree_anchors", "extract_event_frame"),
+    "merge_surface3_groups": ("mr_mem_aml.truespan.surface3_cohorts", "merge_surface3_groups"),
     # v4.3 proactive inspiration trigger contract, lineage-root ledger & pre-turn piggyback
     "DEFAULT_INSPIRATION_TTL_DAYS": (
         "mr_mem_aml.truespan.inspiration_trigger",
