@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ._utils import is_branch_control_facet
 from .segmenter import Span, render_spans_for_prompt
 
 STATIC_SYSTEM_PREFIX_END = "<!-- STATIC_SYSTEM_PREFIX_END -->"
@@ -822,10 +823,19 @@ def parse_and_lock_window(
         if not isinstance(raw_facets, list):
             errors.append(f"{bid}.facets must be a list of 0-2 short strings.")
         else:
-            for fc in raw_facets[:2]:
+            biz_count = 0
+            ctrl_count = 0
+            for fc in raw_facets:
                 fc_s = str(fc).strip()
-                if fc_s and len(fc_s) <= 32 and fc_s not in clean_facets:
+                if not fc_s or fc_s in clean_facets:
+                    continue
+                if is_branch_control_facet(fc_s):
+                    if ctrl_count < 1 and len(fc_s) <= 48:
+                        clean_facets.append(fc_s)
+                        ctrl_count += 1
+                elif biz_count < 2 and len(fc_s) <= 32:
                     clean_facets.append(fc_s)
+                    biz_count += 1
 
         authored_user_texts_in_block = [
             active_span_map[sid].full_text

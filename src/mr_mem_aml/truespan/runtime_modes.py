@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from ._utils import is_branch_control_facet
 from .contract import (
     FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
@@ -746,8 +747,8 @@ class DynamicSessionRuntime:
     def normalize_facet_label(self, raw_label: str) -> str:
         """Snap near-duplicate / drifted online facet labels onto registered canonical slots via alias or high token Jaccard."""
         lbl = (raw_label or "").strip()
-        if not lbl:
-            return ""
+        if not lbl or is_branch_control_facet(lbl):
+            return lbl
         if lbl in self.facet_alias_map:
             return self.facet_alias_map[lbl]
         if not self.canonical_facets or lbl in self.canonical_facets:
@@ -768,8 +769,10 @@ class DynamicSessionRuntime:
 
     def controlled_facets_for_prompt(self) -> list[str]:
         """Return canonical facets first, followed by active non-aliased facets (preventing uncontrolled tag drift)."""
-        out = list(self.canonical_facets)
+        out = [fc for fc in self.canonical_facets if not is_branch_control_facet(fc)]
         for fc in self.store.active_facets():
+            if is_branch_control_facet(fc):
+                continue
             norm = self.normalize_facet_label(fc)
             if norm and norm not in out:
                 out.append(norm)
