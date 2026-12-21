@@ -40,6 +40,7 @@ dev = [
 ]
 
 [project.scripts]
+mr-mem = "mr_mem.mcp_server:main"
 mr-mem-mcp = "mr_mem.mcp_server:main"
 mr-mem-aml = "mr_mem_aml.__main__:main"
 

@@ -24,6 +24,11 @@ def test_manifest_versions_stay_in_sync() -> None:
     for pkg in oci_pkgs:
         assert pkg["identifier"].endswith(f":{version}"), pkg["identifier"]
 
+    pypi_pkgs = [p for p in server.get("packages", []) if p.get("registryType") == "pypi"]
+    assert pypi_pkgs, "server.json must declare a PyPI package entry"
+    for pkg in pypi_pkgs:
+        assert pkg["version"] == version, pkg
+
     js_pkg = json.loads((ROOT / "sdk" / "js" / "package.json").read_text(encoding="utf-8"))
     assert js_pkg["version"] == version
 

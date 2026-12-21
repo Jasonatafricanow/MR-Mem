@@ -2,16 +2,20 @@
 
 [中文说明](README.zh-CN.md)
 
-[![PyPI](https://img.shields.io/pypi/v/mr-mem?color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
-[![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20D1%2FD2%20tied%20%234-555)
+[![PyPI](https://img.shields.io/pypi/v/mr-mem?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
+[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
+[![Glama](https://img.shields.io/badge/Glama-Claimed%20%C2%B7%20License%20A-2563EB?style=flat-square)](https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
-[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
+[![quality](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/MR-Mem/quality.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
 <!-- mcp-name: io.github.Jasonatafricanow/mr-mem -->
 
 **Local-first MCP memory for AI agents where raw chat stays the source of truth — auditable, zero silent overwrite, no black-box RAG.**
+
+<p align="center">
+  <img src="docs/images/truespan-vs-rag.svg" alt="Lossy summary RAG vs MR-Mem TrueSpan raw SQLite WAL authority with bidirectional pointers" width="880">
+</p>
 
 Most agent memory tools rewrite your conversations into lossy summaries. Over time, numbers drift, assistant plans get misremembered as decisions you made, conflicts disappear silently, and forgotten facts leak out of adjacent chunks.
 

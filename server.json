@@ -10,6 +10,36 @@
   },
   "packages": [
     {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "mr-mem",
+      "version": "0.4.6",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "MR_MEM_DATA_DIR",
+          "description": "Data directory for embedded SQLite memory store (default: ~/.mr-mem)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MR_MEM_URL",
+          "description": "Optional remote MR-Mem HTTP server URL for proxy mode",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MR_MEM_TOKEN",
+          "description": "Optional bearer token for remote MR-Mem server authentication",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    },
+    {
       "registryType": "oci",
       "identifier": "ghcr.io/jasonatafricanow/mr-mem:0.4.6",
       "transport": {

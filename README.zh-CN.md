@@ -2,14 +2,18 @@
 
 [English](README.md)
 
-[![PyPI](https://img.shields.io/pypi/v/mr-mem?color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
-[![quality](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![AML 2026](https://img.shields.io/badge/AML%202026-59.78%20%C2%B7%20D1%2FD2%20tied%20%234-555)
+[![PyPI](https://img.shields.io/pypi/v/mr-mem?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
+[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
+[![Glama](https://img.shields.io/badge/Glama-Claimed%20%C2%B7%20License%20A-2563EB?style=flat-square)](https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
-[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
+[![quality](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/MR-Mem/quality.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
 **100% 本地私有的 AI Agent 记忆层——原话永远是唯一权威，不再让黑盒 RAG 或摘要重写悄悄污染你的记忆。**
+
+<p align="center">
+  <img src="docs/images/truespan-vs-rag.svg" alt="有损摘要 RAG 与 MR-Mem TrueSpan 本地 SQLite WAL 原文溯源架构对比" width="880">
+</p>
 
 大多数 Agent 记忆工具会把你的对话重写成有损摘要。用久了以后，数字和日期会漂移、助手自己写的计划会被当成你拍板的决定、前后矛盾会被静默抹平，要求遗忘的信息还常从同段摘要里漏出来。
 
