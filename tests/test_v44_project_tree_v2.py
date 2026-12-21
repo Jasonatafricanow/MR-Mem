@@ -5,10 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from mr_mem_aml.truespan import (
+    ModuleSOP,
     ProjectNode,
     ProjectTreeConfig,
     ProjectTreeForest,
     ScarRecord,
+    SQLiteProjectTreeStore,
     SubLineNode,
     Surface3DiscoveryConfig,
     Surface3DiscoveryResult,
@@ -532,3 +534,272 @@ def test_pt2_four_slots_contradicts_scars_anchor_gate_and_branch_isolation() -> 
     )
     assert draft_tag not in cand_line
     assert "工程避坑" in cand_line
+
+
+def test_pt3_dirty_path_local_refresh_o1_cache_and_as_of_isolation(tmp_path: Path) -> None:
+    """PT-3: O(1) gen cache hit, O(k) dirty-path refresh leaving sibling tree untouched,
+    and as_of time-travel bypassing latest cache with zero future leak."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt3_dirty.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+    )
+    r1 = svc.add(
+        {
+            "user_id": "u_work",
+            "scope": "work:mr-mem",
+            "session_id": "s_mr1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py 锁定默认 fail-closed 权限规则",
+                }
+            ],
+        }
+    )
+    r2 = svc.add(
+        {
+            "user_id": "u_work",
+            "scope": "work:mr-mem",
+            "session_id": "s_mr1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:10:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py 补充 token 作用域匹配单测",
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_work",
+            "scope": "work:side-app",
+            "session_id": "s_side1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T11:00:00Z",
+                    "content": "src/side_app/billing.py 初始化对账服务主契约",
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_work",
+            "scope": "work:side-app",
+            "session_id": "s_side1",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T11:10:00Z",
+                    "content": "src/side_app/billing.py 补齐对账回执落库逻辑",
+                }
+            ],
+        }
+    )
+
+    f1 = svc.get_or_build_project_forest(profile_mode="work")
+    f1_again = svc.get_or_build_project_forest(profile_mode="work")
+    assert f1 is f1_again  # O(1) exact cache hit
+
+    side_before = next(t for t in f1.trees if t.stable_key == "pt_work_side_app")
+    n2_id = r2["touched_ids"][0]
+
+    # Add a new block routed strictly into work:mr-mem
+    r3 = svc.add(
+        {
+            "user_id": "u_work",
+            "scope": "work:mr-mem",
+            "session_id": "s_mr2",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-05T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/security.py 证伪旧校验分支",
+                }
+            ],
+            "contradicts": [n2_id],
+        }
+    )
+    n3_id = r3["touched_ids"][0]
+
+    # Verify ONLY pt_work_mr_mem is marked dirty=1 in SQLite; sibling stays clean (dirty=0)
+    tree_store = svc.get_project_tree_store()
+    nodes_by_key = {n.stable_key: n for n in tree_store.load_nodes("work")}
+    assert nodes_by_key["pt_work_mr_mem"].dirty is True
+    assert nodes_by_key["pt_work_side_app"].dirty is False
+
+    # O(k) refresh updates mr-mem and leaves sibling ProjectNode identical (zero jitter)
+    f2 = svc.get_or_build_project_forest(profile_mode="work")
+    mr_after = next(t for t in f2.trees if t.stable_key == "pt_work_mr_mem")
+    side_after = next(t for t in f2.trees if t.stable_key == "pt_work_side_app")
+    assert side_after is side_before
+    assert n3_id in mr_after.active_sb_ids
+    assert any(s.falsified_sb_id == n2_id for s in mr_after.scars)
+    assert tree_store.load_nodes("work", dirty_only=True) == []
+
+    # Historical as_of before Dec 5 must NOT leak n3_id
+    f_past = svc.get_or_build_project_forest(
+        profile_mode="work", as_of="2026-12-02T00:00:00Z"
+    )
+    assert n3_id not in {g for t in f_past.trees for g in t.active_sb_ids}
+    assert r1["touched_ids"][0] in {g for t in f_past.trees for g in t.active_sb_ids}
+    svc.close()
+
+
+def test_pt3_defer_compile_invalidates_tree_cache(tmp_path: Path) -> None:
+    """PT-3: asynchronous defer_compile commits bump `_store_gen` and refresh the tree."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt3_defer.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+    )
+    for k in range(2):
+        svc.add(
+            {
+                "user_id": "u_def",
+                "scope": "work:mr-mem",
+                "session_id": "s_def",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": f"2026-12-01T10:0{k}:00Z",
+                        "content": f"src/mr_mem_aml/truespan/tree_store.py 基础模块_{k}",
+                    }
+                ],
+            }
+        )
+    f_before = svc.get_or_build_project_forest(profile_mode="work")
+    gen_before = svc._store_gen
+
+    svc.add(
+        {
+            "user_id": "u_def",
+            "scope": "work:mr-mem",
+            "session_id": "s_def",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-02T10:00:00Z",
+                    "content": "src/mr_mem_aml/truespan/tree_store.py 延迟编译落库验证",
+                }
+            ],
+        },
+        defer_compile=True,
+    )
+    svc.drain_deferred_compile(timeout=10.0, allow_deterministic_fallback=True)
+    assert svc._store_gen > gen_before
+
+    f_after = svc.get_or_build_project_forest(profile_mode="work")
+    mr_after = next(t for t in f_after.trees if t.stable_key == "pt_work_mr_mem")
+    assert len(mr_after.active_sb_ids) == len(f_before.trees[0].active_sb_ids) + 1
+    svc.close()
+
+
+def test_pt3_fine_grained_purge_cascade_and_binary_zero_residual(tmp_path: Path) -> None:
+    """PT-3: fine-grained span_ids purge (non-VACUUM path) cascades into project_tree_* tables
+    inside the same secure_delete=ON transaction before checkpoint_truncate -> zero binary leaks."""
+    db_path = tmp_path / "pt3_purge.sqlite"
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+    )
+    canary = "CANARY_PT3_ZERO_RESIDUAL_987654"
+    r_canary = svc.add(
+        {
+            "user_id": "u_purge",
+            "scope": "work:mr-mem",
+            "session_id": "s_mix",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "content": f"src/mr_mem_aml/truespan/purge.py 敏感记录 {canary}",
+                }
+            ],
+        }
+    )
+    r_keep1 = svc.add(
+        {
+            "user_id": "u_purge",
+            "scope": "work:mr-mem",
+            "session_id": "s_mix",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:10:00Z",
+                    "content": "src/mr_mem_aml/truespan/purge.py 常规事务保留记录",
+                }
+            ],
+        }
+    )
+    svc.add(
+        {
+            "user_id": "u_purge",
+            "scope": "work:mr-mem",
+            "session_id": "s_mix",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-12-01T10:20:00Z",
+                    "content": "src/mr_mem_aml/truespan/purge.py 另一条保留校验记录",
+                }
+            ],
+        }
+    )
+    canary_sb = r_canary["touched_ids"][0]
+    canary_span = r_canary["span_ids"][0]
+    keep_sb = r_keep1["touched_ids"][0]
+
+    # Build & persist tree + store an SOP whose support includes the canary SB and text
+    svc.get_or_build_project_forest(profile_mode="work")
+    tree_store = svc.get_project_tree_store()
+    tree_store.upsert_sops(
+        [
+            ModuleSOP(
+                sop_id="SOP_CANARY",
+                sop_sha256="sha_canary_sop_1",
+                stable_key="pt_work_mr_mem",
+                module_glob="truespan/purge.py",
+                trigger_condition="fine-grained purge",
+                anti_pattern=f"leaked token {canary}",
+                required_guard="enable secure_delete in purge tx",
+                ratchet_candidate=False,
+                recurrence_count=2,
+                support_sb_ids=(canary_sb, keep_sb),
+                known_at="2026-12-01T12:00:00Z",
+            )
+        ]
+    )
+    assert len(tree_store.load_sops(stable_key="pt_work_mr_mem")) == 1
+
+    # Fine-grained single-span purge (NOT whole-tenant, NOT whole-session -> non-VACUUM path!)
+    p_res = svc.purge({"user_id": "u_purge", "span_ids": [canary_span]})
+    assert p_res["purged_sbs"] == 1
+    assert p_res["purged_tree_bindings"] >= 1
+    assert p_res["purged_tree_sops"] == 1
+    assert tree_store.load_sops(stable_key="pt_work_mr_mem") == []
+    assert all(v == 0 for v in svc.repo.verify_integrity().values())
+
+    # Verify raw SQLite DB + WAL bytes on disk contain ZERO plaintext canary residual
+    svc.close()
+    raw_bytes = db_path.read_bytes()
+    wal_path = Path(str(db_path) + "-wal")
+    if wal_path.exists():
+        raw_bytes += wal_path.read_bytes()
+    assert canary.encode("utf-8") not in raw_bytes
+
+    # Confirm SQLiteProjectTreeStore itself uses secure_delete=ON
+    chk_store = SQLiteProjectTreeStore(db_path)
+    conn = chk_store._connect()
+    try:
+        assert int(conn.execute("PRAGMA secure_delete;").fetchone()[0]) == 1
+    finally:
+        conn.close()

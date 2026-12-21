@@ -1161,6 +1161,7 @@ def _commit_inspirations(
         revalidate_pending_inspirations(insp_store, commit_store, now=now_dt, as_of=as_of_clean)
         insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
         service._sleep_protocol_links_minted = False
+        service.bump_tree_gen(force_full_invalidate=True)
         pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
 
     return {

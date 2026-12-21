@@ -118,6 +118,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ProjectTreeForest": ("mr_mem_aml.truespan.project_tree", "ProjectTreeForest"),
     "ScarRecord": ("mr_mem_aml.truespan.project_tree", "ScarRecord"),
     "SubLineNode": ("mr_mem_aml.truespan.project_tree", "SubLineNode"),
+    "ModuleSOP": ("mr_mem_aml.truespan.tree_store", "ModuleSOP"),
+    "PersistedTreeNode": ("mr_mem_aml.truespan.tree_store", "PersistedTreeNode"),
+    "SQLiteProjectTreeStore": ("mr_mem_aml.truespan.tree_store", "SQLiteProjectTreeStore"),
     "Surface3DiscoveryConfig": (
         "mr_mem_aml.truespan.surface3_cohorts",
         "Surface3DiscoveryConfig",

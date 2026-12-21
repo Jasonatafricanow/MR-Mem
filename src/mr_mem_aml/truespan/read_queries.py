@@ -21,7 +21,6 @@ from mr_mem_aml.truespan.contract import (
 )
 from mr_mem_aml.truespan.decision_filter import VALID_DECISION_MODES
 from mr_mem_aml.truespan.engine import dewrap_query, tokenize_mixed
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
     match_scope,
@@ -459,13 +458,12 @@ def build_macro_overview_locked(
 
     trees_out: list[dict[str, Any]] = []
     try:
-        forest = build_emergent_project_trees(
-            store,
-            svc.encode_fn,
+        forest = svc.get_or_build_project_forest(
+            profile_mode="companion",
+            as_of=as_of_raw,
             precomputed_sb_vecs=pre_vecs,
             stretches=effective_stretches or None,
             stretch_links=stored_links or None,
-            as_of=as_of_raw,
         )
         for node in forest.trees[:12]:
             node_vis = [gid for gid in node.active_sb_ids if gid in vis_ids]

@@ -541,6 +541,7 @@ def compile_deferred_job(
                 sync_store=False,
                 touched_sessions=sessions_in_batch,
             )
+            service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"])
             _remove_pending_job(service.repo, job.window_sha256)
 
     # Backfill span embed_vectors outside _compile_lock / _state_lock so restart hydration stays intact

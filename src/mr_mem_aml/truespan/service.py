@@ -9,6 +9,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,7 +67,11 @@ from mr_mem_aml.truespan.options import (  # noqa: F401
     TrueSpanRuntimeOptions,
     _resolve_add_fallback_mode,
 )
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
+from mr_mem_aml.truespan.project_tree import (
+    ProjectTreeConfig,
+    ProjectTreeForest,
+    build_emergent_project_trees,
+)
 from mr_mem_aml.truespan.providers import (  # noqa: F401
     _build_single_sleep_llm,
     _is_local_http_url,
@@ -100,6 +105,7 @@ from mr_mem_aml.truespan.security import (
     ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
+    match_scope,
     parse_env_bool,
     redact_pii_text,
     redact_secrets,
@@ -109,6 +115,11 @@ from mr_mem_aml.truespan.security import (
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
+from mr_mem_aml.truespan.tree_slots import StretchLinkOverlay, StretchOverlay
+from mr_mem_aml.truespan.tree_store import (
+    ORPHAN_REBUILD_THRESHOLD,
+    SQLiteProjectTreeStore,
+)
 
 log = logging.getLogger(__name__)
 
@@ -437,6 +448,11 @@ class TrueSpanV41Service:
             "fallback_reasons": {},
         }
         self._inspiration_store: SQLiteInspirationStore | None = None
+        self._project_tree_store: SQLiteProjectTreeStore | None = None
+        self._store_gen: int = 0
+        self._tree_forest_cache: dict[tuple[str, str, bool], tuple[int, ProjectTreeForest]] = {}
+        self._tree_orphan_writes: int = 0
+        self._tree_full_rebuild_needed: bool = False
         self._deferred_compile_queue: Any | None = None
         self._in_flight_max_msg_idx: int = 0
         self._closed: bool = False
@@ -484,6 +500,194 @@ class TrueSpanV41Service:
             if self._inspiration_store is None:
                 self._inspiration_store = SQLiteInspirationStore(self.sqlite_path)
             return self._inspiration_store
+
+    def get_project_tree_store(self) -> SQLiteProjectTreeStore:
+        """Lazily initialize rebuildable ProjectTree v2 SQLite overlay (`secure_delete=True`)."""
+        with self._state_lock:
+            if self._project_tree_store is None:
+                self._project_tree_store = SQLiteProjectTreeStore(self.sqlite_path)
+            return self._project_tree_store
+
+    def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
+        conn = self.repo._connect()
+        try:
+            return self.repo.read_scope_index(conn)
+        finally:
+            conn.close()
+
+    def _collect_open_frontier_ids_locked(self) -> set[str]:
+        out: set[str] = set()
+        sessions = {
+            b.session_id
+            for b in self.runtime.store.blocks
+            if b.lifecycle == "active" and b.session_id
+        }
+        for sess_id in sessions:
+            _, open_ids, _, _ = self.runtime._partition_frontier_blocks(sess_id)
+            out.update(open_ids)
+        return out
+
+    @staticmethod
+    def _filter_store_by_scope(
+        store: TrueSpanStore,
+        scope_index: Mapping[str, Mapping[str, Any]],
+        scope: str,
+    ) -> TrueSpanStore:
+        """Return a shallow read-only `TrueSpanStore` view restricted to spans/blocks in `scope`."""
+        view = TrueSpanStore()
+        vis_spans = [
+            sp
+            for sp in store.spans
+            if match_scope((scope_index.get(sp.span_id) or {}).get("sc", ""), (scope,))
+        ]
+        view.spans = vis_spans
+        view.span_by_id = {sp.span_id: sp for sp in vis_spans}
+        vis_blocks = [
+            b
+            for b in store.blocks
+            if b.spans
+            and any(
+                match_scope((scope_index.get(sid) or {}).get("sc", ""), (scope,))
+                for sid in b.spans
+            )
+        ]
+        view.blocks = vis_blocks
+        view.block_by_id = {b.global_id: b for b in vis_blocks}
+        view.sealed_span_ids = {sid for sid in store.sealed_span_ids if sid in view.span_by_id}
+        view.noop_span_ids = {sid for sid in store.noop_span_ids if sid in view.span_by_id}
+        return view
+
+    def bump_tree_gen(
+        self,
+        *,
+        new_sb_ids: Sequence[str] = (),
+        scope_index: Mapping[str, Mapping[str, Any]] | None = None,
+        force_full_invalidate: bool = False,
+    ) -> None:
+        """Advance `_store_gen` across ALL write paths and apply O(k) dirty-path routing."""
+        with self._state_lock:
+            self._store_gen += 1
+            if force_full_invalidate:
+                self._tree_forest_cache.clear()
+                self._tree_orphan_writes = 0
+                self._tree_full_rebuild_needed = True
+                return
+            # Scoped sub-caches always drop on mutation so scoped views stay fail-closed
+            for k in [ck for ck in self._tree_forest_cache if ck[1] != "*"]:
+                self._tree_forest_cache.pop(k, None)
+            if not new_sb_ids:
+                return
+            if self._project_tree_store is None and not self._tree_forest_cache:
+                self._tree_full_rebuild_needed = True
+                return
+            new_blocks = [
+                self.runtime.store.block_by_id[g]
+                for g in new_sb_ids
+                if g in self.runtime.store.block_by_id
+            ]
+            if not new_blocks:
+                return
+            s_idx = scope_index if scope_index is not None else self._read_scope_index_locked()
+            dirtied, orphans = self.get_project_tree_store().route_and_mark_dirty(
+                new_blocks,
+                scope_index=s_idx,
+                bound_gen=self._store_gen,
+            )
+            self._tree_orphan_writes += orphans
+            if self._tree_orphan_writes >= ORPHAN_REBUILD_THRESHOLD or (
+                not dirtied and orphans > 0
+            ):
+                self._tree_forest_cache.clear()
+                self._tree_full_rebuild_needed = True
+
+    def get_or_build_project_forest(
+        self,
+        *,
+        profile_mode: str = "companion",
+        scope: str | None = None,
+        as_of: str | None = None,
+        stretches: Sequence[StretchOverlay] | None = None,
+        stretch_links: Sequence[StretchLinkOverlay] | None = None,
+        precomputed_sb_vecs: Mapping[str, np.ndarray] | np.ndarray | None = None,
+        open_frontier_ids: AbstractSet[str] | None = None,
+        persist: bool = True,
+    ) -> ProjectTreeForest:
+        """O(1) generation-cached / O(k) dirty-path refreshed ProjectTreeForest accessor."""
+        mode = "work" if str(profile_mode or "").strip().lower() == "work" else "companion"
+        cfg = ProjectTreeConfig.for_work_profile() if mode == "work" else ProjectTreeConfig()
+        clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+        clean_as_of = as_of.strip() if isinstance(as_of, str) and as_of.strip() else None
+
+        with self._state_lock:
+            store = self.runtime.store
+            s_idx = self._read_scope_index_locked() if (clean_scope is not None or mode == "work") else None
+            eff_open = (
+                open_frontier_ids
+                if open_frontier_ids is not None
+                else self._collect_open_frontier_ids_locked()
+            )
+            eff_store = (
+                self._filter_store_by_scope(store, s_idx or {}, clean_scope)
+                if clean_scope is not None
+                else store
+            )
+
+            # Historical time-travel ALWAYS bypasses mutable caches & SQLite persistence
+            if clean_as_of is not None:
+                return build_emergent_project_trees(
+                    eff_store,
+                    self.encode_fn,
+                    config=cfg,
+                    precomputed_sb_vecs=precomputed_sb_vecs,
+                    stretches=stretches,
+                    stretch_links=stretch_links,
+                    as_of=clean_as_of,
+                    scope_index=s_idx,
+                    open_frontier_ids=eff_open,
+                )
+
+            cache_key = (mode, clean_scope or "*", bool(stretches or stretch_links))
+            cached = self._tree_forest_cache.get(cache_key)
+            if cached is not None and not self._tree_full_rebuild_needed:
+                cached_gen, cached_forest = cached
+                if cached_gen == self._store_gen:
+                    return cached_forest
+                if clean_scope is None and self._tree_orphan_writes < ORPHAN_REBUILD_THRESHOLD:
+                    patched = self.get_project_tree_store().refresh_dirty_nodes_in_forest(
+                        cached_forest,
+                        store=eff_store,
+                        stretches=stretches,
+                        open_frontier_ids=eff_open,
+                        built_gen=self._store_gen,
+                    )
+                    self._tree_forest_cache[cache_key] = (self._store_gen, patched)
+                    return patched
+
+            if precomputed_sb_vecs is None and eff_store.blocks:
+                ro = self.runtime.readout()
+                precomputed_sb_vecs = {
+                    b.global_id: ro.v_sbs[bi]
+                    for bi, b in enumerate(store.blocks)
+                    if bi < len(ro.v_sbs)
+                }
+
+            forest = build_emergent_project_trees(
+                eff_store,
+                self.encode_fn,
+                config=cfg,
+                precomputed_sb_vecs=precomputed_sb_vecs,
+                stretches=stretches,
+                stretch_links=stretch_links,
+                as_of=None,
+                scope_index=s_idx,
+                open_frontier_ids=eff_open,
+            )
+            if persist and clean_scope is None and self.sqlite_path.exists():
+                self.get_project_tree_store().persist_forest(forest, built_gen=self._store_gen)
+                self._tree_orphan_writes = 0
+                self._tree_full_rebuild_needed = False
+            self._tree_forest_cache[cache_key] = (self._store_gen, forest)
+            return forest
 
     @staticmethod
     def _extract_inspiration_settlement_ids(
@@ -1009,9 +1213,9 @@ class TrueSpanV41Service:
                     for bi, b in enumerate(self.runtime.store.blocks)
                     if bi < len(ro_for_insp.v_sbs)
                 }
-                forest = build_emergent_project_trees(
-                    self.runtime.store,
-                    self.encode_fn,
+                forest = self.get_or_build_project_forest(
+                    profile_mode="companion",
+                    as_of=as_of,
                     precomputed_sb_vecs=pre_vecs,
                 )
                 for mid in matched_sb_ids:
@@ -1495,6 +1699,7 @@ class TrueSpanV41Service:
                     encode_fn=self.encode_fn,
                     span_assets=span_assets_by_sid or None,
                 )
+                s_idx_after: dict[str, dict[str, str]] | None = None
                 if spans:
                     self._register_spans_in_dedup_index_locked(spans)
                     with self.repo.write_transaction() as scope_conn:
@@ -1502,6 +1707,7 @@ class TrueSpanV41Service:
                         for sp in spans:
                             s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
                         self.repo.write_scope_index(scope_conn, s_idx)
+                        s_idx_after = s_idx
                     self.runtime.next_msg_idx = max(
                         self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
                     )
@@ -1513,6 +1719,10 @@ class TrueSpanV41Service:
                     self.runtime,
                     sync_store=False,
                     touched_sessions=sessions_in_batch,
+                )
+                self.bump_tree_gen(
+                    new_sb_ids=commit_res["touched_ids"],
+                    scope_index=s_idx_after,
                 )
 
                 insp_settlement = self._settle_inline_inspirations(inline_proposal, payload)
@@ -1608,6 +1818,7 @@ class TrueSpanV41Service:
                 tenant_isolation=self.tenant_isolation,
             )
             self._invalidate_span_dedup_index_locked()
+            self.bump_tree_gen(force_full_invalidate=True)
             return res
 
     @staticmethod
@@ -1926,6 +2137,7 @@ class TrueSpanV41Service:
                 sync_store=False,
                 touched_sessions=(),
             )
+            self.bump_tree_gen(force_full_invalidate=True)
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
             return {

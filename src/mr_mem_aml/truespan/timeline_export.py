@@ -13,7 +13,6 @@ from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.colocated_redaction import build_colocated_span_redactor
 from mr_mem_aml.truespan.contract import FORGET_DIRECTIVE_GUARD_RE as _FORGET_DIRECTIVE_GUARD_RE
 from mr_mem_aml.truespan.engine import TrueSpanStore
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.stretch import SQLiteStretchStore, build_stretches_from_store
 
 
@@ -204,13 +203,12 @@ svc: Any,
 
         forest = None
         if vis_by_id and (include_project_tree or tree_id_filter):
-            forest = build_emergent_project_trees(
-                store,
-                svc.encode_fn,
+            forest = svc.get_or_build_project_forest(
+                profile_mode="companion",
+                as_of=as_of_raw,
                 precomputed_sb_vecs=pre_vecs,
                 stretches=effective_stretches or None,
                 stretch_links=visible_links or None,
-                as_of=as_of_raw,
             )
 
         seed_ids: set[str] = set()
