@@ -167,10 +167,6 @@ def derive_four_slots(
         if blk is None or blk.lifecycle != "active" or blk.forgets:
             continue
         br_state, _ = parse_branch_state(blk.facets)
-        if br_state == "tentative":
-            tentative.append(gid)
-            continue
-
         active_refuters = tuple(
             sorted(
                 (
@@ -224,6 +220,10 @@ def derive_four_slots(
             continue
 
         if active_updaters:
+            continue
+
+        if br_state == "tentative":
+            tentative.append(gid)
             continue
 
         if blk.standing or (gid in folded_closed_heads and gid not in open_set):

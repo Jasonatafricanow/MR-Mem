@@ -1491,3 +1491,149 @@ def test_pt5_http_tree_mount_auth_abstract_only_redaction_and_prefix_cache(
         assert len(res_mcp["cache_aligned_blocks"]) == 4
     finally:
         backend.close()
+
+
+def test_pt5_tentative_draft_promotion_and_refutation_lifecycle(tmp_path: Path) -> None:
+    """Tentative `br:t:*` drafts move to `contracts` on `updates` promotion and to `scars`
+    on `contradicts` rejection, exiting `tentative_sb_ids` in both cases."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "tent_lifecycle.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+    )
+    try:
+        r_a = svc.add(
+            {
+                "scope": "work:wb",
+                "session_id": "s_sub_a",
+                "source_kind": "tool_log",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-05T10:00:00Z",
+                        "source_kind": "tool_log",
+                        "content": "src/workdesk/memory_bridge.py 草案A：准备放行 br:t 控制标签",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "src/workdesk/memory_bridge.py 草案A：准备放行 br:t 控制标签",
+                            "facets": ["工程避坑", "br:t:runa"],
+                        }
+                    ],
+                },
+            }
+        )
+        r_b = svc.add(
+            {
+                "scope": "work:wb",
+                "session_id": "s_sub_b",
+                "source_kind": "tool_log",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-05T10:05:00Z",
+                        "source_kind": "tool_log",
+                        "content": "src/workdesk/http_api.py 草案B：打算同步阻塞等待 MR-Mem",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "src/workdesk/http_api.py 草案B：打算同步阻塞等待 MR-Mem",
+                            "facets": ["工程避坑", "br:t:runb"],
+                        }
+                    ],
+                },
+            }
+        )
+        sb_a = r_a["touched_ids"][0]
+        sb_b = r_b["touched_ids"][0]
+
+        # Promote draft A into trunk contract via user_authored + updates
+        ok_txt = "src/workdesk/memory_bridge.py 验收契约：放行 br:t/br:x 控制标签"
+        r_ok = svc.add(
+            {
+                "scope": "work:wb",
+                "session_id": "s_owner_ok",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-05T10:10:00Z",
+                        "source_kind": "user_authored",
+                        "content": ok_txt,
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "updates",
+                            "target_id": sb_a,
+                            "updates": [sb_a],
+                            "anchors": ["user"],
+                            "text": ok_txt,
+                            "facets": ["验收契约"],
+                            "standing": True,
+                        }
+                    ],
+                },
+            }
+        )
+        sb_ok = r_ok["touched_ids"][0]
+
+        # Reject draft B via contradicts -> automatically surfaces as a scar!
+        rej_txt = "src/workdesk/http_api.py 打回：MR-Mem 离线时必须软降级绝不阻塞派单"
+        svc.add(
+            {
+                "scope": "work:wb",
+                "session_id": "s_rev_rej",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-05T10:15:00Z",
+                        "source_kind": "user_authored",
+                        "content": rej_txt,
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "contradicts",
+                            "target_id": sb_b,
+                            "contradicts": [sb_b],
+                            "anchors": ["user"],
+                            "text": rej_txt,
+                            "facets": ["审单避坑"],
+                        }
+                    ],
+                },
+            }
+        )
+
+        mount = svc.tree_mount(
+            {
+                "scope": "work:wb",
+                "profile_mode": "work",
+                "include_tentative_run_id": "runa",
+            }
+        )
+        assert mount["matched"] is True
+        contract_ids = {c["global_id"] for c in mount["trunk_contracts"]}
+        assert sb_ok in contract_ids
+        assert not mount["tentative_drafts"]
+        scar_falsified = {s["falsified_sb_id"] for s in mount["module_guardrails"]["scars"]}
+        assert sb_b in scar_falsified
+    finally:
+        svc.close()
