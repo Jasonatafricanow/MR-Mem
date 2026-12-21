@@ -35,6 +35,7 @@ from mr_mem_aml.runtime import MemoryRuntime
 from mr_mem_aml.server import RuntimeHost
 from mr_mem_aml.source_store import AmlSourceStore, user_scope
 from mr_mem_aml.telemetry import collect_structural_telemetry
+from tests.conftest import FakeClock as _FakeClock
 
 _NEW = re.compile(r"\nNEW[:：]\n")
 _SBS = re.compile(r"\nSBS[:：]\n")
@@ -86,18 +87,6 @@ class _OfflineCompilerBackend:
             + json.dumps(sbs, ensure_ascii=False)
             + f"\nSTOP: M{messages[-1].group(1)}"
         )
-
-
-class _FakeClock:
-    def __init__(self, start: datetime) -> None:
-        self.current = start
-
-    def now(self) -> datetime:
-        return self.current
-
-    def advance(self, seconds: int) -> datetime:
-        self.current = self.current + timedelta(seconds=seconds)
-        return self.current
 
 
 class _AllowAllAuthorizer:

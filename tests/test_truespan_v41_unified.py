@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import json
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
@@ -38,13 +36,7 @@ from mr_mem_aml.truespan import (
     parse_and_lock_window,
     presegment_messages,
 )
-
-
-def _run_mcp_stdio(server: MrMemMcpServer, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    stdin = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + "\n")
-    stdout = io.StringIO()
-    assert server.serve_stdio(stdin, stdout) == 0
-    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+from tests.conftest import run_mcp_stdio as _run_mcp_stdio
 
 
 def test_compile_profile_default_legacy_and_v41_atomic_16_span_ceiling() -> None:

@@ -28,8 +28,6 @@ import json
 import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -55,42 +53,15 @@ from mr_mem_aml.truespan.tenant_pool import (
     tenant_dir,
     tenant_sqlite_path,
 )
-
-
-def _http_req(
-    port: int,
-    method: str,
-    path: str,
-    body: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    req_headers = {"Accept": "application/json", **(headers or {})}
-    if data is not None:
-        req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=method,
-        headers=req_headers,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
-
-
-def _start_v43_server(
-    cfg: RuntimeConfig,
-    *,
-    service: object | None = None,
-) -> tuple[object, object, threading.Thread, int]:
-    server, svc = build_truespan_v41_server(cfg, service=service)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, svc, thread, port
+from tests.conftest import (
+    http_req as _http_req,
+)
+from tests.conftest import (
+    start_truespan_server as _start_v43_server,
+)
+from tests.conftest import (
+    stop_truespan_server as _stop_v43_server,
+)
 
 
 def _syn_sk(*parts: str) -> str:
@@ -106,13 +77,6 @@ def _syn_ghp(body: str) -> str:
 def _syn_jwt(header_suffix: str, payload_suffix: str, signature: str) -> str:
     """Assemble a synthetic JWT test fixture at runtime."""
     return ".".join(("ey" + "J" + header_suffix, "ey" + "J" + payload_suffix, signature))
-
-
-def _stop_v43_server(server: Any, svc: Any, thread: threading.Thread) -> None:
-    server.shutdown()
-    server.server_close()
-    svc.close()
-    thread.join(5)
 
 
 # ---------------------------------------------------------------------------

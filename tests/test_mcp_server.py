@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import threading
 from pathlib import Path
@@ -11,14 +10,7 @@ from mr_mem.mcp_server import MrMemMcpServer, _EmbeddedBackend, _RemoteBackend
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import MemoryRuntime
 from mr_mem_aml.server import RuntimeHost, build_server
-
-
-def _run_stdio(server: MrMemMcpServer, messages: list[dict]) -> list[dict]:
-    stdin = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + "\n")
-    stdout = io.StringIO()
-    rc = server.serve_stdio(stdin, stdout)
-    assert rc == 0
-    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+from tests.conftest import run_mcp_stdio as _run_stdio
 
 
 def test_mcp_embedded_zero_key_chinese_lock_and_purge_gate(tmp_path: Path, monkeypatch) -> None:

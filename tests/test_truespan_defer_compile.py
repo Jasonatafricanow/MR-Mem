@@ -6,8 +6,6 @@ import json
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +13,16 @@ import numpy as np
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.decision_filter import GeminiDecisionConfig
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
+from tests.conftest import (
+    http_post_url as _http_post,
+)
+from tests.conftest import (
+    start_truespan_server,
+    stop_truespan_server,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,30 +40,6 @@ def _hash_encode(texts: list[str], dim: int = 64) -> np.ndarray:
         if norm > 1e-9:
             out[idx] /= norm
     return out
-
-
-def _http_post(
-    url: str,
-    payload: dict[str, Any],
-    *,
-    token: str = "dev-tok",
-    timeout: float = 10.0,
-) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def _make_valid_compiler_output(span_ids: list[str], summary_text: str) -> str:
@@ -120,11 +100,8 @@ def test_defer_compile_fast_persist_under_blocking_compiler_and_immediate_sessio
         engine_mode="truespan_v41",
         auth_token_env="TEST_DEFER_TOK",
     )
-    httpd, _ = build_truespan_v41_server(cfg, service=svc)
-    port = httpd.server_address[1]
+    httpd, _, srv_thread, port = start_truespan_server(cfg, service=svc)
     base = f"http://127.0.0.1:{port}"
-    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    srv_thread.start()
 
     try:
         msgs = [
@@ -234,9 +211,7 @@ def test_defer_compile_fast_persist_under_blocking_compiler_and_immediate_sessio
             reloaded.close()
     finally:
         gate.set()
-        httpd.shutdown()
-        httpd.server_close()
-        svc.close()
+        stop_truespan_server(httpd, svc, srv_thread)
 
 
 def test_defer_compile_does_not_block_behind_foreground_online_compile(tmp_path: Path) -> None:
@@ -428,10 +403,8 @@ def test_tenant_pool_defer_compile_and_invalid_type_rejected(
         tenant_isolation="per_user",
         auth_token_env="TEST_POOL_DEFER_TOK",
     )
-    httpd, _ = build_truespan_v41_server(cfg, service=pool)
-    base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    th = threading.Thread(target=httpd.serve_forever, daemon=True)
-    th.start()
+    httpd, _, th, port = start_truespan_server(cfg, service=pool)
+    base = f"http://127.0.0.1:{port}"
     try:
         st_bad, err_body = _http_post(
             f"{base}/v1/memory/add",
@@ -478,9 +451,7 @@ def test_tenant_pool_defer_compile_and_invalid_type_rejected(
         assert st_ss == 200
         assert len(ss["windows"]) == 1
     finally:
-        httpd.shutdown()
-        httpd.server_close()
-        pool.close()
+        stop_truespan_server(httpd, pool, th)
 
 
 def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocked_compiler(

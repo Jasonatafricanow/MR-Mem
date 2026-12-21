@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
-import threading
-import urllib.request
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -18,8 +14,17 @@ from mr_mem.mcp_server import (
     _TrueSpanV41RemoteBackend,
 )
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan import TrueSpanV41Service
+from tests.conftest import (
+    http_json as _http_json,
+)
+from tests.conftest import (
+    run_mcp_stdio as _run_mcp,
+)
+from tests.conftest import (
+    start_truespan_server,
+    stop_truespan_server,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT_PATH = REPO_ROOT / "scripts" / "container_entrypoint.py"
@@ -31,32 +36,6 @@ def _load_entrypoint():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _http_json(
-    url: str,
-    payload: dict[str, Any] | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    hdrs = {"Accept": "application/json", **(headers or {})}
-    data: bytes | None = None
-    method = "GET"
-    if payload is not None:
-        method = "POST"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        hdrs["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        assert resp.status == 200
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _run_mcp(server: MrMemMcpServer, msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    stdin = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n")
-    stdout = io.StringIO()
-    assert server.serve_stdio(stdin, stdout) == 0
-    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
 
 
 def test_container_entrypoint_loads_truespan_v41_env_before_api_key_checks(tmp_path: Path) -> None:
@@ -129,11 +108,8 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
             "personal:*": "companion",
         },
     )
-    server, svc = build_truespan_v41_server(cfg)
-    port = server.server_address[1]
+    server, svc, th, port = start_truespan_server(cfg)
     base_url = f"http://127.0.0.1:{port}"
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
     try:
         health = _http_json(f"{base_url}/health")
         assert health["status"] == "ok"
@@ -280,9 +256,7 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
         sleep_body = json.loads(replies[2]["result"]["content"][0]["text"])
         assert sleep_body["healthy"] is True
     finally:
-        server.shutdown()
-        server.server_close()
-        svc.close()
+        stop_truespan_server(server, svc, th)
 
     # 7. Restart hydration: crash-idempotent window_sha256 still deduplicates after reload
     restarted = TrueSpanV41Service(

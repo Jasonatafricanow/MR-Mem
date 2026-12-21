@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import json
-import threading
-import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.contract import CompiledSB
 from mr_mem_aml.truespan.engine import TrueSpanStore
 from mr_mem_aml.truespan.project_tree import ProjectTreeConfig, build_emergent_project_trees
@@ -22,6 +17,13 @@ from mr_mem_aml.truespan.security import AuditLedger
 from mr_mem_aml.truespan.segmenter import Span
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.stretch import SQLiteStretchStore, Stretch, StretchLink
+from tests.conftest import (
+    http_post as _http_post,
+)
+from tests.conftest import (
+    start_truespan_server,
+    stop_truespan_server,
+)
 
 
 def _make_encoder(dim: int = 48):
@@ -91,26 +93,6 @@ def _ingest_sb(
         updates=list(updates or []),
     )
     return store.ingest_window([sp], [cb])[0]
-
-
-def _http_post(
-    port: int, path: str, body: dict[str, Any], token: str
-) -> tuple[int, dict[str, Any]]:
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        return exc.code, json.loads(raw) if raw else {"error": exc.code}
 
 
 def test_cross_session_bridge_fuses_project_tree_while_analogy_never_merges_projects() -> None:
@@ -386,10 +368,7 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
         engine_mode="truespan_v41",
         compile_profile="work",
     )
-    server, _ = build_truespan_v41_server(cfg, service=svc)
-    port = server.server_address[1]
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
+    server, _, th, port = start_truespan_server(cfg, service=svc)
     try:
         # Ingest 2 causally linked work SBs (with commit SHA, line number, and secret to scrub)
         r1 = svc.add(
@@ -561,7 +540,7 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
                 "include_project_tree": True,
                 "expand_hops": 1,
             },
-            full_tok,
+            token=full_tok,
         )
         assert st == 200, body
         got_ids = [b["global_id"] for b in body["blocks"]]
@@ -587,7 +566,7 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
                 "sb_ids": [n1, n2],
                 "as_of": "2026-12-18T12:00:00Z",
             },
-            full_tok,
+            token=full_tok,
         )
         assert st_past == 200
         assert [b["global_id"] for b in body_past["blocks"]] == [n1]
@@ -603,7 +582,7 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
             port,
             "/v1/memory/export_timeline",
             {"user_id": "work:wb1", "sb_ids": [n1], "include_spans": True},
-            abs_tok,
+            token=abs_tok,
         )
         assert st_abs == 200
         assert body_abs["read_tier"] == "abstract_only"
@@ -615,14 +594,12 @@ def test_http_export_timeline_exact_sb_ids_stretches_spans_as_of_and_abstract_on
             port,
             "/v1/memory/export_timeline",
             {"user_id": "work:wb1", "sb_ids": [n1]},
-            other_tok,
+            token=other_tok,
         )
         assert st_forb == 403
         assert audit_ledger.verify_chain()[0] is True
     finally:
-        server.shutdown()
-        server.server_close()
-        svc.close()
+        stop_truespan_server(server, svc, th)
         audit_ledger.close()
 
 

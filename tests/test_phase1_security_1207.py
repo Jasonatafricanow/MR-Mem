@@ -18,8 +18,6 @@ import hashlib
 import json
 import sqlite3
 import threading
-import urllib.error
-import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -33,25 +31,8 @@ from mr_mem_aml.redaction import infer_trust_zone, sanitize_log_text
 from mr_mem_aml.runtime import MemoryRuntime
 from mr_mem_aml.server import RuntimeHost, build_server
 from mr_mem_aml.source_store import user_scope
+from tests.conftest import http_post as _http_post
 from tests.test_nb_compiler import FakeBackend
-
-
-def _http_post(
-    port: int, path: str, body: dict, headers: dict[str, str] | None = None
-) -> tuple[int, dict]:
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method="POST",
-        headers={"Content-Type": "application/json", **(headers or {})},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
-
 
 # ---------------------------------------------------------------------------
 # 1. Ingest redaction, ptr['own'] zero-shift alignment, & reject_on_secret

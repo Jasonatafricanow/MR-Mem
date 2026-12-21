@@ -5,15 +5,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-import threading
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_FALLBACK,
     ADMISSION_PATH_FAST,
@@ -33,25 +30,8 @@ from mr_mem_aml.truespan.body_proposal import (
 from mr_mem_aml.truespan.contract import lint_sb_text
 from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 from mr_mem_aml.truespan.service import TrueSpanV41Service
-
-
-def _http_json(
-    url: str,
-    payload: dict[str, Any] | None = None,
-    *,
-    headers: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    hdrs = {"Accept": "application/json", **(headers or {})}
-    data: bytes | None = None
-    method = "GET"
-    if payload is not None:
-        method = "POST"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        hdrs["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        assert resp.status == 200
-        return json.loads(resp.read().decode("utf-8"))
+from tests.conftest import http_json as _http_json
+from tests.conftest import start_truespan_server, stop_truespan_server
 
 
 def test_piggyback_instruction_under_350_tokens_and_static_prefix_cache_stable() -> None:
@@ -907,11 +887,8 @@ def test_http_v1_memory_inline_proposal_fast_path_and_preturn_context(tmp_path: 
         sqlite_path=str(db_path),
         compile_profile="work",
     )
-    server, _ = build_truespan_v41_server(cfg, service=svc)
-    port = server.server_address[1]
+    server, _, th, port = start_truespan_server(cfg, service=svc)
     base_url = f"http://127.0.0.1:{port}"
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
     try:
         # Turn 1 pre-turn on empty store still returns <350-token piggyback instruction
         pre1 = _http_json(
@@ -986,9 +963,7 @@ def test_http_v1_memory_inline_proposal_fast_path_and_preturn_context(tmp_path: 
         assert health["proposal_telemetry"]["body_inline_zero_llm"] == 1
         assert health["proposal_telemetry"]["compiler_llm_calls"] == 0
     finally:
-        server.shutdown()
-        server.server_close()
-        svc.close()
+        stop_truespan_server(server, svc, th)
 
 
 def _build_wave7_16_step_self_contained_stream() -> list[dict[str, Any]]:

@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import io
 import json
 import re
-import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -19,41 +14,19 @@ from mr_mem.mcp_server import (
     _TrueSpanV41RemoteBackend,
 )
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.security import ForbiddenRequest, InvalidRequest
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
-
-
-def _http_req(
-    port: int,
-    method: str,
-    path: str,
-    body: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    req_headers = {"Accept": "application/json", **(headers or {})}
-    if data is not None:
-        req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=method,
-        headers=req_headers,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
-
-
-def _run_mcp(server: MrMemMcpServer, msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    stdin = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n")
-    stdout = io.StringIO()
-    assert server.serve_stdio(stdin, stdout) == 0
-    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+from tests.conftest import (
+    http_req as _http_req,
+)
+from tests.conftest import (
+    run_mcp_stdio as _run_mcp,
+)
+from tests.conftest import (
+    start_truespan_server,
+    stop_truespan_server,
+)
 
 
 def test_session_search_recalls_noop_and_orphan_spans_across_modes_and_merges_context(
@@ -587,11 +560,8 @@ def test_session_search_abstract_only_403_scoped_auth_per_user_and_mcp_dual_mode
         tenant_isolation="per_user",
         scoped_tokens_env="MR_MEM_SCOPED_TOKENS_JSON",
     )
-    server, _ = build_truespan_v41_server(cfg, service=pool)
-    port = server.server_address[1]
+    server, _, th, port = start_truespan_server(cfg, service=pool)
     base_url = f"http://127.0.0.1:{port}"
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
     try:
         # Direct service-level abstract_only raises ForbiddenRequest (PermissionError)
         with pytest.raises(ForbiddenRequest):
@@ -714,10 +684,7 @@ def test_session_search_abstract_only_403_scoped_auth_per_user_and_mcp_dual_mode
         assert chain_ok is True, err
         assert entries >= 4
     finally:
-        server.shutdown()
-        server.server_close()
-        pool.close()
-        th.join(5)
+        stop_truespan_server(server, pool, th)
 
     # 6) Embedded MCP mode roundtrip for memory_session_search
     emb_backend = _TrueSpanV41EmbeddedBackend(

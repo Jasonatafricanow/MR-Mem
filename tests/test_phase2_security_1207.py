@@ -15,9 +15,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-import threading
-import urllib.error
-import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -42,8 +39,10 @@ from mr_mem_aml.redaction import (
     scrub_ingest_text,
 )
 from mr_mem_aml.runtime import MemoryRuntime
-from mr_mem_aml.server import RuntimeHost, build_server
+from mr_mem_aml.server import RuntimeHost
 from mr_mem_aml.source_store import NAMESPACE, user_scope
+from tests.conftest import http_req as _http_req
+from tests.conftest import start_runtime_server as _start_server
 from tests.test_nb_compiler import FakeBackend
 
 
@@ -65,34 +64,6 @@ class _DeterministicEmbedding:
 
     def embed_many(self, texts: list[str]) -> list[tuple[float, ...]]:
         return [self.embed(t) for t in texts]
-
-
-def _http_req(
-    port: int,
-    method: str,
-    path: str,
-    body: dict | None = None,
-    headers: dict[str, str] | None = None,
-) -> tuple[int, dict]:
-    data = (
-        json.dumps(body, ensure_ascii=False).encode("utf-8")
-        if body is not None
-        else None
-    )
-    req_headers = dict(headers or {})
-    if data is not None:
-        req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=method,
-        headers=req_headers,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def _make_memory(
@@ -125,17 +96,6 @@ def _make_memory(
         ),
         attributes=attributes,
     )
-
-
-def _start_server(
-    host: RuntimeHost,
-    cfg: RuntimeConfig,
-) -> tuple[object, threading.Thread, int]:
-    server = build_server(cfg, host)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread, port
 
 
 # ---------------------------------------------------------------------------

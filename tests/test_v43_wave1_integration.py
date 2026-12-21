@@ -8,8 +8,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -17,34 +15,17 @@ from typing import Any
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.security import PrivacyPolicy
 from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool, tenant_sqlite_path
-
-
-def _http_req(
-    port: int,
-    method: str,
-    path: str,
-    body: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    url = f"http://127.0.0.1:{port}{path}"
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    req_headers = {"Content-Type": "application/json"}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            parsed = {"raw": raw}
-        return exc.code, parsed
+from tests.conftest import (
+    http_req as _http_req,
+)
+from tests.conftest import (
+    start_truespan_server,
+)
+from tests.conftest import (
+    stop_truespan_server as _stop_server,
+)
 
 
 def _start_server(
@@ -80,18 +61,8 @@ def _start_server(
         engine_mode="truespan_v41",
         tenant_isolation=tenant_isolation,
     )
-    server, svc = build_truespan_v41_server(cfg, service=pool)
-    port = server.server_address[1]
-    th = threading.Thread(target=server.serve_forever, daemon=True)
-    th.start()
+    server, svc, th, port = start_truespan_server(cfg, service=pool)
     return server, svc, th, port, data_dir
-
-
-def _stop_server(server: Any, svc: TenantTrueSpanPool, th: threading.Thread) -> None:
-    server.shutdown()
-    server.server_close()
-    svc.close()
-    th.join(timeout=5)
 
 
 def _valid_proposal_tag(summary_text: str, *, facets: list[str] | None = None) -> str:

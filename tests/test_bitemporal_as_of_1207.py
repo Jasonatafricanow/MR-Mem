@@ -38,21 +38,11 @@ from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.runtime import InvalidRequest, MemoryRuntime
 from mr_mem_aml.server import RuntimeHost, build_server
+from tests.conftest import FakeClock as _MutableClock
 
 
 def _ts(dt: datetime) -> int:
     return int(dt.timestamp() * 1000)
-
-
-class _MutableClock:
-    def __init__(self, current: datetime) -> None:
-        self._current = current
-
-    def set(self, current: datetime) -> None:
-        self._current = current
-
-    def now(self) -> datetime:
-        return self._current
 
 
 class _ScriptedBitemporalBackend:
