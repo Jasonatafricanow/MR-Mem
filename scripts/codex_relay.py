@@ -24,7 +24,7 @@ CODEX_CANDIDATES = [
         r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0"
         r"\app\resources\codex.exe"
     ),
-    r"C:\Users\Temp\AppData\Roaming\npm\codex.cmd",
+    str(Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "npm/codex.cmd"),
 ]
 MODEL = os.environ.get("CODEX_MODEL", "gpt-6.1-terra")
 EFFORT = os.environ.get("CODEX_EFFORT", "low")

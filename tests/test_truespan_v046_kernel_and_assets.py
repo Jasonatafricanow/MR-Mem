@@ -847,21 +847,20 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
     assert all(v == 0 for v in svc.repo.verify_integrity().values())
     svc.close()
 
-    # 4. eval_v045_cn_persona_broad.py has zero plaintext key-file fallback
+    # 4. scripts/ has zero plaintext key-file fallback and paid cloud API stays locked by default
     import importlib.util
 
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    for py_file in sorted(scripts_dir.rglob("*.py")):
+        assert "DEFAULT_GEMINI_KEY_FILE" not in py_file.read_text(encoding="utf-8", errors="ignore")
     spec = importlib.util.spec_from_file_location(
-        "eval_v045_cn_persona_broad_mod", scripts_dir / "eval_v045_cn_persona_broad.py"
+        "paid_api_guard_mod", scripts_dir / "_paid_api_guard.py"
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert not hasattr(mod, "DEFAULT_GEMINI_KEY_FILE")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("MRMEM_ALLOW_PAID_SYNC_API", raising=False)
-    with pytest.raises(RuntimeError, match="plaintext local key files are forbidden"):
-        mod.load_gemini_keys()
     with pytest.raises(RuntimeError, match="BLOCKED"):
-        mod.make_encoder("gemini")
+        mod.PaidApiBudgetGuard(label="gemini-embed")
 
