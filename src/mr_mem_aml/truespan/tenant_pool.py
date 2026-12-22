@@ -146,6 +146,7 @@ class TenantTrueSpanPool:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
@@ -249,14 +250,16 @@ class TenantTrueSpanPool:
                 (sleep_llm_model or "custom-sleep-llm") if sleep_llm_fn is not None else None
             )
 
-        if span_dedup_enabled is None:
-            self.span_dedup_enabled: bool = parse_env_bool(
-                os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
-                default=True,
-                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
-            )
-        else:
-            self.span_dedup_enabled = bool(span_dedup_enabled)
+        self.offline_structural_sleep: bool = (
+            bool(offline_structural_sleep)
+            if offline_structural_sleep is not None
+            else parse_env_bool(os.environ.get("MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP"), default=False, name="MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP")
+        )
+        self.span_dedup_enabled: bool = (
+            bool(span_dedup_enabled)
+            if span_dedup_enabled is not None
+            else parse_env_bool(os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"), default=True, name="MR_MEM_TRUESPAN_SPAN_DEDUP")
+        )
 
         # Top-level shared audit ledger
         self._owns_audit = False
@@ -298,23 +301,14 @@ class TenantTrueSpanPool:
             self.sqlite_path: Path | None = shared_db
             self._shared_service = TrueSpanV41Service(
                 sqlite_path=shared_db,
-                compile_profile=self.default_compile_profile,
-                scope_compile_profiles=self.scope_compile_profiles,
-                encode_fn=self.encode_fn,
-                encoder_id=self.encoder_id,
-                vector_dim=self.vector_dim,
-                compile_fn=self.compile_fn,
-                compiler_model=self.compiler_model,
-                add_fallback_mode=self.add_fallback_mode,
-                sleep_llm_fn=self.sleep_llm_fn,
-                sleep_llm_model=self.sleep_llm_model,
-                span_dedup_enabled=self.span_dedup_enabled,
-                canonical_facets=self.canonical_facets,
-                max_open_frontier_spans=self.max_open_frontier_spans,
-                max_spans_per_sb=self.max_spans_per_sb,
-                privacy=self.privacy,
-                audit_ledger=self.audit,
-                tenant_isolation="shared",
+                compile_profile=self.default_compile_profile, scope_compile_profiles=self.scope_compile_profiles,
+                encode_fn=self.encode_fn, encoder_id=self.encoder_id, vector_dim=self.vector_dim,
+                compile_fn=self.compile_fn, compiler_model=self.compiler_model,
+                add_fallback_mode=self.add_fallback_mode, sleep_llm_fn=self.sleep_llm_fn,
+                sleep_llm_model=self.sleep_llm_model, offline_structural_sleep=self.offline_structural_sleep,
+                span_dedup_enabled=self.span_dedup_enabled, canonical_facets=self.canonical_facets,
+                max_open_frontier_spans=self.max_open_frontier_spans, max_spans_per_sb=self.max_spans_per_sb,
+                privacy=self.privacy, audit_ledger=self.audit, tenant_isolation="shared",
                 decision_filter=self.decision_filter,
             )
         else:
@@ -340,6 +334,7 @@ class TenantTrueSpanPool:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
@@ -349,17 +344,11 @@ class TenantTrueSpanPool:
         src = os.environ if env is None else env
         opts = TrueSpanRuntimeOptions.from_env(
             src,
-            data_dir=data_dir,
-            compile_profile=compile_profile,
-            scope_compile_profiles=scope_compile_profiles,
-            encode_fn=encode_fn,
-            compile_fn=compile_fn,
-            add_fallback_mode=add_fallback_mode,
-            sleep_llm_fn=sleep_llm_fn,
-            sleep_llm_model=sleep_llm_model,
-            span_dedup_enabled=span_dedup_enabled,
-            privacy=privacy,
-            decision_filter=decision_filter,
+            data_dir=data_dir, compile_profile=compile_profile, scope_compile_profiles=scope_compile_profiles,
+            encode_fn=encode_fn, compile_fn=compile_fn, add_fallback_mode=add_fallback_mode,
+            sleep_llm_fn=sleep_llm_fn, sleep_llm_model=sleep_llm_model,
+            offline_structural_sleep=offline_structural_sleep, span_dedup_enabled=span_dedup_enabled,
+            privacy=privacy, decision_filter=decision_filter,
         )
         env_iso = (src.get("MR_MEM_TENANT_ISOLATION") or "").strip().lower()
         if tenant_isolation is not None:
@@ -400,23 +389,14 @@ class TenantTrueSpanPool:
             set_secure_permissions(tdir, is_dir=True)
         return TrueSpanV41Service(
             sqlite_path=db_path,
-            compile_profile=self.default_compile_profile,
-            scope_compile_profiles=self.scope_compile_profiles,
-            encode_fn=self.encode_fn,
-            encoder_id=self.encoder_id,
-            vector_dim=self.vector_dim,
-            compile_fn=self.compile_fn,
-            compiler_model=self.compiler_model,
-            add_fallback_mode=self.add_fallback_mode,
-            sleep_llm_fn=self.sleep_llm_fn,
-            sleep_llm_model=self.sleep_llm_model,
-            span_dedup_enabled=self.span_dedup_enabled,
-            canonical_facets=self.canonical_facets,
-            max_open_frontier_spans=self.max_open_frontier_spans,
-            max_spans_per_sb=self.max_spans_per_sb,
-            privacy=self.privacy,
-            audit_ledger=None,
-            tenant_isolation="per_user",
+            compile_profile=self.default_compile_profile, scope_compile_profiles=self.scope_compile_profiles,
+            encode_fn=self.encode_fn, encoder_id=self.encoder_id, vector_dim=self.vector_dim,
+            compile_fn=self.compile_fn, compiler_model=self.compiler_model,
+            add_fallback_mode=self.add_fallback_mode, sleep_llm_fn=self.sleep_llm_fn,
+            sleep_llm_model=self.sleep_llm_model, offline_structural_sleep=self.offline_structural_sleep,
+            span_dedup_enabled=self.span_dedup_enabled, canonical_facets=self.canonical_facets,
+            max_open_frontier_spans=self.max_open_frontier_spans, max_spans_per_sb=self.max_spans_per_sb,
+            privacy=self.privacy, audit_ledger=None, tenant_isolation="per_user",
             decision_filter=self.decision_filter,
         )
 

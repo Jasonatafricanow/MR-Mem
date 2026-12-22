@@ -1,51 +1,10 @@
-"""Gen-2 `Line -> Stretch` Cognitive Projection, Dynamic-Banned 4-Slot Cards & Sleep Pairwise Linking (`exp/v43`).
+"""Gen-2 `Line -> Stretch` Cognitive Projection, Dynamic-Banned 4-Slot Cards & Sleep Pairwise Linking.
 
-Gen-1 (`mr_mem_aml`, `10-31` Stretch & `11-08` Precision Layered Readout) -> Gen-2 Mapping
-==========================================================================================
-(Full audit with line citations in `docs/EXP_V43_STRETCH_NOTES.md`.)
-
-1. **Deterministic Graph Stretch Cutting (`build_stretches_from_store`)** replaces Gen-1's
-   window-time LLM stretch splitter (`compiler.py:922`, `moves.py:2293`):
-   - Pre-folds pure state-revision chains (`updates`) onto their active visible terminal SB
-     while retaining `revises_sb_ids` provenance (preventing 3 parameter tweaks from becoming
-     a fake 3-step reasoning chain).
-   - Cuts on the transitively-reduced active `after` (+ optional high-confidence same-domain
-     Stage D time-cone) DAG whenever `out_degree > 1` or `in_degree > 1`, yielding maximal
-     unbranched chains `[head_sb_id .. tail_sb_id]` (`len >= 2`) with zero arbitrary char caps.
-   - Preserves Gen-1's morning/evening terminator (`is_closed=False` for `OPEN_FRONTIER` /
-     unfinished session tails -> never prematurely summarized) and Gen-1's standalone rule
-     (`Unit-Stretch`, `len == 1`, directly reuses `SB.text` with 0 summary LLM calls; static
-     `standing=True` or non-process short facts get `is_process_bearing=False`).
-   - Enforces strict bitemporal bounds (`occurred_start=min(occ)`, `occurred_end=max(occ)`,
-     `known_at=max(member.known_at)`): under any `as_of`, stretches with `known_at > as_of`
-     hide their summaries and fall back to visible prefix SBs (`0` future synthesis leak).
-
-2. **Three Incremental Derived SQLite WAL Tables (`SQLiteStretchStore`)** leave all existing
-   `v4.1.1` tables in `storage_sqlite.py` untouched (`0` schema diff):
-   - `stretches`: idempotently keyed by `stretch_sha256 UNIQUE`.
-   - `stretch_links`: verified `SURFACE2_ANALOGY` & `CROSS_SESSION_BRIDGE` edges with
-     `derived_known_at = max(A.known_at, B.known_at)`.
-   - `rejected_stretch_pairs`: permanent unique rejection ledger (`pair_sha256 PRIMARY KEY`)
-     preventing re-submission of rejected pairs across incremental sleep cycles.
-
-3. **Dual-Artifact Slow-Path Extraction + Deep-Sleep Pairwise Verification**:
-   - Closed multi-SB stretches receive a frozen 1-2 sentence `stretch_summary`; all
-     `is_process_bearing=True` closed stretches receive a `StretchStructureCard` (`arc_type`,
-     `operator_tags`, and 4 pure relational slots `slot_expectation / slot_rupture /
-     slot_diagnosis / slot_operator`).
-   - `lint_structure_card` uses corpus `SaturatedBM25` to auto-extract each stretch's own
-     high-IDF self-anchor entities (`idf >= 5.5` on large corpora, code paths, numbers/dates,
-     facets) with zero hardcoded benchmark vocabularies, enforcing orthogonality to `V_matter`.
-   - `consolidate_sleep_stretches` runs millisecond dual-slot pre-screening (`slot_rupture`
-     AND `slot_operator` simultaneously above threshold, capped at `<= 45` pairs total) before
-     side-by-side batch LLM verification (5-10 pairs/batch, pre-scrubbed via `scrub_egress_text`).
-
-4. **Gen-1 `11-08` Precision Layered Readout** (`line_read.py:2491, 3498, 3524`):
-   - Direct focal SBs (`base_set`, `updated_by` terminals, `contradicts` pairs, `Surface-3`
-     hits, `Open Tail`, and `stretch_links` targets) expand `1:1` bound spans.
-   - Non-focal 1-2 hop DAG / Stage D context steps render via their visible closed
-     `[Stretch S_k | N_head..N_tail]: stretch_summary` + single-line `SB.text`, locally
-     expanding only high-salience sub-spans (`z_sp`) or historical ancestor deref hits.
+1. Deterministic graph stretch cutting (`build_stretches_from_store`) over active `after`/`updates`
+   edges with strict bitemporal `known_at` bounds and `OPEN_FRONTIER` / `Unit-Stretch` preservation.
+2. Three incremental derived SQLite WAL tables (`stretches`, `stretch_links`, `rejected_stretch_pairs`).
+3. Dual-track Stage-D card extraction (LLM or explicit opt-in zero-skeleton `offline_structural=True`)
+   and bounded 2-hop anti-percolation pairwise linking (`SURFACE2_ANALOGY` & `CROSS_SESSION_BRIDGE`).
 """
 
 from __future__ import annotations
@@ -113,285 +72,35 @@ OPERATOR_TAGS: tuple[str, ...] = (
 # Never banned by the dynamic self-anchor linter even on tiny corpora (N < 30).
 _ABSTRACT_ROLE_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "主链",
-        "链路",
-        "表层",
-        "探针",
-        "代理",
-        "信号",
-        "真实",
-        "状态",
-        "守卫",
-        "门禁",
-        "下游",
-        "上游",
-        "消费",
-        "回执",
-        "审计",
-        "对照",
-        "外部",
-        "内部",
-        "独立",
-        "异构",
-        "同源",
-        "约束",
-        "刚性",
-        "硬约",
-        "边界",
-        "前提",
-        "使能",
-        "条件",
-        "外推",
-        "跨层",
-        "重算",
-        "回滚",
-        "裁剪",
-        "静默",
-        "丢弃",
-        "漏报",
-        "拦截",
-        "误判",
-        "失真",
-        "盲区",
-        "假阳",
-        "假阴",
-        "偏离",
-        "背离",
-        "失效",
-        "证伪",
-        "反例",
-        "假设",
-        "预期",
-        "现实",
-        "规则",
-        "机制",
-        "算子",
-        "策略",
-        "阈值",
-        "截断",
-        "放宽",
-        "收紧",
-        "补发",
-        "兜底",
-        "备份",
-        "隔离",
-        "耦合",
-        "级联",
-        "放大",
-        "漂移",
-        "陈旧",
-        "延迟",
-        "竞争",
-        "冲突",
-        "权衡",
-        "局部",
-        "全局",
-        "长期",
-        "短期",
-        "常态",
-        "极端",
-        "异常",
-        "故障",
-        "恢复",
-        "韧性",
-        "根因",
-        "排查",
-        "诊断",
-        "修补",
-        "修复",
-        "核验",
-        "校验",
-        "验证",
-        "监测",
-        "监控",
-        "触发",
-        "覆盖",
-        "依赖",
-        "系统",
-        "流程",
-        "逻辑",
-        "因果",
-        "目标",
-        "组件",
-        "对象",
-        "环节",
-        "实体",
-        "变量",
-        "模型",
-        "框架",
-        "接口",
-        "封装",
-        "抽象",
-        "底座",
-        "证据",
-        "结果",
-        "过程",
-        "输出",
-        "输入",
-        "数据",
-        "记录",
-        "参数",
-        "配置",
-        "能力",
-        "效率",
-        "成本",
-        "风险",
-        "稳定",
-        "一致",
-        "变更",
-        "迁移",
-        "同步",
-        "异步",
-        "重试",
-        "超时",
-        "限流",
-        "队列",
-        "缓存",
-        "任务",
-        "节点",
-        "路径",
-        "结构",
-        "层次",
-        "维度",
-        "行为",
-        "动作",
-        "判断",
-        "决策",
-        "方案",
-        "执行",
-        "反馈",
-        "闭环",
-        "保护",
-        "容错",
-        "降级",
-        "切换",
-        "通道",
-        "双轨",
-        "对账",
-        "复盘",
-        "纠偏",
-        "保留",
-        "删去",
-        "省略",
-        "忽略",
-        "掩盖",
-        "暴露",
-        "揭穿",
-        "锁定",
-        "落地",
-        "建立",
-        "引入",
-        "剥离",
-        "替换",
-        "升级",
-        "重构",
-        "调整",
-        "优化",
-        "增强",
-        "下降",
-        "上升",
-        "恶化",
-        "改善",
-        "导致",
-        "引发",
-        "造成",
-        "避免",
-        "防止",
-        "确保",
-        "确认",
-        "发现",
-        "查明",
-        "识别",
-        "定位",
-        "区分",
-        "分离",
-        "切分",
-        "合并",
-        "叠加",
-        "累积",
-        "扩散",
-        "传播",
-        "吞没",
-        "阻断",
-        "绕过",
-        "穿透",
-        "对齐",
-        "匹配",
-        "不匹",
-        "缺失",
-        "不足",
-        "过高",
-        "过严",
-        "过宽",
-        "过松",
-        "隐性",
-        "显性",
-        "单一",
-        "多重",
-        "跨期",
-        "动态",
-        "静态",
-        "直接",
-        "间接",
-        "强制",
-        "默认",
-        "自动",
-        "人工",
-        "主动",
-        "被动",
-        "真实状态",
-        "表层探针",
-        "守卫门禁",
-        "下游消费端",
-        "独立回执",
-        "主链路",
-        "目标组件",
-        "目标对象",
-        "业务实体",
-        "后台",
-        "进程",
-        "时间",
-        "窗口",
-        "分段",
-        "重播",
-        "增设",
-        "核对",
-        "过滤",
-        "补报",
-        "误报",
-        "漏推",
-        "频控",
-        "落盘",
-        "批次",
-        "转移",
-        "核心",
-        "辅助",
-        "等价",
-        "映射",
-        "防重",
-        "写入",
-        "读取",
-        "调度",
-        "守护",
-        "存活",
-        "健康",
-        "检查",
-        "告警",
-        "指标",
-        "日志",
-        "索引",
-        "缓冲",
-        "周期",
-        "频率",
-        "吞吐",
-        "容量",
-        "配额",
-        "预算",
-        "开销",
-        "体积",
-        "精度",
-        "召回",
-        "纯度",
+        "主链", "链路", "表层", "探针", "代理", "信号", "真实", "状态", "守卫", "门禁",
+        "下游", "上游", "消费", "回执", "审计", "对照", "外部", "内部", "独立", "异构",
+        "同源", "约束", "刚性", "硬约", "边界", "前提", "使能", "条件", "外推", "跨层",
+        "重算", "回滚", "裁剪", "静默", "丢弃", "漏报", "拦截", "误判", "失真", "盲区",
+        "假阳", "假阴", "偏离", "背离", "失效", "证伪", "反例", "假设", "预期", "现实",
+        "规则", "机制", "算子", "策略", "阈值", "截断", "放宽", "收紧", "补发", "兜底",
+        "备份", "隔离", "耦合", "级联", "放大", "漂移", "陈旧", "延迟", "竞争", "冲突",
+        "权衡", "局部", "全局", "长期", "短期", "常态", "极端", "异常", "故障", "恢复",
+        "韧性", "根因", "排查", "诊断", "修补", "修复", "核验", "校验", "验证", "监测",
+        "监控", "触发", "覆盖", "依赖", "系统", "流程", "逻辑", "因果", "目标", "组件",
+        "对象", "环节", "实体", "变量", "模型", "框架", "接口", "封装", "抽象", "底座",
+        "证据", "结果", "过程", "输出", "输入", "数据", "记录", "参数", "配置", "能力",
+        "效率", "成本", "风险", "稳定", "一致", "变更", "迁移", "同步", "异步", "重试",
+        "超时", "限流", "队列", "缓存", "任务", "节点", "路径", "结构", "层次", "维度",
+        "行为", "动作", "判断", "决策", "方案", "执行", "反馈", "闭环", "保护", "容错",
+        "降级", "切换", "通道", "双轨", "对账", "复盘", "纠偏", "保留", "删去", "省略",
+        "忽略", "掩盖", "暴露", "揭穿", "锁定", "落地", "建立", "引入", "剥离", "替换",
+        "升级", "重构", "调整", "优化", "增强", "下降", "上升", "恶化", "改善", "导致",
+        "引发", "造成", "避免", "防止", "确保", "确认", "发现", "查明", "识别", "定位",
+        "区分", "分离", "切分", "合并", "叠加", "累积", "扩散", "传播", "吞没", "阻断",
+        "绕过", "穿透", "对齐", "匹配", "不匹", "缺失", "不足", "过高", "过严", "过宽",
+        "过松", "隐性", "显性", "单一", "多重", "跨期", "动态", "静态", "直接", "间接",
+        "强制", "默认", "自动", "人工", "主动", "被动", "真实状态", "表层探针", "守卫门禁",
+        "下游消费端", "独立回执", "主链路", "目标组件", "目标对象", "业务实体", "后台",
+        "进程", "时间", "窗口", "分段", "重播", "增设", "核对", "过滤", "补报", "误报",
+        "漏推", "频控", "落盘", "批次", "转移", "核心", "辅助", "等价", "映射", "防重",
+        "写入", "读取", "调度", "守护", "存活", "健康", "检查", "告警", "指标", "日志",
+        "索引", "缓冲", "周期", "频率", "吞吐", "容量", "配额", "预算", "开销", "体积",
+        "精度", "召回", "纯度",
     }
 )
 
@@ -1758,6 +1467,115 @@ def _deterministic_fallback_card(
     return sanitize_structure_card(card, banned_terms)
 
 
+_SB_HEADER_OR_ROLE_RE = re.compile(
+    r"\[(?:常驻规则|事件记录|状态更新)[^\]\n]{0,80}\]|(?:用户|助手|系统)\s*[:：]"
+)
+_OFFLINE_OPERATOR_RULES: tuple[tuple[str, str], ...] = (
+    ("SILENT_DROP", r"(?:静默|无报错|看似正常|漏报|吞掉|未触发|空返回|未发出|没收到|漏写|断更)"),
+    ("PROXY_STATE_DIVERGENCE", r"(?:表层|假活|假阳|误判|错位|背离|混计|同名|不等于|并非真实|遮蔽|幻觉)"),
+    ("THRESHOLD_CLIPPING", r"(?:截断|上限|硬编码|越界|过滤|一刀切|样本过少|饱和|封顶)"),
+    ("RESOURCE_CONTENTION", r"(?:过热|打满|强杀|死锁|跨线程|配额|耗尽|限流|显存|带宽|瓶颈|单点故障)"),
+    ("STATE_STALENESS", r"(?:滞后|停留在|未同步|未清理|残留|陈旧|版本冲突|漂移|不同步|未更新)"),
+    ("UNCONDITIONAL_EXTRAPOLATION", r"(?:外推|泛化失真|高估|堆砌|盲目|超前假设|未经验证|局部样本|假定)"),
+    ("INDEPENDENT_RECEIPT_AUDIT", r"(?:复审|独立|门禁|审计|拦截|对账|回执|未获授权|只读|阻断)"),
+    ("ROLLBACK_PRUNING", r"(?:回退|回滚|撤回|停用|暂停|删除|精简|收敛|隔离|放弃)"),
+    ("CORRELATED_FAILURE_DOMAIN", r"(?:共用|连带|宿主级|继承|全局共享|同源|一并|牵连)"),
+    ("ASYMMETRIC_GUARD", r"(?:过严|误伤|白名单|空表|越界拦截|拒绝|只拦)"),
+    ("CASCADE_AMPLIFICATION", r"(?:复利|放大|连环|死循环|反复重启|雪崩)"),
+)
+
+
+def _match_offline_operators(joined: str) -> tuple[list[str], str] | None:
+    """Rank all 11 domain-agnostic operator rules by distinct hit count and assign arc_type."""
+    scored: list[tuple[int, int, str]] = []
+    for r_idx, (tag, pat) in enumerate(_OFFLINE_OPERATOR_RULES):
+        distinct_hits = {m.group(0) for m in re.finditer(pat, joined)}
+        if distinct_hits:
+            scored.append((len(distinct_hits), -r_idx, tag))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    matched_ops = [r[2] for r in scored[:2]]
+    if "SILENT_DROP" in matched_ops or "PROXY_STATE_DIVERGENCE" in matched_ops:
+        arc = "SILENT_BLINDSPOT"
+    elif "ASYMMETRIC_GUARD" in matched_ops:
+        arc = "OVER_STRICT_GUARD"
+    elif "THRESHOLD_CLIPPING" in matched_ops or "RESOURCE_CONTENTION" in matched_ops:
+        arc = "LOCAL_GAIN_GLOBAL_LOSS"
+    elif re.search(r"证伪|推翻|反证|并非|误报|其实不是", joined):
+        arc = "ASSUMPTION_FALSIFIED"
+    else:
+        arc = "DRIFTED_CHAIN"
+    return matched_ops, arc
+
+
+def _offline_structural_card(
+    store: TrueSpanStore,
+    st: Stretch,
+    banned_terms: Sequence[str],
+) -> StretchStructureCard:
+    """Domain-agnostic zero-LLM 4-slot structural extractor with zero template skeletons."""
+    member_texts = [
+        store.block_by_id[mid].text for mid in st.member_sb_ids if mid in store.block_by_id
+    ]
+    if not member_texts or not st.is_process_bearing:
+        return _deterministic_fallback_card(store, st, banned_terms)
+    clean_texts = [
+        t
+        for t in (
+            re.sub(r"\s+", " ", _SB_HEADER_OR_ROLE_RE.sub(" ", raw)).strip()
+            for raw in member_texts
+        )
+        if t
+    ]
+    joined = " ".join(clean_texts)
+    if not joined or not _CJK_PROCESS_CUE_RE.search(joined):
+        return _deterministic_fallback_card(store, st, banned_terms)
+    matched = _match_offline_operators(joined)
+    clauses = [c.strip() for c in re.split(r"[。；;！!？?\n|]+", joined) if len(c.strip()) >= 12]
+    if matched is None or len(clauses) < 2:
+        return _deterministic_fallback_card(store, st, banned_terms)
+    matched_ops, arc = matched
+    summary = st.stretch_summary or (
+        member_texts[0] if len(member_texts) == 1 else f"{member_texts[0]} → {member_texts[-1]}"
+    )
+    exp_c = clauses[0][:96]
+    rup_c = next(
+        (c[:96] for c in clauses if re.search(r"(?:但|却|结果|导致|报错|失败|漏|误|冲突|阻塞|卡在|缺失|反证|超时|异常)", c)),
+        clauses[1][:96],
+    )
+    dia_c = next(
+        (c[:96] for c in clauses if re.search(r"(?:排查|核查|实测|复审|发现|根因|真因|对比|验证|定位|查明|查清|原因|核对|测试)", c) and c[:96] != exp_c),
+        clauses[min(len(clauses) - 1, max(1, len(clauses) // 2))][:96],
+    )
+    op_c = next(
+        (c[:96] for c in reversed(clauses) if re.search(r"(?:改为|修复|确立|保留|暂停|回退|采用|定为|隔离|补齐|原则|切回|收口)", c) and c[:96] != rup_c),
+        clauses[-1][:96],
+    )
+    if not rup_c or not op_c or rup_c == op_c:
+        return _deterministic_fallback_card(store, st, banned_terms)
+    clean_card = sanitize_structure_card(
+        StretchStructureCard(
+            stretch_id=st.stretch_id,
+            stretch_summary=summary,
+            arc_type=arc,
+            operator_tags=matched_ops,
+            slot_expectation=exp_c,
+            slot_rupture=rup_c,
+            slot_diagnosis=dia_c,
+            slot_operator=op_c,
+        ),
+        banned_terms,
+    )
+    if (
+        lint_structure_card(clean_card, banned_terms)
+        or len(clean_card.slot_rupture.strip()) < 10
+        or len(clean_card.slot_operator.strip()) < 10
+    ):
+        return _deterministic_fallback_card(store, st, banned_terms)
+    return clean_card
+
+
 def extract_stretch_cards(
     store: TrueSpanStore,
     stretches: list[Stretch],
@@ -1768,6 +1586,7 @@ def extract_stretch_cards(
     max_workers: int = 1,
     idf_threshold: float = 5.5,
     max_lint_retries: int = 1,
+    offline_structural: bool = False,
 ) -> dict[str, Any]:
     """Extract frozen dual artifacts (`stretch_summary` + dynamic-banned 4-slot `StretchStructureCard`) in place.
 
@@ -1785,7 +1604,7 @@ def extract_stretch_cards(
         needs_sum = len(st.member_sb_ids) >= 2 and not st.stretch_summary.strip()
         needs_card = st.is_process_bearing and (
             not st.arc_type.strip()
-            or (llm_fn is not None and is_deterministic_fallback_card(st))
+            or ((llm_fn is not None or offline_structural) and is_deterministic_fallback_card(st))
         )
         if needs_sum or needs_card:
             todo.append(st)
@@ -1808,8 +1627,9 @@ def extract_stretch_cards(
     st_by_id = {st.stretch_id: st for st in todo}
 
     if llm_fn is None:
+        card_fn = _offline_structural_card if offline_structural else _deterministic_fallback_card
         for st in todo:
-            card = _deterministic_fallback_card(store, st, banned_by_sid[st.stretch_id])
+            card = card_fn(store, st, banned_by_sid[st.stretch_id])
             if len(st.member_sb_ids) >= 2 and card.stretch_summary:
                 st.stretch_summary = card.stretch_summary
             if st.is_process_bearing:
@@ -1945,38 +1765,6 @@ def _center_and_normalize(
         v = v - float(shrink_alpha) * mu
     norms = np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-8)
     return (v / norms).astype(np.float32)
-
-
-def _build_dag_components(store: TrueSpanStore) -> dict[str, int]:
-    """Connected components over existing `after` and `updates` edges for O(1) disconnect check."""
-    parent = {b.global_id: b.global_id for b in store.blocks if b.lifecycle == "active"}
-
-    def find(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a: str, b: str) -> None:
-        if a in parent and b in parent:
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[rb] = ra
-
-    for b in store.blocks:
-        if b.lifecycle != "active":
-            continue
-        for nb in b.after + b.updates:
-            union(b.global_id, nb)
-
-    comp_map: dict[str, int] = {}
-    root_ids: dict[str, int] = {}
-    for gid in parent:
-        r = find(gid)
-        if r not in root_ids:
-            root_ids[r] = len(root_ids)
-        comp_map[gid] = root_ids[r]
-    return comp_map
 
 
 def _build_stretch_rare_idf_weights(
@@ -2161,10 +1949,23 @@ def prescreen_stretch_pairs(
         eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * operator_min_cos
         eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * 0.22
 
-    dag_comp = _build_dag_components(store)
-    stretch_comps = [
-        {dag_comp[mid] for mid in (*s.member_sb_ids, *s.revises_sb_ids) if mid in dag_comp}
+    # Bounded 2-hop local causal neighborhood over `after + updates` (prevents O(N) global
+    # giant-component percolation across multi-month stores while still blocking 1- and 2-hop chains).
+    undir_adj: dict[str, set[str]] = defaultdict(set)
+    for _b in store.blocks:
+        if _b.lifecycle != "active":
+            continue
+        for _nb in _b.after + _b.updates:
+            if _nb in store.block_by_id and store.block_by_id[_nb].lifecycle == "active":
+                undir_adj[_b.global_id].add(_nb)
+                undir_adj[_nb].add(_b.global_id)
+    stretch_members = [
+        {mid for mid in (*s.member_sb_ids, *s.revises_sb_ids) if mid in store.block_by_id}
         for s in eligible
+    ]
+    stretch_nb1 = [
+        set(mset) | {nb for mid in mset for nb in undir_adj.get(mid, ())}
+        for mset in stretch_members
     ]
     stretch_sess = [set(s.session_ids) for s in eligible]
     stretch_ws_prefixes = [
@@ -2225,7 +2026,7 @@ def prescreen_stretch_pairs(
         ti = stretch_time_key[i]
         for j in range(i + 1, n_elig):
             sj = eligible[j]
-            dag_disconnected = stretch_comps[i].isdisjoint(stretch_comps[j])
+            dag_disconnected = stretch_nb1[i].isdisjoint(stretch_nb1[j])
             if not dag_disconnected:
                 continue
 
@@ -2265,13 +2066,18 @@ def prescreen_stretch_pairs(
                     filtered_analogy_same_domain += 1
                     continue
 
+                eff_mech_bonus = 0.06 if slot_alpha >= 0.5 else 0.35
                 score_iso = max(
                     min(rc, oc),
-                    0.35 * rc + 0.65 * oc + 0.35 * mech_overlap,
+                    0.45 * rc + 0.55 * oc + eff_mech_bonus * mech_overlap,
                 )
-                # Guard: without shared canonical operator tag, BOTH rupture & operator must clear floor;
-                # with shared canonical operator tag, operator must clear floor (cross-arc rupture allowed).
-                slot_ok = (oc >= eff_an_op) if mech_overlap > 0.0 else (rc >= eff_an_rup and oc >= eff_an_op)
+                # On centered multi-session stores (slot_alpha >= 0.5), require BOTH rupture & operator
+                # to clear floor and cap tag tie-breaker at 0.06 so cross-rule dual-slot analogies compete fairly.
+                slot_ok = (
+                    (rc >= eff_an_rup and oc >= eff_an_op)
+                    if slot_alpha >= 0.5
+                    else ((oc >= eff_an_op) if mech_overlap > 0.0 else (rc >= eff_an_rup and oc >= eff_an_op))
+                )
                 if slot_ok and score_iso >= eff_iso_floor:
                     domain_factor = 1.0
                     if n_elig >= 8 and idf_ov > 0.08:
@@ -2534,7 +2340,16 @@ def consolidate_sleep_stretches(
                 for cand in candidates:
                     sa: Stretch = cand["stretch_a"]
                     sb: Stretch = cand["stretch_b"]
-                    ok = cand["rupture_cos"] >= 0.45 and cand["operator_cos"] >= 0.45
+                    ok = (
+                        cand["link_kind"] == "SURFACE2_ANALOGY"
+                        and cand["rupture_cos"] >= 0.27
+                        and cand["operator_cos"] >= 0.27
+                        and cand.get("score", 0.0) >= 0.31
+                    ) or (
+                        cand["link_kind"] == "CROSS_SESSION_BRIDGE"
+                        and cand.get("score", 0.0) >= 0.38
+                        and (cand.get("idf_overlap", 0.0) >= 0.16 or cand.get("matter_cos", 0.0) >= 0.58)
+                    )
                     if ok:
                         dk = _max_iso([sa.known_at, sb.known_at])
                         new_links.append(

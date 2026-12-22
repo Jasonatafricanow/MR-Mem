@@ -1452,11 +1452,11 @@ def _maybe_build_tree_sop_prepare_packet(
             persist=False,
         )
         tree_store = service.get_project_tree_store()
+        if allowed_sb_ids is None and as_of_clean is None:
+            tree_store.prune_stale_sops(service._live_sop_sb_ids_locked())
         existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
 
-    clusters = discover_scar_sop_clusters(
-        forest, existing_by_sha=existing_by_sha, known_at=now_iso
-    )
+    clusters = discover_scar_sop_clusters(forest, existing_by_sha=existing_by_sha, known_at=now_iso)
     if not clusters:
         return None
 

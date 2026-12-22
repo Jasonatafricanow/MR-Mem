@@ -1639,6 +1639,116 @@ def test_pt5_tentative_draft_promotion_and_refutation_lifecycle(tmp_path: Path) 
         svc.close()
 
 
+def test_pt4_sleep_and_prepare_prune_stale_sops_safely(tmp_path: Path) -> None:
+    """Unfiltered sleep() & sleep_prepare() prune persisted SOPs whose support SBs were forgotten;
+    filtered as_of sleep preserves them."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt4_sop_gc.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        sleep_llm_fn=None,
+    )
+    try:
+        r1 = svc.add(
+            {
+                "scope": "work:mr-mem",
+                "session_id": "s_sop_1",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-01T10:00:00Z",
+                        "content": "src/mr_mem_aml/truespan/tree_store.py 伤疤一",
+                    }
+                ],
+            }
+        )
+        sb1 = r1["touched_ids"][0]
+        tree_store = svc.get_project_tree_store()
+        tree_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_STALE_1",
+                    sop_sha256="sha_stale_sop_1",
+                    stable_key="pt_work_mr_mem",
+                    module_glob="truespan/tree_store.py",
+                    trigger_condition="editing tree_store",
+                    anti_pattern="stale sop remains",
+                    required_guard="prune on unfiltered sleep",
+                    ratchet_candidate=False,
+                    recurrence_count=2,
+                    support_sb_ids=(sb1,),
+                    known_at="2026-12-01T12:00:00Z",
+                )
+            ]
+        )
+        # Forget sb1 so SOP_STALE_1 loses live support
+        fgt_txt = "用户要求遗忘旧记录伤疤一并物理封存"
+        r_fgt = svc.add(
+            {
+                "scope": "work:mr-mem",
+                "session_id": "s_sop_2",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-02T10:00:00Z",
+                        "content": fgt_txt,
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forgets",
+                            "forgets": [sb1],
+                            "anchors": ["user"],
+                            "text": fgt_txt,
+                        }
+                    ],
+                },
+            }
+        )
+        assert r_fgt["admission_path"] == "body_inline_zero_llm"
+        # Historical as_of sleep MUST NOT prune persisted SOP rows
+        rep_filtered = svc.sleep(
+            {"as_of": "2026-12-01T23:59:59Z", "discover_inspirations": False}
+        )
+        assert rep_filtered["tree_sop_report"]["pruned_stale_sops"] == 0
+        assert len(tree_store.load_sops()) == 1
+
+        # Unfiltered sleep() MUST prune stale persisted SOP rows
+        rep_full = svc.sleep({"discover_inspirations": False})
+        assert rep_full["tree_sop_report"]["pruned_stale_sops"] == 1
+        assert tree_store.load_sops() == []
+
+        # Re-insert stale SOP and confirm sleep_prepare() also prunes on unfiltered full-store run
+        tree_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_STALE_2",
+                    sop_sha256="sha_stale_sop_2",
+                    stable_key="pt_work_mr_mem",
+                    module_glob="truespan/tree_store.py",
+                    trigger_condition="editing tree_store",
+                    anti_pattern="stale sop remains",
+                    required_guard="prune on sleep_prepare",
+                    ratchet_candidate=False,
+                    recurrence_count=2,
+                    support_sb_ids=(sb1,),
+                    known_at="2026-12-01T12:00:00Z",
+                )
+            ]
+        )
+        assert len(tree_store.load_sops()) == 1
+        svc.sleep_prepare({})
+        assert tree_store.load_sops() == []
+    finally:
+        svc.close()
+
+
 def test_project_tree_v2_module_loc_ratchet() -> None:
     """Anti-entropy LOC ratchet: every active TrueSpan module has a tight monotonic ceiling."""
     truespan_dir = Path(__file__).resolve().parents[1] / "src" / "mr_mem_aml" / "truespan"

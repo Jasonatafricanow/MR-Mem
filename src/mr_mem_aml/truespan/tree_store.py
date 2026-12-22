@@ -643,11 +643,28 @@ class SQLiteProjectTreeStore:
                 )
         return len(sops)
 
+    def prune_stale_sops(self, live_sb_ids: AbstractSet[str]) -> int:
+        """Remove persisted `project_tree_sops` rows whose support SBs are no longer live/active."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT sop_id, support_sb_ids_json FROM project_tree_sops;"
+            ).fetchall()
+            stale_ids = [
+                str(r["sop_id"])
+                for r in rows
+                if not (sups := [str(x) for x in _jloads_list(r["support_sb_ids_json"]) if str(x)])
+                or any(gid not in live_sb_ids for gid in sups)
+            ]
+            if not stale_ids:
+                return 0
+            conn.executemany(
+                "DELETE FROM project_tree_sops WHERE sop_id = ?;",
+                [(sid,) for sid in stale_ids],
+            )
+            return len(stale_ids)
+
     def load_sops(
-        self,
-        *,
-        stable_key: str | None = None,
-        as_of: str | None = None,
+        self, *, stable_key: str | None = None, as_of: str | None = None
     ) -> list[ModuleSOP]:
         conn = self._connect()
         try:
@@ -657,20 +674,14 @@ class SQLiteProjectTreeStore:
                     (stable_key,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM project_tree_sops ORDER BY sop_id ASC;"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM project_tree_sops ORDER BY sop_id ASC;").fetchall()
             out = [ModuleSOP.from_row(r) for r in rows]
         finally:
             conn.close()
         as_of_ep = parse_epoch(as_of)
         if as_of_ep is None:
             return out
-        return [
-            s
-            for s in out
-            if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6
-        ]
+        return [s for s in out if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6]
 
 
 def purge_project_tree_tables_in_tx(
@@ -903,17 +914,18 @@ def induce_tree_sops_offline(
     tree_store: SQLiteProjectTreeStore,
     *,
     known_at: str = "",
+    live_sb_ids: AbstractSet[str] | None = None,
 ) -> dict[str, Any]:
-    """Pure offline zero-LLM deterministic SOP induction for single-stage `sleep()`."""
+    """Pure offline zero-LLM deterministic SOP induction + optional stale-SOP pruning for `sleep()`."""
+    pruned = tree_store.prune_stale_sops(live_sb_ids) if live_sb_ids is not None else 0
     existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
-    clusters = discover_scar_sop_clusters(
-        forest, existing_by_sha=existing_by_sha, known_at=known_at
-    )
+    clusters = discover_scar_sop_clusters(forest, existing_by_sha=existing_by_sha, known_at=known_at)
     sops = [draft for draft, _ in clusters]
     if sops:
         tree_store.upsert_sops(sops)
     return {
         "discovered_sops": len(sops),
+        "pruned_stale_sops": pruned,
         "ratchet_candidates": sum(1 for s in sops if s.ratchet_candidate),
         "sop_ids": [s.sop_id for s in sops],
     }
@@ -925,31 +937,16 @@ def build_tree_scar_sop_prompt(draft_sop: ModuleSOP, scars: Sequence[ScarRecord]
         "You are an engineering error analyst. Synthesize ONE concise (<240 chars per field) "
         "operational SOP JSON object with keys `trigger_condition`, `anti_pattern`, `required_guard` "
         "(or reply `USE_DRAFT` if the deterministic draft is already crisp).",
-        f"Scope: stable_key={draft_sop.stable_key} module_glob={draft_sop.module_glob} "
-        f"recurrence={draft_sop.recurrence_count}",
+        f"Scope: stable_key={draft_sop.stable_key} module_glob={draft_sop.module_glob} recurrence={draft_sop.recurrence_count}",
         "Observed failure trajectories:",
+        *(f"{i}. [{sc.kind}] rupture={sc.rupture_summary} -> guard={sc.guard_summary}" for i, sc in enumerate(scars, 1)),
+        "Draft JSON: " + _jdumps({
+            "trigger_condition": draft_sop.trigger_condition,
+            "anti_pattern": draft_sop.anti_pattern,
+            "required_guard": draft_sop.required_guard,
+        }),
     ]
-    for idx, sc in enumerate(scars, start=1):
-        lines.append(
-            f"{idx}. [{sc.kind}] rupture={sc.rupture_summary} -> guard={sc.guard_summary}"
-        )
-    lines.append(
-        "Draft JSON: "
-        + json.dumps(
-            {
-                "trigger_condition": draft_sop.trigger_condition,
-                "anti_pattern": draft_sop.anti_pattern,
-                "required_guard": draft_sop.required_guard,
-            },
-            ensure_ascii=False,
-        )
-    )
-    return scrub_egress_text(
-        "\n".join(lines),
-        trust_zone="cloud",
-        redact_credentials=True,
-        redact_pii=True,
-    )
+    return scrub_egress_text("\n".join(lines), trust_zone="cloud", redact_credentials=True, redact_pii=True)
 
 
 def parse_tree_scar_sop_response(raw_output: str, draft_sop: ModuleSOP) -> ModuleSOP:

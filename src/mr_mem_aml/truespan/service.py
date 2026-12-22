@@ -326,6 +326,7 @@ class TrueSpanV41Service:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
@@ -402,14 +403,16 @@ class TrueSpanV41Service:
             self.sleep_llm_model = (
                 (sleep_llm_model or "custom-sleep-llm") if sleep_llm_fn is not None else None
             )
-        if span_dedup_enabled is None:
-            self.span_dedup_enabled: bool = parse_env_bool(
-                os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
-                default=True,
-                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
-            )
-        else:
-            self.span_dedup_enabled = bool(span_dedup_enabled)
+        self.offline_structural_sleep: bool = (
+            bool(offline_structural_sleep)
+            if offline_structural_sleep is not None
+            else parse_env_bool(os.environ.get("MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP"), default=False, name="MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP")
+        )
+        self.span_dedup_enabled: bool = (
+            bool(span_dedup_enabled)
+            if span_dedup_enabled is not None
+            else parse_env_bool(os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"), default=True, name="MR_MEM_TRUESPAN_SPAN_DEDUP")
+        )
         if decision_filter is _UNSET_DECISION_FILTER:
             self.decision_filter: GeminiDecisionFilter | None = GeminiDecisionFilter.from_env(
                 privacy=self.privacy
@@ -854,6 +857,7 @@ class TrueSpanV41Service:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
@@ -861,17 +865,11 @@ class TrueSpanV41Service:
     ) -> TrueSpanV41Service:
         opts = TrueSpanRuntimeOptions.from_env(
             env,
-            data_dir=data_dir,
-            compile_profile=compile_profile,
-            scope_compile_profiles=scope_compile_profiles,
-            encode_fn=encode_fn,
-            compile_fn=compile_fn,
-            add_fallback_mode=add_fallback_mode,
-            sleep_llm_fn=sleep_llm_fn,
-            sleep_llm_model=sleep_llm_model,
-            span_dedup_enabled=span_dedup_enabled,
-            privacy=privacy,
-            decision_filter=decision_filter,
+            data_dir=data_dir, compile_profile=compile_profile, scope_compile_profiles=scope_compile_profiles,
+            encode_fn=encode_fn, compile_fn=compile_fn, add_fallback_mode=add_fallback_mode,
+            sleep_llm_fn=sleep_llm_fn, sleep_llm_model=sleep_llm_model,
+            offline_structural_sleep=offline_structural_sleep, span_dedup_enabled=span_dedup_enabled,
+            privacy=privacy, decision_filter=decision_filter,
         )
         db_path = opts.sqlite_path or (opts.data_dir / "truespan_v41.sqlite")
         return cls(
@@ -2583,10 +2581,15 @@ class TrueSpanV41Service:
                     stretch_links=lk_list or None,
                     persist=(not is_filtered_sop),
                 )
+                live_sop_sb_ids = None
+                if not is_filtered_sop and eff_as_of is None:
+                    with self._state_lock:
+                        live_sop_sb_ids = self._live_sop_sb_ids_locked()
                 body["tree_sop_report"] = induce_tree_sops_offline(
                     tree_forest,
                     self.get_project_tree_store(),
                     known_at=eff_as_of or _utc_now_iso(),
+                    live_sb_ids=live_sop_sb_ids,
                 )
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
@@ -2603,6 +2606,14 @@ class TrueSpanV41Service:
                     scope=req_scope,
                 )
             return body
+
+    def _live_sop_sb_ids_locked(self) -> set[str]:
+        st = self.runtime.store
+        sealed = st.sealed_span_ids
+        return {
+            b.global_id for b in st.blocks
+            if b.lifecycle == "active" and not b.forgets and not (b.spans and all(s in sealed for s in b.spans))
+        }
 
     def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep/prepare: agent-driven pull packet for sleep curation (0 LLM)."""
@@ -2768,29 +2779,19 @@ class TrueSpanV41Service:
                 try:
                     extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)
                 except Exception as exc:  # noqa: BLE001 — fail-soft to deterministic cards
-                    log.warning(
-                        "sleep extract_stretch_cards LLM failed; falling back to deterministic: %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
-                    extract_stretch_cards(store_snap, fresh, llm_fn=None)
+                    log.warning("sleep extract_stretch_cards LLM failed; falling back to deterministic: %s", sanitize_log_text(str(exc), limit=200))
+                    extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=self.offline_structural_sleep)
             else:
-                extract_stretch_cards(store_snap, fresh, llm_fn=None)
+                extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=self.offline_structural_sleep)
         upgraded_fallback: list[Any] = []
-        if self.sleep_llm_fn is not None:
-            fb_candidates = [
-                st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)
-            ][:36]
+        if self.sleep_llm_fn is not None or self.offline_structural_sleep:
+            fb_candidates = [st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)][:36]
             if fb_candidates:
                 try:
-                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn)
-                    upgraded_fallback = [
-                        st for st in fb_candidates if not is_deterministic_fallback_card(st)
-                    ]
+                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn, offline_structural=(self.sleep_llm_fn is None and self.offline_structural_sleep))
+                    upgraded_fallback = [st for st in fb_candidates if not is_deterministic_fallback_card(st)]
                 except Exception as exc:  # noqa: BLE001 — fail-soft on legacy card upgrade
-                    log.warning(
-                        "sleep fallback-card re-extraction failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
+                    log.warning("sleep fallback-card re-extraction failed (fail-soft): %s", sanitize_log_text(str(exc), limit=200))
         effective_stretches = [*live_stored, *fresh] if fresh else live_stored
 
         new_stretch_links = []
@@ -2799,17 +2800,14 @@ class TrueSpanV41Service:
         stretch_llm_calls = 0
         stretch_consol_ok = False
         effective_links = list(stored_links)
-        if self.sleep_llm_fn is not None:
+        if self.sleep_llm_fn is not None or self.offline_structural_sleep:
             if len(effective_stretches) >= 2:
                 try:
                     consol_res = consolidate_sleep_stretches(
-                        store_snap,
-                        effective_stretches,
-                        self.encode_fn,
-                        llm_fn=self.sleep_llm_fn,
-                        stretch_repo=None,
-                        existing_links=stored_links,
-                        rejected_pair_shas=stored_rejected_shas,
+                        store_snap, effective_stretches, self.encode_fn,
+                        llm_fn=self.sleep_llm_fn, stretch_repo=None,
+                        existing_links=stored_links, rejected_pair_shas=stored_rejected_shas,
+                        allow_deterministic_offline=(self.sleep_llm_fn is None and self.offline_structural_sleep),
                     )
                     new_stretch_links = list(consol_res["new_links"])
                     new_rejected_pairs = list(consol_res["new_rejected"])
@@ -2818,10 +2816,7 @@ class TrueSpanV41Service:
                     stretch_llm_calls = int(consol_res["llm_calls"])
                     stretch_consol_ok = True
                 except Exception as exc:  # noqa: BLE001 — fail-soft on sleep stretch consolidation
-                    log.warning(
-                        "sleep consolidate_sleep_stretches failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
+                    log.warning("sleep consolidate_sleep_stretches failed (fail-soft): %s", sanitize_log_text(str(exc), limit=200))
             else:
                 stretch_consol_ok = True
 
