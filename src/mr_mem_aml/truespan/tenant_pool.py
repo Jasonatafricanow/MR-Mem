@@ -1059,3 +1059,16 @@ class TenantTrueSpanPool:
                 uid, req, enforced_read_tier=enforced_read_tier
             ),
         )
+
+    def tree_mount(
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+    ) -> dict[str, Any]:
+        """Multi-tenant router for POST /v1/memory/tree (prefix-cache-aligned subtree mount)."""
+        from .tree_mount import TreeMountRequest, empty_tree_mount_response
+
+        parsed_req = TreeMountRequest.from_payload(payload, enforced_read_tier=enforced_read_tier)
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.tree_mount(r, enforced_read_tier=enforced_read_tier),
+            payload,
+            empty_fn=lambda _u, _r: empty_tree_mount_response(parsed_req),
+        )

@@ -61,7 +61,12 @@ from mr_mem_aml.truespan.inspiration_trigger import (
     sanitize_inspiration_content,
 )
 from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
-from mr_mem_aml.truespan.security import InvalidRequest, redact_pii_text, redact_secrets
+from mr_mem_aml.truespan.security import (
+    InvalidRequest,
+    redact_pii_text,
+    redact_secrets,
+    scrub_egress_text,
+)
 from mr_mem_aml.truespan.stretch import (
     RejectedStretchPair,
     SQLiteStretchStore,
@@ -80,6 +85,12 @@ from mr_mem_aml.truespan.stretch import (
     parse_stretch_extraction_response,
     prescreen_stretch_pairs,
     sanitize_structure_card,
+)
+from mr_mem_aml.truespan.tree_store import (
+    ModuleSOP,
+    build_tree_scar_sop_prompt,
+    discover_scar_sop_clusters,
+    parse_tree_scar_sop_response,
 )
 
 _JOB_TTL_SECONDS = 1800.0
@@ -220,6 +231,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
     phase1_as_of = as_of_clean or "2099-12-31T23:59:59Z"
     auto_wire = bool(req.get("auto_wire_high_conf_after", False))
     discover_insp = bool(req.get("discover_inspirations", True))
+    discover_tree_sops = bool(req.get("discover_tree_sops", True))
     insp_mode_raw = str(req.get("inspiration_mode") or req.get("mode") or "dream").strip().lower()
     if discover_insp and insp_mode_raw not in ("daydream", "dream"):
         raise InvalidRequest(
@@ -309,6 +321,16 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             )
 
         if not discover_insp:
+            if discover_tree_sops:
+                sop_packet = _maybe_build_tree_sop_prepare_packet(
+                    service,
+                    as_of_clean=as_of_clean,
+                    now_iso=_iso_utc(now_dt),
+                    max_tasks=max_tasks,
+                    phase1_body=phase1_body,
+                )
+                if sop_packet is not None:
+                    return sop_packet
             with service._state_lock:
                 integrity = service.repo.verify_integrity()
                 healthy = all(v == 0 for v in integrity.values())
@@ -672,6 +694,20 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     ],
                 }
 
+        # Stage 4.5: Tree scar SOP refinement tasks (read-only pull, zero side effects on project_tree_sops)
+        if discover_tree_sops:
+            sop_packet = _maybe_build_tree_sop_prepare_packet(
+                service,
+                as_of_clean=as_of_clean,
+                now_iso=_iso_utc(now_dt),
+                max_tasks=max_tasks,
+                phase1_body=phase1_body,
+                stretches=live_stored,
+                stretch_links=stored_links,
+            )
+            if sop_packet is not None:
+                return sop_packet
+
         # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
         service._sleep_protocol_links_minted = False
         service._sleep_protocol_cards_upgraded = False
@@ -738,6 +774,8 @@ def sleep_commit(service: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
             return _commit_stretch_links(service, job_id, job, result_map)
         if stage == "inspirations":
             return _commit_inspirations(service, job_id, job, result_map)
+        if stage == "tree_scar_sop":
+            return _commit_tree_scar_sops(service, job_id, job, result_map)
         raise InvalidRequest(f"Unsupported sleep job stage: {stage!r}")
 
 
@@ -1161,6 +1199,7 @@ def _commit_inspirations(
         revalidate_pending_inspirations(insp_store, commit_store, now=now_dt, as_of=as_of_clean)
         insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
         service._sleep_protocol_links_minted = False
+        service.bump_tree_gen(force_full_invalidate=True)
         pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
 
     return {
@@ -1171,5 +1210,160 @@ def _commit_inspirations(
         "omitted_candidates": omitted,
         "stale_support_dropped": stale_dropped,
         "pending_materials": pending_count,
+        "next_action": "call_sleep_prepare",
+    }
+
+
+def _maybe_build_tree_sop_prepare_packet(
+    service: Any,
+    *,
+    as_of_clean: str | None,
+    now_iso: str,
+    max_tasks: int,
+    phase1_body: dict[str, Any] | None,
+    stretches: list[Stretch] | None = None,
+    stretch_links: list[StretchLink] | None = None,
+) -> dict[str, Any] | None:
+    """Discover uninduced recurring scar clusters and emit read-only `tree_scar_sop` tasks."""
+    with service._state_lock:
+        if not service.runtime.store.blocks:
+            return None
+        eff_mode = (
+            "work"
+            if (
+                service.runtime.compile_profile == "work"
+                or service.default_compile_profile == "work"
+            )
+            else "companion"
+        )
+        st_list = stretches
+        lk_list = stretch_links
+        if st_list is None:
+            st_repo = SQLiteStretchStore(service.sqlite_path)
+            st_list = st_repo.load_stretches()
+            lk_list = st_repo.load_stretch_links()
+        forest = service.get_or_build_project_forest(
+            profile_mode=eff_mode,
+            as_of=as_of_clean,
+            stretches=st_list or None,
+            stretch_links=lk_list or None,
+            persist=False,
+        )
+        tree_store = service.get_project_tree_store()
+        existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
+
+    clusters = discover_scar_sop_clusters(
+        forest, existing_by_sha=existing_by_sha, known_at=now_iso
+    )
+    if not clusters:
+        return None
+
+    selected = clusters[:max_tasks]
+    tasks_out: list[dict[str, Any]] = []
+    draft_by_tid: dict[str, ModuleSOP] = {}
+    for idx, (draft_sop, scars) in enumerate(selected, start=1):
+        tid = f"SOP{idx}"
+        draft_by_tid[tid] = draft_sop
+        scrubbed_draft = {
+            "trigger_condition": scrub_egress_text(
+                draft_sop.trigger_condition,
+                trust_zone="cloud",
+                redact_credentials=True,
+                redact_pii=True,
+            ),
+            "anti_pattern": scrub_egress_text(
+                draft_sop.anti_pattern,
+                trust_zone="cloud",
+                redact_credentials=True,
+                redact_pii=True,
+            ),
+            "required_guard": scrub_egress_text(
+                draft_sop.required_guard,
+                trust_zone="cloud",
+                redact_credentials=True,
+                redact_pii=True,
+            ),
+        }
+        tasks_out.append(
+            {
+                "task_id": tid,
+                "task_type": "tree_scar_sop",
+                "kind": "tree_scar_sop",
+                "stable_key": draft_sop.stable_key,
+                "module_glob": draft_sop.module_glob,
+                "recurrence_count": draft_sop.recurrence_count,
+                "ratchet_candidate": draft_sop.ratchet_candidate,
+                "support_sb_ids": list(draft_sop.support_sb_ids),
+                "draft_sop": scrubbed_draft,
+                "prompt": build_tree_scar_sop_prompt(draft_sop, scars),
+            }
+        )
+
+    job_id = _store_job(
+        service,
+        {
+            "stage": "tree_scar_sop",
+            "draft_by_tid": draft_by_tid,
+            "as_of_ep": _parse_epoch(as_of_clean),
+        },
+    )
+    return {
+        "ok": True,
+        "stage": "tree_scar_sop",
+        "job_id": job_id,
+        "remaining_after_batch": max(0, len(clusters) - len(selected)),
+        "consolidation": phase1_body.get("consolidation") if phase1_body else None,
+        "tasks": tasks_out,
+    }
+
+
+def _commit_tree_scar_sops(
+    service: Any,
+    job_id: str,
+    job: dict[str, Any],
+    result_map: dict[str, str],
+) -> dict[str, Any]:
+    """Validate support_sb_ids live & unsealed under `_state_lock`, then persist refined SOPs."""
+    draft_by_tid: dict[str, ModuleSOP] = job["draft_by_tid"]
+    as_of_ep: float | None = job.get("as_of_ep")
+    committed: list[ModuleSOP] = []
+    stale_dropped = 0
+    omitted = 0
+
+    with service._state_lock:
+        live_store = service.runtime.store
+        for tid, draft_sop in draft_by_tid.items():
+            if tid not in result_map:
+                omitted += 1
+                continue
+            # Fail-closed H1 support check: every support SB must exist, be active, and unsealed
+            support_ok = bool(draft_sop.support_sb_ids)
+            for sb_id in draft_sop.support_sb_ids:
+                is_live, _ = _is_sb_live_canonical(sb_id, live_store, as_of_ep=as_of_ep)
+                blk = live_store.block_by_id.get(sb_id)
+                if not is_live or blk is None or blk.lifecycle != "active" or blk.forgets:
+                    support_ok = False
+                    break
+                if blk.spans and all(sid in live_store.sealed_span_ids for sid in blk.spans):
+                    support_ok = False
+                    break
+            if not support_ok:
+                stale_dropped += 1
+                continue
+            refined = parse_tree_scar_sop_response(result_map[tid], draft_sop)
+            committed.append(refined)
+
+        if committed:
+            service.get_project_tree_store().upsert_sops(committed)
+            service.bump_tree_gen(force_full_invalidate=True)
+
+    return {
+        "ok": True,
+        "stage": "tree_scar_sop",
+        "committed_sops": len(committed),
+        "sop_ids": [s.sop_id for s in committed],
+        "ratchet_candidates": sum(1 for s in committed if s.ratchet_candidate),
+        "stale_support_dropped": stale_dropped,
+        "omitted_tasks": omitted,
         "next_action": "call_sleep_prepare",
     }

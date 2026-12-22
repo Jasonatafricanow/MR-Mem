@@ -1015,6 +1015,17 @@ _TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
             "ms": ms,
         },
     ),
+    "/v1/memory/tree": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.tree_mount(p, enforced_read_tier=rt),
+        audit_event="tree_mount",
+        audit_meta_fn=lambda _p, res, rt, ms: {
+            "stable_key": str(res.get("stable_key") or ""),
+            "contract_count": _len_field(res, "trunk_contracts"),
+            "frontier_count": _len_field(res, "active_frontier"),
+            "read_tier": str(res.get("read_tier") or rt),
+            "ms": ms,
+        },
+    ),
     "/v1/memory/sleep": _TrueSpanRouteSpec(
         dispatch=lambda svc, p, _rt: svc.sleep(p),
         audit_event="sleep",

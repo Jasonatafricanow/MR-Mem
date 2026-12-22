@@ -435,6 +435,12 @@ def purge_truespan_store(
     trimmed_sbs_count = 0
     purged_span_assets_count = 0
     orphaned_asset_sha256s: list[str] = []
+    tree_purge_stats: dict[str, int] = {
+        "purged_tree_bindings": 0,
+        "purged_tree_nodes": 0,
+        "dirtied_tree_nodes": 0,
+        "purged_tree_sops": 0,
+    }
     remaining_spans = 0
     remaining_sbs = 0
 
@@ -809,6 +815,15 @@ def purge_truespan_store(
                 orphaned_asset_sha256s = sorted(affected_asset_sha256s - still_active)
             repo.recompute_corpus_stats(conn, surviving_store)
 
+            from .tree_store import purge_project_tree_tables_in_tx
+
+            tree_purge_stats = purge_project_tree_tables_in_tx(
+                conn,
+                purged_sb_ids=purged_sb_ids,
+                trimmed_sb_ids=set(trimmed_sb_surviving.keys()),
+                clear_all=(remaining_spans == 0 and remaining_sbs == 0),
+            )
+
             purged_spans_count = len(target_span_ids)
             purged_sbs_count = len(purged_sb_ids)
             trimmed_sbs_count = len(trimmed_sb_surviving)
@@ -819,7 +834,7 @@ def purge_truespan_store(
         _refresh_runtime_from_repo(repo, runtime)
         repo.verify_integrity()
 
-    return {
+    out_res: dict[str, Any] = {
         "status": "ok",
         "user_id": uid,
         "purged_spans": purged_spans_count,
@@ -828,3 +843,6 @@ def purge_truespan_store(
         "purged_span_assets": purged_span_assets_count,
         "orphaned_asset_sha256s": orphaned_asset_sha256s,
     }
+    if any(tree_purge_stats.values()):
+        out_res.update(tree_purge_stats)
+    return out_res

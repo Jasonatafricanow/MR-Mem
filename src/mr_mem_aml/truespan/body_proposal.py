@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._utils import filter_business_facets
 from .contract import (
     _EXPLICIT_NO_CHANGE_RE,
     _NOOP_FORBIDDEN_COMMIT_RE,
@@ -106,7 +107,7 @@ def _format_candidate_line(item: str | Mapping[str, Any], *, max_chars: int) -> 
         facets = item.get("facets") or ()
         fc_str = ""
         if isinstance(facets, (list, tuple)) and facets:
-            fc_clean = [str(f).strip() for f in facets if str(f).strip()][:2]
+            fc_clean = filter_business_facets([str(f).strip() for f in facets if str(f).strip()])[:2]
             if fc_clean:
                 fc_str = f"[{','.join(fc_clean)}] "
         prefix = f"{gid}: {fc_str}" if gid else fc_str

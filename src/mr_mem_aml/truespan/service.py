@@ -9,6 +9,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,7 +67,11 @@ from mr_mem_aml.truespan.options import (  # noqa: F401
     TrueSpanRuntimeOptions,
     _resolve_add_fallback_mode,
 )
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
+from mr_mem_aml.truespan.project_tree import (
+    ProjectTreeConfig,
+    ProjectTreeForest,
+    build_emergent_project_trees,
+)
 from mr_mem_aml.truespan.providers import (  # noqa: F401
     _build_single_sleep_llm,
     _is_local_http_url,
@@ -100,6 +105,7 @@ from mr_mem_aml.truespan.security import (
     ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
+    match_scope,
     parse_env_bool,
     redact_pii_text,
     redact_secrets,
@@ -109,6 +115,12 @@ from mr_mem_aml.truespan.security import (
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
+from mr_mem_aml.truespan.tree_slots import StretchLinkOverlay, StretchOverlay
+from mr_mem_aml.truespan.tree_store import (
+    ORPHAN_REBUILD_THRESHOLD,
+    SQLiteProjectTreeStore,
+    induce_tree_sops_offline,
+)
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +138,45 @@ def span_dedup_key(session_id: str, role: str, text: str) -> tuple[str, str, str
         str(role or "").strip(),
         span_content_sha256(text),
     )
+
+
+_GOV_ACTIONS = frozenset(
+    {"updates", "update", "revise", "forgets", "forget", "retract", "contradicts", "contradict", "extend"}
+)
+_GOV_LIST_FIELDS = (("contradicts", True), ("updates", True), ("forgets", True), ("facets", False))
+
+
+def _extract_inline_governance_ops(inline_proposal: Any) -> list[dict[str, Any]]:
+    """Extract canonical governance-mutating directives from an inline_proposal payload."""
+    if not isinstance(inline_proposal, Mapping):
+        return []
+    raw_items = inline_proposal.get("items")
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+        return []
+    ops: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        act = str(item.get("action") or "").strip().lower()
+        op: dict[str, Any] = {}
+        for key, upper in _GOV_LIST_FIELDS:
+            vals = sorted(
+                {
+                    (s.upper() if upper else s)
+                    for x in (item.get(key) or ())
+                    if (s := str(x).strip())
+                }
+            )
+            if vals:
+                op[key] = vals
+        for key, upper in (("target_id", True), ("occurred_at_hint", False)):
+            raw_v = str(item.get(key) or "").strip()
+            if raw_v:
+                op[key] = raw_v.upper() if upper else raw_v
+        if op or act in _GOV_ACTIONS:
+            op["action"] = act
+            ops.append(op)
+    return ops
 
 
 def _renumber_spans(spans: Sequence[Span], *, start_msg_idx: int) -> list[Span]:
@@ -398,6 +449,11 @@ class TrueSpanV41Service:
             "fallback_reasons": {},
         }
         self._inspiration_store: SQLiteInspirationStore | None = None
+        self._project_tree_store: SQLiteProjectTreeStore | None = None
+        self._store_gen: int = 0
+        self._tree_forest_cache: dict[tuple[str, str, bool], tuple[int, ProjectTreeForest]] = {}
+        self._tree_orphan_writes: int = 0
+        self._tree_full_rebuild_needed: bool = False
         self._deferred_compile_queue: Any | None = None
         self._in_flight_max_msg_idx: int = 0
         self._closed: bool = False
@@ -445,6 +501,194 @@ class TrueSpanV41Service:
             if self._inspiration_store is None:
                 self._inspiration_store = SQLiteInspirationStore(self.sqlite_path)
             return self._inspiration_store
+
+    def get_project_tree_store(self) -> SQLiteProjectTreeStore:
+        """Lazily initialize rebuildable ProjectTree v2 SQLite overlay (`secure_delete=True`)."""
+        with self._state_lock:
+            if self._project_tree_store is None:
+                self._project_tree_store = SQLiteProjectTreeStore(self.sqlite_path)
+            return self._project_tree_store
+
+    def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
+        conn = self.repo._connect()
+        try:
+            return self.repo.read_scope_index(conn)
+        finally:
+            conn.close()
+
+    def _collect_open_frontier_ids_locked(self) -> set[str]:
+        out: set[str] = set()
+        sessions = {
+            b.session_id
+            for b in self.runtime.store.blocks
+            if b.lifecycle == "active" and b.session_id
+        }
+        for sess_id in sessions:
+            _, open_ids, _, _ = self.runtime._partition_frontier_blocks(sess_id)
+            out.update(open_ids)
+        return out
+
+    @staticmethod
+    def _filter_store_by_scope(
+        store: TrueSpanStore,
+        scope_index: Mapping[str, Mapping[str, Any]],
+        scope: str,
+    ) -> TrueSpanStore:
+        """Return a shallow read-only `TrueSpanStore` view restricted to spans/blocks in `scope`."""
+        view = TrueSpanStore()
+        vis_spans = [
+            sp
+            for sp in store.spans
+            if match_scope((scope_index.get(sp.span_id) or {}).get("sc", ""), (scope,))
+        ]
+        view.spans = vis_spans
+        view.span_by_id = {sp.span_id: sp for sp in vis_spans}
+        vis_blocks = [
+            b
+            for b in store.blocks
+            if b.spans
+            and any(
+                match_scope((scope_index.get(sid) or {}).get("sc", ""), (scope,))
+                for sid in b.spans
+            )
+        ]
+        view.blocks = vis_blocks
+        view.block_by_id = {b.global_id: b for b in vis_blocks}
+        view.sealed_span_ids = {sid for sid in store.sealed_span_ids if sid in view.span_by_id}
+        view.noop_span_ids = {sid for sid in store.noop_span_ids if sid in view.span_by_id}
+        return view
+
+    def bump_tree_gen(
+        self,
+        *,
+        new_sb_ids: Sequence[str] = (),
+        scope_index: Mapping[str, Mapping[str, Any]] | None = None,
+        force_full_invalidate: bool = False,
+    ) -> None:
+        """Advance `_store_gen` across ALL write paths and apply O(k) dirty-path routing."""
+        with self._state_lock:
+            self._store_gen += 1
+            if force_full_invalidate:
+                self._tree_forest_cache.clear()
+                self._tree_orphan_writes = 0
+                self._tree_full_rebuild_needed = True
+                return
+            # Scoped sub-caches always drop on mutation so scoped views stay fail-closed
+            for k in [ck for ck in self._tree_forest_cache if ck[1] != "*"]:
+                self._tree_forest_cache.pop(k, None)
+            if not new_sb_ids:
+                return
+            if self._project_tree_store is None and not self._tree_forest_cache:
+                self._tree_full_rebuild_needed = True
+                return
+            new_blocks = [
+                self.runtime.store.block_by_id[g]
+                for g in new_sb_ids
+                if g in self.runtime.store.block_by_id
+            ]
+            if not new_blocks:
+                return
+            s_idx = scope_index if scope_index is not None else self._read_scope_index_locked()
+            dirtied, orphans = self.get_project_tree_store().route_and_mark_dirty(
+                new_blocks,
+                scope_index=s_idx,
+                bound_gen=self._store_gen,
+            )
+            self._tree_orphan_writes += orphans
+            if self._tree_orphan_writes >= ORPHAN_REBUILD_THRESHOLD or (
+                not dirtied and orphans > 0
+            ):
+                self._tree_forest_cache.clear()
+                self._tree_full_rebuild_needed = True
+
+    def get_or_build_project_forest(
+        self,
+        *,
+        profile_mode: str = "companion",
+        scope: str | None = None,
+        as_of: str | None = None,
+        stretches: Sequence[StretchOverlay] | None = None,
+        stretch_links: Sequence[StretchLinkOverlay] | None = None,
+        precomputed_sb_vecs: Mapping[str, np.ndarray] | np.ndarray | None = None,
+        open_frontier_ids: AbstractSet[str] | None = None,
+        persist: bool = True,
+    ) -> ProjectTreeForest:
+        """O(1) generation-cached / O(k) dirty-path refreshed ProjectTreeForest accessor."""
+        mode = "work" if str(profile_mode or "").strip().lower() == "work" else "companion"
+        cfg = ProjectTreeConfig.for_work_profile() if mode == "work" else ProjectTreeConfig()
+        clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+        clean_as_of = as_of.strip() if isinstance(as_of, str) and as_of.strip() else None
+
+        with self._state_lock:
+            store = self.runtime.store
+            s_idx = self._read_scope_index_locked() if (clean_scope is not None or mode == "work") else None
+            eff_open = (
+                open_frontier_ids
+                if open_frontier_ids is not None
+                else self._collect_open_frontier_ids_locked()
+            )
+            eff_store = (
+                self._filter_store_by_scope(store, s_idx or {}, clean_scope)
+                if clean_scope is not None
+                else store
+            )
+
+            # Historical time-travel ALWAYS bypasses mutable caches & SQLite persistence
+            if clean_as_of is not None:
+                return build_emergent_project_trees(
+                    eff_store,
+                    self.encode_fn,
+                    config=cfg,
+                    precomputed_sb_vecs=precomputed_sb_vecs,
+                    stretches=stretches,
+                    stretch_links=stretch_links,
+                    as_of=clean_as_of,
+                    scope_index=s_idx,
+                    open_frontier_ids=eff_open,
+                )
+
+            cache_key = (mode, clean_scope or "*", bool(stretches or stretch_links))
+            cached = self._tree_forest_cache.get(cache_key)
+            if cached is not None and not self._tree_full_rebuild_needed:
+                cached_gen, cached_forest = cached
+                if cached_gen == self._store_gen:
+                    return cached_forest
+                if clean_scope is None and self._tree_orphan_writes < ORPHAN_REBUILD_THRESHOLD:
+                    patched = self.get_project_tree_store().refresh_dirty_nodes_in_forest(
+                        cached_forest,
+                        store=eff_store,
+                        stretches=stretches,
+                        open_frontier_ids=eff_open,
+                        built_gen=self._store_gen,
+                    )
+                    self._tree_forest_cache[cache_key] = (self._store_gen, patched)
+                    return patched
+
+            if precomputed_sb_vecs is None and eff_store.blocks:
+                ro = self.runtime.readout()
+                precomputed_sb_vecs = {
+                    b.global_id: ro.v_sbs[bi]
+                    for bi, b in enumerate(store.blocks)
+                    if bi < len(ro.v_sbs)
+                }
+
+            forest = build_emergent_project_trees(
+                eff_store,
+                self.encode_fn,
+                config=cfg,
+                precomputed_sb_vecs=precomputed_sb_vecs,
+                stretches=stretches,
+                stretch_links=stretch_links,
+                as_of=None,
+                scope_index=s_idx,
+                open_frontier_ids=eff_open,
+            )
+            if persist and clean_scope is None and self.sqlite_path.exists():
+                self.get_project_tree_store().persist_forest(forest, built_gen=self._store_gen)
+                self._tree_orphan_writes = 0
+                self._tree_full_rebuild_needed = False
+            self._tree_forest_cache[cache_key] = (self._store_gen, forest)
+            return forest
 
     @staticmethod
     def _extract_inspiration_settlement_ids(
@@ -970,9 +1214,9 @@ class TrueSpanV41Service:
                     for bi, b in enumerate(self.runtime.store.blocks)
                     if bi < len(ro_for_insp.v_sbs)
                 }
-                forest = build_emergent_project_trees(
-                    self.runtime.store,
-                    self.encode_fn,
+                forest = self.get_or_build_project_forest(
+                    profile_mode="companion",
+                    as_of=as_of,
                     precomputed_sb_vecs=pre_vecs,
                 )
                 for mid in matched_sb_ids:
@@ -1101,6 +1345,7 @@ class TrueSpanV41Service:
             payload, session_id=session_id
         )
 
+        inline_gov_ops = _extract_inline_governance_ops(inline_proposal)
         req_sha_override = payload.get("window_sha256")
         if req_sha_override is not None and str(req_sha_override).strip():
             win_sha = str(req_sha_override).strip()
@@ -1117,6 +1362,16 @@ class TrueSpanV41Service:
                 canon_obj["attachments"] = attachments_by_idx
             if scope is not None:
                 canon_obj["scope"] = scope
+            if contradicts:
+                canon_obj["contradicts"] = sorted(set(contradicts))
+            if facets:
+                canon_obj["facets"] = sorted(set(facets))
+            if occurred_at_hint is not None:
+                canon_obj["occurred_at_hint"] = occurred_at_hint
+            if inline_gov_ops:
+                canon_obj["inline_governance_ops"] = inline_gov_ops
+            elif payload.get("request_id") is None and isinstance(inline_proposal, Mapping):
+                canon_obj["inline_proposal"] = inline_proposal
             canon = json.dumps(
                 canon_obj,
                 ensure_ascii=False,
@@ -1213,6 +1468,7 @@ class TrueSpanV41Service:
                     spans = adjusted
 
                 skip_span_dedup = bool(payload.get("skip_span_dedup", False))
+                has_gov_mutation = bool(contradicts or facets or inline_gov_ops)
                 if self.span_dedup_enabled and not skip_span_dedup and spans:
                     existing_dedup = self._get_span_dedup_index_locked()
                     seen_in_batch: set[tuple[str, str, str]] = set()
@@ -1232,50 +1488,55 @@ class TrueSpanV41Service:
                         kept_raw.append(sp)
 
                     if deduped_span_count > 0:
-                        self._proposal_telemetry["deduped_spans_total"] += deduped_span_count
-                        if not kept_raw:
-                            self._proposal_telemetry["span_dedup_hits"] += 1
-                            self._proposal_telemetry["idempotent_hits"] += 1
-                            insp_settlement = self._settle_inline_inspirations(
-                                inline_proposal, payload
-                            )
-                            skip_resp: dict[str, Any] = {
-                                "status": "duplicate_replayed",
-                                "idempotent_hit": True,
-                                "span_dedup_hit": True,
-                                "deduped_span_count": deduped_span_count,
-                                "deduped_existing_span_ids": deduped_existing_span_ids,
-                                "engine_mode": "truespan_v41",
-                                "compiler_used": "none",
-                                "admission_path": "span_dedup_skip",
-                                "compiler_llm_calls": 0,
-                                "fallback_reason": None,
-                                "user_id": user_id,
-                                "session_id": session_id,
-                                "compile_profile": resolved.value,
-                                "window_id": "",
-                                "window_sha256": win_sha,
-                                "span_count": 0,
-                                "touched_ids": [],
-                                "active_sbs_total": sum(
-                                    1
-                                    for b in self.runtime.store.blocks
-                                    if b.lifecycle == "active"
-                                ),
+                        if not kept_raw and has_gov_mutation:
+                            # Do not swallow explicit conflict/facet/governance mutations via span dedup
+                            deduped_span_count = 0
+                            deduped_existing_span_ids = []
+                        else:
+                            self._proposal_telemetry["deduped_spans_total"] += deduped_span_count
+                            if not kept_raw:
+                                self._proposal_telemetry["span_dedup_hits"] += 1
+                                self._proposal_telemetry["idempotent_hits"] += 1
+                                insp_settlement = self._settle_inline_inspirations(
+                                    inline_proposal, payload
+                                )
+                                skip_resp: dict[str, Any] = {
+                                    "status": "duplicate_replayed",
+                                    "idempotent_hit": True,
+                                    "span_dedup_hit": True,
+                                    "deduped_span_count": deduped_span_count,
+                                    "deduped_existing_span_ids": deduped_existing_span_ids,
+                                    "engine_mode": "truespan_v41",
+                                    "compiler_used": "none",
+                                    "admission_path": "span_dedup_skip",
+                                    "compiler_llm_calls": 0,
+                                    "fallback_reason": None,
+                                    "user_id": user_id,
+                                    "session_id": session_id,
+                                    "compile_profile": resolved.value,
+                                    "window_id": "",
+                                    "window_sha256": win_sha,
+                                    "span_count": 0,
+                                    "touched_ids": [],
+                                    "active_sbs_total": sum(
+                                        1
+                                        for b in self.runtime.store.blocks
+                                        if b.lifecycle == "active"
+                                    ),
+                                }
+                                if insp_settlement is not None:
+                                    skip_resp["inspiration_settlement"] = insp_settlement
+                                return skip_resp
+                            self._proposal_telemetry["span_dedup_partial_hits"] += 1
+                            kept_orig_rels = [
+                                orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
+                                for sp in kept_raw
+                            ]
+                            spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
+                            orig_rel_by_sid = {
+                                sp.span_id: rel_i
+                                for sp, rel_i in zip(spans, kept_orig_rels, strict=True)
                             }
-                            if insp_settlement is not None:
-                                skip_resp["inspiration_settlement"] = insp_settlement
-                            return skip_resp
-                        self._proposal_telemetry["span_dedup_partial_hits"] += 1
-                        kept_orig_rels = [
-                            orig_rel_by_sid.get(sp.span_id, sp.msg_idx - start_idx)
-                            for sp in kept_raw
-                        ]
-                        spans = _renumber_spans(kept_raw, start_msg_idx=start_idx)
-                        orig_rel_by_sid = {
-                            sp.span_id: rel_i
-                            for sp, rel_i in zip(spans, kept_orig_rels, strict=True)
-                        }
 
                 sessions_in_batch = list(dict.fromkeys(sp.session_id for sp in spans)) or [session_id]
                 frontier_ids_set: set[str] = set()
@@ -1439,6 +1700,7 @@ class TrueSpanV41Service:
                     encode_fn=self.encode_fn,
                     span_assets=span_assets_by_sid or None,
                 )
+                s_idx_after: dict[str, dict[str, str]] | None = None
                 if spans:
                     self._register_spans_in_dedup_index_locked(spans)
                     with self.repo.write_transaction() as scope_conn:
@@ -1446,6 +1708,7 @@ class TrueSpanV41Service:
                         for sp in spans:
                             s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
                         self.repo.write_scope_index(scope_conn, s_idx)
+                        s_idx_after = s_idx
                     self.runtime.next_msg_idx = max(
                         self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
                     )
@@ -1457,6 +1720,10 @@ class TrueSpanV41Service:
                     self.runtime,
                     sync_store=False,
                     touched_sessions=sessions_in_batch,
+                )
+                self.bump_tree_gen(
+                    new_sb_ids=commit_res["touched_ids"],
+                    scope_index=s_idx_after,
                 )
 
                 insp_settlement = self._settle_inline_inspirations(inline_proposal, payload)
@@ -1552,6 +1819,7 @@ class TrueSpanV41Service:
                 tenant_isolation=self.tenant_isolation,
             )
             self._invalidate_span_dedup_index_locked()
+            self.bump_tree_gen(force_full_invalidate=True)
             return res
 
     @staticmethod
@@ -1870,6 +2138,7 @@ class TrueSpanV41Service:
                 sync_store=False,
                 touched_sessions=(),
             )
+            self.bump_tree_gen(force_full_invalidate=True)
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
             return {
@@ -1896,6 +2165,7 @@ class TrueSpanV41Service:
         as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
         auto_wire = bool(req.get("auto_wire_high_conf_after", False))
         discover_insp = bool(req.get("discover_inspirations", False))
+        discover_tree_sops = bool(req.get("discover_tree_sops", True))
         insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
         if discover_insp and insp_mode_raw not in ("daydream", "dream"):
             raise InvalidRequest(
@@ -1913,6 +2183,36 @@ class TrueSpanV41Service:
             )
             body = self._consolidate_phase1_unlocked(as_of=as_of, auto_wire=auto_wire)
             body["deferred_compile"] = deferred_report
+
+            # Phase 1.5: Offline zero-LLM Trace2Skill SOP induction from recurring tree scars
+            if discover_tree_sops and self.runtime.store.blocks:
+                eff_as_of = (
+                    str(explicit_as_of).strip()
+                    if isinstance(explicit_as_of, str) and explicit_as_of.strip()
+                    else None
+                )
+                eff_tree_mode = (
+                    "work"
+                    if (
+                        self.runtime.compile_profile == "work"
+                        or self.default_compile_profile == "work"
+                    )
+                    else "companion"
+                )
+                from mr_mem_aml.truespan.stretch import SQLiteStretchStore
+
+                st_repo = SQLiteStretchStore(self.sqlite_path)
+                tree_forest = self.get_or_build_project_forest(
+                    profile_mode=eff_tree_mode,
+                    as_of=eff_as_of,
+                    stretches=st_repo.load_stretches() or None,
+                    stretch_links=st_repo.load_stretch_links() or None,
+                )
+                body["tree_sop_report"] = induce_tree_sops_offline(
+                    tree_forest,
+                    self.get_project_tree_store(),
+                    known_at=eff_as_of or _utc_now_iso(),
+                )
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
             if discover_insp:
@@ -2292,6 +2592,21 @@ class TrueSpanV41Service:
         from mr_mem_aml.truespan.timeline_export import export_timeline_for_service
 
         return export_timeline_for_service(
+            self,
+            payload,
+            enforced_read_tier=enforced_read_tier,
+        )
+
+    def tree_mount(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/memory/tree & MCP memory_tree: prefix-cache-aligned subtree mount (0 LLM)."""
+        from mr_mem_aml.truespan.tree_mount import execute_tree_mount
+
+        return execute_tree_mount(
             self,
             payload,
             enforced_read_tier=enforced_read_tier,
