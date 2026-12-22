@@ -20,7 +20,10 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev,aml,lce]"
+      - run: python -m pip install ruff==0.17.6 mypy==1.20.2
       - run: ruff check src tests
+      - run: python scripts/check_ruff_baseline.py
+      - run: python scripts/check_mypy_baseline.py
       - run: python scripts/smoke_offline.py
       - run: pytest
       - run: python -m pip install build
