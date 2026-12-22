@@ -7,6 +7,9 @@ on:
     branches: ["feat/aml-20261013"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   path-a-with-lce:
     runs-on: ubuntu-latest
