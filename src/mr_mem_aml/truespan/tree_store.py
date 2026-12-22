@@ -43,6 +43,60 @@ from .tree_slots import ScarRecord, StretchOverlay, derive_four_slots
 ORPHAN_REBUILD_THRESHOLD = 12
 
 
+def _jdumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _jloads_list(raw: Any) -> list[Any]:
+    try:
+        val = json.loads(str(raw or "[]"))
+        return val if isinstance(val, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+_UPSERT_NODE_SQL = """
+INSERT INTO project_tree_nodes(
+    stable_key, parent_key, profile_mode, depth, root_signature,
+    root_anchors_json, contracts_json, scars_json, frontier_json,
+    active_sb_ids_json, stretch_ids_json, bridge_link_ids_json,
+    dirty, built_gen, start_ts, end_ts, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+ON CONFLICT(stable_key) DO UPDATE SET
+    parent_key = excluded.parent_key, profile_mode = excluded.profile_mode,
+    depth = excluded.depth, root_signature = excluded.root_signature,
+    root_anchors_json = excluded.root_anchors_json, contracts_json = excluded.contracts_json,
+    scars_json = excluded.scars_json, frontier_json = excluded.frontier_json,
+    active_sb_ids_json = excluded.active_sb_ids_json, stretch_ids_json = excluded.stretch_ids_json,
+    bridge_link_ids_json = excluded.bridge_link_ids_json, dirty = 0,
+    built_gen = excluded.built_gen, start_ts = excluded.start_ts,
+    end_ts = excluded.end_ts, updated_at = excluded.updated_at;
+"""
+
+_UPSERT_BINDING_SQL = """
+INSERT INTO project_tree_bindings(
+    sb_global_id, stable_key, parent_key, role_slot, module_key, bound_gen, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(sb_global_id) DO UPDATE SET
+    stable_key = excluded.stable_key, parent_key = excluded.parent_key,
+    role_slot = excluded.role_slot, module_key = excluded.module_key,
+    bound_gen = excluded.bound_gen, updated_at = excluded.updated_at;
+"""
+
+_UPSERT_SOP_SQL = """
+INSERT INTO project_tree_sops(
+    sop_id, sop_sha256, stable_key, module_glob, trigger_condition, anti_pattern,
+    required_guard, ratchet_candidate, recurrence_count, support_sb_ids_json, known_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(sop_sha256) DO UPDATE SET
+    module_glob = excluded.module_glob, trigger_condition = excluded.trigger_condition,
+    anti_pattern = excluded.anti_pattern, required_guard = excluded.required_guard,
+    ratchet_candidate = MAX(project_tree_sops.ratchet_candidate, excluded.ratchet_candidate),
+    recurrence_count = MAX(project_tree_sops.recurrence_count, excluded.recurrence_count),
+    support_sb_ids_json = excluded.support_sb_ids_json, known_at = excluded.known_at;
+"""
+
+
 @dataclass(frozen=True)
 class ModuleSOP:
     """Sleep-induced operational guardrail synthesized from recurring `scars`."""
@@ -76,10 +130,6 @@ class ModuleSOP:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> ModuleSOP:
-        try:
-            sup = json.loads(str(row["support_sb_ids_json"] or "[]"))
-        except json.JSONDecodeError:
-            sup = []
         return cls(
             sop_id=str(row["sop_id"]),
             sop_sha256=str(row["sop_sha256"]),
@@ -90,7 +140,7 @@ class ModuleSOP:
             required_guard=str(row["required_guard"] or ""),
             ratchet_candidate=bool(int(row["ratchet_candidate"] or 0)),
             recurrence_count=int(row["recurrence_count"] or 1),
-            support_sb_ids=tuple(str(x) for x in sup if str(x)),
+            support_sb_ids=tuple(str(x) for x in _jloads_list(row["support_sb_ids_json"]) if str(x)),
             known_at=str(row["known_at"] or ""),
         )
 
@@ -119,28 +169,23 @@ class PersistedTreeNode:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> PersistedTreeNode:
-        def _jlist(col: str) -> list[Any]:
-            try:
-                val = json.loads(str(row[col] or "[]"))
-                return val if isinstance(val, list) else []
-            except json.JSONDecodeError:
-                return []
-
         return cls(
             stable_key=str(row["stable_key"]),
             parent_key=str(row["parent_key"] or ""),
             profile_mode=str(row["profile_mode"]),
             depth=int(row["depth"]),
             root_signature=str(row["root_signature"] or ""),
-            root_anchors=tuple(str(x) for x in _jlist("root_anchors_json")),
-            contracts=tuple(str(x) for x in _jlist("contracts_json")),
+            root_anchors=tuple(str(x) for x in _jloads_list(row["root_anchors_json"])),
+            contracts=tuple(str(x) for x in _jloads_list(row["contracts_json"])),
             scars=tuple(
-                ScarRecord.from_dict(x) for x in _jlist("scars_json") if isinstance(x, Mapping)
+                ScarRecord.from_dict(x)
+                for x in _jloads_list(row["scars_json"])
+                if isinstance(x, Mapping)
             ),
-            frontier=tuple(str(x) for x in _jlist("frontier_json")),
-            active_sb_ids=tuple(str(x) for x in _jlist("active_sb_ids_json")),
-            stretch_ids=tuple(str(x) for x in _jlist("stretch_ids_json")),
-            bridge_link_ids=tuple(str(x) for x in _jlist("bridge_link_ids_json")),
+            frontier=tuple(str(x) for x in _jloads_list(row["frontier_json"])),
+            active_sb_ids=tuple(str(x) for x in _jloads_list(row["active_sb_ids_json"])),
+            stretch_ids=tuple(str(x) for x in _jloads_list(row["stretch_ids_json"])),
+            bridge_link_ids=tuple(str(x) for x in _jloads_list(row["bridge_link_ids_json"])),
             dirty=bool(int(row["dirty"] or 0)),
             built_gen=int(row["built_gen"] or 0),
             start_ts=float(row["start_ts"]) if row["start_ts"] is not None else None,
@@ -247,12 +292,7 @@ class SQLiteProjectTreeStore:
             for stmt in self.DDL_STATEMENTS:
                 conn.execute(stmt)
 
-    def persist_forest(
-        self,
-        forest: ProjectTreeForest,
-        *,
-        built_gen: int,
-    ) -> None:
+    def persist_forest(self, forest: ProjectTreeForest, *, built_gen: int) -> None:
         """Persist all nodes & SB bindings for `forest.profile_mode` with `dirty = 0`."""
         now = utc_now_iso()
         all_nodes = _flatten_nodes(forest.trees)
@@ -265,44 +305,20 @@ class SQLiteProjectTreeStore:
                 if not node.stable_key:
                     continue
                 conn.execute(
-                    """
-                    INSERT INTO project_tree_nodes(
-                        stable_key, parent_key, profile_mode, depth, root_signature,
-                        root_anchors_json, contracts_json, scars_json, frontier_json,
-                        active_sb_ids_json, stretch_ids_json, bridge_link_ids_json,
-                        dirty, built_gen, start_ts, end_ts, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
-                    ON CONFLICT(stable_key) DO UPDATE SET
-                        parent_key = excluded.parent_key,
-                        profile_mode = excluded.profile_mode,
-                        depth = excluded.depth,
-                        root_signature = excluded.root_signature,
-                        root_anchors_json = excluded.root_anchors_json,
-                        contracts_json = excluded.contracts_json,
-                        scars_json = excluded.scars_json,
-                        frontier_json = excluded.frontier_json,
-                        active_sb_ids_json = excluded.active_sb_ids_json,
-                        stretch_ids_json = excluded.stretch_ids_json,
-                        bridge_link_ids_json = excluded.bridge_link_ids_json,
-                        dirty = 0,
-                        built_gen = excluded.built_gen,
-                        start_ts = excluded.start_ts,
-                        end_ts = excluded.end_ts,
-                        updated_at = excluded.updated_at;
-                    """,
+                    _UPSERT_NODE_SQL,
                     (
                         node.stable_key,
                         node.parent_key,
                         forest.profile_mode,
                         max(1, min(3, int(node.depth))),
                         node.root_signature,
-                        json.dumps(list(node.root_anchors), ensure_ascii=False),
-                        json.dumps(list(node.contracts), ensure_ascii=False),
-                        json.dumps([s.to_dict() for s in node.scars], ensure_ascii=False),
-                        json.dumps(list(node.frontier), ensure_ascii=False),
-                        json.dumps(list(node.active_sb_ids), ensure_ascii=False),
-                        json.dumps(list(node.stretch_ids), ensure_ascii=False),
-                        json.dumps(list(node.bridge_link_ids), ensure_ascii=False),
+                        _jdumps(list(node.root_anchors)),
+                        _jdumps(list(node.contracts)),
+                        _jdumps([s.to_dict() for s in node.scars]),
+                        _jdumps(list(node.frontier)),
+                        _jdumps(list(node.active_sb_ids)),
+                        _jdumps(list(node.stretch_ids)),
+                        _jdumps(list(node.bridge_link_ids)),
                         int(built_gen),
                         node.start_ts,
                         node.end_ts,
@@ -310,28 +326,13 @@ class SQLiteProjectTreeStore:
                     ),
                 )
             # Bind root SBs first, then let Depth-2 children refine specific bindings
-            ordered_for_bind = sorted(all_nodes, key=lambda n: (1 if n.parent_key else 0, n.stable_key))
-            for node in ordered_for_bind:
+            for node in sorted(all_nodes, key=lambda n: (1 if n.parent_key else 0, n.stable_key)):
                 if not node.stable_key:
                     continue
-                mod_key = (
-                    node.stable_key.split("__", 1)[1] if "__" in node.stable_key else ""
-                )
+                mod_key = node.stable_key.split("__", 1)[1] if "__" in node.stable_key else ""
                 for gid in node.active_sb_ids:
                     conn.execute(
-                        """
-                        INSERT INTO project_tree_bindings(
-                            sb_global_id, stable_key, parent_key, role_slot,
-                            module_key, bound_gen, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(sb_global_id) DO UPDATE SET
-                            stable_key = excluded.stable_key,
-                            parent_key = excluded.parent_key,
-                            role_slot = excluded.role_slot,
-                            module_key = excluded.module_key,
-                            bound_gen = excluded.bound_gen,
-                            updated_at = excluded.updated_at;
-                        """,
+                        _UPSERT_BINDING_SQL,
                         (
                             gid,
                             node.stable_key,
@@ -485,33 +486,17 @@ class SQLiteProjectTreeStore:
                 )
                 mod_key = target_sk.split("__", 1)[1] if "__" in target_sk else ""
                 conn.execute(
-                    """
-                    INSERT INTO project_tree_bindings(
-                        sb_global_id, stable_key, parent_key, role_slot,
-                        module_key, bound_gen, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(sb_global_id) DO UPDATE SET
-                        stable_key = excluded.stable_key,
-                        parent_key = excluded.parent_key,
-                        role_slot = excluded.role_slot,
-                        module_key = excluded.module_key,
-                        bound_gen = excluded.bound_gen,
-                        updated_at = excluded.updated_at;
-                    """,
+                    _UPSERT_BINDING_SQL,
                     (blk.global_id, target_sk, target_pk, role, mod_key, int(bound_gen), now),
                 )
                 bindings[blk.global_id] = (target_sk, target_pk)
                 dirtied.add(target_sk)
                 if target_pk:
                     dirtied.add(target_pk)
-
-                # Also mark any edge targets in other nodes dirty
                 for ref in blk.updates + blk.contradicts:
                     if ref in bindings:
                         rsk, rpk = bindings[ref]
-                        dirtied.add(rsk)
-                        if rpk:
-                            dirtied.add(rpk)
+                        dirtied.update((rsk, rpk) if rpk else (rsk,))
 
             for sk in sorted(dirtied):
                 conn.execute(
@@ -600,19 +585,15 @@ class SQLiteProjectTreeStore:
             with self._tx() as conn:
                 for node in updated_nodes:
                     conn.execute(
-                        """
-                        UPDATE project_tree_nodes
-                        SET contracts_json = ?, scars_json = ?, frontier_json = ?,
-                            active_sb_ids_json = ?, stretch_ids_json = ?,
-                            dirty = 0, built_gen = ?, updated_at = ?
-                        WHERE stable_key = ?;
-                        """,
+                        "UPDATE project_tree_nodes SET contracts_json = ?, scars_json = ?, "
+                        "frontier_json = ?, active_sb_ids_json = ?, stretch_ids_json = ?, "
+                        "dirty = 0, built_gen = ?, updated_at = ? WHERE stable_key = ?;",
                         (
-                            json.dumps(list(node.contracts), ensure_ascii=False),
-                            json.dumps([s.to_dict() for s in node.scars], ensure_ascii=False),
-                            json.dumps(list(node.frontier), ensure_ascii=False),
-                            json.dumps(list(node.active_sb_ids), ensure_ascii=False),
-                            json.dumps(list(node.stretch_ids), ensure_ascii=False),
+                            _jdumps(list(node.contracts)),
+                            _jdumps([s.to_dict() for s in node.scars]),
+                            _jdumps(list(node.frontier)),
+                            _jdumps(list(node.active_sb_ids)),
+                            _jdumps(list(node.stretch_ids)),
                             int(built_gen),
                             now,
                             node.stable_key,
@@ -620,8 +601,8 @@ class SQLiteProjectTreeStore:
                     )
                     for gid in node.active_sb_ids:
                         conn.execute(
-                            "UPDATE project_tree_bindings SET role_slot = ?, bound_gen = ?, updated_at = ? "
-                            "WHERE sb_global_id = ? AND stable_key = ?;",
+                            "UPDATE project_tree_bindings SET role_slot = ?, bound_gen = ?, "
+                            "updated_at = ? WHERE sb_global_id = ? AND stable_key = ?;",
                             (_node_role_slot(node, gid), int(built_gen), now, gid, node.stable_key),
                         )
 
@@ -641,27 +622,11 @@ class SQLiteProjectTreeStore:
         if not sops:
             return 0
         now = utc_now_iso()
-        written = 0
         with self._tx() as conn:
             for sop in sops:
                 sup_sorted = sorted(set(sop.support_sb_ids), key=sb_num_sort_key)
                 conn.execute(
-                    """
-                    INSERT INTO project_tree_sops(
-                        sop_id, sop_sha256, stable_key, module_glob,
-                        trigger_condition, anti_pattern, required_guard,
-                        ratchet_candidate, recurrence_count, support_sb_ids_json, known_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(sop_sha256) DO UPDATE SET
-                        module_glob = excluded.module_glob,
-                        trigger_condition = excluded.trigger_condition,
-                        anti_pattern = excluded.anti_pattern,
-                        required_guard = excluded.required_guard,
-                        ratchet_candidate = MAX(project_tree_sops.ratchet_candidate, excluded.ratchet_candidate),
-                        recurrence_count = MAX(project_tree_sops.recurrence_count, excluded.recurrence_count),
-                        support_sb_ids_json = excluded.support_sb_ids_json,
-                        known_at = excluded.known_at;
-                    """,
+                    _UPSERT_SOP_SQL,
                     (
                         sop.sop_id,
                         sop.sop_sha256,
@@ -672,12 +637,11 @@ class SQLiteProjectTreeStore:
                         sop.required_guard,
                         1 if sop.ratchet_candidate else 0,
                         max(1, int(sop.recurrence_count)),
-                        json.dumps(sup_sorted, ensure_ascii=False),
+                        _jdumps(sup_sorted),
                         sop.known_at or now,
                     ),
                 )
-                written += 1
-        return written
+        return len(sops)
 
     def load_sops(
         self,
@@ -817,15 +781,8 @@ def purge_project_tree_tables_in_tx(
 
     if "project_tree_sops" in existing_tables:
         for r in conn.execute("SELECT sop_id, support_sb_ids_json FROM project_tree_sops;").fetchall():
-            try:
-                sup = set(json.loads(str(r["support_sb_ids_json"] or "[]")))
-            except json.JSONDecodeError:
-                sup = set()
-            if sup & touched_ids:
-                conn.execute(
-                    "DELETE FROM project_tree_sops WHERE sop_id = ?;",
-                    (str(r["sop_id"]),),
-                )
+            if set(_jloads_list(r["support_sb_ids_json"])) & touched_ids:
+                conn.execute("DELETE FROM project_tree_sops WHERE sop_id = ?;", (str(r["sop_id"]),))
                 stats["purged_tree_sops"] += 1
 
     return stats

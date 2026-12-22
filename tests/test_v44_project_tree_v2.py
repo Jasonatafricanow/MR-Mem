@@ -1637,3 +1637,20 @@ def test_pt5_tentative_draft_promotion_and_refutation_lifecycle(tmp_path: Path) 
         assert sb_b in scar_falsified
     finally:
         svc.close()
+
+
+def test_project_tree_v2_module_loc_ratchet() -> None:
+    """Anti-entropy LOC ratchet: every ProjectTree v2 module stays strictly below 1,050 LOC."""
+    truespan_dir = Path(__file__).resolve().parents[1] / "src" / "mr_mem_aml" / "truespan"
+    budgets = {
+        "_utils.py": 260,
+        "tree_slots.py": 650,
+        "tree_mount.py": 800,
+        "tree_anchors.py": 1050,
+        "project_tree.py": 1050,
+        "surface3_cohorts.py": 1050,
+        "tree_store.py": 1050,
+    }
+    for fname, ceiling in budgets.items():
+        lines = (truespan_dir / fname).read_text(encoding="utf-8").splitlines()
+        assert len(lines) < ceiling, f"{fname} grew to {len(lines)} LOC (ceiling < {ceiling})"

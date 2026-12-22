@@ -11,6 +11,7 @@ import math
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -261,17 +262,33 @@ def classify_domain_surface_orthogonality(
                         sl_hits.add(sl_id)
             distinct_sublines_in_tree = len(sl_hits)
 
-    if causal_pairs > 0:
+    def _ortho(
+        surface: str,
+        reason: str,
+        *,
+        dom_cls: str,
+        has_causal: bool = False,
+        n_causal: int = 0,
+    ) -> dict[str, Any]:
         return {
-            "surface": "surface1_project_tree",
-            "reason": "explicit_causal_after_or_updates_edges",
-            "has_causal_edges": True,
-            "causal_pairs": causal_pairs,
+            "surface": surface,
+            "reason": reason,
+            "has_causal_edges": has_causal,
+            "causal_pairs": n_causal,
             "distinct_sessions": len(sessions),
-            "dominant_event_class": best_non_dev_cls or ("dev_progression" if dev_hits else ""),
+            "dominant_event_class": dom_cls,
             "dev_stage_spread": len(all_stages),
             "unique_module_ratio": round(unique_mod_ratio, 4),
         }
+
+    if causal_pairs > 0:
+        return _ortho(
+            "surface1_project_tree",
+            "explicit_causal_after_or_updates_edges",
+            dom_cls=best_non_dev_cls or ("dev_progression" if dev_hits else ""),
+            has_causal=True,
+            n_causal=causal_pairs,
+        )
 
     # Unlinked engineering/research progression: upstream/downstream module division or lifecycle
     # stages without a pure non-engineering recurring event frame (correction/routine/social/shutdown).
@@ -291,39 +308,18 @@ def classify_domain_surface_orthogonality(
         )
     )
     if is_module_division_progression:
-        return {
-            "surface": "surface1_project_tree",
-            "reason": "unlinked_upstream_downstream_module_progression",
-            "has_causal_edges": False,
-            "causal_pairs": 0,
-            "distinct_sessions": len(sessions),
-            "dominant_event_class": "dev_progression",
-            "dev_stage_spread": len(all_stages),
-            "unique_module_ratio": round(unique_mod_ratio, 4),
-        }
-
+        return _ortho(
+            "surface1_project_tree",
+            "unlinked_upstream_downstream_module_progression",
+            dom_cls="dev_progression",
+        )
     if len(sessions) < 3:
-        return {
-            "surface": "insufficient",
-            "reason": "fewer_than_3_distinct_sessions",
-            "has_causal_edges": False,
-            "causal_pairs": 0,
-            "distinct_sessions": len(sessions),
-            "dominant_event_class": best_non_dev_cls,
-            "dev_stage_spread": len(all_stages),
-            "unique_module_ratio": round(unique_mod_ratio, 4),
-        }
-
-    return {
-        "surface": "surface3_recurring_cohort",
-        "reason": "independent_cross_session_recurring_events",
-        "has_causal_edges": False,
-        "causal_pairs": 0,
-        "distinct_sessions": len(sessions),
-        "dominant_event_class": best_non_dev_cls or "recurring_episode",
-        "dev_stage_spread": len(all_stages),
-        "unique_module_ratio": round(unique_mod_ratio, 4),
-    }
+        return _ortho("insufficient", "fewer_than_3_distinct_sessions", dom_cls=best_non_dev_cls)
+    return _ortho(
+        "surface3_recurring_cohort",
+        "independent_cross_session_recurring_events",
+        dom_cls=best_non_dev_cls or "recurring_episode",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +457,18 @@ def discover_unlabeled_surface3_cohorts(
     rejected_sessions = 0
     rejected_verbs = 0
 
+    def _unit_centroid(idxs: Sequence[int]) -> np.ndarray:
+        cen = np.mean(term_vecs[idxs], axis=0)
+        return cen / max(float(np.linalg.norm(cen)), 1e-8)
+
+    def _cohort_rank_key(c: UnlabeledSurface3Cohort) -> tuple[int, int, int, float]:
+        return (
+            len(c.session_ids),
+            len(c.member_sb_ids),
+            1 if c.discovery_source == "direct_geometric" else 0,
+            c.mean_centroid_cos,
+        )
+
     def _verb_compatible(ti: int, tj: int) -> tuple[bool, str]:
         ci = set(frames[ti]["verb_classes"])
         cj = set(frames[tj]["verb_classes"])
@@ -514,8 +522,7 @@ def discover_unlabeled_surface3_cohorts(
         for _ in range(3):
             if len(cur) < cfg.min_distinct_sessions:
                 break
-            cen = np.mean(term_vecs[cur], axis=0)
-            cen /= max(float(np.linalg.norm(cen)), 1e-8)
+            cen = _unit_centroid(cur)
             to_cen = {t: float(np.dot(term_vecs[t], cen)) for t in cur}
             kept = [t for t in cur if to_cen[t] >= cfg.min_centered_cos]
             if len(kept) == len(cur):
@@ -526,24 +533,21 @@ def discover_unlabeled_surface3_cohorts(
             rejected_sessions += 1
             return None
 
-        cen = np.mean(term_vecs[cur], axis=0)
-        cen /= max(float(np.linalg.norm(cen)), 1e-8)
+        cen = _unit_centroid(cur)
         cur.sort(key=lambda t: (-float(np.dot(term_vecs[t], cen)), terminal_indices[t]))
         cur = _causal_free_subset(cur, event_cls)
         if len(cur) < cfg.min_distinct_sessions:
             rejected_sessions += 1
             return None
 
-        cen = np.mean(term_vecs[cur], axis=0)
-        cen /= max(float(np.linalg.norm(cen)), 1e-8)
+        cen = _unit_centroid(cur)
         mem_cen_cos = [float(np.dot(term_vecs[t], cen)) for t in cur]
         if min(mem_cen_cos) < cfg.min_centered_cos:
             cur = [t for t, c in zip(cur, mem_cen_cos, strict=True) if c >= cfg.min_centered_cos]
             if len(cur) < cfg.min_distinct_sessions:
                 rejected_sessions += 1
                 return None
-            cen = np.mean(term_vecs[cur], axis=0)
-            cen /= max(float(np.linalg.norm(cen)), 1e-8)
+            cen = _unit_centroid(cur)
             mem_cen_cos = [float(np.dot(term_vecs[t], cen)) for t in cur]
 
         sessions = tuple(
@@ -694,8 +698,7 @@ def discover_unlabeled_surface3_cohorts(
         if len(core) < cfg.min_distinct_sessions:
             continue
 
-        core_cen = np.mean(term_vecs[core], axis=0)
-        core_cen /= max(float(np.linalg.norm(core_cen)), 1e-8)
+        core_cen = _unit_centroid(core)
         sims_to_cen = term_vecs @ core_cen
         expanded = list(core)
         exp_set = set(expanded)
@@ -775,16 +778,14 @@ def discover_unlabeled_surface3_cohorts(
             if len(top_local) < cfg.min_distinct_sessions:
                 top_local = list(members)
 
-            cen = np.mean(term_vecs[top_local], axis=0)
-            cen /= max(float(np.linalg.norm(cen)), 1e-8)
+            cen = _unit_centroid(top_local)
             in_bucket = [
                 t for t in members if float(np.dot(term_vecs[t], cen)) >= cfg.min_centered_cos
             ]
             if len(in_bucket) < cfg.min_distinct_sessions:
                 continue
 
-            core_cen = np.mean(term_vecs[in_bucket], axis=0)
-            core_cen /= max(float(np.linalg.norm(core_cen)), 1e-8)
+            core_cen = _unit_centroid(in_bucket)
             all_sims = term_vecs @ core_cen
             in_set = set(in_bucket)
             extras = [
@@ -801,15 +802,7 @@ def discover_unlabeled_surface3_cohorts(
 
     # Consolidate cohesive sibling cohorts of the same event class
     gid_to_tidx = {active_blocks[terminal_indices[t]].global_id: t for t in range(n_term)}
-    raw_cohorts.sort(
-        key=lambda c: (
-            len(c.session_ids),
-            len(c.member_sb_ids),
-            1 if c.discovery_source == "direct_geometric" else 0,
-            c.mean_centroid_cos,
-        ),
-        reverse=True,
-    )
+    raw_cohorts.sort(key=_cohort_rank_key, reverse=True)
 
     consolidated: list[UnlabeledSurface3Cohort] = []
     consumed: set[int] = set()
@@ -819,8 +812,7 @@ def discover_unlabeled_surface3_cohorts(
         base_t = [gid_to_tidx[g] for g in base_c.member_sb_ids if g in gid_to_tidx]
         if not base_t:
             continue
-        base_cen = np.mean(term_vecs[base_t], axis=0)
-        base_cen /= max(float(np.linalg.norm(base_cen)), 1e-8)
+        base_cen = _unit_centroid(base_t)
         merged_t = list(base_t)
         merged_set = set(merged_t)
         merged_any = False
@@ -834,8 +826,7 @@ def discover_unlabeled_surface3_cohorts(
             oth_t = [gid_to_tidx[g] for g in oth.member_sb_ids if g in gid_to_tidx]
             if not oth_t:
                 continue
-            oth_cen = np.mean(term_vecs[oth_t], axis=0)
-            oth_cen /= max(float(np.linalg.norm(oth_cen)), 1e-8)
+            oth_cen = _unit_centroid(oth_t)
             cen_sim = float(np.dot(base_cen, oth_cen))
             inter = len(merged_set & set(oth_t))
             jacc = inter / max(len(merged_set | set(oth_t)), 1)
@@ -858,8 +849,7 @@ def discover_unlabeled_surface3_cohorts(
                         if ret_base >= 0.75 and ret_oth >= 0.60:
                             merged_t = kept_t
                             merged_set = kept_set
-                            base_cen = np.mean(term_vecs[merged_t], axis=0)
-                            base_cen /= max(float(np.linalg.norm(base_cen)), 1e-8)
+                            base_cen = _unit_centroid(merged_t)
                             consumed.add(j)
                             merged_any = True
 
@@ -871,30 +861,10 @@ def discover_unlabeled_surface3_cohorts(
                 anchor_hint=base_c.signature.split()[0],
             )
             if rebuilt is not None:
-                base_c = UnlabeledSurface3Cohort(
-                    cohort_id="",
-                    signature=rebuilt.signature,
-                    all_labels=rebuilt.all_labels,
-                    event_class=rebuilt.event_class,
-                    member_sb_ids=rebuilt.member_sb_ids,
-                    member_bis=rebuilt.member_bis,
-                    session_ids=rebuilt.session_ids,
-                    mean_centroid_cos=rebuilt.mean_centroid_cos,
-                    mean_pairwise_cos=rebuilt.mean_pairwise_cos,
-                    discovery_source=rebuilt.discovery_source,
-                    vec=None,
-                )
+                base_c = dc_replace(rebuilt, cohort_id="", vec=None)
         consolidated.append(base_c)
 
-    consolidated.sort(
-        key=lambda c: (
-            len(c.session_ids),
-            len(c.member_sb_ids),
-            1 if c.discovery_source == "direct_geometric" else 0,
-            c.mean_centroid_cos,
-        ),
-        reverse=True,
-    )
+    consolidated.sort(key=_cohort_rank_key, reverse=True)
     deduped: list[UnlabeledSurface3Cohort] = []
     for cand in consolidated:
         if (
@@ -921,25 +891,10 @@ def discover_unlabeled_surface3_cohorts(
 
     descs = [" ".join(c.all_labels) for c in deduped]
     vecs = encode_fn(descs).astype(np.float32) if descs else np.zeros((0, 1), dtype=np.float32)
-
-    final_cohorts: list[UnlabeledSurface3Cohort] = []
-    for idx, c in enumerate(deduped):
-        cid = f"US3_{idx + 1:02d}"
-        final_cohorts.append(
-            UnlabeledSurface3Cohort(
-                cohort_id=cid,
-                signature=c.signature,
-                all_labels=c.all_labels,
-                event_class=c.event_class,
-                member_sb_ids=c.member_sb_ids,
-                member_bis=c.member_bis,
-                session_ids=c.session_ids,
-                mean_centroid_cos=c.mean_centroid_cos,
-                mean_pairwise_cos=c.mean_pairwise_cos,
-                discovery_source=c.discovery_source,
-                vec=vecs[idx],
-            )
-        )
+    final_cohorts = [
+        dc_replace(c, cohort_id=f"US3_{idx + 1:02d}", vec=vecs[idx])
+        for idx, c in enumerate(deduped)
+    ]
 
     _ = existing_surface3_groups
 
