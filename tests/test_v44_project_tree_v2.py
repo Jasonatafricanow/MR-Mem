@@ -1640,17 +1640,45 @@ def test_pt5_tentative_draft_promotion_and_refutation_lifecycle(tmp_path: Path) 
 
 
 def test_project_tree_v2_module_loc_ratchet() -> None:
-    """Anti-entropy LOC ratchet: every ProjectTree v2 module stays strictly below 1,050 LOC."""
+    """Anti-entropy LOC ratchet: every active TrueSpan module has a tight monotonic ceiling."""
     truespan_dir = Path(__file__).resolve().parents[1] / "src" / "mr_mem_aml" / "truespan"
     budgets = {
-        "_utils.py": 260,
-        "tree_slots.py": 650,
-        "tree_mount.py": 800,
-        "tree_anchors.py": 1050,
-        "project_tree.py": 1050,
-        "surface3_cohorts.py": 1050,
-        "tree_store.py": 1050,
+        "__init__.py": 226,
+        "_utils.py": 184,
+        "bitemporal_a4r.py": 985,
+        "body_proposal.py": 1612,
+        "colocated_redaction.py": 420,
+        "compiler_backends.py": 1019,
+        "contract.py": 1358,
+        "decision_filter.py": 819,
+        "defer_compile.py": 1005,
+        "engine.py": 2200,
+        "inspiration_store.py": 980,
+        "inspiration_trigger.py": 1986,
+        "migration.py": 1191,
+        "options.py": 198,
+        "project_tree.py": 957,
+        "providers.py": 736,
+        "purge.py": 850,
+        "read_queries.py": 1744,
+        "runtime_modes.py": 1489,
+        "security.py": 1608,
+        "segmenter.py": 453,
+        "service.py": 3064,
+        "session_search.py": 1240,
+        "sleep_protocol.py": 1572,
+        "storage_sqlite.py": 1901,
+        "stretch.py": 2863,
+        "surface3_cohorts.py": 983,
+        "tenant_pool.py": 1078,
+        "timeline_export.py": 615,
+        "tree_anchors.py": 955,
+        "tree_mount.py": 693,
+        "tree_slots.py": 490,
+        "tree_store.py": 990,
     }
+    actual = {p.name for p in truespan_dir.glob("*.py")}
+    assert actual == set(budgets), f"Unbudgeted/missing truespan modules: {actual ^ set(budgets)}"
     for fname, ceiling in budgets.items():
         lines = (truespan_dir / fname).read_text(encoding="utf-8").splitlines()
-        assert len(lines) < ceiling, f"{fname} grew to {len(lines)} LOC (ceiling < {ceiling})"
+        assert len(lines) <= ceiling, f"{fname} grew to {len(lines)} LOC (ceiling <= {ceiling})"
