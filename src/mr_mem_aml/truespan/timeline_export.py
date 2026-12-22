@@ -13,6 +13,14 @@ from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.colocated_redaction import build_colocated_span_redactor
 from mr_mem_aml.truespan.contract import FORGET_DIRECTIVE_GUARD_RE as _FORGET_DIRECTIVE_GUARD_RE
 from mr_mem_aml.truespan.engine import TrueSpanStore
+from mr_mem_aml.truespan.security import (
+    InvalidRequest,
+    block_matches_tenant_and_scope,
+    extract_explicit_user_id,
+    scrub_abstract_only_text,
+    should_enforce_shared_user_filter,
+    span_matches_tenant_and_scope,
+)
 from mr_mem_aml.truespan.stretch import SQLiteStretchStore, build_stretches_from_store
 
 
@@ -30,6 +38,7 @@ def load_effective_stretches(
     as_of_raw: str | None = None,
     as_of_ep: float | None = None,
     vis_ids: Collection[str] | None = None,
+    strict_vis: bool = False,
 ) -> tuple[list[Any], list[Any]]:
     """Merge persisted SQLite stretches/links with live DAG stretches without member-set duplicates."""
     eff_ep = as_of_ep
@@ -37,6 +46,13 @@ def load_effective_stretches(
         dt_ao = parse_iso_utc(as_of_raw)
         if dt_ao is not None:
             eff_ep = dt_ao.timestamp()
+
+    def _members_visible(member_ids: Collection[str]) -> bool:
+        if vis_ids is None:
+            return True
+        if strict_vis:
+            return bool(member_ids) and all(mid in vis_ids for mid in member_ids)
+        return any(mid in vis_ids for mid in member_ids)
 
     live_built = build_stretches_from_store(store, as_of=as_of_raw)
     if not sqlite_path.exists():
@@ -46,24 +62,19 @@ def load_effective_stretches(
                 for lb in live_built
                 if lb.member_sb_ids
                 and _ts_le_epoch(lb.known_at, eff_ep)
-                and (vis_ids is None or any(mid in vis_ids for mid in lb.member_sb_ids))
+                and _members_visible(lb.member_sb_ids)
             ],
             [],
         )
 
     s_repo = SQLiteStretchStore(sqlite_path)
     stored_st = s_repo.load_stretches(as_of=as_of_raw)
-    visible_links = [
-        lk
-        for lk in s_repo.load_stretch_links(as_of=as_of_raw)
-        if _ts_le_epoch(lk.derived_known_at, eff_ep)
-    ]
     valid_stored = [
         st
         for st in stored_st
         if st.member_sb_ids
         and _ts_le_epoch(st.known_at, eff_ep)
-        and (vis_ids is None or any(mid in vis_ids for mid in st.member_sb_ids))
+        and _members_visible(st.member_sb_ids)
     ]
     by_members = {frozenset(s.member_sb_ids): s for s in valid_stored}
     effective = list(valid_stored)
@@ -72,10 +83,61 @@ def load_effective_stretches(
             lb.member_sb_ids
             and _ts_le_epoch(lb.known_at, eff_ep)
             and frozenset(lb.member_sb_ids) not in by_members
-            and (vis_ids is None or any(mid in vis_ids for mid in lb.member_sb_ids))
+            and _members_visible(lb.member_sb_ids)
         ):
             effective.append(lb)
+    eff_ids = {s.stretch_id for s in effective}
+    visible_links = [
+        lk
+        for lk in s_repo.load_stretch_links(as_of=as_of_raw)
+        if _ts_le_epoch(lk.derived_known_at, eff_ep)
+        and (
+            not strict_vis
+            or (lk.stretch_a_id in eff_ids and lk.stretch_b_id in eff_ids)
+        )
+    ]
     return effective, visible_links
+
+
+def _scrub_project_tree_dict_abstract_only(node: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(node)
+    if isinstance(out.get("root_signature"), str):
+        out["root_signature"] = scrub_abstract_only_text(out["root_signature"])
+    if isinstance(out.get("root_anchors"), list):
+        out["root_anchors"] = [
+            scrub_abstract_only_text(a) if isinstance(a, str) else a
+            for a in out["root_anchors"]
+        ]
+    if isinstance(out.get("scars"), list):
+        clean_scars: list[Any] = []
+        for sc in out["scars"]:
+            if not isinstance(sc, Mapping):
+                continue
+            sc_d = dict(sc)
+            sc_d["module_ids"] = []
+            if isinstance(sc_d.get("rupture_summary"), str):
+                sc_d["rupture_summary"] = scrub_abstract_only_text(sc_d["rupture_summary"])
+            if isinstance(sc_d.get("guard_summary"), str):
+                sc_d["guard_summary"] = scrub_abstract_only_text(sc_d["guard_summary"])
+            clean_scars.append(sc_d)
+        out["scars"] = clean_scars
+    if isinstance(out.get("children"), list):
+        out["children"] = [
+            _scrub_project_tree_dict_abstract_only(c)
+            for c in out["children"]
+            if isinstance(c, Mapping)
+        ]
+    return out
+
+
+def _scrub_slot_alignment_abstract_only(val: Any) -> Any:
+    if isinstance(val, str):
+        return scrub_abstract_only_text(val)
+    if isinstance(val, Mapping):
+        return {k: _scrub_slot_alignment_abstract_only(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_scrub_slot_alignment_abstract_only(v) for v in val]
+    return val
 
 
 def empty_timeline_export_response(
@@ -85,6 +147,9 @@ def empty_timeline_export_response(
     enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
     """Canonical empty response when a per-user tenant DB has not been initialized yet."""
+    is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
+        payload.get("disallow_raw_spans", False)
+    )
     return {
         "engine_mode": "truespan_v41",
         "user_id": user_id,
@@ -97,12 +162,12 @@ def empty_timeline_export_response(
         "stretch_links": [],
         "project_trees": [],
         "cross_tree_analogies": [],
-        "read_tier": enforced_read_tier or "full",
+        "read_tier": "abstract_only" if is_abstract_only else (enforced_read_tier or "full"),
     }
 
 
 def export_timeline_for_service(
-svc: Any,
+    svc: Any,
     payload: Mapping[str, Any],
     *,
     enforced_read_tier: str | None = None,
@@ -111,7 +176,12 @@ svc: Any,
     raw spans, Stretch cognitive arcs (4-slot cards), StretchLinks, and fused ProjectTrees."""
     if not isinstance(payload, Mapping):
         raise ValueError("JSON object required")
-    user_id = str(payload.get("user_id") or "default").strip() or "default"
+    explicit_user_id = extract_explicit_user_id(payload)
+    user_id = explicit_user_id or "default"
+    raw_scope = payload.get("scope")
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        raise InvalidRequest("scope must be a string")
+    req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
     raw_sb_ids = payload.get("sb_ids")
     if raw_sb_ids is not None and not isinstance(raw_sb_ids, (list, tuple)):
         raise ValueError("sb_ids must be a list of SB identifiers")
@@ -127,9 +197,10 @@ svc: Any,
     start_ts_raw = str(payload.get("start_ts") or "").strip() or None
     end_ts_raw = str(payload.get("end_ts") or "").strip() or None
     as_of_raw = str(payload.get("as_of") or "").strip() or None
-    include_spans = bool(payload.get("include_spans", True))
-    if enforced_read_tier == "abstract_only":
-        include_spans = False
+    is_abstract_only = (enforced_read_tier == "abstract_only") or bool(
+        payload.get("disallow_raw_spans", False)
+    )
+    include_spans = bool(payload.get("include_spans", True)) and (not is_abstract_only)
     include_stretches = bool(payload.get("include_stretches", True))
     include_project_tree = bool(payload.get("include_project_tree", True))
     try:
@@ -161,12 +232,38 @@ svc: Any,
 
     with svc._state_lock:
         store = svc.runtime.store
+        scope_index: Mapping[str, Mapping[str, Any]] | None = None
+        need_scope_index = req_scope is not None or (
+            getattr(svc, "tenant_isolation", "shared") == "shared"
+            and explicit_user_id is not None
+        )
+        if need_scope_index:
+            conn = svc.repo._connect()
+            try:
+                scope_index = svc.repo.read_scope_index(conn)
+            finally:
+                conn.close()
+        enforce_user = should_enforce_shared_user_filter(
+            getattr(svc, "tenant_isolation", "shared"),
+            explicit_user_id,
+            scope_index,
+        )
+        is_filtered = enforce_user or req_scope is not None
+
         vis_by_id: dict[str, Any] = {}
         for blk in store.blocks:
             if (
                 blk.lifecycle != "active"
                 or blk.forgets
                 or _FORGET_DIRECTIVE_GUARD_RE.search(blk.text or "")
+            ):
+                continue
+            if is_filtered and not block_matches_tenant_and_scope(
+                blk,
+                scope_index,
+                user_id=explicit_user_id,
+                scope=req_scope,
+                enforce_user=enforce_user,
             ):
                 continue
             if as_of_ep is not None:
@@ -199,12 +296,15 @@ svc: Any,
                 as_of_raw=as_of_raw,
                 as_of_ep=as_of_ep,
                 vis_ids=vis_by_id,
+                strict_vis=is_filtered,
             )
 
         forest = None
         if vis_by_id and (include_project_tree or tree_id_filter):
             forest = svc.get_or_build_project_forest(
                 profile_mode="companion",
+                scope=req_scope,
+                user_id=(explicit_user_id if enforce_user else None),
                 as_of=as_of_raw,
                 precomputed_sb_vecs=pre_vecs,
                 stretches=effective_stretches or None,
@@ -324,6 +424,14 @@ svc: Any,
                 for sid in blk.spans:
                     if sid in seen_span_ids or sid in sealed_sids or sid not in store.span_by_id:
                         continue
+                    if is_filtered and not span_matches_tenant_and_scope(
+                        sid,
+                        scope_index,
+                        user_id=explicit_user_id,
+                        scope=req_scope,
+                        enforce_user=enforce_user,
+                    ):
+                        continue
                     seen_span_ids.add(sid)
                     sp = store.span_by_id[sid]
                     if as_of_ep is not None and sp.timestamp and not _ts_le_as_of(sp.timestamp):
@@ -353,20 +461,27 @@ svc: Any,
         blocks_out: list[dict[str, Any]] = []
         for gid in ordered_gids:
             blk = vis_by_id[gid]
-            visible_blk_spans = (
-                [sid for sid in blk.spans if sid in spans_by_out_id]
-                if include_spans
-                else [sid for sid in blk.spans if sid not in sealed_sids]
-            )
+            if is_abstract_only:
+                visible_blk_spans: list[str] = []
+                blk_text = scrub_abstract_only_text(blk.text)
+                blk_facets = [scrub_abstract_only_text(f) for f in blk.facets]
+            else:
+                visible_blk_spans = (
+                    [sid for sid in blk.spans if sid in spans_by_out_id]
+                    if include_spans
+                    else [sid for sid in blk.spans if sid not in sealed_sids]
+                )
+                blk_text = blk.text
+                blk_facets = list(blk.facets)
             blocks_out.append(
                 {
                     "global_id": blk.global_id,
                     "session_id": blk.session_id,
-                    "text": blk.text,
+                    "text": blk_text,
                     "timestamp": blk.timestamp,
                     "occurred_at_hint": blk.occurred_at_hint,
                     "standing": bool(blk.standing),
-                    "facets": list(blk.facets),
+                    "facets": blk_facets,
                     "spans": visible_blk_spans,
                     "after": [x for x in blk.after if x in vis_by_id],
                     "updates": [x for x in blk.updates if x in vis_by_id],
@@ -390,6 +505,16 @@ svc: Any,
             )
             for st in rel_stretches:
                 selected_stretch_ids.add(st.stretch_id)
+                st_summary = (
+                    scrub_abstract_only_text(st.stretch_summary)
+                    if is_abstract_only
+                    else st.stretch_summary
+                )
+                st_ops = (
+                    [scrub_abstract_only_text(t) for t in st.operator_tags]
+                    if is_abstract_only
+                    else list(st.operator_tags)
+                )
                 stretches_out.append(
                     {
                         "stretch_id": st.stretch_id,
@@ -400,13 +525,21 @@ svc: Any,
                         "session_ids": list(st.session_ids),
                         "is_closed": bool(st.is_closed),
                         "is_process_bearing": bool(st.is_process_bearing),
-                        "stretch_summary": st.stretch_summary,
+                        "stretch_summary": st_summary,
                         "arc_type": st.arc_type,
-                        "operator_tags": list(st.operator_tags),
-                        "slot_expectation": st.slot_expectation,
-                        "slot_rupture": st.slot_rupture,
-                        "slot_diagnosis": st.slot_diagnosis,
-                        "slot_operator": st.slot_operator,
+                        "operator_tags": st_ops,
+                        "slot_expectation": scrub_abstract_only_text(st.slot_expectation)
+                        if (is_abstract_only and st.slot_expectation)
+                        else st.slot_expectation,
+                        "slot_rupture": scrub_abstract_only_text(st.slot_rupture)
+                        if (is_abstract_only and st.slot_rupture)
+                        else st.slot_rupture,
+                        "slot_diagnosis": scrub_abstract_only_text(st.slot_diagnosis)
+                        if (is_abstract_only and st.slot_diagnosis)
+                        else st.slot_diagnosis,
+                        "slot_operator": scrub_abstract_only_text(st.slot_operator)
+                        if (is_abstract_only and st.slot_operator)
+                        else st.slot_operator,
                         "occurred_start": st.occurred_start,
                         "occurred_end": st.occurred_end,
                         "known_at": st.known_at,
@@ -415,8 +548,19 @@ svc: Any,
 
         links_out: list[dict[str, Any]] = []
         if include_stretches and selected_stretch_ids:
+            visible_st_ids = {st.stretch_id for st in effective_stretches}
             for lk in visible_links:
+                if is_filtered and not (
+                    lk.stretch_a_id in visible_st_ids and lk.stretch_b_id in visible_st_ids
+                ):
+                    continue
                 if lk.stretch_a_id in selected_stretch_ids or lk.stretch_b_id in selected_stretch_ids:
+                    slot_align = dict(lk.slot_alignment or {})
+                    rationale = lk.rationale
+                    if is_abstract_only:
+                        slot_align = _scrub_slot_alignment_abstract_only(slot_align)
+                        if isinstance(rationale, str):
+                            rationale = scrub_abstract_only_text(rationale)
                     links_out.append(
                         {
                             "link_id": lk.link_id,
@@ -424,8 +568,8 @@ svc: Any,
                             "stretch_b_id": lk.stretch_b_id,
                             "link_kind": lk.link_kind,
                             "confidence": round(float(lk.confidence), 4),
-                            "slot_alignment": dict(lk.slot_alignment or {}),
-                            "rationale": lk.rationale,
+                            "slot_alignment": slot_align,
+                            "rationale": rationale,
                             "derived_known_at": lk.derived_known_at,
                         }
                     )
@@ -441,10 +585,19 @@ svc: Any,
                     continue
                 if not has_explicit_seed or any(gid in ordered_set for gid in node.active_sb_ids):
                     matched_tids.add(node.tree_id)
-                    trees_out.append(node.to_dict())
+                    td = node.to_dict()
+                    trees_out.append(
+                        _scrub_project_tree_dict_abstract_only(td) if is_abstract_only else td
+                    )
             for an in forest.cross_tree_analogies:
                 if not matched_tids or any(t in matched_tids for t in (*an["tree_a_ids"], *an["tree_b_ids"])):
-                    cross_tree_analogies_out.append(an)
+                    if is_abstract_only and isinstance(an, Mapping):
+                        an_clean = dict(an)
+                        if isinstance(an_clean.get("rationale"), str):
+                            an_clean["rationale"] = scrub_abstract_only_text(an_clean["rationale"])
+                        cross_tree_analogies_out.append(an_clean)
+                    else:
+                        cross_tree_analogies_out.append(an)
 
     return {
         "engine_mode": "truespan_v41",
@@ -458,5 +611,5 @@ svc: Any,
         "stretch_links": links_out,
         "project_trees": trees_out,
         "cross_tree_analogies": cross_tree_analogies_out,
-        "read_tier": enforced_read_tier or "full",
+        "read_tier": "abstract_only" if is_abstract_only else (enforced_read_tier or "full"),
     }

@@ -30,7 +30,12 @@ from typing import Any
 
 from .colocated_redaction import build_colocated_span_redactor
 from .engine import SaturatedBM25, TrueSpanStore
-from .security import ForbiddenRequest, InvalidRequest, match_scope
+from .security import (
+    ForbiddenRequest,
+    InvalidRequest,
+    extract_explicit_user_id,
+    span_matches_tenant_and_scope,
+)
 from .segmenter import Span
 
 VALID_MATCH_MODES: frozenset[str] = frozenset({"hybrid", "literal", "regex"})
@@ -46,6 +51,8 @@ MAX_RECENT_TURNS: int = 200
 MAX_QUERY_LEN: int = 2048
 MAX_REGEX_LEN: int = 256
 MAX_REGEX_QUANTIFIERS: int = 16
+MAX_REGEX_UNBOUNDED_WILDCARDS: int = 2
+MAX_REGEX_UNBOUNDED_TOTAL: int = 6
 MAX_REGEX_REPEAT_BOUND: int = 100
 MAX_REGEX_NESTING: int = 5
 
@@ -81,6 +88,7 @@ class SessionSearchParams:
     as_of_ep: float | None
     limit: int
     max_chars: int
+    explicit_user_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -134,6 +142,26 @@ def _parse_msg_coord(raw: Any, field_name: str) -> tuple[str | int | None, int |
     raise InvalidRequest(f"{field_name} must be an integer or message ID string")
 
 
+def _is_wildcard_char_class(body: str) -> bool:
+    return body in (r"\s\S", r"\S\s", r"\w\W", r"\W\w", r"\d\D", r"\D\d")
+
+
+def _atoms_may_overlap(atom_a: str, wild_a: bool, atom_b: str, wild_b: bool) -> bool:
+    if wild_a or wild_b:
+        return True
+    if atom_a == atom_b:
+        return True
+    if atom_a.startswith("(") or atom_b.startswith("("):
+        return True
+    if r"\w" in (atom_a, atom_b):
+        other = atom_b if atom_a == r"\w" else atom_a
+        if other in (r"\w", r"\d", r"\S") or other.startswith("[") or (len(other) == 1 and (other.isalnum() or other == "_")):
+            return True
+    if r"\S" in (atom_a, atom_b) or r"\D" in (atom_a, atom_b) or r"\W" in (atom_a, atom_b):
+        return True
+    return False
+
+
 def _validate_and_compile_regex(pattern: str) -> re.Pattern[str]:
     """Compile a user regex with strict length, construct, and ReDoS complexity guards."""
     if not pattern:
@@ -153,48 +181,72 @@ def _validate_and_compile_regex(pattern: str) -> re.Pattern[str]:
                 f"regex repetition bound exceeds maximum of {MAX_REGEX_REPEAT_BOUND}"
             )
 
-    # Structural scan: detect nested quantifiers, deep grouping, and quantifier flooding.
+    # Structural scan: detect nested quantifiers, alternation-in-quantified-group (at any depth),
+    # optional-in-quantified-group, deep grouping, quantifier flooding, and overlapping unbounded
+    # quantifiers (polynomial/exponential backtracking).
     in_char_class = False
-    escaped = False
+    cc_start = -1
     quantifier_count = 0
-    # Each stack frame records [has_quantifier_inside, has_alternation_inside]
-    group_stack: list[list[bool]] = []
+    unbounded_wildcard_count = 0
+    unbounded_total_count = 0
+    # Each stack frame records [has_quantifier_inside, has_alternation_inside, start_idx]
+    group_stack: list[list[Any]] = []
+    last_atom_start = -1
+    last_atom_text = ""
+    last_atom_is_wildcard = False
+    last_unbounded_end = -1
+    last_unbounded_atom = ""
+    last_unbounded_is_wildcard = False
+    prev_was_quantifier = False
     n = len(pattern)
     i = 0
     while i < n:
         ch = pattern[i]
-        if escaped:
-            escaped = False
+        if in_char_class:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "]":
+                in_char_class = False
+                last_atom_start = cc_start
+                last_atom_text = pattern[cc_start : i + 1]
+                last_atom_is_wildcard = _is_wildcard_char_class(pattern[cc_start + 1 : i])
+                prev_was_quantifier = False
             i += 1
             continue
         if ch == "\\":
-            escaped = True
-            i += 1
-            continue
-        if in_char_class:
-            if ch == "]":
-                in_char_class = False
-            i += 1
+            if i + 1 < n:
+                last_atom_start = i
+                last_atom_text = pattern[i : i + 2]
+                last_atom_is_wildcard = False
+                prev_was_quantifier = False
+                i += 2
+            else:
+                i += 1
             continue
         if ch == "[":
             in_char_class = True
+            cc_start = i
+            prev_was_quantifier = False
             i += 1
             continue
         if ch == "(":
-            group_stack.append([False, False])
+            group_stack.append([False, False, i])
             if len(group_stack) > MAX_REGEX_NESTING:
                 raise InvalidRequest(
                     f"regex group nesting exceeds maximum depth of {MAX_REGEX_NESTING}"
                 )
+            prev_was_quantifier = False
             i += 1
             continue
         if ch == "|":
             if group_stack:
                 group_stack[-1][1] = True
+            prev_was_quantifier = False
             i += 1
             continue
         if ch == ")":
-            frame = group_stack.pop() if group_stack else [False, False]
+            frame = group_stack.pop() if group_stack else [False, False, i]
             # Check if this closed group is immediately quantified
             nxt = pattern[i + 1] if i + 1 < n else ""
             group_quantified = nxt in ("*", "+", "{")
@@ -202,21 +254,51 @@ def _validate_and_compile_regex(pattern: str) -> re.Pattern[str]:
                 raise InvalidRequest(
                     "unsafe regex rejected: quantified group containing quantifier or alternation"
                 )
-            if group_stack and (frame[0] or group_quantified):
-                group_stack[-1][0] = True
+            if group_stack:
+                if frame[0] or group_quantified:
+                    group_stack[-1][0] = True
+                if frame[1]:
+                    group_stack[-1][1] = True
+            last_atom_start = int(frame[2])
+            last_atom_text = pattern[last_atom_start : i + 1]
+            last_atom_is_wildcard = False
+            prev_was_quantifier = False
             i += 1
             continue
         if ch in ("*", "+", "?", "{"):
             is_repeat = ch in ("*", "+")
+            is_unbounded = ch in ("*", "+")
+            q_end = i + 1
+            if ch == "?":
+                # Ignore group-extension prefixes `(?...` and lazy modifiers (`*?`, `+?`, `??`, `}?)`
+                if (i > 0 and pattern[i - 1] == "(") or prev_was_quantifier:
+                    prev_was_quantifier = False
+                    i += 1
+                    continue
+                # Optional quantifier (e.g. `a?` inside `(a?a)+$`) makes enclosing group variable-length
+                if group_stack:
+                    group_stack[-1][0] = True
+                prev_was_quantifier = True
+                i += 1
+                continue
             if ch == "{":
                 m_rep = _REPEAT_BOUND_RE.match(pattern, i)
                 if m_rep:
                     is_repeat = True
-                    # Treat `{1}` as non-repeating; `{2,}` or `{1,5}` as repeating
+                    q_end = m_rep.end()
                     lo_v = int(m_rep.group(1))
                     hi_s = m_rep.group(2)
                     if hi_s is None and lo_v <= 1:
                         is_repeat = False
+                    elif hi_s == "":
+                        is_unbounded = True
+                else:
+                    last_atom_start = i
+                    last_atom_text = ch
+                    last_atom_is_wildcard = False
+                    prev_was_quantifier = False
+                    i += 1
+                    continue
             if is_repeat:
                 quantifier_count += 1
                 if quantifier_count > MAX_REGEX_QUANTIFIERS:
@@ -226,11 +308,47 @@ def _validate_and_compile_regex(pattern: str) -> re.Pattern[str]:
                 if group_stack:
                     group_stack[-1][0] = True
                 # Reject immediately stacked quantifiers like a++ or a*+ (except lazy ??)
-                nxt = pattern[i + 1] if i + 1 < n else ""
+                nxt = pattern[q_end] if q_end < n else ""
                 if ch in ("*", "+") and nxt in ("*", "+"):
                     raise InvalidRequest("unsafe regex rejected: stacked quantifiers")
-            i += 1
+            if is_unbounded:
+                unbounded_total_count += 1
+                if unbounded_total_count > MAX_REGEX_UNBOUNDED_TOTAL:
+                    raise InvalidRequest(
+                        f"unsafe regex rejected: too many unbounded quantifiers "
+                        f"(max {MAX_REGEX_UNBOUNDED_TOTAL})"
+                    )
+                if last_atom_is_wildcard:
+                    unbounded_wildcard_count += 1
+                    if unbounded_wildcard_count > MAX_REGEX_UNBOUNDED_WILDCARDS:
+                        raise InvalidRequest(
+                            f"unsafe regex rejected: too many unbounded wildcard quantifiers "
+                            f"(max {MAX_REGEX_UNBOUNDED_WILDCARDS})"
+                        )
+                if (
+                    last_unbounded_end >= 0
+                    and last_atom_start == last_unbounded_end
+                    and _atoms_may_overlap(
+                        last_unbounded_atom,
+                        last_unbounded_is_wildcard,
+                        last_atom_text,
+                        last_atom_is_wildcard,
+                    )
+                ):
+                    raise InvalidRequest(
+                        "unsafe regex rejected: adjacent overlapping unbounded quantifiers"
+                    )
+                adj_end = q_end + 1 if (q_end < n and pattern[q_end] == "?") else q_end
+                last_unbounded_end = adj_end
+                last_unbounded_atom = last_atom_text
+                last_unbounded_is_wildcard = last_atom_is_wildcard
+            prev_was_quantifier = is_repeat
+            i = q_end
             continue
+        last_atom_start = i
+        last_atom_text = ch
+        last_atom_is_wildcard = ch == "."
+        prev_was_quantifier = False
         i += 1
 
     try:
@@ -289,6 +407,8 @@ def parse_session_search_params(
     if raw_sid is not None and not isinstance(raw_sid, str):
         raise InvalidRequest("session_id must be a string")
     session_id = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+
+    explicit_user_id = extract_explicit_user_id(payload)
 
     raw_scope = payload.get("scope")
     if raw_scope is not None and not isinstance(raw_scope, str):
@@ -420,6 +540,7 @@ def parse_session_search_params(
         as_of_ep=as_of_ep,
         limit=limit,
         max_chars=max_chars,
+        explicit_user_id=explicit_user_id,
     )
 
 
@@ -451,42 +572,46 @@ def _safe_parse_iso_epoch(ts: str | None, *, end_of_day: bool = True) -> float |
 
 
 def _get_or_build_unsealed_bm25(
-    store: TrueSpanStore,
+    cache_key: Any,
     spans: Sequence[Span],
-    sealed_ids: frozenset[str],
+    excluded_ids: frozenset[str],
     safe_texts_by_ord: list[str],
 ) -> SaturatedBM25:
-    """Build or reuse a per-store BM25 index strictly over unsealed redacted spans."""
+    """Build or reuse a per-store BM25 index strictly over unsealed visible redacted spans."""
     span_sig = hashlib.sha256(
         "\x00".join(
             f"{sp.span_id}:{len(safe_texts_by_ord[i])}"
             for i, sp in enumerate(spans)
-            if sp.span_id not in sealed_ids
+            if sp.span_id not in excluded_ids
         ).encode("utf-8")
     ).hexdigest()[:16]
     redacted_digest = hashlib.sha256(
         "\x00".join(
             f"{i}:{safe_texts_by_ord[i]}"
             for i, sp in enumerate(spans)
-            if sp.span_id not in sealed_ids and safe_texts_by_ord[i] != sp.full_text
+            if sp.span_id not in excluded_ids and safe_texts_by_ord[i] != sp.full_text
         ).encode("utf-8")
     ).hexdigest()[:16]
-    sealed_digest = hashlib.sha256(",".join(sorted(sealed_ids)).encode("utf-8")).hexdigest()[:16]
-    sig = (len(spans), len(sealed_ids), span_sig, sealed_digest, redacted_digest)
+    sealed_digest = hashlib.sha256(",".join(sorted(excluded_ids)).encode("utf-8")).hexdigest()[:16]
+    sig = (len(spans), len(excluded_ids), span_sig, sealed_digest, redacted_digest)
 
     with _BM25_CACHE_LOCK:
-        cached = _BM25_CACHE.get(store)
+        cached = _BM25_CACHE.get(cache_key) if cache_key is not None else None
         if cached is not None and cached[0] == sig:
             return cached[1]
 
-    # Sealed spans get empty text so they never contribute DF/postings or scores.
+    # Sealed / invisible spans get empty text so they never contribute DF/postings or scores.
     # SaturatedBM25 indexes tokens with len >= 2 (eliminating single-char CJK noise).
     docs = [
-        "" if spans[i].span_id in sealed_ids else safe_texts_by_ord[i] for i in range(len(spans))
+        "" if spans[i].span_id in excluded_ids else safe_texts_by_ord[i] for i in range(len(spans))
     ]
     bm25 = SaturatedBM25(docs, max_df_ratio=0.50)
-    with _BM25_CACHE_LOCK:
-        _BM25_CACHE[store] = (sig, bm25)
+    if cache_key is not None:
+        with _BM25_CACHE_LOCK:
+            try:
+                _BM25_CACHE[cache_key] = (sig, bm25)
+            except TypeError:
+                pass
     return bm25
 
 
@@ -547,14 +672,16 @@ def _resolve_non_numeric_msg_coord(
 
 
 def execute_session_search(
-    store: TrueSpanStore,
+    store: Any,
     payload: Mapping[str, Any],
     *,
     enforced_read_tier: str | None = None,
     scope_index: Mapping[str, Mapping[str, Any]] | None = None,
     redact_fn: Callable[[Span], str] | None = None,
+    enforce_user: bool = False,
+    bm25_cache_key: Any = None,
 ) -> dict[str, Any]:
-    """Execute native zero-LLM raw-span ``session_search`` over a ``TrueSpanStore``."""
+    """Execute native zero-LLM raw-span ``session_search`` over a store or immutable snapshot."""
     params = parse_session_search_params(payload, enforced_read_tier=enforced_read_tier)
     spans = tuple(store.spans)
     if not spans:
@@ -564,13 +691,40 @@ def execute_session_search(
     noop_ids = frozenset(getattr(store, "noop_span_ids", ()))
     redactor = redact_fn if redact_fn is not None else build_colocated_span_redactor(store)
 
-    # Pre-compute redacted texts for all unsealed spans ONCE before any matching/scoring.
+    filter_tenant_or_scope = enforce_user or params.scope is not None
+    excluded_ids: frozenset[str]
+    if filter_tenant_or_scope:
+        excluded_ids = frozenset(
+            sp.span_id
+            for sp in spans
+            if sp.span_id in sealed_ids
+            or not span_matches_tenant_and_scope(
+                sp.span_id,
+                scope_index,
+                user_id=params.explicit_user_id,
+                scope=params.scope,
+                enforce_user=enforce_user,
+            )
+        )
+    else:
+        excluded_ids = sealed_ids
+
+    # Pre-compute redacted texts for all visible unsealed spans ONCE before any matching/scoring.
     safe_texts: list[str] = [
-        "" if sp.span_id in sealed_ids else redactor(sp) for sp in spans
+        "" if sp.span_id in excluded_ids else redactor(sp) for sp in spans
     ]
 
-    msg_from_idx = _resolve_non_numeric_msg_coord(params.msg_from_raw, params.msg_from_idx, spans)
-    msg_to_idx = _resolve_non_numeric_msg_coord(params.msg_to_raw, params.msg_to_idx, spans)
+    coord_spans: Sequence[Span] = (
+        tuple(sp for sp in spans if sp.span_id not in excluded_ids)
+        if filter_tenant_or_scope
+        else spans
+    )
+    msg_from_idx = _resolve_non_numeric_msg_coord(
+        params.msg_from_raw, params.msg_from_idx, coord_spans
+    )
+    msg_to_idx = _resolve_non_numeric_msg_coord(
+        params.msg_to_raw, params.msg_to_idx, coord_spans
+    )
     if (
         (params.msg_from_raw is not None and msg_from_idx is None)
         or (params.msg_to_raw is not None and msg_to_idx is None)
@@ -588,7 +742,7 @@ def execute_session_search(
         )
 
     # Step 1: Group ALL spans per session_id -> ordered msg slots.
-    # Sealed / future / out-of-scope slots remain in the session slot list with visible=False
+    # Sealed / future / out-of-scope / cross-tenant slots remain with visible=False
     # so ±context_turns preserves exact turn distances while guaranteeing 0 leakage.
     by_sess_msg: dict[str, dict[int, list[int]]] = {}
     for ord_i, sp in enumerate(spans):
@@ -605,15 +759,11 @@ def execute_session_search(
             vis_ords: list[int] = []
             for oi in raw_ords:
                 sp = spans[oi]
-                if sp.span_id in sealed_ids:
+                if sp.span_id in excluded_ids:
                     continue
                 if params.as_of_ep is not None:
                     sp_ep = _safe_parse_iso_epoch(sp.timestamp, end_of_day=True)
                     if sp_ep is not None and sp_ep > params.as_of_ep + 1e-6:
-                        continue
-                if params.scope is not None and scope_index is not None:
-                    rec_sc = (scope_index.get(sp.span_id) or {}).get("sc", "")
-                    if not match_scope(rec_sc, (params.scope,)):
                         continue
                 vis_ords.append(oi)
 
@@ -698,8 +848,9 @@ def execute_session_search(
         compiled_re = (
             _validate_and_compile_regex(q_str) if params.match_mode == "regex" else None
         )
+        cache_key = bm25_cache_key if bm25_cache_key is not None else store
         bm_scores = (
-            _get_or_build_unsealed_bm25(store, spans, sealed_ids, safe_texts).raw_score(q_str)
+            _get_or_build_unsealed_bm25(cache_key, spans, excluded_ids, safe_texts).raw_score(q_str)
             if params.match_mode == "hybrid"
             else None
         )

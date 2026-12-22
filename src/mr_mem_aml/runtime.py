@@ -3282,6 +3282,7 @@ class MemoryRuntime:
         *,
         mode: str | None = None,
         policy_profile: str | None = None,
+        abstract_only: bool = False,
     ) -> dict:
         if not isinstance(payload, dict):
             raise InvalidRequest("JSON object required")
@@ -3326,9 +3327,16 @@ class MemoryRuntime:
             policy_overrides["readout_tokens"] = max_tokens
         if readout_tokens is not None:
             policy_overrides["readout_tokens"] = readout_tokens
+        if abstract_only:
+            policy_overrides["sb_raw"] = False
+            policy_overrides["raw_under_sb"] = False
+            policy_overrides["raw_fill"] = 0
+            policy_overrides["pathb_raw_chars"] = 0
         selected = mode or self.config.search_mode
         if selected not in ("path_a", "baseline"):
             raise InvalidRequest("mode must be path_a or baseline")
+        if abstract_only and selected == "baseline":
+            selected = "path_a"
         scope = user_scope(user_id)
         text = query.strip()
         if self.config.append_options and options:
@@ -3402,7 +3410,7 @@ class MemoryRuntime:
         else:
             effective_allowed_ids = None
         raw_search = None
-        if self.raw is not None:
+        if self.raw is not None and not abstract_only:
             raw, source = self.raw, self.source
 
             def raw_search(scope, q, limit):
@@ -3429,7 +3437,9 @@ class MemoryRuntime:
                     for u, score in hits
                 ]
 
-        if visible_records is None and not sealed_records:
+        if abstract_only:
+            render_source = lambda _ref: None  # noqa: E731
+        elif visible_records is None and not sealed_records:
             render_source = self.source.render
         else:
 

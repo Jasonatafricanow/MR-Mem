@@ -1069,7 +1069,7 @@ class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
                 "turn_id": "T2",
                 "session_id": "SG1",
                 "role": "user",
-                "content": "把回测目录迁移到 /srv/example/v2_runs",
+                "content": "把回测目录迁移到 /data/app/northshore/v2_runs",
                 "created_at": "2026-06-01T08:00:00Z",
             },
             {

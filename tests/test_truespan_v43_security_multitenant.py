@@ -100,7 +100,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
     all_zeros = "0000000000000000"
     phone = "13800138000"
     id_card = "110101199001011234"
-    email = "jiasen.dev@example.com"
+    email = "alice.dev@example.com"
 
     # Unit checks for CJK adjacency & Luhn guard
     assert contains_secret(f"密钥Bearer {jwt}") is True
@@ -114,11 +114,11 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
     assert _is_probable_bank_card(all_zeros) is False
 
     pii_text = (
-        f"联系人示例用户 邮箱{email} 手机{phone} 身份证{id_card} 卡号{valid_card} "
+        f"联系人林明远 邮箱{email} 手机{phone} 身份证{id_card} 卡号{valid_card} "
         f"雪花{snowflake_18}/{snowflake_19} 时间{unix_ms_13}/{unix_us_16} 占位{all_zeros}"
     )
     red_pii = redact_pii_text(pii_text)
-    assert "示例用户" in red_pii
+    assert "林明远" in red_pii
     assert email not in red_pii and "[EMAIL]" in red_pii
     assert phone not in red_pii and "[PHONE]" in red_pii
     assert id_card not in red_pii and "[ID_CARD]" in red_pii
@@ -138,7 +138,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
     )
     try:
         raw_msg = (
-            f"示例用户提交配置：密钥Bearer {jwt}，令牌{sk_key}，手机{phone}，"
+            f"林明远提交配置：密钥Bearer {jwt}，令牌{sk_key}，手机{phone}，"
             f"卡号{valid_card}，订单雪花{snowflake_18}，时间戳{unix_ms_13}。"
         )
         add_payload = {
@@ -161,7 +161,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
                 "messages": [
                     {
                         "role": "user",
-                        "content": "示例用户复核部署网关配置。",
+                        "content": "林明远复核部署网关配置。",
                         "timestamp": "2026-09-01T10:05:00Z",
                     }
                 ],
@@ -169,7 +169,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
                     "ANALYSIS:\n"
                     f"M2.1 -> B1 | leaked {sk_key}\n\n"
                     "JSON:\n"
-                    '[{"id": "B1", "text": "示例用户复核并确认部署网关配置记录已经完成归档", '
+                    '[{"id": "B1", "text": "林明远复核并确认部署网关配置记录已经完成归档", '
                     '"standing": false, "facets": ["配置安全"], "after": [], '
                     '"updates": [], "forgets": [], "contradicts": []}]'
                 ),
@@ -202,7 +202,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
         assert "[REDACTED_SECRET]" in joined_spans
         assert "[PHONE]" in joined_spans
         assert "[BANK_CARD]" in joined_spans
-        assert "示例用户" in joined_spans
+        assert "林明远" in joined_spans
         assert snowflake_18 in joined_spans
         assert unix_ms_13 in joined_spans
 
@@ -271,7 +271,7 @@ def test_2_loopback_proxy_egress_scrub_and_static_prefix_invariance(
 
     dyn_tail = (
         f"\n## WINDOW_SPANS\n"
-        f"M1.1: 联系人示例用户 身份证{syn_id} 仓库令牌{syn_ghp} 正在修复 proxy_egress.py。\n"
+        f"M1.1: 联系人林明远 身份证{syn_id} 仓库令牌{syn_ghp} 正在修复 proxy_egress.py。\n"
     )
     full_prompt = expected_prefix + dyn_tail
 
@@ -289,7 +289,7 @@ def test_2_loopback_proxy_egress_scrub_and_static_prefix_invariance(
     assert syn_id not in p_tail
     assert "[REDACTED_SECRET]" in p_tail
     assert "[ID_CARD]" in p_tail
-    assert "示例用户" in p_tail
+    assert "林明远" in p_tail
     assert "proxy_egress.py" in p_tail
 
     # Explicit trust_zone="local_model" passes through 100% unmodified
@@ -358,7 +358,7 @@ def test_2_loopback_proxy_egress_scrub_and_static_prefix_invariance(
     assert syn_id not in sent_msgs[1]["content"]
     assert "[REDACTED_SECRET]" in sent_msgs[1]["content"]
     assert "[ID_CARD]" in sent_msgs[1]["content"]
-    assert "示例用户" in sent_msgs[1]["content"]
+    assert "林明远" in sent_msgs[1]["content"]
 
     # Case B: explicit MR_MEM_COMPILER_TRUST_ZONE=local_model -> raw passthrough
     comp_local, _ = _make_online_compiler(

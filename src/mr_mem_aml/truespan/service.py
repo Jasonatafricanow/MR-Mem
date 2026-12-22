@@ -105,12 +105,15 @@ from mr_mem_aml.truespan.security import (
     ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
-    match_scope,
+    block_matches_tenant_and_scope,
+    extract_explicit_user_id,
     parse_env_bool,
     redact_pii_text,
     redact_secrets,
     sanitize_log_text,
     scrub_ingest_payload,
+    should_enforce_shared_user_filter,
+    span_matches_tenant_and_scope,
 )
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
@@ -528,28 +531,76 @@ class TrueSpanV41Service:
             out.update(open_ids)
         return out
 
+    def _resolve_tenant_scope_filter_locked(
+        self,
+        *,
+        explicit_user_id: str | None,
+        scope: str | None,
+    ) -> tuple[dict[str, dict[str, str]] | None, bool, set[str] | None]:
+        """Return ``(scope_index, enforce_user, allowed_sb_ids)`` under ``_state_lock``.
+
+        ``allowed_sb_ids`` is ``None`` when no tenant/scope filter is active; otherwise it is the
+        exact set of active non-forget block IDs owned by ``(explicit_user_id, scope)``.
+        """
+        need_idx = scope is not None or (
+            self.tenant_isolation == "shared" and explicit_user_id is not None
+        )
+        if not need_idx:
+            return None, False, None
+        s_idx = self._read_scope_index_locked()
+        enforce_user = should_enforce_shared_user_filter(
+            self.tenant_isolation, explicit_user_id, s_idx
+        )
+        if not enforce_user and scope is None:
+            return s_idx, False, None
+        allowed_sbs = {
+            b.global_id
+            for b in self.runtime.store.blocks
+            if b.lifecycle == "active"
+            and not b.forgets
+            and block_matches_tenant_and_scope(
+                b,
+                s_idx,
+                user_id=explicit_user_id,
+                scope=scope,
+                enforce_user=enforce_user,
+            )
+        }
+        return s_idx, enforce_user, allowed_sbs
+
     @staticmethod
     def _filter_store_by_scope(
         store: TrueSpanStore,
         scope_index: Mapping[str, Mapping[str, Any]],
-        scope: str,
+        scope: str | None,
+        *,
+        user_id: str | None = None,
+        enforce_user: bool = False,
     ) -> TrueSpanStore:
-        """Return a shallow read-only `TrueSpanStore` view restricted to spans/blocks in `scope`."""
+        """Return a shallow read-only `TrueSpanStore` view restricted to `(user_id, scope)`."""
         view = TrueSpanStore()
         vis_spans = [
             sp
             for sp in store.spans
-            if match_scope((scope_index.get(sp.span_id) or {}).get("sc", ""), (scope,))
+            if span_matches_tenant_and_scope(
+                sp.span_id,
+                scope_index,
+                user_id=user_id,
+                scope=scope,
+                enforce_user=enforce_user,
+            )
         ]
         view.spans = vis_spans
         view.span_by_id = {sp.span_id: sp for sp in vis_spans}
         vis_blocks = [
             b
             for b in store.blocks
-            if b.spans
-            and any(
-                match_scope((scope_index.get(sid) or {}).get("sc", ""), (scope,))
-                for sid in b.spans
+            if block_matches_tenant_and_scope(
+                b,
+                scope_index,
+                user_id=user_id,
+                scope=scope,
+                enforce_user=enforce_user,
             )
         ]
         view.blocks = vis_blocks
@@ -573,8 +624,12 @@ class TrueSpanV41Service:
                 self._tree_orphan_writes = 0
                 self._tree_full_rebuild_needed = True
                 return
-            # Scoped sub-caches always drop on mutation so scoped views stay fail-closed
-            for k in [ck for ck in self._tree_forest_cache if ck[1] != "*"]:
+            # Scoped/user-filtered sub-caches always drop on mutation so filtered views stay fail-closed
+            for k in [
+                ck
+                for ck in self._tree_forest_cache
+                if ck[1] != "*" or (len(ck) >= 4 and ck[2] != "*")
+            ]:
                 self._tree_forest_cache.pop(k, None)
             if not new_sb_ids:
                 return
@@ -606,6 +661,7 @@ class TrueSpanV41Service:
         *,
         profile_mode: str = "companion",
         scope: str | None = None,
+        user_id: str | None = None,
         as_of: str | None = None,
         stretches: Sequence[StretchOverlay] | None = None,
         stretch_links: Sequence[StretchLinkOverlay] | None = None,
@@ -617,21 +673,39 @@ class TrueSpanV41Service:
         mode = "work" if str(profile_mode or "").strip().lower() == "work" else "companion"
         cfg = ProjectTreeConfig.for_work_profile() if mode == "work" else ProjectTreeConfig()
         clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+        clean_user = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
         clean_as_of = as_of.strip() if isinstance(as_of, str) and as_of.strip() else None
 
         with self._state_lock:
             store = self.runtime.store
-            s_idx = self._read_scope_index_locked() if (clean_scope is not None or mode == "work") else None
+            need_idx = (
+                clean_scope is not None
+                or mode == "work"
+                or (self.tenant_isolation == "shared" and clean_user is not None)
+            )
+            s_idx = self._read_scope_index_locked() if need_idx else None
+            enforce_user = should_enforce_shared_user_filter(
+                self.tenant_isolation, clean_user, s_idx
+            )
+            is_filtered = enforce_user or clean_scope is not None
             eff_open = (
                 open_frontier_ids
                 if open_frontier_ids is not None
                 else self._collect_open_frontier_ids_locked()
             )
             eff_store = (
-                self._filter_store_by_scope(store, s_idx or {}, clean_scope)
-                if clean_scope is not None
+                self._filter_store_by_scope(
+                    store,
+                    s_idx or {},
+                    clean_scope,
+                    user_id=clean_user,
+                    enforce_user=enforce_user,
+                )
+                if is_filtered
                 else store
             )
+            if is_filtered and eff_open:
+                eff_open = {gid for gid in eff_open if gid in eff_store.block_by_id}
 
             # Historical time-travel ALWAYS bypasses mutable caches & SQLite persistence
             if clean_as_of is not None:
@@ -647,13 +721,18 @@ class TrueSpanV41Service:
                     open_frontier_ids=eff_open,
                 )
 
-            cache_key = (mode, clean_scope or "*", bool(stretches or stretch_links))
+            cache_key = (
+                mode,
+                clean_scope or "*",
+                clean_user if enforce_user else "*",
+                bool(stretches or stretch_links),
+            )
             cached = self._tree_forest_cache.get(cache_key)
             if cached is not None and not self._tree_full_rebuild_needed:
                 cached_gen, cached_forest = cached
                 if cached_gen == self._store_gen:
                     return cached_forest
-                if clean_scope is None and self._tree_orphan_writes < ORPHAN_REBUILD_THRESHOLD:
+                if not is_filtered and self._tree_orphan_writes < ORPHAN_REBUILD_THRESHOLD:
                     patched = self.get_project_tree_store().refresh_dirty_nodes_in_forest(
                         cached_forest,
                         store=eff_store,
@@ -669,7 +748,7 @@ class TrueSpanV41Service:
                 precomputed_sb_vecs = {
                     b.global_id: ro.v_sbs[bi]
                     for bi, b in enumerate(store.blocks)
-                    if bi < len(ro.v_sbs)
+                    if bi < len(ro.v_sbs) and b.global_id in eff_store.block_by_id
                 }
 
             forest = build_emergent_project_trees(
@@ -683,7 +762,7 @@ class TrueSpanV41Service:
                 scope_index=s_idx,
                 open_frontier_ids=eff_open,
             )
-            if persist and clean_scope is None and self.sqlite_path.exists():
+            if persist and not is_filtered and self.sqlite_path.exists():
                 self.get_project_tree_store().persist_forest(forest, built_gen=self._store_gen)
                 self._tree_orphan_writes = 0
                 self._tree_full_rebuild_needed = False
@@ -728,6 +807,8 @@ class TrueSpanV41Service:
         self,
         inline_proposal: Any,
         payload: Mapping[str, Any],
+        *,
+        allowed_sb_ids: AbstractSet[str] | None = None,
     ) -> dict[str, Any] | None:
         consumed_ids, dismissed_ids = self._extract_inspiration_settlement_ids(
             inline_proposal, payload
@@ -743,6 +824,7 @@ class TrueSpanV41Service:
                 "DISMISSED",
                 reason="turn_proposal_dismissed",
                 store=self.runtime.store,
+                allowed_sb_ids=allowed_sb_ids,
             )
             for mid in dismissed_ids
         ]
@@ -752,6 +834,7 @@ class TrueSpanV41Service:
                 mid,
                 "CONSUMED",
                 reason="turn_proposal_consumed",
+                allowed_sb_ids=allowed_sb_ids,
             )
             for mid in consumed_ids
             if mid not in dismissed_set
@@ -1130,11 +1213,37 @@ class TrueSpanV41Service:
         as_of: str | None = None,
         query_sb_z_scores: np.ndarray | None = None,
         matched_sb_ids: Sequence[str] = (),
+        scope: str | None = None,
+        explicit_user_id: str | None = None,
     ) -> dict[str, Any]:
         engine_profile = "work" if resolved is CompileProfile.WORK else "companion"
+        eff_uid = explicit_user_id if explicit_user_id is not None else (
+            user_id.strip() if isinstance(user_id, str) and user_id.strip() and user_id.strip() != "default" else None
+        )
+        s_idx, enforce_user, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+            explicit_user_id=eff_uid,
+            scope=scope,
+        )
+        is_filtered = allowed_sb_ids is not None
+
         open_lines, open_ids, rolled_lines, rolled_ids = self.runtime._partition_frontier_blocks(
             session_id
         )
+        if is_filtered:
+            assert allowed_sb_ids is not None
+            open_ids = {gid for gid in open_ids if gid in allowed_sb_ids}
+            rolled_ids = {gid for gid in rolled_ids if gid in allowed_sb_ids}
+            open_lines = [
+                f"{gid}: {self.runtime.store.block_by_id[gid].text}"
+                for gid in sorted(open_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0)
+                if gid in self.runtime.store.block_by_id
+            ]
+            rolled_lines = [
+                f"{gid}: {self.runtime.store.block_by_id[gid].text}"
+                for gid in sorted(rolled_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0)
+                if gid in self.runtime.store.block_by_id
+            ]
+
         probe_spans = (
             presegment_messages(
                 [
@@ -1151,16 +1260,59 @@ class TrueSpanV41Service:
             else []
         )
         pending_spans = self.runtime._pending_frontier_spans(session_id)
+        if is_filtered:
+            pending_spans = [
+                sp
+                for sp in pending_spans
+                if span_matches_tenant_and_scope(
+                    sp.span_id,
+                    s_idx,
+                    user_id=eff_uid,
+                    scope=scope,
+                    enforce_user=enforce_user,
+                )
+            ]
         anaph_ctx = [sp.full_text for sp in pending_spans[-2:]] + (
             open_lines[-1:] or rolled_lines[-1:]
         )
+        exclude_ids = set(open_ids | rolled_ids)
+        if is_filtered:
+            assert allowed_sb_ids is not None
+            exclude_ids.update(
+                b.global_id
+                for b in self.runtime.store.blocks
+                if b.global_id not in allowed_sb_ids
+            )
         woken_lines, woken_ids = self.runtime.wakeup_historical_candidates(
             probe_spans,
-            exclude_ids=(open_ids | rolled_ids),
+            exclude_ids=exclude_ids,
             anaphora_context=anaph_ctx,
         )
+        if is_filtered:
+            assert allowed_sb_ids is not None
+            woken_ids = {gid for gid in woken_ids if gid in allowed_sb_ids}
+            woken_lines = [
+                f"{gid}: {self.runtime.store.block_by_id[gid].text}"
+                for gid in sorted(woken_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0)
+                if gid in self.runtime.store.block_by_id
+            ]
         combined_woken_lines = rolled_lines + woken_lines
-        canonical_facets = self.runtime.controlled_facets_for_prompt()
+        if is_filtered:
+            assert allowed_sb_ids is not None
+            scoped_facets: list[str] = list(getattr(self.runtime, "canonical_facets", ()) or ())
+            seen_f = set(scoped_facets)
+            for gid in sorted(allowed_sb_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0):
+                blk_f = self.runtime.store.block_by_id.get(gid)
+                if blk_f is None:
+                    continue
+                for fc in blk_f.facets:
+                    nf = self.runtime.normalize_facet_label(fc)
+                    if nf and nf not in seen_f:
+                        seen_f.add(nf)
+                        scoped_facets.append(nf)
+            canonical_facets = scoped_facets
+        else:
+            canonical_facets = self.runtime.controlled_facets_for_prompt()
 
         open_frontier_cards: list[dict[str, Any]] = []
         for gid in sorted(open_ids, key=lambda g: int(g[1:]) if g[1:].isdigit() else 0):
@@ -1203,7 +1355,10 @@ class TrueSpanV41Service:
         selected_insp: dict[str, str] | None = None
         if include_inspiration_piggyback:
             insp_store = self.get_inspiration_store()
-            pending_recs = insp_store.list_materials(statuses=("PENDING",))
+            pending_recs = insp_store.list_materials(
+                statuses=("PENDING",),
+                allowed_sb_ids=allowed_sb_ids,
+            )
             need_forest = any(bool(r.anchor_tree_ids) for r in pending_recs)
             forest = None
             matched_trees: list[str] = []
@@ -1213,13 +1368,18 @@ class TrueSpanV41Service:
                     b.global_id: ro_for_insp.v_sbs[bi]
                     for bi, b in enumerate(self.runtime.store.blocks)
                     if bi < len(ro_for_insp.v_sbs)
+                    and (allowed_sb_ids is None or b.global_id in allowed_sb_ids)
                 }
                 forest = self.get_or_build_project_forest(
                     profile_mode="companion",
+                    scope=scope,
+                    user_id=(eff_uid if enforce_user else None),
                     as_of=as_of,
                     precomputed_sb_vecs=pre_vecs,
                 )
                 for mid in matched_sb_ids:
+                    if allowed_sb_ids is not None and mid not in allowed_sb_ids:
+                        continue
                     for tid in forest.sb_to_tree_ids.get(mid, ()):
                         if tid not in matched_trees:
                             matched_trees.append(tid)
@@ -1232,6 +1392,7 @@ class TrueSpanV41Service:
                 matched_tree_ids=matched_trees,
                 query_sb_z_scores=query_sb_z_scores,
                 as_of=as_of,
+                allowed_sb_ids=allowed_sb_ids,
             )
             if mat is not None:
                 selected_insp = mat.to_dict()
@@ -1267,13 +1428,16 @@ class TrueSpanV41Service:
         """Pre-turn context loader returning `open_frontier + wakeup_candidates + body_piggyback_instruction`."""
         if not isinstance(payload, Mapping):
             raise ValueError("JSON object required")
-        user_id = str(payload.get("user_id") or "default").strip() or "default"
+        explicit_user_id = extract_explicit_user_id(payload)
+        user_id = explicit_user_id or "default"
         session_id = str(payload.get("session_id") or "default").strip() or "default"
         query = str(payload.get("query") or payload.get("message") or "").strip()
         req_profile = payload.get("compile_profile")
         if req_profile is not None and not isinstance(req_profile, str):
             raise ValueError("compile_profile must be a string")
         raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
         scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         resolved = self._resolve_profile(
             user_id=user_id, request_override=req_profile, scope=scope
@@ -1293,6 +1457,8 @@ class TrueSpanV41Service:
                 max_candidates=max_candidates,
                 include_inspiration_piggyback=include_insp,
                 as_of=as_of,
+                scope=scope,
+                explicit_user_id=explicit_user_id,
             )
 
     def add(
@@ -1318,6 +1484,7 @@ class TrueSpanV41Service:
                 ingest_mode=self.privacy.ingest_mode,
                 reject_on_secret=self.privacy.reject_on_secret,
             )
+        explicit_user_id = extract_explicit_user_id(payload)
         user_id = extract_tenant_id(payload, tenant_isolation=self.tenant_isolation)
         raw_scope = payload.get("scope")
         if raw_scope is not None and not isinstance(raw_scope, str):
@@ -1467,6 +1634,12 @@ class TrueSpanV41Service:
                         adjusted.append(dc_replace(sp, source_kind=sk) if sk else sp)
                     spans = adjusted
 
+                s_idx_add, enforce_user_add, allowed_sb_ids_add = (
+                    self._resolve_tenant_scope_filter_locked(
+                        explicit_user_id=explicit_user_id,
+                        scope=scope,
+                    )
+                )
                 skip_span_dedup = bool(payload.get("skip_span_dedup", False))
                 has_gov_mutation = bool(contradicts or facets or inline_gov_ops)
                 if self.span_dedup_enabled and not skip_span_dedup and spans:
@@ -1476,7 +1649,16 @@ class TrueSpanV41Service:
                     for sp in spans:
                         dkey = span_dedup_key(sp.session_id, sp.role, sp.full_text)
                         existing_sid = existing_dedup.get(dkey)
-                        if existing_sid is not None:
+                        if existing_sid is not None and (
+                            not (enforce_user_add or scope is not None)
+                            or span_matches_tenant_and_scope(
+                                existing_sid,
+                                s_idx_add,
+                                user_id=explicit_user_id,
+                                scope=scope,
+                                enforce_user=enforce_user_add,
+                            )
+                        ):
                             deduped_span_count += 1
                             if existing_sid not in deduped_existing_span_ids:
                                 deduped_existing_span_ids.append(existing_sid)
@@ -1498,7 +1680,9 @@ class TrueSpanV41Service:
                                 self._proposal_telemetry["span_dedup_hits"] += 1
                                 self._proposal_telemetry["idempotent_hits"] += 1
                                 insp_settlement = self._settle_inline_inspirations(
-                                    inline_proposal, payload
+                                    inline_proposal,
+                                    payload,
+                                    allowed_sb_ids=allowed_sb_ids_add,
                                 )
                                 skip_resp: dict[str, Any] = {
                                     "status": "duplicate_replayed",
@@ -1545,10 +1729,24 @@ class TrueSpanV41Service:
                     _, f_ids, _, _ = self.runtime._partition_frontier_blocks(sess_i)
                     frontier_ids_set.update(f_ids)
                     pending_spans.extend(self.runtime._pending_frontier_spans(sess_i))
-                frontier_ids = sorted(frontier_ids_set)
                 all_visible_prior_ids = {
                     b.global_id for b in self.runtime.store.blocks if b.lifecycle == "active"
                 }
+                if allowed_sb_ids_add is not None:
+                    frontier_ids_set &= allowed_sb_ids_add
+                    all_visible_prior_ids &= allowed_sb_ids_add
+                    pending_spans = [
+                        sp
+                        for sp in pending_spans
+                        if span_matches_tenant_and_scope(
+                            sp.span_id,
+                            s_idx_add,
+                            user_id=explicit_user_id,
+                            scope=scope,
+                            enforce_user=enforce_user_add,
+                        )
+                    ]
+                frontier_ids = sorted(frontier_ids_set)
 
                 if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
                     compiler_used = "override"
@@ -1726,7 +1924,15 @@ class TrueSpanV41Service:
                     scope_index=s_idx_after,
                 )
 
-                insp_settlement = self._settle_inline_inspirations(inline_proposal, payload)
+                _, _, allowed_sb_ids_post = self._resolve_tenant_scope_filter_locked(
+                    explicit_user_id=explicit_user_id,
+                    scope=scope,
+                )
+                insp_settlement = self._settle_inline_inspirations(
+                    inline_proposal,
+                    payload,
+                    allowed_sb_ids=allowed_sb_ids_post,
+                )
 
                 resp: dict[str, Any] = {
                     "status": "committed",
@@ -1843,6 +2049,11 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        explicit_user_id = extract_explicit_user_id(payload)
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         wake_id = payload.get("wake_id")
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
@@ -1853,6 +2064,10 @@ class TrueSpanV41Service:
         as_of_raw = payload.get("as_of")
         as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
         with self._state_lock:
+            _, _, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
+            )
             insp_store = self.get_inspiration_store()
             mat = insp_store.reserve_next(
                 wake_id.strip(),
@@ -1860,6 +2075,7 @@ class TrueSpanV41Service:
                 lease_ttl_minutes=raw_ttl,
                 store=self.runtime.store,
                 as_of=as_of_str,
+                allowed_sb_ids=allowed_sb_ids,
             )
             return {
                 "ok": True,
@@ -1876,6 +2092,11 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        explicit_user_id = extract_explicit_user_id(payload)
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         wake_id = payload.get("wake_id")
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
@@ -1884,6 +2105,10 @@ class TrueSpanV41Service:
         as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
         verify_only = bool(payload.get("verify_only", False))
         with self._state_lock:
+            _, _, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
+            )
             insp_store = self.get_inspiration_store()
             detail = insp_store.consume_for_wake(
                 wake_id.strip(),
@@ -1892,6 +2117,7 @@ class TrueSpanV41Service:
                 as_of=as_of_str,
                 verify_only=verify_only,
                 return_detail=True,
+                allowed_sb_ids=allowed_sb_ids,
             )
             resp: dict[str, Any] = {
                 "ok": True,
@@ -1916,12 +2142,24 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        explicit_user_id = extract_explicit_user_id(payload)
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         wake_id = payload.get("wake_id")
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise InvalidRequest("wake_id must be a nonempty string")
         with self._state_lock:
+            _, _, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
+            )
             insp_store = self.get_inspiration_store()
-            mat_id = insp_store.release_for_wake(wake_id.strip())
+            mat_id = insp_store.release_for_wake(
+                wake_id.strip(),
+                allowed_sb_ids=allowed_sb_ids,
+            )
             return {
                 "ok": True,
                 "material_id": mat_id,
@@ -1937,6 +2175,11 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        explicit_user_id = extract_explicit_user_id(payload)
+        raw_scope = payload.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         material_id = payload.get("material_id")
         if not isinstance(material_id, str) or not material_id.strip():
             raise InvalidRequest("material_id must be a nonempty string")
@@ -1948,6 +2191,10 @@ class TrueSpanV41Service:
         )
         now_val = payload.get("now")
         with self._state_lock:
+            _, _, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
+            )
             insp_store = self.get_inspiration_store()
             res = settle_inspiration_feedback(
                 insp_store,
@@ -1956,6 +2203,7 @@ class TrueSpanV41Service:
                 reason=reason,
                 store=self.runtime.store,
                 now=now_val,
+                allowed_sb_ids=allowed_sb_ids,
             )
             dismissed = bool(res.get("found") and res.get("dismissed"))
             return {
@@ -1969,6 +2217,8 @@ class TrueSpanV41Service:
         *,
         as_of: str,
         auto_wire: bool = False,
+        explicit_user_id: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Run deterministic Phase-1 Stage-D consolidation + WAL patch (caller holds `_sleep_lock`)."""
         from collections import defaultdict
@@ -1978,12 +2228,29 @@ class TrueSpanV41Service:
 
         # Phase 1A: Brief read-only snapshot under _state_lock
         with self._state_lock:
+            s_idx, enforce_user, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=scope,
+            )
+            is_filtered = allowed_sb_ids is not None
             ro = self.runtime.readout() if self.runtime.store.blocks else None
-            store_snap = _snapshot_truespan_store(self.runtime.store)
-            last_cons_idx = int(self.runtime._last_consolidated_sb_idx)
+            if is_filtered:
+                filtered_view = self._filter_store_by_scope(
+                    self.runtime.store,
+                    s_idx or {},
+                    scope,
+                    user_id=explicit_user_id,
+                    enforce_user=enforce_user,
+                )
+                store_snap = _snapshot_truespan_store(filtered_view)
+            else:
+                store_snap = _snapshot_truespan_store(self.runtime.store)
+            last_cons_idx = 0 if is_filtered else int(self.runtime._last_consolidated_sb_idx)
             cached_vec_by_text: dict[str, np.ndarray] = {}
             if ro is not None and len(ro.v_sbs) == len(self.runtime.store.blocks):
                 for bi, b in enumerate(self.runtime.store.blocks):
+                    if allowed_sb_ids is not None and b.global_id not in allowed_sb_ids:
+                        continue
                     if b.text not in cached_vec_by_text:
                         cached_vec_by_text[b.text] = ro.v_sbs[bi].copy()
 
@@ -2040,10 +2307,17 @@ class TrueSpanV41Service:
         # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
         with self._state_lock:
             store = self.runtime.store
+            s_idx_c, enforce_user_c, allowed_sb_ids_c = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=scope,
+            )
+            is_filtered_c = allowed_sb_ids_c is not None
             facets_snapped = 0
             mutated_sb_ids: list[str] = []
             for b in store.blocks:
                 if b.lifecycle != "active" or not b.facets:
+                    continue
+                if allowed_sb_ids_c is not None and b.global_id not in allowed_sb_ids_c:
                     continue
                 new_fcs: list[str] = []
                 changed_fc = False
@@ -2071,7 +2345,9 @@ class TrueSpanV41Service:
                 live_block_ids = [
                     nid
                     for nid in block_ids
-                    if nid in id_to_bi and store.blocks[id_to_bi[nid]].lifecycle == "active"
+                    if nid in id_to_bi
+                    and store.blocks[id_to_bi[nid]].lifecycle == "active"
+                    and (allowed_sb_ids_c is None or nid in allowed_sb_ids_c)
                 ]
                 bis = [id_to_bi[nid] for nid in live_block_ids]
                 for bi in bis:
@@ -2110,9 +2386,17 @@ class TrueSpanV41Service:
                             if bv.global_id not in mutated_sb_ids:
                                 mutated_sb_ids.append(bv.global_id)
 
-            self.runtime._cached_stage_d_siblings = dict(sibs)
             prev_idx = self.runtime._last_consolidated_sb_idx
-            self.runtime._last_consolidated_sb_idx = len(store.blocks)
+            if is_filtered_c:
+                merged_sibs = {
+                    k: set(v) for k, v in (self.runtime._cached_stage_d_siblings or {}).items()
+                }
+                for k, v in sibs.items():
+                    merged_sibs[k] = set(v)
+                self.runtime._cached_stage_d_siblings = merged_sibs
+            else:
+                self.runtime._cached_stage_d_siblings = dict(sibs)
+                self.runtime._last_consolidated_sb_idx = len(store.blocks)
             if self.runtime._readout_cache is not None and mutated_sb_ids:
                 self.runtime._last_sync_telemetry = (
                     self.runtime._readout_cache.sync_incremental()
@@ -2141,26 +2425,74 @@ class TrueSpanV41Service:
             self.bump_tree_gen(force_full_invalidate=True)
             integrity = self.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
-            return {
-                "status": "ok" if healthy else "degraded",
-                "healthy": healthy,
-                "engine_mode": "truespan_v41",
-                "schema_version": SCHEMA_VERSION,
-                "sqlite_path": str(self.sqlite_path),
-                "integrity": integrity,
-                "consolidation": consol,
-                "store_stats": {
+            if is_filtered_c:
+                assert allowed_sb_ids_c is not None
+                vis_spans_cnt = sum(
+                    1
+                    for sp in store.spans
+                    if span_matches_tenant_and_scope(
+                        sp.span_id,
+                        s_idx_c,
+                        user_id=explicit_user_id,
+                        scope=scope,
+                        enforce_user=enforce_user_c,
+                    )
+                )
+                vis_sealed_cnt = sum(
+                    1
+                    for sid in store.sealed_span_ids
+                    if span_matches_tenant_and_scope(
+                        sid,
+                        s_idx_c,
+                        user_id=explicit_user_id,
+                        scope=scope,
+                        enforce_user=enforce_user_c,
+                    )
+                )
+                vis_noop_cnt = sum(
+                    1
+                    for sid in store.noop_span_ids
+                    if span_matches_tenant_and_scope(
+                        sid,
+                        s_idx_c,
+                        user_id=explicit_user_id,
+                        scope=scope,
+                        enforce_user=enforce_user_c,
+                    )
+                )
+                store_stats_out = {
+                    "spans": vis_spans_cnt,
+                    "blocks": len(allowed_sb_ids_c),
+                    "active_blocks": len(allowed_sb_ids_c),
+                    "sealed_spans": vis_sealed_cnt,
+                    "noop_spans": vis_noop_cnt,
+                }
+            else:
+                store_stats_out = {
                     "spans": len(store.spans),
                     "blocks": len(store.blocks),
                     "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
                     "sealed_spans": len(store.sealed_span_ids),
                     "noop_spans": len(store.noop_span_ids),
-                },
+                }
+            return {
+                "status": "ok" if healthy else "degraded",
+                "healthy": healthy,
+                "engine_mode": "truespan_v41",
+                "schema_version": SCHEMA_VERSION,
+                "integrity": integrity,
+                "consolidation": consol,
+                "store_stats": store_stats_out,
             }
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep & MCP memory_sleep: unlocked slow-path consolidation + optimistic revalidated WAL commit."""
         req = payload if isinstance(payload, Mapping) else {}
+        explicit_user_id = extract_explicit_user_id(req)
+        raw_scope = req.get("scope")
+        if raw_scope is not None and not isinstance(raw_scope, str):
+            raise InvalidRequest("scope must be a string")
+        req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
         explicit_as_of = req.get("as_of")
         as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
         auto_wire = bool(req.get("auto_wire_high_conf_after", False))
@@ -2176,12 +2508,28 @@ class TrueSpanV41Service:
         with self._sleep_lock:
             from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
 
+            with self._state_lock:
+                _, enforce_user_drain, _ = self._resolve_tenant_scope_filter_locked(
+                    explicit_user_id=explicit_user_id,
+                    scope=req_scope,
+                )
+            if self.tenant_isolation == "shared" and explicit_user_id is not None:
+                enforce_user_drain = True
+
             deferred_report = _drain_deferred(
                 self,
                 timeout=30.0,
                 allow_deterministic_fallback=True,
+                user_id=explicit_user_id,
+                scope=req_scope,
+                enforce_user=enforce_user_drain,
             )
-            body = self._consolidate_phase1_unlocked(as_of=as_of, auto_wire=auto_wire)
+            body = self._consolidate_phase1_unlocked(
+                as_of=as_of,
+                auto_wire=auto_wire,
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
+            )
             body["deferred_compile"] = deferred_report
 
             # Phase 1.5: Offline zero-LLM Trace2Skill SOP induction from recurring tree scars
@@ -2202,11 +2550,38 @@ class TrueSpanV41Service:
                 from mr_mem_aml.truespan.stretch import SQLiteStretchStore
 
                 st_repo = SQLiteStretchStore(self.sqlite_path)
+                st_list = st_repo.load_stretches()
+                lk_list = st_repo.load_stretch_links()
+                with self._state_lock:
+                    _, enforce_user_sop, allowed_sb_ids_sop = (
+                        self._resolve_tenant_scope_filter_locked(
+                            explicit_user_id=explicit_user_id,
+                            scope=req_scope,
+                        )
+                    )
+                is_filtered_sop = allowed_sb_ids_sop is not None
+                if is_filtered_sop:
+                    assert allowed_sb_ids_sop is not None
+                    st_list = [
+                        st
+                        for st in st_list
+                        if st.member_sb_ids
+                        and all(mid in allowed_sb_ids_sop for mid in st.member_sb_ids)
+                    ]
+                    kept_st = {st.stretch_id for st in st_list}
+                    lk_list = [
+                        lk
+                        for lk in lk_list
+                        if lk.stretch_a_id in kept_st and lk.stretch_b_id in kept_st
+                    ]
                 tree_forest = self.get_or_build_project_forest(
                     profile_mode=eff_tree_mode,
+                    scope=req_scope,
+                    user_id=(explicit_user_id if enforce_user_sop else None),
                     as_of=eff_as_of,
-                    stretches=st_repo.load_stretches() or None,
-                    stretch_links=st_repo.load_stretch_links() or None,
+                    stretches=st_list or None,
+                    stretch_links=lk_list or None,
+                    persist=(not is_filtered_sop),
                 )
                 body["tree_sop_report"] = induce_tree_sops_offline(
                     tree_forest,
@@ -2224,6 +2599,8 @@ class TrueSpanV41Service:
                         else None
                     ),
                     now=req.get("now"),
+                    explicit_user_id=explicit_user_id,
+                    scope=req_scope,
                 )
             return body
 
@@ -2245,6 +2622,8 @@ class TrueSpanV41Service:
         mode: str,
         as_of: str | None = None,
         now: Any = None,
+        explicit_user_id: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Watermark-gated sleep inspiration discovery with unlocked LLM I/O and optimistic H1 commit."""
         eff_now = now if now is not None else datetime.now(UTC)
@@ -2254,9 +2633,18 @@ class TrueSpanV41Service:
         with self._state_lock:
             store_live = self.runtime.store
             insp_store = self.get_inspiration_store()
-            active_sb_ids_snap = sorted(
-                b.global_id for b in store_live.blocks if b.lifecycle == "active"
+            s_idx, enforce_user, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
+                explicit_user_id=explicit_user_id,
+                scope=scope,
             )
+            is_filtered = allowed_sb_ids is not None
+            if is_filtered:
+                assert allowed_sb_ids is not None
+                active_sb_ids_snap = sorted(allowed_sb_ids)
+            else:
+                active_sb_ids_snap = sorted(
+                    b.global_id for b in store_live.blocks if b.lifecycle == "active"
+                )
             prev_watermark = insp_store.get_discovery_watermark_sb_ids()
             new_active_sbs = [gid for gid in active_sb_ids_snap if gid not in prev_watermark]
             prev_stretch_wm = insp_store.get_stretch_consolidation_watermark_sb_ids()
@@ -2266,13 +2654,28 @@ class TrueSpanV41Service:
                 and any(gid not in prev_stretch_wm for gid in active_sb_ids_snap)
             )
             if not new_active_sbs and not need_stretch_consolidation:
-                revalidate_pending_inspirations(
-                    insp_store,
-                    store_live,
-                    now=eff_now,
-                    as_of=as_of,
+                if is_filtered:
+                    with insp_store._tx() as conn:
+                        insp_store._revalidate_in_tx(
+                            conn,
+                            store=store_live,
+                            now_ep=eff_now.timestamp() if isinstance(eff_now, datetime) else datetime.now(UTC).timestamp(),
+                            as_of_ep=as_of_ep,
+                            allowed_sb_ids=allowed_sb_ids,
+                        )
+                else:
+                    revalidate_pending_inspirations(
+                        insp_store,
+                        store_live,
+                        now=eff_now,
+                        as_of=as_of,
+                    )
+                pending_count = len(
+                    insp_store.list_materials(
+                        statuses=("PENDING",),
+                        allowed_sb_ids=allowed_sb_ids,
+                    )
                 )
-                pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
                 return {
                     "mode": mode,
                     "new_active_sbs": 0,
@@ -2288,7 +2691,17 @@ class TrueSpanV41Service:
                     "sleep_llm_configured": self.sleep_llm_fn is not None,
                     "sleep_llm_model": self.sleep_llm_model,
                 }
-            store_snap = _snapshot_truespan_store(store_live)
+            if is_filtered:
+                filtered_view = self._filter_store_by_scope(
+                    store_live,
+                    s_idx or {},
+                    scope,
+                    user_id=explicit_user_id,
+                    enforce_user=enforce_user,
+                )
+                store_snap = _snapshot_truespan_store(filtered_view)
+            else:
+                store_snap = _snapshot_truespan_store(store_live)
             pre_vecs: dict[str, np.ndarray] = {}
             if store_live.blocks:
                 ro = self.runtime.readout()
@@ -2296,6 +2709,7 @@ class TrueSpanV41Service:
                     b.global_id: ro.v_sbs[bi].copy()
                     for bi, b in enumerate(store_live.blocks)
                     if bi < len(ro.v_sbs)
+                    and (allowed_sb_ids is None or b.global_id in allowed_sb_ids)
                 }
 
         # Step 2: Stretch extraction, link consolidation, ProjectTree discovery, and LLM calls unlocked
@@ -2315,11 +2729,19 @@ class TrueSpanV41Service:
             st
             for st in stored_stretches
             if st.member_sb_ids
+            and (allowed_sb_ids is None or all(mid in allowed_sb_ids for mid in st.member_sb_ids))
             and all(
                 _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
                 for mid in st.member_sb_ids
             )
         ]
+        if is_filtered:
+            kept_live_st_ids = {st.stretch_id for st in live_stored}
+            stored_links = [
+                lk
+                for lk in stored_links
+                if lk.stretch_a_id in kept_live_st_ids and lk.stretch_b_id in kept_live_st_ids
+            ]
         covered_shas = {st.stretch_sha256 for st in stored_stretches}
         covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
 
@@ -2477,19 +2899,34 @@ class TrueSpanV41Service:
             ]
             if validated_new_rejected:
                 stretch_repo.record_rejected_pairs(validated_new_rejected)
-            revalidate_pending_inspirations(
-                insp_store,
-                live_store_now,
-                now=eff_now,
-                as_of=as_of,
-            )
-            if self.sleep_llm_fn is not None:
-                insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
-                if stretch_consol_ok:
-                    insp_store.set_stretch_consolidation_watermark_sb_ids(
-                        active_sb_ids_snap, now=eff_now
+            if is_filtered:
+                with insp_store._tx() as conn:
+                    insp_store._revalidate_in_tx(
+                        conn,
+                        store=live_store_now,
+                        now_ep=eff_now.timestamp() if isinstance(eff_now, datetime) else datetime.now(UTC).timestamp(),
+                        as_of_ep=as_of_ep,
+                        allowed_sb_ids=allowed_sb_ids,
                     )
-            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+            else:
+                revalidate_pending_inspirations(
+                    insp_store,
+                    live_store_now,
+                    now=eff_now,
+                    as_of=as_of,
+                )
+                if self.sleep_llm_fn is not None:
+                    insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
+                    if stretch_consol_ok:
+                        insp_store.set_stretch_consolidation_watermark_sb_ids(
+                            active_sb_ids_snap, now=eff_now
+                        )
+            pending_count = len(
+                insp_store.list_materials(
+                    statuses=("PENDING",),
+                    allowed_sb_ids=allowed_sb_ids,
+                )
+            )
 
         funnel = disc.get("funnel") or {}
         return {
@@ -2521,7 +2958,6 @@ class TrueSpanV41Service:
                 "engine_mode": "truespan_v41",
                 "schema_version": SCHEMA_VERSION,
                 "tenant_isolation": self.tenant_isolation,
-                "sqlite_path": str(self.sqlite_path),
                 "encoder_id": self.encoder_id,
                 "vector_dim": self.vector_dim,
                 "compiler_configured": self.compile_fn is not None,

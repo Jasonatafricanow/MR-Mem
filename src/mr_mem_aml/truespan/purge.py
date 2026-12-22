@@ -460,10 +460,12 @@ def purge_truespan_store(
         def _span_owned_by_user(sid: str) -> bool:
             if tenant_isolation == "per_user":
                 return True
-            if not has_scope_ownership:
-                return True
             meta = scope_index.get(sid)
             if meta is None:
+                # Fail closed whenever scope_index lacks ownership in shared mode
+                # (only permit legacy unindexed single-tenant stores for unscoped default user).
+                if not has_scope_ownership and scope is None and uid == "default":
+                    return True
                 return False
             return meta.get("u") == uid
 

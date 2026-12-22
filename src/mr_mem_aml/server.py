@@ -55,6 +55,10 @@ from mr_mem_aml.truespan.security import (
     Principal,
     PrincipalAuthPolicy,
     PrivacyPolicy,
+    project_legacy_discover_abstract_only,
+    project_legacy_export_memories_abstract_only,
+    project_legacy_export_segments_abstract_only,
+    project_legacy_search_abstract_only,
 )
 
 log = logging.getLogger("mr_mem_aml.http")
@@ -560,6 +564,7 @@ class RuntimeHost:
         mode: str | None,
         *,
         policy_profile: str | None = None,
+        abstract_only: bool = False,
     ) -> dict:
         if policy_profile is not None:
             policy_profile = policy_profile.strip()
@@ -571,7 +576,7 @@ class RuntimeHost:
             if not isinstance(payload, dict):
                 raise InvalidRequest("JSON object required")
             return self._tenant_host(payload.get("user_id")).search(
-                payload, mode, policy_profile=policy_profile
+                payload, mode, policy_profile=policy_profile, abstract_only=abstract_only
             )
         runtime = self.runtime
         if (
@@ -593,10 +598,15 @@ class RuntimeHost:
                 self.flush(payload["user_id"])  # nothing to do once the history is compiled
         self._warm(payload)
         found = self.call(
-            runtime.search, payload, mode=mode, policy_profile=policy_profile
+            runtime.search,
+            payload,
+            mode=mode,
+            policy_profile=policy_profile,
+            abstract_only=abstract_only,
         )
         if (
-            runtime.decision is not None
+            not abstract_only
+            and runtime.decision is not None
             and runtime.decision.notes
             and (mode or runtime.config.search_mode) == "path_a"
         ):
@@ -810,11 +820,6 @@ class RuntimeHost:
         if self._tenant_isolation == "per_user":
             tenants = self._discover_existing_tenants()
             sub_healths = [child.health() for child in tenants]
-            deferred_list = [
-                item
-                for h in sub_healths
-                for item in h.get("windows_deferred_list", [])
-            ][:50]
             bg_info = (
                 {
                     "users_compiling": sum(
@@ -839,7 +844,6 @@ class RuntimeHost:
                 "tenant_isolation": "per_user",
                 "tenants": len(tenants),
                 "windows_deferred": sum(int(h.get("windows_deferred", 0)) for h in sub_healths),
-                "windows_deferred_list": deferred_list,
                 "compile_failed_kept_raw": sum(
                     int(h.get("compile_failed_kept_raw", 0)) for h in sub_healths
                 ),
@@ -868,18 +872,6 @@ class RuntimeHost:
             "tenant_isolation": "shared",
             # windows refused or failing validation, passed over until `mr-mem-aml backfill`
             "windows_deferred": len(deferred),
-            "windows_deferred_list": [
-                {
-                    "window": w,
-                    "user_id": u,
-                    "first_seq": f,
-                    "last_seq": last,
-                    "stage": "step2" if (c.get("placement") or {}).get("degraded_stretch")
-                    else "step1",
-                    "reason": c.get("deferred_reason", "")[:200],
-                }
-                for w, u, f, last, c in deferred[:50]
-            ],
             # compiles that failed after their retries (e.g. output cut at max_tokens) and kept
             # only their raw text, and those the endpoint refused: 0 window_failures alone hid them
             "compile_failed_kept_raw": runtime.compile_failed_kept_raw,
@@ -1167,9 +1159,15 @@ def make_handler(
         def do_GET(self):  # noqa: N802
             if self.path.rstrip("/") != "/health":
                 return self._send(404, {"error": "not found"})
-            if host is None and truespan_service is not None:
-                return self._send(200, truespan_service.health())
-            self._send(200, host.health())
+            raw_health = (
+                truespan_service.health()
+                if (host is None and truespan_service is not None)
+                else host.health()
+            )
+            safe_health = dict(raw_health) if isinstance(raw_health, Mapping) else {}
+            safe_health.pop("sqlite_path", None)
+            safe_health.pop("windows_deferred_list", None)
+            self._send(200, safe_health)
 
         def _audit(
             self,
@@ -1232,12 +1230,14 @@ def make_handler(
             raw_scope = payload.get("scope") if isinstance(payload, dict) else None
             scope_str = raw_scope.strip() if isinstance(raw_scope, str) else ""
 
-            allowed, deny_reason = policy.authorize(
+            auth_res = policy.authorize(
                 principal,
                 route=route,
                 target_user_id=user_str or None,
                 target_scope=scope_str or None,
             )
+            allowed, deny_reason = auth_res
+            eff_scope = getattr(auth_res, "effective_scope", None)
             if not allowed:
                 log.warning(
                     "auth_denied route=%s principal=%s target_user=%s status=%d",
@@ -1247,8 +1247,8 @@ def make_handler(
                     403,
                 )
                 deny_meta: dict[str, object] = {"route": route}
-                if scope_str:
-                    deny_meta["scope"] = scope_str
+                if scope_str or eff_scope:
+                    deny_meta["scope"] = scope_str or str(eff_scope)
                 self._audit(
                     "auth_denied",
                     principal.principal_id,
@@ -1260,6 +1260,9 @@ def make_handler(
                     403,
                     {"error": deny_reason or "forbidden: scope or capability denied"},
                 )
+            if eff_scope and not scope_str and isinstance(payload, dict):
+                payload = {**payload, "scope": eff_scope}
+                scope_str = eff_scope
 
             def done(body: dict) -> None:  # one line per request: who, how long, what came back
                 elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1418,21 +1421,33 @@ def make_handler(
                     ):
                         payload = {**payload, "compile_profile": cp_hdr}
                     return done(host.add(payload))
+                legacy_abstract_only = principal.read_tier == "abstract_only" or (
+                    isinstance(payload, dict) and bool(payload.get("disallow_raw_spans", False))
+                )
                 if route == "/search":
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
-                    if policy_hdr is None:
-                        return done(
-                            host.search(payload, self.headers.get("X-MRMem-Search-Mode"))
-                        )
-                    return done(
-                        host.search(
-                            payload,
-                            self.headers.get("X-MRMem-Search-Mode"),
-                            policy_profile=policy_hdr,
-                        )
-                    )
+                    search_mode = self.headers.get("X-MRMem-Search-Mode")
+                    if legacy_abstract_only:
+                        if policy_hdr is None:
+                            res = host.search(payload, search_mode, abstract_only=True)
+                        else:
+                            res = host.search(
+                                payload,
+                                search_mode,
+                                policy_profile=policy_hdr,
+                                abstract_only=True,
+                            )
+                        res = project_legacy_search_abstract_only(res)
+                    elif policy_hdr is None:
+                        res = host.search(payload, search_mode)
+                    else:
+                        res = host.search(payload, search_mode, policy_profile=policy_hdr)
+                    return done(res)
                 if route == "/discover":
-                    return done(host.discover(payload))
+                    res = host.discover(payload)
+                    if legacy_abstract_only:
+                        res = project_legacy_discover_abstract_only(res)
+                    return done(res)
                 if route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
                     res = host.consolidate_sleep(payload)
                     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1450,11 +1465,33 @@ def make_handler(
                     return self._send(200, res)
                 if route == "/v1/export/memories":
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
-                    return done(host.export_memories(payload, policy_profile=policy_hdr))
+                    res = host.export_memories(payload, policy_profile=policy_hdr)
+                    if legacy_abstract_only:
+                        res = project_legacy_export_memories_abstract_only(res)
+                    return done(res)
                 if route == "/v1/export/segments":
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
-                    return done(host.export_segments(payload, policy_profile=policy_hdr))
+                    res = host.export_segments(payload, policy_profile=policy_hdr)
+                    if legacy_abstract_only:
+                        res = project_legacy_export_segments_abstract_only(res)
+                    return done(res)
                 if route == "/v1/export/evidence":
+                    if legacy_abstract_only:
+                        self._audit(
+                            "auth_denied",
+                            principal.principal_id,
+                            user_str,
+                            403,
+                            {"route": route, "read_tier": principal.read_tier},
+                        )
+                        return self._send(
+                            403,
+                            {
+                                "error": (
+                                    "forbidden: abstract_only read_tier cannot export raw evidence"
+                                )
+                            },
+                        )
                     policy_hdr = self.headers.get("X-MRMem-Policy-Profile")
                     return done(host.export_evidence(payload, policy_profile=policy_hdr))
                 if route == "/admin/flush":
@@ -1559,6 +1596,7 @@ def build_truespan_v41_server(
     service: object | None = None,
 ) -> tuple[_Server, object]:
     """Build an HTTP server backed by TrueSpan v4.1/v4.3 (`/v1/memory/{add,search,sleep,purge}`)."""
+    owned_service = service is None
     if service is None:
         from mr_mem_aml.truespan.tenant_pool import (
             DEFAULT_MAX_LOADED_TENANTS,
@@ -1566,11 +1604,18 @@ def build_truespan_v41_server(
         )
 
         env_iso = (os.environ.get("MR_MEM_TENANT_ISOLATION") or "").strip().lower()
-        tenant_iso = (
-            config.tenant_isolation
-            if config.tenant_isolation == "per_user"
-            else (env_iso or config.tenant_isolation)
+        has_scoped_tokens = bool(
+            config.scoped_tokens_env
+            or (os.environ.get("MR_MEM_SCOPED_TOKENS_JSON") or "").strip()
         )
+        if config.tenant_isolation == "per_user":
+            tenant_iso = "per_user"
+        elif env_iso:
+            tenant_iso = env_iso
+        elif has_scoped_tokens and not config.sqlite_path:
+            tenant_iso = "per_user"
+        else:
+            tenant_iso = config.tenant_isolation
         raw_max_loaded = (os.environ.get("MR_MEM_MAX_LOADED_TENANTS") or "").strip()
         max_loaded = int(raw_max_loaded) if raw_max_loaded else DEFAULT_MAX_LOADED_TENANTS
         db_path = (
@@ -1590,7 +1635,12 @@ def build_truespan_v41_server(
             privacy=privacy,
             enable_audit=True,
         )
-    server = build_server(config, None, truespan_service=service)
+    try:
+        server = build_server(config, None, truespan_service=service)
+    except Exception:
+        if owned_service and hasattr(service, "close"):
+            service.close()
+        raise
     return server, service
 
 

@@ -15,7 +15,7 @@ Dataset JSON/JSONL schema (one record per question):
   }
 
 Usage examples:
-  # Run built-in 12-question companion smoke suite against live NAS mrmem-xiyue:
+  # Run built-in 18-question synthetic companion smoke suite against local TrueSpan:
   python scripts/eval_abstain_decisions_bypass.py \
       --url http://127.0.0.1:8883 --token-env MRMEM_AML_TOKEN \
       --user-id demo:companion --builtin-companion-suite \
@@ -48,40 +48,40 @@ DEFAULT_USD_PER_1M_INPUT_TOKENS = 0.10
 
 BUILTIN_COMPANION_SUITE: list[dict[str, Any]] = [
     {
-        "id": "exact-june-food",
+        "id": "exact-june-picnic",
         "category": "exact",
         "answerable": True,
-        "query": "6月 面包 发霉 粽子 烧烤 2026-06",
+        "query": "6月 野餐 烤红薯 露营 帐篷 2026-06",
     },
     {
-        "id": "exact-fuyang-noodles",
+        "id": "exact-qingchuan-noodles",
         "category": "exact",
         "answerable": True,
-        "query": "示例城区 招牌面",
+        "query": "青川 手工面",
     },
     {
-        "id": "fuzzy-rent-move",
+        "id": "fuzzy-studio-relocate",
         "category": "fuzzy",
         "answerable": True,
-        "query": "之前讨论过租房或者搬家的事吗",
+        "query": "之前讨论过工作室搬迁或者选址的事吗",
     },
     {
-        "id": "fuzzy-sleep-separate",
+        "id": "fuzzy-rest-schedule",
         "category": "fuzzy",
         "answerable": True,
-        "query": "之前说过睡眠不好或者作息安排的情况吗",
+        "query": "之前说过作息调整或者早睡计划的情况吗",
     },
     {
-        "id": "multihop-kinkmap",
+        "id": "multihop-router-refactor",
         "category": "multihop",
         "answerable": True,
-        "query": "偏好助手和PrefMap是怎么一步步改过来的",
+        "query": "策略路由模块和回测仪表盘是怎么一步步改过来的",
     },
     {
         "id": "multihop-mr-affect",
         "category": "multihop",
         "answerable": True,
-        "query": "MR的慢状态和快状态以及情感浓度后来怎么调整了",
+        "query": "状态机的慢状态和快状态以及衰减系数后来怎么调整了",
     },
     {
         "id": "fake-mars",
@@ -93,19 +93,19 @@ BUILTIN_COMPANION_SUITE: list[dict[str, Any]] = [
         "id": "fake-rio-villa",
         "category": "unanswerable_entity",
         "answerable": False,
-        "query": "示例用户在巴西里约热内卢买过一套海景别墅吗",
+        "query": "林明远在巴西里约热内卢买过一套海景别墅吗",
     },
     {
-        "id": "fake-xiyue-license",
+        "id": "fake-assistant-license",
         "category": "unanswerable_entity",
         "answerable": False,
-        "query": "溪月考过潜水教练证和直升机驾照吗",
+        "query": "小助手考过潜水教练证和直升机驾照吗",
     },
     {
         "id": "fake-camera-collision",
         "category": "unanswerable_collision",
         "answerable": False,
-        "query": "示例用户平时对摄影和相机有什么偏好",
+        "query": "林明远平时对胶片摄影和复古相机有什么偏好",
     },
     {
         "id": "chitchat-morning",
@@ -119,42 +119,42 @@ BUILTIN_COMPANION_SUITE: list[dict[str, Any]] = [
         "answerable": False,
         "query": "哈哈哈哈",
     },
-    # Adversarial time/location-mismatch queries (real events in DB, deliberately wrong month/place)
+    # Adversarial time/location-mismatch queries (wrong month/place)
     {
         "id": "adv-wrong-month-move",
         "category": "adversarial_time_mismatch",
         "answerable": False,
-        "query": "2026年8月13日搬家当天我们吃的杭三鲜砂锅和冰淇淋烤布蕾吗",
+        "query": "2026年8月13日工作室乔迁当天我们吃的菌菇炖鸡和抹茶布丁吗",
     },
     {
-        "id": "adv-wrong-month-bread",
+        "id": "adv-wrong-month-picnic",
         "category": "adversarial_time_mismatch",
         "answerable": False,
-        "query": "2026年10月我们聊过面包发霉和柠檬蒜蓉虾的事吗",
+        "query": "2026年10月我们聊过露营帐篷漏水和柠檬烤鱼的事吗",
     },
     {
-        "id": "adv-wrong-month-kinkmap",
+        "id": "adv-wrong-month-router",
         "category": "adversarial_time_mismatch",
         "answerable": False,
-        "query": "2026年7月通宵搭建偏好助手和润色PrefMap时触发安全拦截怎么改的",
+        "query": "2026年7月通宵搭建策略路由模块时触发限流拦截怎么改的",
     },
     {
         "id": "adv-wrong-place-spain",
         "category": "adversarial_place_mismatch",
         "answerable": False,
-        "query": "我们在西班牙海边小家阳台讨论过软装效果图吗",
+        "query": "我们在西班牙海边小屋阳台讨论过书房布置方案吗",
     },
     {
         "id": "adv-wrong-place-chengdu",
         "category": "adversarial_place_mismatch",
         "answerable": False,
-        "query": "我们在成都春熙路吃过那碗招牌面和山楂酸奶吗",
+        "query": "我们在成都春熙路吃过那碗手工面和桂花酸奶吗",
     },
     {
         "id": "adv-wrong-place-beijing",
         "category": "adversarial_place_mismatch",
         "answerable": False,
-        "query": "11月搬家那次我们是在北京三里屯找的房子吗",
+        "query": "11月工作室选址那次我们是在北京三里屯看的场地吗",
     },
 ]
 

@@ -249,7 +249,7 @@
 | **静态检查与隐私门禁** | `ruff` `0` 告警；`gitleaks --log-opts="--all"` 412 提交 `0 leaks`；`.gitleaksignore` 纯 LF | `check_ruff_baseline.py` `609/801`；`check_mypy_baseline.py` `106/125` | `check_ruff_baseline.py` `609/801`；`check_mypy_baseline.py` `106/125`；D4.7 审计全绿 |
 | **本地全量测试结果** | **`590 passed, 0 failed`**（含 `smoke_offline.py` `OFFLINE SMOKE OK`） | **`3,563 passed, 8 skipped, 4 deselected, 1 xfailed, 0 failed`**（跨仓 **`49/49`**） | **`3,578 passed, 8 skipped, 4 deselected, 1 xfailed, 0 failed`**（跨仓 **`49/49`**） |
 | **远端 GitHub Actions Run ID** | `quality`: `49101633657`；`privacy`: `49101633644` / `49101798120`（全 `success`） | `quality`: `49102052413` / `49102442444`；`semantic-delta-host`: `49102442430`；`historical-tools`: `49102442532`（全 `success`） | `quality`: `49114050022`；`semantic-delta-host`: `49114049997`；`historical-tools`: `49114049994`（全 `success`） |
-| **Windows 本地权威主目录** | `C:\workspace\mr-mem`（可编辑安装指向该目录，`20` 个临时 worktree 已回收） | 历史快照锚点（已保留不可变标签） | `C:\workspace\mr-main`（可编辑安装指向该目录；`mr-v031-merge` 临时 worktree 已回收；`mind-runtime-main-merge` 未合入 WIP 保持原样并已补丁备份） |
+| **Windows 本地权威主目录** | `<workspace>/MR-Mem`（可编辑安装指向该目录，`20` 个临时 worktree 已回收） | 历史快照锚点（已保留不可变标签） | `<workspace>/Mind-Runtime`（可编辑安装指向该目录；`mr-v031-merge` 临时 worktree 已回收；`mind-runtime-main-merge` 未合入 WIP 保持原样并已补丁备份） |
 
 ## 十一、飞牛 NAS（fnOS :8882 / :8883 / :8881）三服务现网升级验收与零停机回滚手册
 
@@ -264,7 +264,7 @@
 | **健康检查（`GET /health`）** | `status=ok`, `healthy=true`, `tenant_isolation=shared`, `encoder_id=BAAI/bge-small-zh-v1.5`, `vector_dim=512`, `compiler_configured=true` (`gemini-4-hydrogen-low`), `startup_encode_calls=0`, `audit.entries=4, chain_ok=true` | `status=ok`, `healthy=true`, `tenant_isolation=shared`, `compile_profile=companion`, `encoder_id=BAAI/bge-small-zh-v1.5`, `vector_dim=512`, `compiler_configured=true`, `startup_encode_calls=0`, `audit.entries=5, chain_ok=true` | `status=ok`, `agents=["kayla","xiyue"]`, `body_semantic_ir=true`, `memory_mode="http"`, `kayla/xiyue` 均 `active_turn=false, pending_memory_sync_count=0`（`xiyue` 累计 `synced=44, dead=0`），`restarts=0`, `health=healthy` |
 | **影子沙箱预检与数据核验** | 切换前后 `spans = 33 -> 33`、`active_blocks = 8`（零丢失，现网自然增长至 `spans = 42, active_blocks = 9`）；`:18882` 影子库实测 16 表迁移 + 挖掘 `1` 条灵感、`search` 捎带、`disallow_raw_spans` 403、`reserve -> release` 与入站假密钥 HTTP 400 零落盘 | 切换前后 `spans = 179 -> 179`、`active_blocks = 25`（零丢失，现网自然增长至 `spans = 215, active_blocks = 26`）；`:18883` 影子库实测 `sleep(discover_inspirations=true)` 16 表迁移、`mature_lines=6, noop_spans=2, new_active_sbs=25, discovered_materials=0`（四道硬门禁精准拦截日常流水账） | 离线镜像冒烟通过（确认 `TrueSpanInlineMemoryEngine`、`HttpTrueSpanInspirationPort`、`HostInjectionConfig`、`_is_aborted_interaction` 与默认静默门控）；现网保留 `MR_MEM_URL=http://127.0.0.1:8883`、`MR_MEM_API_MODE=truespan_v41`、`MR_MEM_COMPILE_PROFILE=companion`、`MR_MEM_AGENTS=xiyue`、`MR_MEM_ASYNC_WRITE=1`，`MR_TRUESPAN_INSPIRATION_ENABLED` 保持 `<unset>` |
 | **5 项 SQL 不变量 / 跨服务联检** | `leaked_active_bindings=0`, `oversized_atomic_sbs=0`, `illegal_self_loops=0`, `updates_contradicts_collision=0`, `corrupted_vector_blobs=0`（全 `0`） | `leaked_active_bindings=0`, `oversized_atomic_sbs=0`, `illegal_self_loops=0`, `updates_contradicts_collision=0`, `corrupted_vector_blobs=0`（全 `0`） | 全链路联检全通：`mind-runtime -> :8883/health` OK；`mind-runtime -> :8882/health` OK；`workbench -> mrmem-truespan-v41:8765/health` OK；`:8790/healthz` `{"ok": true}`；`:8880/health` OK；`xiyue-pi` / `kayla-pi` 等旁路容器全部在线无重启 |
-| **夜间睡眠与冷备任务** | `/srv/example/apps/mrmem-truespan-v41/daily_sleep_backup.py`（cron `15 4 * * *`）：备份原稿 `daily_sleep_backup.py.bak_20261212`，已启用 `{"discover_inspirations": true}`，`py_compile` 通过 | `/srv/example/apps/mrmem-xiyue/daily_sleep_backup.py`（cron `25 4 * * *`）：备份原稿 `daily_sleep_backup.py.bak_20261213_pre_v040`，已启用 `{"discover_inspirations": true}`，`py_compile` 通过 | 无需额外夜间定时器（由 `:8882` `04:15` 与 `:8883` `04:25` cron 独立承接睡眠挖掘与冷备） |
+| **夜间睡眠与冷备任务** | `/data/app/mrmem-truespan-v41/daily_sleep_backup.py`（cron `15 4 * * *`）：备份原稿 `daily_sleep_backup.py.bak_20261212`，已启用 `{"discover_inspirations": true}`，`py_compile` 通过 | `/data/app/mrmem-xiyue/daily_sleep_backup.py`（cron `25 4 * * *`）：备份原稿 `daily_sleep_backup.py.bak_20261213_pre_v040`，已启用 `{"discover_inspirations": true}`，`py_compile` 通过 | 无需额外夜间定时器（由 `:8882` `04:15` 与 `:8883` `04:25` cron 独立承接睡眠挖掘与冷备） |
 | **切换前冷备与回滚镜像锚点** | 回滚镜像：`mrmem-truespan:rollback-pre-v0.4.0-20261213`（`6059c80d6b54`）；库快照：`.../mrmem-truespan-v41/backups/truespan_v41_pre_v040_20261213.sqlite`（`430,080` bytes，`PRAGMA quick_check=ok`） | 回滚镜像：`mrmem-xiyue:rollback-pre-v0.4.0-20261213`（`6059c80d6b54`）；库快照：`.../mrmem-xiyue/backups/xiyue_truespan_v41_pre_v040_20261213.sqlite`（`1,372,160` bytes，`PRAGMA quick_check=ok`） | 回滚镜像：`mind-runtime:rollback-pre-v0.3.0-20261213`（`1d8c14b9aac4`）；全量状态快照：`.../data/mind-runtime_full_pre_v031_20261213.tar.gz`（`746,131` bytes，34 entries）；compose 备份：`compose.yaml.bak_20261213_pre_v031` |
 
 ### 11.2 秒级应急回滚手册（三服务均已核验镜像与冷备完备）
@@ -272,7 +272,7 @@
 
 1. **回滚 `:8882`（`mrmem-truespan-v41`）至 `v4.1.1`**：
 ```bash
-cd /srv/example/apps/mrmem-truespan-v41 \
+cd /data/app/mrmem-truespan-v41 \
   && cp -p compose.yaml.bak_20261213_pre_v040 compose.yaml \
   && cp -p daily_sleep_backup.py.bak_20261212 daily_sleep_backup.py \
   && sudo docker compose -f compose.yaml up -d --no-build \
@@ -282,7 +282,7 @@ cd /srv/example/apps/mrmem-truespan-v41 \
 
 2. **回滚 `:8883`（`mrmem-xiyue`）至 `v4.1.1`**：
 ```bash
-cd /srv/example/apps/mrmem-xiyue \
+cd /data/app/mrmem-xiyue \
   && cp -p compose.yaml.bak_20261213_pre_v040 compose.yaml \
   && cp -p daily_sleep_backup.py.bak_20261213_pre_v040 daily_sleep_backup.py \
   && sudo docker compose -f compose.yaml up -d --no-build \
@@ -292,28 +292,28 @@ cd /srv/example/apps/mrmem-xiyue \
 
 3. **回滚 `:8881`（`mind-runtime`）至 `mind-runtime:0.2.1`（`96a56a4`）**：
 ```bash
-cd /srv/example/apps \
+cd /data/app \
   && cp -p compose.yaml.bak_20261213_pre_v031 compose.yaml \
   && sudo docker tag mind-runtime:rollback-pre-v0.3.0-20261213 mind-runtime:0.2.1 \
   && sudo docker compose -f compose.yaml up -d --no-build --no-deps mind-runtime \
   && curl -sS http://127.0.0.1:8881/health
 ```
-（如需恢复切换前完整状态目录，停止容器后执行 `tar -xzf /srv/example/apps/data/mind-runtime_full_pre_v031_20261213.tar.gz -C /srv/example/apps/data` 再启动。）
+（如需恢复切换前完整状态目录，停止容器后执行 `tar -xzf /data/app/data/mind-runtime_full_pre_v031_20261213.tar.gz -C /data/app/data` 再启动。）
 
 ## 十二、Google Drive 总目录（`LCE-LongBench`）归档清单与下一阶段演进边界
 
-### 12.1 `LCE-LongBench`（`REDACTED_GDRIVE_ID_08`）权威文件矩阵
+### 12.1 `LCE-LongBench`（`<gdrive-folder-id>`）权威文件矩阵
 本次封版同步完成后，Google Drive 总目录内保留两代清晰可溯的封版快照与滚动日志：
 - **最新 `2026-12-13` `MR-Mem v0.4.0 + Mind-Runtime v0.3.1` 封版基线**：
-  - `TRUESPAN_V040_SEALED_HANDOVER_AND_V43_REPORT_20261213.md`（Google Doc 在线审阅版：`REDACTED_GDRIVE_ID_06`）与 `TRUESPAN_V040_SEALED_HANDOVER_AND_V43_REPORT_20261213_RAW.md`（原始 Markdown 宽表留档版）
-  - `DEVLOG_20261213_v0.4.0_sealed.md`（Google Doc 封版快照：`REDACTED_GDRIVE_ID_02`）以及同步至同一状态的滚动版 `DEVLOG.md`（Google Doc：`REDACTED_GDRIVE_ID_01`）
+  - `TRUESPAN_V040_SEALED_HANDOVER_AND_V43_REPORT_20261213.md`（Google Doc 在线审阅版：`<gdrive-doc-id>`）与 `TRUESPAN_V040_SEALED_HANDOVER_AND_V43_REPORT_20261213_RAW.md`（原始 Markdown 宽表留档版）
+  - `DEVLOG_20261213_v0.4.0_sealed.md`（Google Doc 封版快照：`<gdrive-doc-id>`）以及同步至同一状态的滚动版 `DEVLOG.md`（Google Doc：`<gdrive-doc-id>`）
 - **历史只读快照（永久保留不覆盖）**：
-  - `TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md`（`REDACTED_GDRIVE_ID_05`）及 `_RAW.md`（`REDACTED_GDRIVE_ID_04`）
-  - `DEVLOG_20261212_v4.1.1_sealed.md`（`REDACTED_GDRIVE_ID_10`）
+  - `TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md`（`<gdrive-doc-id>`）及 `_RAW.md`（`<gdrive-file-id>`）
+  - `DEVLOG_20261212_v4.1.1_sealed.md`（`<gdrive-doc-id>`）
 
 ### 12.2 现网观察期纪律与后续演进边界
 1. **7 天自然流量静默蓄水观察期**：依托飞牛 NAS 每日 `04:15`（`:8882` 主库）与 `04:25`（`:8883` 伴侣库）两套 `daily_sleep_backup.py`（均已开启 `discover_inspirations=true` 与 `VACUUM INTO` 冷备），连续观察真实自然流量下 `stretches`、`stretch_links`、`inspiration_materials` 与 `rejected_inspirations` 的生长密度、质感与零打扰表现；在此期间冻结检索与触发阈值微调，避免用合成假设干扰真实分布观测。
-2. **单环境变量开关灰度开启前台呼吸捎带与后台主动推送**：当前飞牛 NAS `:8882`、`:8883`（`MR-Mem v0.4.0`）与 `:8881`（`Mind-Runtime v0.3.1`）三服务已全部合龙到位，且 `:8881` 默认保持 `MR_TRUESPAN_INSPIRATION_ENABLED` 未设置态静默关闭，不改变溪月当前对话体感；待数个自然夜间睡眠周期产出的真实 `inspiration_materials` 样本经人工抽检确认质感稳定后，无需重新构建镜像，仅需在 `/srv/example/apps/compose.yaml` 中为 `mind-runtime` 显式打开 `MR_TRUESPAN_INSPIRATION_ENABLED=1` 即可完成从“后台静默蓄水”到“前台呼吸吐纳”的最后一厘米切换。
+2. **单环境变量开关灰度开启前台呼吸捎带与后台主动推送**：当前飞牛 NAS `:8882`、`:8883`（`MR-Mem v0.4.0`）与 `:8881`（`Mind-Runtime v0.3.1`）三服务已全部合龙到位，且 `:8881` 默认保持 `MR_TRUESPAN_INSPIRATION_ENABLED` 未设置态静默关闭，不改变溪月当前对话体感；待数个自然夜间睡眠周期产出的真实 `inspiration_materials` 样本经人工抽检确认质感稳定后，无需重新构建镜像，仅需在 `/data/app/compose.yaml` 中为 `mind-runtime` 显式打开 `MR_TRUESPAN_INSPIRATION_ENABLED=1` 即可完成从“后台静默蓄水”到“前台呼吸吐纳”的最后一厘米切换。
 
 ## 十三、2026-12-14 `MR-Mem v0.4.1` + `Mind-Runtime v0.3.2` 增补与同行评审收口
 
@@ -325,7 +325,7 @@ cd /srv/example/apps \
 ### 13.2 `MR-Mem v0.4.1`：`Gemini Decisions 1`（`noul`）零输出旁路拒答门
 针对伴侣库现网实测暴露的“未命中查询仍回退 `argmax` 制造噪音”及“时间/地点错位对抗伪造召回”问题，`MR-Mem v0.4.1`（`64df77e91fab9b4bb66d04980804ab3c9e632b01`，默认保持 `MR_MEM_TRUESPAN_DECISION_MODE="off"`）在 `src/mr_mem_aml/truespan/decision_filter.py`、`engine.py`、`service.py` 落地三层去噪门控：
 - **Gate 0 本地短路拒答**：当 `engine.py` 暴露 `fallback_argmax_used == True` 时，在 `uncertain / always` 模式下直接本地短路拒答（`0` 次云端调用、`0` 成本、`abstained = True`）。
-- **Gate 1 精准触发**：取消 `len(summaries) <= 8` 无条件触发，仅在 `max_z < 6.5` 或问句/时间地点锚点线索命中时调用云端，高置信单点查询零云端延迟直出（实测 `示例城区 招牌面` `152ms`、`0` 次云端调用）。
+- **Gate 1 精准触发**：取消 `len(summaries) <= 8` 无条件触发，仅在 `max_z < 6.5` 或问句/时间地点锚点线索命中时调用云端，高置信单点查询零云端延迟直出（实测 `青川 手工面` `152ms`、`0` 次云端调用）。
 - **Gate 2 28+8 候选与全图 5 类边 BFS 闭包**：单次 `noul` 前向评估上限扩至 `28` 块并强制并入最新 `8` 个活跃块；尾部未进评估块仅保留与 `seed_kept` 在全图 5 类边（`updates / updated_by / after / continued_by / conflict_with`）下连通的 BFS 闭包块，同步清理孤立 `spans`；`service.py` 补齐 `updates / after / continued_by` 字段透出，配合 `Mind-Runtime v0.3.2`（`7061a29c3b8c5a56ebe110c1ebd4b3ef577025cc`）`_select_truespan_rows` 宿主侧 5 类边因果链保护与 `xiyue-pi` 客户端同步升级。
 
 ### 13.3 `SLQ 60` 与现网 `Companion-18` 对抗验收数据
@@ -335,7 +335,7 @@ cd /srv/example/apps \
 | **封存 `SLQ 60`（`decision_mode=off`）** | 可答保留 `60/60 (100%)` | `SpRec = 0.7480`, `FullQ = 30/60` | `MeanTok = 19,919`（`0` 云端调用） |
 | **封存 `SLQ 60`（`decision_mode=uncertain`）** | **可答保留 `60/60 (100%)`（零误拒）** | `SpRec = 0.7425`, `FullQ = 30/60` | **`MeanTok = 13,482`（`-32.3%`）**，`734` 条 DAG 边受保护，`0` 报错，总费用 `$0.0228` |
 | **封存 `SLQ 60`（`decision_mode=always`）** | 可答保留 `60/60 (100%)` | `SpRec = 0.7425`, `FullQ = 30/60` | `MeanTok = 13,002`（`-34.7%`） |
-| **现网 `Companion-18`（`uncertain`，含 6 道时间/地点错位对抗）** | 可答保留 `6/6 (100%)`；越界/虚构/闲聊拒答 `6/6 (100%)`；时间/地点错位对抗拒答 `4/6 (66.7%)` | **Abstain F1 = `0.909`** | 高置信单点查询（`示例城区 招牌面`）`152ms`、`0` 云端调用 |
+| **现网 `Companion-18`（`uncertain`，含 6 道时间/地点错位对抗）** | 可答保留 `6/6 (100%)`；越界/虚构/闲聊拒答 `6/6 (100%)`；时间/地点错位对抗拒答 `4/6 (66.7%)` | **Abstain F1 = `0.909`** | 高置信单点查询（`青川 手工面`）`152ms`、`0` 云端调用 |
 
 ### 13.4 双仓 `v0.4.1` / `v0.3.2` 发版与 CI 核验锚点
 - **`MR-Mem v0.4.1`**：Release `https://github.com/Jasonatafricanow/MR-Mem/releases/tag/v0.4.1`，合并提交 `64df77e91fab9b4bb66d04980804ab3c9e632b01`（`main == dev`），远端 CI `quality #49392947690`、`privacy #49392947752` 全绿。

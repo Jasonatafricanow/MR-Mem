@@ -200,8 +200,8 @@
 | `:8883` `mrmem-xiyue` (`mrmem-truespan:v0.4.3` `82b426a60e97` -> 滚动至 `v0.4.4`) | `healthy=true` / `3,126` 活跃块 / `46,453` 切片 | 全 `0` / `entries=643, chain_ok=true` | `fast_path = 0`, `fallback = 9`（`no_inline_proposal = 9`，全托管侧车路径） | `req=5, trig=3, short=0, abstain=1, pruned=59, fail=0, timeout=0, tok=17,447` | `2,048 / 0 / 4 (PENDING=4) / 13` |
 | `:8881` `mind-runtime` (`mind-runtime:v0.3.3` `529a0c9b1799`) | `status=ok`, `body_semantic_ir=true`, `memory_mode=http` | `pending_memory_sync_count=0` | `MR_TRUESPAN_INSPIRATION_ENABLED=unset (off)` | 旁路 `:8880 / :8790 / xiyue-pi` 全部健康在线 | N/A |
 
-### 5.3 Google Drive `LCE-LongBench`（`REDACTED_GDRIVE_ID_08`）权威文档矩阵
+### 5.3 Google Drive `LCE-LongBench`（`<gdrive-folder-id>`）权威文档矩阵
 
-- 本审计报告（Google Doc 无分页版）：`REDACTED_GDRIVE_ID_11`（同步保留原始 Markdown `_RAW.md`：`REDACTED_GDRIVE_ID_12`）
-- 滚动 `DEVLOG.md`（Google Doc）：`REDACTED_GDRIVE_ID_01`（同步保留原始 Markdown：`REDACTED_GDRIVE_ID_07`）
-- 生产配置规范 `CONFIG_GUIDE_V41.md`（原位权威版 Google Doc）：`REDACTED_GDRIVE_ID_09`（此前临时冗余副本 `REDACTED_GDRIVE_ID_03` 已移入回收站清理）
+- 本审计报告（Google Doc 无分页版）：`<gdrive-doc-id>`（同步保留原始 Markdown `_RAW.md`：`<gdrive-file-id>`）
+- 滚动 `DEVLOG.md`（Google Doc）：`<gdrive-doc-id>`（同步保留原始 Markdown：`<gdrive-file-id>`）
+- 生产配置规范 `CONFIG_GUIDE_V41.md`（原位权威版 Google Doc）：`<gdrive-doc-id>`（此前临时冗余副本 `<gdrive-doc-id>` 已移入回收站清理）

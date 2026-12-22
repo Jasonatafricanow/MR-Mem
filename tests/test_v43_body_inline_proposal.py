@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -1695,7 +1696,10 @@ def test_wave7_haystack_16_step_replay_fast_path_rate_and_sql_invariants(tmp_pat
 
 def test_wave7_haystack_real_corpus_16_step_replay_if_present(tmp_path: Path) -> None:
     """Replay the real 16-step Wave-7 Haystack corpus on disk when available locally."""
-    root = Path(r"C:\workspace\mrmem-eval\local\exp_1211_stage_d\benchmarks\wave7_haystack_zh")
+    root = Path(
+        os.environ.get("MR_MEM_WAVE7_BENCH_DIR")
+        or "/data/app/benchmarks/wave7_haystack_zh"
+    )
     stream_fp = root / "dyn_stream.json"
     if not stream_fp.is_file():
         pytest.skip("Local Wave-7 Haystack corpus not present")

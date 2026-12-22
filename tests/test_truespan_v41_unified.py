@@ -169,7 +169,7 @@ def test_orphan_assistant_closure_shared_root_guard_and_zero_tombstone_leak() ->
             "2026-09-02",
             "prose",
             "最终定位 northshore_quant NAS 迁移遗漏 "
-            "/srv/example/quant_experiments 目录。",
+            "/srv/storage/northshore_quant/quant_experiments 目录。",
         ),
         Span(
             "M7.1",

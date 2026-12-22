@@ -694,14 +694,26 @@ def drain_deferred_compile(
     *,
     timeout: float = 30.0,
     allow_deterministic_fallback: bool = False,
+    user_id: str | None = None,
+    scope: str | None = None,
+    enforce_user: bool = False,
 ) -> dict[str, Any]:
     """Wait for queued background jobs and settle any persisted pending deferred windows."""
+    from mr_mem_aml.truespan.security import match_scope
+
     q = getattr(service, "_deferred_compile_queue", None)
     idle = True
     if q is not None:
         idle = q.wait_idle(timeout=timeout)
 
-    pending_jobs = read_pending_deferred_jobs(service.repo)
+    def _job_matches(job: DeferredCompileJob) -> bool:
+        if enforce_user and (not user_id or job.user_id != user_id.strip()):
+            return False
+        if scope is not None and not match_scope(job.scope or "", (scope,)):
+            return False
+        return True
+
+    pending_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _job_matches(j)]
     compiled_windows = 0
     compiled_via_llm = 0
     compiled_via_deterministic = 0
@@ -726,16 +738,19 @@ def drain_deferred_compile(
 
     # Ensure any previously persisted unencoded spans also have embed_vectors backfilled
     # when draining during sleep() / batch consolidation.
-    if allow_deterministic_fallback or compiled_windows > 0:
+    if (allow_deterministic_fallback or compiled_windows > 0) and not (
+        enforce_user or scope is not None
+    ):
         backfill_missing_span_vectors(service, None)
 
+    remaining_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _job_matches(j)]
     return {
         "idle": bool(idle),
         "compiled_windows": compiled_windows,
         "compiled_via_llm": compiled_via_llm,
         "compiled_via_deterministic": compiled_via_deterministic,
         "touched_ids": touched_ids,
-        "remaining_pending": len(read_pending_deferred_jobs(service.repo)),
+        "remaining_pending": len(remaining_jobs),
         "skipped_no_compiler": skipped,
     }
 

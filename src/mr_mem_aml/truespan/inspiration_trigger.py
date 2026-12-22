@@ -627,6 +627,7 @@ def settle_inspiration_feedback(
     store: TrueSpanStore | SQLiteTrueSpanRepository | None = None,
     root_anchors: Sequence[str] | None = None,
     now: str | datetime | None = None,
+    allowed_sb_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Settle user/host feedback on an inspiration material without mutating canonical spans/sbs.
 
@@ -666,6 +667,16 @@ def settle_inspiration_feedback(
             "dismissed": False,
             "rejected_recorded": False,
         }
+    if allowed_sb_ids is not None:
+        allowed_set = set(allowed_sb_ids)
+        if not rec.support_sb_ids or not all(sb in allowed_set for sb in rec.support_sb_ids):
+            return {
+                "found": False,
+                "material_id": material_id,
+                "status": None,
+                "dismissed": False,
+                "rejected_recorded": False,
+            }
 
     if target_status == "DISMISSED":
         if rec.status not in ("PENDING", "RESERVED", "CONSUMED", "DISMISSED"):
@@ -1717,6 +1728,7 @@ def select_preturn_inspiration_piggyback(
     as_of: str | None = None,
     now: str | datetime | None = None,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+    allowed_sb_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> tuple[InspirationMaterial | None, dict[str, Any]]:
     """Relevance-gated pre-turn selector returning AT MOST 1 ``InspirationMaterial`` (or ``None``).
 
@@ -1728,18 +1740,33 @@ def select_preturn_inspiration_piggyback(
          small-corpus lexical+cosine guard only when ``n_active < 24``).
     4. Returns ``(None, telemetry)`` on small talk or unrelated turns (0 topic hijacking).
     """
-    reval = revalidate_pending_inspirations(
-        inspiration_store,
-        store,
-        now=now or as_of,
-        as_of=as_of,
-        span_timestamps=span_timestamps,
-    )
+    allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
+    if allowed_set is None:
+        reval = revalidate_pending_inspirations(
+            inspiration_store,
+            store,
+            now=now or as_of,
+            as_of=as_of,
+            span_timestamps=span_timestamps,
+        )
+    else:
+        with inspiration_store._tx() as conn:
+            reval = inspiration_store._revalidate_in_tx(
+                conn,
+                store=store,
+                now_ep=_utc_now(now or as_of).timestamp(),
+                as_of_ep=_parse_epoch(as_of),
+                span_timestamps=span_timestamps,
+                allowed_sb_ids=allowed_set,
+            )
     clean_q = (query or "").strip()
     if not clean_q:
         return None, {"selected": False, "reason": "empty_query", "revalidation": reval}
 
-    pending_recs = inspiration_store.list_materials(statuses=("PENDING",))
+    pending_recs = inspiration_store.list_materials(
+        statuses=("PENDING",),
+        allowed_sb_ids=allowed_set,
+    )
     if not pending_recs:
         return None, {"selected": False, "reason": "no_pending_materials", "revalidation": reval}
 
@@ -1754,6 +1781,10 @@ def select_preturn_inspiration_piggyback(
 
     if readout is not None and len(store.blocks) > 0:
         valid_mask = readout.active_sb_mask.copy()
+        if allowed_set is not None:
+            for bi, b in enumerate(store.blocks):
+                if b.global_id not in allowed_set:
+                    valid_mask[bi] = 0.0
         if as_of_ep is not None:
             for bi, b in enumerate(store.blocks):
                 if valid_mask[bi] <= 0:

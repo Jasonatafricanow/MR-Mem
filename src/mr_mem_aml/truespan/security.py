@@ -538,6 +538,123 @@ class Principal:
         }
 
 
+class AuthorizationResult(tuple):
+    """2-tuple ``(allowed, reason)`` also carrying resolved ``effective_scope``.
+
+    Subclasses ``tuple`` of length 2 so callers unpacking
+    ``allowed, reason = policy.authorize(...)`` remain backward-compatible.
+    """
+
+    effective_scope: str | None
+
+    def __new__(
+        cls,
+        allowed: bool,
+        reason: str | None,
+        *,
+        effective_scope: str | None = None,
+    ) -> AuthorizationResult:
+        obj = super().__new__(cls, (bool(allowed), reason))
+        obj.effective_scope = effective_scope
+        return obj
+
+    @property
+    def allowed(self) -> bool:
+        return bool(self[0])
+
+    @property
+    def reason(self) -> str | None:
+        return self[1]
+
+
+def extract_explicit_user_id(payload: Mapping[str, Any] | None) -> str | None:
+    """Return explicitly supplied ``user_id`` or ``tenant_id`` (or ``None`` if omitted)."""
+    if not isinstance(payload, Mapping):
+        return None
+    raw_u = payload.get("user_id")
+    raw_t = payload.get("tenant_id")
+    if raw_u is not None and not isinstance(raw_u, str):
+        raise InvalidRequest("user_id must be a string")
+    if raw_t is not None and not isinstance(raw_t, str):
+        raise InvalidRequest("tenant_id must be a string")
+    u = raw_u.strip() if isinstance(raw_u, str) else ""
+    t = raw_t.strip() if isinstance(raw_t, str) else ""
+    if u and t and u != t:
+        raise InvalidRequest("conflicting user_id and tenant_id in request")
+    return u or t or None
+
+
+def should_enforce_shared_user_filter(
+    tenant_isolation: str,
+    explicit_user_id: str | None,
+    scope_index: Mapping[str, Mapping[str, Any]] | None,
+) -> bool:
+    """Return True when shared-mode operations must isolate spans/blocks by ``user_id``."""
+    if tenant_isolation != "shared":
+        return False
+    if not explicit_user_id or not explicit_user_id.strip():
+        return False
+    if not scope_index:
+        return False
+    return any(
+        isinstance(meta, Mapping) and bool(str(meta.get("u") or "").strip())
+        for meta in scope_index.values()
+    )
+
+
+def span_matches_tenant_and_scope(
+    span_id: str,
+    scope_index: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    user_id: str | None = None,
+    scope: str | None = None,
+    enforce_user: bool = False,
+) -> bool:
+    """Fail-closed ownership & scope predicate for a single span ID."""
+    if not enforce_user and scope is None:
+        return True
+    if scope_index is None:
+        return False
+    meta = scope_index.get(span_id)
+    if not isinstance(meta, Mapping):
+        return False
+    if enforce_user:
+        owner = str(meta.get("u") or "").strip()
+        if not user_id or owner != user_id.strip():
+            return False
+    if scope is not None:
+        rec_scope = str(meta.get("sc") or "").strip()
+        if not match_scope(rec_scope, (scope,)):
+            return False
+    return True
+
+
+def block_matches_tenant_and_scope(
+    block: Any,
+    scope_index: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    user_id: str | None = None,
+    scope: str | None = None,
+    enforce_user: bool = False,
+) -> bool:
+    """Fail-closed ownership & scope predicate for a SummaryBlock (all spans must match)."""
+    if not enforce_user and scope is None:
+        return True
+    spans = getattr(block, "spans", None)
+    if not spans:
+        return False
+    return all(
+        span_matches_tenant_and_scope(
+            sid,
+            scope_index,
+            user_id=user_id,
+            scope=scope,
+            enforce_user=enforce_user,
+        )
+        for sid in spans
+    )
+
+
 def parse_scoped_tokens(raw: str) -> dict[str, dict[str, Any]]:
     """Parse and strictly validate ``MR_MEM_SCOPED_TOKENS_JSON``."""
     try:
@@ -771,8 +888,8 @@ class PrincipalAuthPolicy:
         route: str,
         target_user_id: str | None = None,
         target_scope: str | None = None,
-    ) -> tuple[bool, str | None]:
-        """Verify capability x user_id x scope for a route."""
+    ) -> AuthorizationResult:
+        """Verify capability x user_id x scope for a route and return effective_scope."""
         # Resolve effective scope: explicit scope wins; if omitted and user_id uses
         # legacy `namespace:name` syntax, treat that as scope candidate when needed.
         eff_scope: str | None = (
@@ -790,12 +907,14 @@ class PrincipalAuthPolicy:
 
         if route == "/admin/flush":
             if "admin" not in principal.capabilities:
-                return False, "forbidden: admin capability required"
-            return True, None
+                return AuthorizationResult(
+                    False, "forbidden: admin capability required", effective_scope=eff_scope
+                )
+            return AuthorizationResult(True, None, effective_scope=eff_scope)
 
         if route in ("/admin/purge", "/v1/memory/purge"):
             if "admin" in principal.capabilities:
-                return True, None
+                return AuthorizationResult(True, None, effective_scope=eff_scope)
             user_ok = (
                 isinstance(target_user_id, str)
                 and bool(target_user_id.strip())
@@ -803,8 +922,10 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if "memory.purge" in principal.capabilities and user_ok and scope_ok:
-                return True, None
-            return False, "forbidden: purge capability or scope denied"
+                return AuthorizationResult(True, None, effective_scope=eff_scope)
+            return AuthorizationResult(
+                False, "forbidden: purge capability or scope denied", effective_scope=eff_scope
+            )
 
         if route in (
             "/v1/memory/inspirations/reserve",
@@ -813,7 +934,11 @@ class PrincipalAuthPolicy:
             "/v1/memory/inspirations/dismiss",
         ):
             if principal.read_tier == "abstract_only":
-                return False, "forbidden: abstract_only read_tier cannot access inspirations"
+                return AuthorizationResult(
+                    False,
+                    "forbidden: abstract_only read_tier cannot access inspirations",
+                    effective_scope=eff_scope,
+                )
             req_cap = (
                 "memory.write"
                 if route == "/v1/memory/inspirations/dismiss"
@@ -821,8 +946,10 @@ class PrincipalAuthPolicy:
             )
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
                 if req_cap not in principal.capabilities:
-                    return False, "forbidden: scope or capability denied"
-                return True, None
+                    return AuthorizationResult(
+                        False, "forbidden: scope or capability denied", effective_scope=eff_scope
+                    )
+                return AuthorizationResult(True, None, effective_scope=eff_scope)
             cap_ok = req_cap in principal.capabilities
             user_ok = (
                 isinstance(target_user_id, str)
@@ -831,8 +958,10 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if not (cap_ok and user_ok and scope_ok):
-                return False, "forbidden: scope or capability denied"
-            return True, None
+                return AuthorizationResult(
+                    False, "forbidden: scope or capability denied", effective_scope=eff_scope
+                )
+            return AuthorizationResult(True, None, effective_scope=eff_scope)
 
         if route in (
             "/add",
@@ -886,8 +1015,10 @@ class PrincipalAuthPolicy:
 
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
                 if not cap_ok:
-                    return False, "forbidden: scope or capability denied"
-                return True, None
+                    return AuthorizationResult(
+                        False, "forbidden: scope or capability denied", effective_scope=eff_scope
+                    )
+                return AuthorizationResult(True, None, effective_scope=eff_scope)
 
             user_ok = (
                 isinstance(target_user_id, str)
@@ -896,15 +1027,163 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if not (cap_ok and user_ok and scope_ok):
-                return False, "forbidden: scope or capability denied"
-            return True, None
+                return AuthorizationResult(
+                    False, "forbidden: scope or capability denied", effective_scope=eff_scope
+                )
+            return AuthorizationResult(True, None, effective_scope=eff_scope)
 
-        return True, None
+        return AuthorizationResult(True, None, effective_scope=eff_scope)
 
 
 # ---------------------------------------------------------------------------
 # 5. Public-domain zero-raw-span abstract-only projection
 # ---------------------------------------------------------------------------
+
+_URI_OR_ABS_PATH_RE = re.compile(
+    r"(?:https?|file|workdesk|ssh|s3)://[^\s\"'<>）)】\]]+"
+    r"|[A-Za-z]:\\[^\s\"'<>）)】\]]+"
+    r"|(?<![A-Za-z0-9_])/(?:[A-Za-z0-9_.-]+/){2,}[A-Za-z0-9_.-]+",
+    re.IGNORECASE,
+)
+
+
+def scrub_abstract_only_text(text: str) -> str:
+    """Scrub secrets, high-sensitivity PII, and URIs/absolute paths for abstract_only outputs."""
+    if not text:
+        return text
+    out = redact_secrets(text)
+    out = redact_pii_text(out)
+    return _URI_OR_ABS_PATH_RE.sub("[REDACTED_URI]", out)
+
+
+_LEGACY_RAW_ITEM_PREFIXES = ("raw:", "msg:", "span:", "evidence:")
+_LEGACY_SEGMENT_RAW_KEYS = frozenset(
+    {"raw_text", "raw_snippets", "spans", "messages", "full_text", "snippet", "source_refs"}
+)
+
+
+def project_legacy_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Enforce zero-raw-span + secret/PII/URI redaction on legacy ``POST /search`` responses."""
+    out = dict(result)
+    clean_data: list[dict[str, Any]] = []
+    for item in result.get("data") or ():
+        if not isinstance(item, Mapping):
+            continue
+        item_id = str(item.get("id") or "")
+        if item_id.startswith(_LEGACY_RAW_ITEM_PREFIXES):
+            continue
+        clean_item = dict(item)
+        if isinstance(clean_item.get("content"), str):
+            clean_item["content"] = scrub_abstract_only_text(clean_item["content"])
+        if isinstance(clean_item.get("text"), str):
+            clean_item["text"] = scrub_abstract_only_text(clean_item["text"])
+        for raw_key in ("spans", "source_refs", "raw_quotes", "own_spans"):
+            if raw_key in clean_item:
+                clean_item[raw_key] = {} if raw_key == "own_spans" else []
+        clean_data.append(clean_item)
+    out["data"] = clean_data
+    out["read_tier"] = "abstract_only"
+    return out
+
+
+def _scrub_discover_card_abstract_only(card: Mapping[str, Any]) -> dict[str, Any]:
+    clean = dict(card)
+    for text_key in (
+        "content",
+        "matter",
+        "logic",
+        "stretch_summary",
+        "holder",
+        "stance",
+        "text",
+        "summary",
+    ):
+        if isinstance(clean.get(text_key), str):
+            clean[text_key] = scrub_abstract_only_text(clean[text_key])
+    if "source_refs" in clean:
+        clean["source_refs"] = []
+    if "own_spans" in clean:
+        clean["own_spans"] = {}
+    if "spans" in clean:
+        clean["spans"] = []
+    return clean
+
+
+def project_legacy_discover_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Enforce zero-raw-span + secret/PII/URI redaction on legacy ``POST /discover`` responses."""
+    out = dict(result)
+    clean_data: list[dict[str, Any]] = []
+    for item in result.get("data") or ():
+        if not isinstance(item, Mapping):
+            continue
+        clean_item = _scrub_discover_card_abstract_only(item)
+        if isinstance(item.get("left"), Mapping):
+            clean_item["left"] = _scrub_discover_card_abstract_only(item["left"])
+        if isinstance(item.get("right"), Mapping):
+            clean_item["right"] = _scrub_discover_card_abstract_only(item["right"])
+        clean_data.append(clean_item)
+    out["data"] = clean_data
+    out["read_tier"] = "abstract_only"
+    return out
+
+
+def project_legacy_export_memories_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Redact content/attributes/segments and strip raw source_refs on ``/v1/export/memories``."""
+    out = dict(result)
+    clean_data: list[dict[str, Any]] = []
+    for item in result.get("data") or ():
+        if not isinstance(item, Mapping):
+            continue
+        clean_item = dict(item)
+        if isinstance(clean_item.get("content"), str):
+            clean_item["content"] = scrub_abstract_only_text(clean_item["content"])
+        raw_attrs = clean_item.get("attributes")
+        if isinstance(raw_attrs, Mapping):
+            clean_attrs: dict[str, Any] = {}
+            for k, v in raw_attrs.items():
+                if k in ("pointers", "spans", "raw_text", "raw_spans", "source_refs"):
+                    continue
+                clean_attrs[k] = scrub_abstract_only_text(v) if isinstance(v, str) else v
+            clean_item["attributes"] = clean_attrs
+        clean_item["source_refs"] = []
+        raw_segs = clean_item.get("segments")
+        if isinstance(raw_segs, list):
+            clean_segs: list[dict[str, Any]] = []
+            for seg in raw_segs:
+                if not isinstance(seg, Mapping):
+                    continue
+                sc = dict(seg)
+                if isinstance(sc.get("summary"), str):
+                    sc["summary"] = scrub_abstract_only_text(sc["summary"])
+                clean_segs.append(sc)
+            clean_item["segments"] = clean_segs
+        clean_data.append(clean_item)
+    out["data"] = clean_data
+    out["read_tier"] = "abstract_only"
+    return out
+
+
+def project_legacy_export_segments_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Project compiled segment summaries under ``abstract_only``; 403 if raw snippets appear."""
+    out = dict(result)
+    clean_data: list[dict[str, Any]] = []
+    for item in result.get("data") or ():
+        if not isinstance(item, Mapping):
+            continue
+        for rk in _LEGACY_SEGMENT_RAW_KEYS:
+            if rk in item and item[rk]:
+                raise ForbiddenRequest(
+                    "forbidden: abstract_only read_tier cannot export raw segment snippets"
+                )
+        clean_item = dict(item)
+        if isinstance(clean_item.get("summary"), str):
+            clean_item["summary"] = scrub_abstract_only_text(clean_item["summary"])
+        if isinstance(clean_item.get("text"), str):
+            clean_item["text"] = scrub_abstract_only_text(clean_item["text"])
+        clean_data.append(clean_item)
+    out["data"] = clean_data
+    out["read_tier"] = "abstract_only"
+    return out
 
 
 def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:

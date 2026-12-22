@@ -23,8 +23,11 @@ from mr_mem_aml.truespan.decision_filter import VALID_DECISION_MODES
 from mr_mem_aml.truespan.engine import dewrap_query, tokenize_mixed
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
-    match_scope,
+    block_matches_tenant_and_scope,
+    extract_explicit_user_id,
     project_search_abstract_only,
+    should_enforce_shared_user_filter,
+    span_matches_tenant_and_scope,
 )
 from mr_mem_aml.truespan.session_search import (
     execute_session_search,
@@ -304,6 +307,8 @@ def collect_forget_tombstones_locked(
     as_of_ep: float | None,
     scope_index: Mapping[str, Mapping[str, Any]] | None,
     req_scope: str | None,
+    explicit_user_id: str | None = None,
+    enforce_user: bool = False,
     max_tombstones: int = 2,
 ) -> list[dict[str, Any]]:
     """On-demand third-person `[FORGET]` tombstones when query targets a sealed forget directive (0 raw span leak)."""
@@ -338,14 +343,20 @@ def collect_forget_tombstones_locked(
             b_ep = _parse_iso_epoch(b.timestamp)
             if b_ep is not None and b_ep > as_of_ep + 1e-6:
                 continue
-        if req_scope is not None and scope_index is not None:
+        if enforce_user or req_scope is not None:
             cand_sids = list(b.spans)
             for tid in b.forgets:
                 tb = store.block_by_id.get(tid)
                 if tb is not None:
                     cand_sids.extend(tb.spans)
-            if cand_sids and not any(
-                match_scope((scope_index.get(sid) or {}).get("sc", ""), (req_scope,))
+            if not cand_sids or not all(
+                span_matches_tenant_and_scope(
+                    sid,
+                    scope_index,
+                    user_id=explicit_user_id,
+                    scope=req_scope,
+                    enforce_user=enforce_user,
+                )
                 for sid in cand_sids
             ):
                 continue
@@ -416,6 +427,9 @@ def build_macro_overview_locked(
     as_of_raw: str | None,
     max_chars: int = DEFAULT_MACRO_OVERVIEW_MAX_CHARS,
     include_evolved_history: bool = False,
+    req_scope: str | None = None,
+    user_id: str | None = None,
+    enforce_user: bool = False,
 ) -> dict[str, Any] | None:
     """Build a zero-LLM chronological ProjectTree + Stretch macro overview strictly within visible active SBs."""
     store = svc.runtime.store
@@ -450,6 +464,7 @@ def build_macro_overview_locked(
             svc.sqlite_path,
             as_of_raw=as_of_raw,
             vis_ids=vis_ids,
+            strict_vis=(enforce_user or req_scope is not None),
         )
     except (sqlite3.Error, ValueError, OSError):
         log.warning("stretch overlay load failed during macro overview", exc_info=True)
@@ -460,6 +475,8 @@ def build_macro_overview_locked(
     try:
         forest = svc.get_or_build_project_forest(
             profile_mode="companion",
+            scope=req_scope,
+            user_id=(user_id if enforce_user else None),
             as_of=as_of_raw,
             precomputed_sb_vecs=pre_vecs,
             stretches=effective_stretches or None,
@@ -710,6 +727,7 @@ class SearchRequest:
     session_id: str
     compile_profile: str | None
     decision_mode: str | None
+    explicit_user_id: str | None = None
 
     @classmethod
     def from_payload(
@@ -755,6 +773,7 @@ class SearchRequest:
         is_temporal_evolution = bool(
             core_q_for_routing and _TEMPORAL_EVOLUTION_QUERY_RE.search(core_q_for_routing)
         )
+        explicit_user_id = extract_explicit_user_id(payload)
         req_scope = _parse_optional_str(payload, "scope", "scope must be a string")
         filter_session_id = _parse_optional_str(
             payload, "filter_session_id", "filter_session_id must be a string"
@@ -857,10 +876,11 @@ class SearchRequest:
             include_inspiration_piggyback=(
                 include_proposal_ctx and bool(payload.get("include_inspiration_piggyback", False))
             ),
-            user_id=str(payload.get("user_id") or "default").strip() or "default",
+            user_id=explicit_user_id or "default",
             session_id=str(payload.get("session_id") or "default").strip() or "default",
             compile_profile=req_profile,
             decision_mode=req_decision_mode,
+            explicit_user_id=explicit_user_id,
         )
 
 
@@ -891,6 +911,7 @@ def _compute_visibility_masks(
     np.ndarray,
     np.ndarray,
     Mapping[str, Mapping[str, Any]] | None,
+    bool,
 ]:
     active_sb_mask: np.ndarray | None = None
     visible_span_mask: np.ndarray | None = None
@@ -932,16 +953,33 @@ def _compute_visibility_masks(
         sb_full_visible_mask = sb_full
 
     scope_index: Mapping[str, Mapping[str, Any]] | None = None
-    if req.req_scope is not None:
+    need_scope_index = req.req_scope is not None or (
+        getattr(svc, "tenant_isolation", "shared") == "shared"
+        and req.explicit_user_id is not None
+    )
+    if need_scope_index:
         conn = svc.repo._connect()
         try:
             scope_index = svc.repo.read_scope_index(conn)
         finally:
             conn.close()
+
+    enforce_user = should_enforce_shared_user_filter(
+        getattr(svc, "tenant_isolation", "shared"),
+        req.explicit_user_id,
+        scope_index,
+    )
+    if enforce_user or req.req_scope is not None:
         sc_sp_vis = np.array(
             [
                 1.0
-                if match_scope((scope_index.get(sp.span_id) or {}).get("sc", ""), (req.req_scope,))
+                if span_matches_tenant_and_scope(
+                    sp.span_id,
+                    scope_index,
+                    user_id=req.explicit_user_id,
+                    scope=req.req_scope,
+                    enforce_user=enforce_user,
+                )
                 else 0.0
                 for sp in store.spans
             ],
@@ -953,9 +991,12 @@ def _compute_visibility_masks(
 
         sc_sb = ro.active_sb_mask.copy()
         for bi, b in enumerate(store.blocks):
-            if b.lifecycle != "active" or not b.spans or not any(
-                match_scope((scope_index.get(sid) or {}).get("sc", ""), (req.req_scope,))
-                for sid in b.spans
+            if b.lifecycle != "active" or not block_matches_tenant_and_scope(
+                b,
+                scope_index,
+                user_id=req.explicit_user_id,
+                scope=req.req_scope,
+                enforce_user=enforce_user,
             ):
                 sc_sb[bi] = 0.0
         active_sb_mask = sc_sb if active_sb_mask is None else (active_sb_mask * sc_sb)
@@ -980,6 +1021,7 @@ def _compute_visibility_masks(
         eff_sp_mask,
         eff_full_sb_vis,
         scope_index,
+        enforce_user,
     )
 
 
@@ -1379,6 +1421,8 @@ def execute_service_search(
                     resolved=resolved_p,
                     include_inspiration_piggyback=req.include_inspiration_piggyback,
                     as_of=as_of_str,
+                    scope=req.req_scope,
+                    explicit_user_id=req.explicit_user_id,
                 )
                 _attach_proposal_context(
                     empty_res,
@@ -1396,6 +1440,7 @@ def execute_service_search(
             eff_sp_mask,
             eff_full_sb_vis,
             scope_index,
+            enforce_user,
         ) = _compute_visibility_masks(svc, store, ro, req)
         n_active_vis = int(np.sum(eff_sb_mask > 0))
 
@@ -1442,6 +1487,8 @@ def execute_service_search(
                 as_of_ep=req.as_of_ep,
                 scope_index=scope_index,
                 req_scope=req.req_scope,
+                explicit_user_id=req.explicit_user_id,
+                enforce_user=enforce_user,
             )
             if req.query.strip()
             else []
@@ -1460,6 +1507,9 @@ def execute_service_search(
                 as_of_raw=as_of_str,
                 max_chars=req.overview_max_chars,
                 include_evolved_history=req.is_temporal_evolution,
+                req_scope=req.req_scope,
+                user_id=req.explicit_user_id,
+                enforce_user=enforce_user,
             )
             if macro_overview is not None and retrieval_mode == "standard":
                 retrieval_mode = "macro_overview"
@@ -1574,6 +1624,8 @@ def execute_service_search(
                 if len(pass_res.z_scores) == len(store.blocks)
                 else None,
                 matched_sb_ids=[s["global_id"] for s in summaries],
+                scope=req.req_scope,
+                explicit_user_id=req.explicit_user_id,
             )
 
     # Run optional Gemini Decisions 1 sidecar filter OUTSIDE svc._state_lock.
@@ -1634,25 +1686,59 @@ def execute_service_search(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionSearchStoreSnapshot:
+    """Immutable snapshot of span state so regex/BM25 search executes outside ``_state_lock``."""
+
+    spans: tuple[Any, ...]
+    sealed_span_ids: frozenset[str]
+    noop_span_ids: frozenset[str]
+    span_assets: dict[str, tuple[Any, ...]]
+
+
 def execute_service_session_search(
     svc: Any,
     payload: Mapping[str, Any],
     *,
     enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
-    """POST /v1/memory/session_search & MCP memory_session_search: zero-LLM raw-span recall."""
+    """POST /v1/memory/session_search & MCP memory_session_search: lock-free zero-LLM raw-span recall."""
     params = parse_session_search_params(payload, enforced_read_tier=enforced_read_tier)
     scope_index: Mapping[str, Mapping[str, Any]] | None = None
     with svc._state_lock:
-        if params.scope is not None:
+        live_store = svc.runtime.store
+        need_scope_index = params.scope is not None or (
+            getattr(svc, "tenant_isolation", "shared") == "shared"
+            and params.explicit_user_id is not None
+        )
+        if need_scope_index:
             conn = svc.repo._connect()
             try:
                 scope_index = svc.repo.read_scope_index(conn)
             finally:
                 conn.close()
-        return execute_session_search(
-            svc.runtime.store,
-            payload,
-            enforced_read_tier=enforced_read_tier,
-            scope_index=scope_index,
+        enforce_user = should_enforce_shared_user_filter(
+            getattr(svc, "tenant_isolation", "shared"),
+            params.explicit_user_id,
+            scope_index,
         )
+        snap = _SessionSearchStoreSnapshot(
+            spans=tuple(live_store.spans),
+            sealed_span_ids=frozenset(live_store.sealed_span_ids),
+            noop_span_ids=frozenset(getattr(live_store, "noop_span_ids", ())),
+            span_assets={
+                sid: tuple(assets)
+                for sid, assets in (getattr(live_store, "span_assets", None) or {}).items()
+            },
+        )
+        redactor = build_colocated_span_redactor(live_store)
+    # Execute BM25 / literal / regex matching strictly OUTSIDE svc._state_lock.
+    return execute_session_search(
+        snap,
+        payload,
+        enforced_read_tier=enforced_read_tier,
+        scope_index=scope_index,
+        redact_fn=redactor,
+        enforce_user=enforce_user,
+        bm25_cache_key=live_store,
+    )

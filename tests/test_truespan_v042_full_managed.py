@@ -281,7 +281,7 @@ def test_on_demand_forget_tombstone_zero_raw_leak_and_no_pink_elephant(tmp_path:
                 "forgets": ["N1"],
             },
             {
-                "text": "用户讨论今天中午在杭州吃招牌面",
+                "text": "用户讨论今天中午在杭州吃手工面",
                 "facets": ["饮食"],
             },
         ]
@@ -341,7 +341,7 @@ def test_on_demand_forget_tombstone_zero_raw_leak_and_no_pink_elephant(tmp_path:
             "messages": [
                 {
                     "role": "user",
-                    "content": "今天中午在杭州吃了一碗招牌面。",
+                    "content": "今天中午在杭州吃了一碗手工面。",
                     "timestamp": "2026-12-10T12:00:00Z",
                 },
                 {

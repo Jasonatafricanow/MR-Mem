@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -277,11 +277,21 @@ class SQLiteInspirationStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _record_in_allowed_sbs(
+        rec: InspirationRecord,
+        allowed_sb_ids: Collection[str] | None,
+    ) -> bool:
+        if allowed_sb_ids is None:
+            return True
+        return bool(rec.support_sb_ids) and all(sb in allowed_sb_ids for sb in rec.support_sb_ids)
+
     def list_materials(
         self,
         *,
         statuses: Sequence[str] | None = None,
         limit: int | None = None,
+        allowed_sb_ids: Collection[str] | None = None,
     ) -> list[InspirationRecord]:
         conn = self._connect()
         try:
@@ -298,11 +308,17 @@ class SQLiteInspirationStore:
                     "ORDER BY priority_score DESC, created_at DESC, material_id ASC"
                 )
                 params = []
-            if limit is not None:
+            if limit is not None and allowed_sb_ids is None:
                 sql += " LIMIT ?"
                 params.append(int(limit))
             rows = conn.execute(sql + ";", params).fetchall()
-            return [self._row_to_record(r) for r in rows]
+            recs = [self._row_to_record(r) for r in rows]
+            if allowed_sb_ids is not None:
+                allowed_set = set(allowed_sb_ids)
+                recs = [r for r in recs if self._record_in_allowed_sbs(r, allowed_set)]
+                if limit is not None:
+                    recs = recs[: int(limit)]
+            return recs
         finally:
             conn.close()
 
@@ -352,17 +368,21 @@ class SQLiteInspirationStore:
         now_ep: float,
         as_of_ep: float | None = None,
         span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+        allowed_sb_ids: Collection[str] | None = None,
     ) -> dict[str, int]:
         rows = conn.execute(
             "SELECT * FROM inspiration_materials WHERE status IN ('PENDING', 'RESERVED') "
             "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
         ).fetchall()
+        allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
         checked = 0
         valid = 0
         expired = 0
         invalidated = 0
         for row in rows:
             rec = self._row_to_record(row)
+            if allowed_set is not None and not self._record_in_allowed_sbs(rec, allowed_set):
+                continue
             checked += 1
             exp_ep = _parse_epoch(rec.expires_at)
             if exp_ep is not None and now_ep > exp_ep:
@@ -411,6 +431,7 @@ class SQLiteInspirationStore:
         store: TrueSpanStore | None = None,
         as_of: str | None = None,
         span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+        allowed_sb_ids: Collection[str] | None = None,
     ) -> InspirationMaterial | None:
         """Atomically lease the top non-expired ``PENDING`` material for ``wake_id``.
 
@@ -436,6 +457,7 @@ class SQLiteInspirationStore:
         now_iso = _iso_utc(now_dt)
         as_of_ep = _parse_epoch(as_of)
         ttl_seconds = float(lease_ttl_minutes) * 60.0
+        allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
 
         with self._tx() as conn:
             # 1. Revalidate pending & reserved inspirations inside the transaction
@@ -445,40 +467,50 @@ class SQLiteInspirationStore:
                 now_ep=now_ep,
                 as_of_ep=as_of_ep,
                 span_timestamps=span_timestamps,
+                allowed_sb_ids=allowed_set,
             )
             # 2. Reclaim timed-out zombie RESERVED leases back to PENDING
             reserved_rows = conn.execute(
-                "SELECT material_id, reserved_at FROM inspiration_materials "
+                "SELECT * FROM inspiration_materials "
                 "WHERE status = 'RESERVED';"
             ).fetchall()
             for rrow in reserved_rows:
-                res_ep = _parse_epoch(rrow["reserved_at"])
+                rrec = self._row_to_record(rrow)
+                if allowed_set is not None and not self._record_in_allowed_sbs(rrec, allowed_set):
+                    continue
+                res_ep = _parse_epoch(rrec.reserved_at)
                 if res_ep is None or (now_ep - res_ep) > ttl_seconds:
                     conn.execute(
                         "UPDATE inspiration_materials "
                         "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
                         "WHERE material_id = ? AND status = 'RESERVED';",
-                        (str(rrow["material_id"]),),
+                        (rrec.material_id,),
                     )
 
-            # 3. Idempotency check for wake_id
-            held = conn.execute(
-                "SELECT material_id, content, status, reserved_at FROM inspiration_materials "
+            # 3. Idempotency check for wake_id (scoped to caller's allowed SBs)
+            held_rows = conn.execute(
+                "SELECT * FROM inspiration_materials "
                 "WHERE reserved_wake_id = ? "
                 "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
-                "         created_at DESC LIMIT 1;",
+                "         created_at DESC;",
                 (clean_wake,),
-            ).fetchone()
+            ).fetchall()
+            held: InspirationRecord | None = None
+            for hrow in held_rows:
+                hrec = self._row_to_record(hrow)
+                if allowed_set is None or self._record_in_allowed_sbs(hrec, allowed_set):
+                    held = hrec
+                    break
             if held is not None:
-                held_status = str(held["status"])
-                held_mid = str(held["material_id"])
+                held_status = held.status
+                held_mid = held.material_id
                 if held_status == "RESERVED":
                     return InspirationMaterial(
                         material_id=held_mid,
-                        content=str(held["content"]),
+                        content=held.content,
                     )
                 if held_status == "CONSUMED":
-                    if held["reserved_at"] is not None:
+                    if held.reserved_at is not None:
                         conn.execute(
                             "UPDATE inspiration_materials SET reserved_at = NULL "
                             "WHERE material_id = ?;",
@@ -495,29 +527,32 @@ class SQLiteInspirationStore:
 
             # 4. Atomically lock top non-expired PENDING material
             cand_rows = conn.execute(
-                "SELECT material_id, content, expires_at FROM inspiration_materials "
+                "SELECT * FROM inspiration_materials "
                 "WHERE status = 'PENDING' "
                 "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
             ).fetchall()
-            chosen: sqlite3.Row | None = None
+            chosen: InspirationRecord | None = None
             for crow in cand_rows:
-                exp_ep = _parse_epoch(crow["expires_at"])
+                crec = self._row_to_record(crow)
+                if allowed_set is not None and not self._record_in_allowed_sbs(crec, allowed_set):
+                    continue
+                exp_ep = _parse_epoch(crec.expires_at)
                 if exp_ep is not None and now_ep > exp_ep:
                     conn.execute(
                         "UPDATE inspiration_materials "
                         "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
                         "WHERE material_id = ?;",
-                        (str(crow["material_id"]),),
+                        (crec.material_id,),
                     )
                     continue
-                chosen = crow
+                chosen = crec
                 break
 
             if chosen is None:
                 return None
 
-            chosen_mid = str(chosen["material_id"])
-            chosen_content = str(chosen["content"])
+            chosen_mid = chosen.material_id
+            chosen_content = chosen.content
             conn.execute(
                 "UPDATE inspiration_materials "
                 "SET status = 'RESERVED', reserved_wake_id = ?, reserved_at = ? "
@@ -536,6 +571,7 @@ class SQLiteInspirationStore:
         span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
         verify_only: bool = False,
         return_detail: bool | None = None,
+        allowed_sb_ids: Collection[str] | None = None,
     ) -> Any:
         """Atomically revalidate H1 support and transition ``RESERVED`` -> ``CONSUMED`` for ``wake_id``.
 
@@ -557,6 +593,7 @@ class SQLiteInspirationStore:
         now_ep = now_dt.timestamp()
         now_iso = _iso_utc(now_dt)
         as_of_ep = _parse_epoch(as_of)
+        allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
         want_detail = (
             bool(return_detail)
             if return_detail is not None
@@ -569,15 +606,20 @@ class SQLiteInspirationStore:
             return detail["material_id"] if detail["consumed"] else None
 
         with self._tx() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM inspiration_materials "
                 "WHERE reserved_wake_id = ? "
                 "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
-                "         created_at DESC "
-                "LIMIT 1;",
+                "         created_at DESC;",
                 (clean_wake,),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            rec: InspirationRecord | None = None
+            for row in rows:
+                cand = self._row_to_record(row)
+                if allowed_set is None or self._record_in_allowed_sbs(cand, allowed_set):
+                    rec = cand
+                    break
+            if rec is None:
                 return _finish(
                     {
                         "consumed": False,
@@ -589,7 +631,6 @@ class SQLiteInspirationStore:
                         "reason": "not_found",
                     }
                 )
-            rec = self._row_to_record(row)
             mat_id = rec.material_id
             st = rec.status
             if st == "RESERVED":
@@ -711,27 +752,38 @@ class SQLiteInspirationStore:
                 }
             )
 
-    def release_for_wake(self, wake_id: str) -> str | None:
+    def release_for_wake(
+        self,
+        wake_id: str,
+        *,
+        allowed_sb_ids: Collection[str] | None = None,
+    ) -> str | None:
         """Release a ``RESERVED`` lease owned by ``wake_id`` back to ``PENDING``."""
         if not isinstance(wake_id, str) or not wake_id.strip():
             raise ValueError("wake_id must be a nonempty string")
         clean_wake = wake_id.strip()
+        allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
         with self._tx() as conn:
-            row = conn.execute(
-                "SELECT material_id FROM inspiration_materials "
-                "WHERE reserved_wake_id = ? AND status = 'RESERVED' LIMIT 1;",
+            rows = conn.execute(
+                "SELECT * FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? AND status = 'RESERVED';",
                 (clean_wake,),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            target_id: str | None = None
+            for row in rows:
+                rec = self._row_to_record(row)
+                if allowed_set is None or self._record_in_allowed_sbs(rec, allowed_set):
+                    target_id = rec.material_id
+                    break
+            if target_id is None:
                 return None
-            mat_id = str(row["material_id"])
             conn.execute(
                 "UPDATE inspiration_materials "
                 "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
                 "WHERE material_id = ? AND status = 'RESERVED';",
-                (mat_id,),
+                (target_id,),
             )
-            return mat_id
+            return target_id
 
     def _get_meta_sb_id_set(self, meta_key: str) -> set[str]:
         conn = self._connect()

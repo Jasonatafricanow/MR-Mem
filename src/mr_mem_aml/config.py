@@ -257,5 +257,11 @@ class RuntimeConfig:
         data_dir = Path(data.pop("data_dir"))
         if not data_dir.is_absolute():
             data_dir = (source.parent / data_dir).resolve()
+        if (
+            "tenant_isolation" not in data
+            and data.get("scoped_tokens_env")
+            and not data.get("sqlite_path")
+        ):
+            data["tenant_isolation"] = "per_user"
         policy = ReadPolicy(**data.pop("read_policy", {}))
         return cls(data_dir=data_dir, read_policy=policy, **data)

@@ -401,11 +401,11 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert set(tokenize_mixed("medication")) & set(tokenize_mixed("medicated"))
 
     # 2. Code identifiers (camelCase, snake_case, dotted, digits, acronyms) & CJK untouched
-    code_toks = tokenize_mixed("TrueSpan getUserId lines.sqlite user_id v41 HTTP 吃招牌面")
+    code_toks = tokenize_mixed("TrueSpan getUserId lines.sqlite user_id v41 HTTP 吃手工面")
     assert "truespan" in code_toks and "truespa" not in code_toks
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
-    assert "腰花" in code_toks and "花面" in code_toks
+    assert "手工" in code_toks and "工面" in code_toks
 
     # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
     long_asst = (

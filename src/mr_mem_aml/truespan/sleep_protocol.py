@@ -62,10 +62,14 @@ from mr_mem_aml.truespan.inspiration_trigger import (
 )
 from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.security import (
+    ForbiddenRequest,
     InvalidRequest,
+    extract_explicit_user_id,
+    match_scope,
     redact_pii_text,
     redact_secrets,
     scrub_egress_text,
+    span_matches_tenant_and_scope,
 )
 from mr_mem_aml.truespan.stretch import (
     RejectedStretchPair,
@@ -132,15 +136,31 @@ def _store_job(service: Any, job_payload: dict[str, Any]) -> str:
     return job_id
 
 
-def _pop_job(service: Any, job_id: str) -> dict[str, Any]:
+def _pop_job(
+    service: Any,
+    job_id: str,
+    *,
+    caller_user_id: str | None = None,
+    caller_scope: str | None = None,
+) -> dict[str, Any]:
     lock, jobs = _get_job_registry(service)
     now_mono = time.monotonic()
     with lock:
-        rec = jobs.pop(job_id, None)
-    if rec is None:
-        raise InvalidRequest(f"Unknown or already-committed sleep job_id: {job_id!r}")
-    if now_mono - float(rec.get("_created_mono", 0.0)) > _JOB_TTL_SECONDS:
-        raise InvalidRequest(f"Expired sleep job_id: {job_id!r}")
+        rec = jobs.get(job_id)
+        if rec is None:
+            raise InvalidRequest(f"Unknown or already-committed sleep job_id: {job_id!r}")
+        if now_mono - float(rec.get("_created_mono", 0.0)) > _JOB_TTL_SECONDS:
+            jobs.pop(job_id, None)
+            raise InvalidRequest(f"Expired sleep job_id: {job_id!r}")
+        owner_u = rec.get("owner_user_id")
+        owner_sc = rec.get("owner_scope")
+        if owner_u is not None and caller_user_id != owner_u:
+            raise ForbiddenRequest("forbidden: sleep job belongs to another user")
+        if owner_sc is not None and caller_scope != owner_sc:
+            raise ForbiddenRequest("forbidden: sleep job belongs to another scope")
+        if owner_sc is None and caller_scope is not None:
+            raise ForbiddenRequest("forbidden: scoped caller cannot commit unscoped sleep job")
+        jobs.pop(job_id, None)
     return rec
 
 
@@ -158,13 +178,33 @@ def _normalize_task_output(raw_output: Any) -> str:
     raise InvalidRequest("Each commit result.output must be a string, JSON array, or JSON object")
 
 
-def _snapshot_store_and_vecs(service: Any) -> tuple[Any, list[str], dict[str, np.ndarray]]:
+def _snapshot_store_and_vecs(
+    service: Any,
+    *,
+    explicit_user_id: str | None = None,
+    scope: str | None = None,
+) -> tuple[Any, list[str], dict[str, np.ndarray], set[str] | None, bool, dict[str, dict[str, str]] | None]:
     from mr_mem_aml.truespan.service import _snapshot_truespan_store
 
     with service._state_lock:
         store_live = service.runtime.store
-        active_ids = sorted(b.global_id for b in store_live.blocks if b.lifecycle == "active")
-        store_snap = _snapshot_truespan_store(store_live)
+        s_idx, enforce_user, allowed_sb_ids = service._resolve_tenant_scope_filter_locked(
+            explicit_user_id=explicit_user_id,
+            scope=scope,
+        )
+        if allowed_sb_ids is not None:
+            active_ids = sorted(allowed_sb_ids)
+            filtered_view = service._filter_store_by_scope(
+                store_live,
+                s_idx or {},
+                scope,
+                user_id=explicit_user_id,
+                enforce_user=enforce_user,
+            )
+            store_snap = _snapshot_truespan_store(filtered_view)
+        else:
+            active_ids = sorted(b.global_id for b in store_live.blocks if b.lifecycle == "active")
+            store_snap = _snapshot_truespan_store(store_live)
         pre_vecs: dict[str, np.ndarray] = {}
         if store_live.blocks:
             ro = service.runtime.readout()
@@ -172,8 +212,9 @@ def _snapshot_store_and_vecs(service: Any) -> tuple[Any, list[str], dict[str, np
                 b.global_id: ro.v_sbs[bi].copy()
                 for bi, b in enumerate(store_live.blocks)
                 if bi < len(ro.v_sbs)
+                and (allowed_sb_ids is None or b.global_id in allowed_sb_ids)
             }
-    return store_snap, active_ids, pre_vecs
+    return store_snap, active_ids, pre_vecs, allowed_sb_ids, enforce_user, s_idx
 
 
 def _collect_live_valid_stretches(
@@ -222,6 +263,15 @@ def _allocate_noncolliding_stretch_ids(
 def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Run deterministic sleep consolidation and return the next agent-curated work packet."""
     req = payload if isinstance(payload, Mapping) else {}
+    explicit_user_id = extract_explicit_user_id(req)
+    raw_scope = req.get("scope")
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        raise InvalidRequest("scope must be a string")
+    req_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+    owner_meta: dict[str, Any] = {
+        "owner_user_id": explicit_user_id,
+        "owner_scope": req_scope,
+    }
     explicit_as_of = req.get("as_of")
     as_of_clean = (
         str(explicit_as_of).strip()
@@ -248,9 +298,18 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
     now_dt = _utc_now(eff_now)
     as_of_ep = _parse_epoch(as_of_clean)
 
+    def _pjob_visible(pjob: Any) -> bool:
+        if getattr(service, "tenant_isolation", "shared") == "shared" and explicit_user_id is not None:
+            if getattr(pjob, "user_id", None) != explicit_user_id:
+                return False
+        if req_scope is not None:
+            if not match_scope(getattr(pjob, "scope", None) or "", (req_scope,)):
+                return False
+        return True
+
     with service._sleep_lock:
         # Stage 1: Pending deferred_compile raw-span windows (must settle before Phase-1 Stage D)
-        pending_jobs = read_pending_deferred_jobs(service.repo)
+        pending_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _pjob_visible(j)]
         if pending_jobs:
             def_tasks: list[dict[str, Any]] = []
             task_contexts: dict[str, dict[str, Any]] = {}
@@ -296,10 +355,14 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                         "sessions_in_batch": sessions_in_batch,
                     }
             if def_tasks:
-                remaining_jobs = max(0, len(read_pending_deferred_jobs(service.repo)) - len(def_tasks))
+                vis_remaining = [
+                    j for j in read_pending_deferred_jobs(service.repo) if _pjob_visible(j)
+                ]
+                remaining_jobs = max(0, len(vis_remaining) - len(def_tasks))
                 job_id = _store_job(
                     service,
                     {
+                        **owner_meta,
                         "stage": "deferred_compile",
                         "tasks": task_contexts,
                     },
@@ -318,6 +381,8 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             phase1_body = service._consolidate_phase1_unlocked(
                 as_of=phase1_as_of,
                 auto_wire=auto_wire,
+                explicit_user_id=explicit_user_id,
+                scope=req_scope,
             )
 
         if not discover_insp:
@@ -328,6 +393,9 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     now_iso=_iso_utc(now_dt),
                     max_tasks=max_tasks,
                     phase1_body=phase1_body,
+                    explicit_user_id=explicit_user_id,
+                    req_scope=req_scope,
+                    owner_meta=owner_meta,
                 )
                 if sop_packet is not None:
                     return sop_packet
@@ -335,11 +403,32 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 integrity = service.repo.verify_integrity()
                 healthy = all(v == 0 for v in integrity.values())
                 store = service.runtime.store
-                store_stats = {
-                    "spans": len(store.spans),
-                    "blocks": len(store.blocks),
-                    "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
-                }
+                s_idx_d, enforce_user_d, allowed_sbs_d = service._resolve_tenant_scope_filter_locked(
+                    explicit_user_id=explicit_user_id,
+                    scope=req_scope,
+                )
+                if allowed_sbs_d is not None:
+                    store_stats = {
+                        "spans": sum(
+                            1
+                            for sp in store.spans
+                            if span_matches_tenant_and_scope(
+                                sp.span_id,
+                                s_idx_d,
+                                user_id=explicit_user_id,
+                                scope=req_scope,
+                                enforce_user=enforce_user_d,
+                            )
+                        ),
+                        "blocks": len(allowed_sbs_d),
+                        "active_blocks": len(allowed_sbs_d),
+                    }
+                else:
+                    store_stats = {
+                        "spans": len(store.spans),
+                        "blocks": len(store.blocks),
+                        "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
+                    }
             return {
                 "ok": True,
                 "stage": "done",
@@ -350,7 +439,19 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 "tasks": [],
             }
 
-        store_snap, active_sb_ids_snap, pre_vecs = _snapshot_store_and_vecs(service)
+        (
+            store_snap,
+            active_sb_ids_snap,
+            pre_vecs,
+            allowed_sb_ids,
+            enforce_user,
+            s_idx,
+        ) = _snapshot_store_and_vecs(
+            service,
+            explicit_user_id=explicit_user_id,
+            scope=req_scope,
+        )
+        is_filtered = allowed_sb_ids is not None
         with service._state_lock:
             insp_store = service.get_inspiration_store()
             prev_insp_wm = insp_store.get_discovery_watermark_sb_ids()
@@ -364,11 +465,19 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             st
             for st in stored_stretches
             if st.member_sb_ids
+            and (allowed_sb_ids is None or all(mid in allowed_sb_ids for mid in st.member_sb_ids))
             and all(
                 _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
                 for mid in st.member_sb_ids
             )
         ]
+        if is_filtered:
+            kept_st_ids = {st.stretch_id for st in live_stored}
+            stored_links = [
+                lk
+                for lk in stored_links
+                if lk.stretch_a_id in kept_st_ids and lk.stretch_b_id in kept_st_ids
+            ]
         covered_shas = {st.stretch_sha256 for st in stored_stretches}
         covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
 
@@ -466,6 +575,8 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             job_id = _store_job(
                 service,
                 {
+                    **owner_meta,
+                    "is_filtered": is_filtered,
                     "stage": "stretch_cards",
                     "stretches_by_id": {st.stretch_id: st for st in selected_stretches},
                     "banned_by_sid": banned_by_sid,
@@ -544,6 +655,8 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 job_id = _store_job(
                     service,
                     {
+                        **owner_meta,
+                        "is_filtered": is_filtered,
                         "stage": "stretch_links",
                         "batch_cands": batch_cands,
                         "all_cands_exhausted": len(selected_batches) == len(all_batches),
@@ -562,8 +675,9 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     "consolidation": phase1_body.get("consolidation") if phase1_body else None,
                     "tasks": tasks_out,
                 }
-            insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
-        elif any(gid not in prev_stretch_wm for gid in active_sb_ids_snap):
+            if not is_filtered:
+                insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
+        elif not is_filtered and any(gid not in prev_stretch_wm for gid in active_sb_ids_snap):
             insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
 
         # Stage 4: Inspiration candidate interpretation (H1-H4 gated, 0 LLM pre-filter)
@@ -666,6 +780,9 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 job_id = _store_job(
                     service,
                     {
+                        **owner_meta,
+                        "is_filtered": is_filtered,
+                        "allowed_sb_ids": sorted(allowed_sb_ids) if allowed_sb_ids is not None else None,
                         "stage": "inspirations",
                         "batch_items": batch_items,
                         "gate_by_cid": gate_by_cid,
@@ -704,28 +821,65 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 phase1_body=phase1_body,
                 stretches=live_stored,
                 stretch_links=stored_links,
+                explicit_user_id=explicit_user_id,
+                req_scope=req_scope,
+                owner_meta=owner_meta,
             )
             if sop_packet is not None:
                 return sop_packet
 
         # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
-        service._sleep_protocol_links_minted = False
-        service._sleep_protocol_cards_upgraded = False
+        if not is_filtered:
+            service._sleep_protocol_links_minted = False
+            service._sleep_protocol_cards_upgraded = False
         with service._state_lock:
             live_store = service.runtime.store
-            revalidate_pending_inspirations(
-                insp_store, live_store, now=now_dt, as_of=as_of_clean
+            if is_filtered:
+                with insp_store._tx() as conn:
+                    insp_store._revalidate_in_tx(
+                        conn,
+                        store=live_store,
+                        now_ep=now_dt.timestamp(),
+                        as_of_ep=as_of_ep,
+                        allowed_sb_ids=allowed_sb_ids,
+                    )
+            else:
+                revalidate_pending_inspirations(
+                    insp_store, live_store, now=now_dt, as_of=as_of_clean
+                )
+                insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
+                insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
+            pending_count = len(
+                insp_store.list_materials(
+                    statuses=("PENDING",),
+                    allowed_sb_ids=allowed_sb_ids,
+                )
             )
-            insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
-            insp_store.set_stretch_consolidation_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
-            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
             integrity = service.repo.verify_integrity()
             healthy = all(v == 0 for v in integrity.values())
-            store_stats = {
-                "spans": len(live_store.spans),
-                "blocks": len(live_store.blocks),
-                "active_blocks": sum(1 for b in live_store.blocks if b.lifecycle == "active"),
-            }
+            if is_filtered:
+                assert allowed_sb_ids is not None
+                store_stats = {
+                    "spans": sum(
+                        1
+                        for sp in live_store.spans
+                        if span_matches_tenant_and_scope(
+                            sp.span_id,
+                            s_idx,
+                            user_id=explicit_user_id,
+                            scope=req_scope,
+                            enforce_user=enforce_user,
+                        )
+                    ),
+                    "blocks": len(allowed_sb_ids),
+                    "active_blocks": len(allowed_sb_ids),
+                }
+            else:
+                store_stats = {
+                    "spans": len(live_store.spans),
+                    "blocks": len(live_store.blocks),
+                    "active_blocks": sum(1 for b in live_store.blocks if b.lifecycle == "active"),
+                }
         return {
             "ok": True,
             "stage": "done",
@@ -735,8 +889,8 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             "store_stats": store_stats,
             "summary": {
                 "pending_materials": pending_count,
-                "stretches_total": len(stretch_repo.load_stretches()),
-                "stretch_links_total": len(stretch_repo.load_stretch_links()),
+                "stretches_total": len(live_stored) if is_filtered else len(stretch_repo.load_stretches()),
+                "stretch_links_total": len(stored_links) if is_filtered else len(stretch_repo.load_stretch_links()),
             },
             "tasks": [],
         }
@@ -746,6 +900,11 @@ def sleep_commit(service: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and atomically commit agent-produced decisions for a prepared sleep job."""
     if not isinstance(payload, Mapping):
         raise InvalidRequest("JSON object required")
+    caller_user_id = extract_explicit_user_id(payload)
+    raw_scope = payload.get("scope")
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        raise InvalidRequest("scope must be a string")
+    caller_scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
     job_id = str(payload.get("job_id") or "").strip()
     if not job_id:
         raise InvalidRequest("job_id is required")
@@ -762,7 +921,12 @@ def sleep_commit(service: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
             raise InvalidRequest("Each result item requires a non-empty task_id")
         result_map[tid] = _normalize_task_output(row.get("output"))
 
-    job = _pop_job(service, job_id)
+    job = _pop_job(
+        service,
+        job_id,
+        caller_user_id=caller_user_id,
+        caller_scope=caller_scope,
+    )
     stage = str(job["stage"])
 
     with service._sleep_lock:
@@ -1081,7 +1245,7 @@ def _commit_stretch_links(
             service._sleep_protocol_links_minted = True
         if val_rej:
             stretch_repo.record_rejected_pairs(val_rej)
-        if all_cands_exhausted:
+        if all_cands_exhausted and not bool(job.get("is_filtered", False)):
             service.get_inspiration_store().set_stretch_consolidation_watermark_sb_ids(
                 active_sb_ids_snap, now=now_dt
             )
@@ -1196,11 +1360,28 @@ def _commit_inspirations(
             live_pool.add(gate.pair_sig)
             accepted += 1
 
-        revalidate_pending_inspirations(insp_store, commit_store, now=now_dt, as_of=as_of_clean)
-        insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
-        service._sleep_protocol_links_minted = False
+        job_filtered = bool(job.get("is_filtered", False))
+        job_allowed = job.get("allowed_sb_ids")
+        if job_filtered:
+            with insp_store._tx() as conn:
+                insp_store._revalidate_in_tx(
+                    conn,
+                    store=commit_store,
+                    now_ep=now_dt.timestamp(),
+                    as_of_ep=as_of_ep,
+                    allowed_sb_ids=job_allowed,
+                )
+        else:
+            revalidate_pending_inspirations(insp_store, commit_store, now=now_dt, as_of=as_of_clean)
+            insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=now_dt)
+            service._sleep_protocol_links_minted = False
         service.bump_tree_gen(force_full_invalidate=True)
-        pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
+        pending_count = len(
+            insp_store.list_materials(
+                statuses=("PENDING",),
+                allowed_sb_ids=job_allowed if job_filtered else None,
+            )
+        )
 
     return {
         "ok": True,
@@ -1223,11 +1404,18 @@ def _maybe_build_tree_sop_prepare_packet(
     phase1_body: dict[str, Any] | None,
     stretches: list[Stretch] | None = None,
     stretch_links: list[StretchLink] | None = None,
+    explicit_user_id: str | None = None,
+    req_scope: str | None = None,
+    owner_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Discover uninduced recurring scar clusters and emit read-only `tree_scar_sop` tasks."""
     with service._state_lock:
         if not service.runtime.store.blocks:
             return None
+        _, enforce_user, allowed_sb_ids = service._resolve_tenant_scope_filter_locked(
+            explicit_user_id=explicit_user_id,
+            scope=req_scope,
+        )
         eff_mode = (
             "work"
             if (
@@ -1242,8 +1430,22 @@ def _maybe_build_tree_sop_prepare_packet(
             st_repo = SQLiteStretchStore(service.sqlite_path)
             st_list = st_repo.load_stretches()
             lk_list = st_repo.load_stretch_links()
+            if allowed_sb_ids is not None:
+                st_list = [
+                    st
+                    for st in st_list
+                    if st.member_sb_ids and all(mid in allowed_sb_ids for mid in st.member_sb_ids)
+                ]
+                kept_st = {st.stretch_id for st in st_list}
+                lk_list = [
+                    lk
+                    for lk in lk_list
+                    if lk.stretch_a_id in kept_st and lk.stretch_b_id in kept_st
+                ]
         forest = service.get_or_build_project_forest(
             profile_mode=eff_mode,
+            scope=req_scope,
+            user_id=(explicit_user_id if enforce_user else None),
             as_of=as_of_clean,
             stretches=st_list or None,
             stretch_links=lk_list or None,
@@ -1302,6 +1504,7 @@ def _maybe_build_tree_sop_prepare_packet(
     job_id = _store_job(
         service,
         {
+            **(dict(owner_meta) if owner_meta else {}),
             "stage": "tree_scar_sop",
             "draft_by_tid": draft_by_tid,
             "as_of_ep": _parse_epoch(as_of_clean),

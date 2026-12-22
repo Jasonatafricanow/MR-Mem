@@ -29,6 +29,9 @@ from mr_mem.client import (
     MrMemClient,
     MrMemError,
     MrMemValidationError,
+    _is_local_or_private_host,
+    _NoRedirectHandler,
+    _validate_base_url,
     normalize_timestamp_ms,
 )
 from mr_mem.contracts.compile_profile import parse_compile_profile
@@ -527,13 +530,17 @@ class _TrueSpanV41RemoteBackend(_TrueSpanV41BackendBase):
         compile_profile: str | None = None,
         timeout: float = 30.0,
     ) -> None:
-        self.base_url = url.rstrip("/")
+        self.base_url, self._hostname = _validate_base_url(url)
         self.token = (os.environ.get(token_env, "").strip() if token_env else "") or None
         self.compile_profile = (
             parse_compile_profile(compile_profile).value if compile_profile is not None else None
         )
         self.timeout = float(timeout)
         self.compiler_configured = None
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if _is_local_or_private_host(self._hostname):
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         headers = {"Accept": "application/json"}
@@ -547,8 +554,10 @@ class _TrueSpanV41RemoteBackend(_TrueSpanV41BackendBase):
             self.base_url + path, data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except MrMemError:
+            raise
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             raise MrMemError(f"HTTP {exc.code} on {path}: {detail}") from exc

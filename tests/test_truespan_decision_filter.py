@@ -51,7 +51,7 @@ def _make_span(gid: str, *, raw_fallback: bool = False) -> dict[str, Any]:
         "part_idx": 0,
         "session_id": "s1",
         "role": "user",
-        "speaker": "Jason",
+        "speaker": "Alice",
         "timestamp": "2026-12-10T12:00:00Z",
         "kind": "utterance",
         "source_kind": "chat",
@@ -76,7 +76,7 @@ def test_uncertain_mode_skips_crisp_single_point_high_z_keyword_hit() -> None:
     spans = [_make_span("N2386"), _make_span("N1668")]
 
     out = flt.filter_readout(
-        query="示例城区 招牌面",
+        query="青川 手工面",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
@@ -147,7 +147,7 @@ def test_high_z_temporal_or_question_anchor_still_triggers_abstain() -> None:
     spans = [_make_span("N2192"), _make_span("N2178")]
 
     out = flt.filter_readout(
-        query="2026年8月搬家当天我们吃的杭三鲜砂锅吗",
+        query="2026年8月工作室乔迁当天我们吃的菌菇炖鸡吗",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
@@ -175,7 +175,7 @@ def test_uncertain_mode_triggers_on_moderate_max_z_entity_collision() -> None:
     spans = [_make_span(f"N{i}") for i in range(1, 16)]
 
     out = flt.filter_readout(
-        query="溪月考过潜水教练证和直升机驾照吗",
+        query="小助手考过潜水教练证和直升机驾照吗",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
@@ -228,7 +228,7 @@ def test_prunes_unlinked_tail_and_orphan_spans_while_protecting_full_dag_closure
     ]
 
     out = flt.filter_readout(
-        query="偏好助手和PrefMap是怎么一步步改过来的",
+        query="策略路由模块和回测仪表盘是怎么一步步改过来的",
         summaries=summaries,
         spans=spans,
         conflict_pairs=[],
@@ -307,12 +307,12 @@ def test_truespan_service_search_integrates_decision_filter_and_mode_override(
             "messages": [
                 {
                     "role": "user",
-                    "content": "11月13日搬家当天我们吃了杭三鲜砂锅和冰淇淋烤布蕾，特别开心。",
+                    "content": "11月13日工作室乔迁当天我们吃了菌菇炖鸡和抹茶布丁，特别开心。",
                     "timestamp": "2026-11-13T12:00:00Z",
                 },
                 {
                     "role": "assistant",
-                    "content": "记住啦，搬家当天的杭三鲜砂锅和冰淇淋烤布蕾！",
+                    "content": "记住啦，工作室乔迁当天的菌菇炖鸡和抹茶布丁！",
                     "timestamp": "2026-11-13T12:01:00Z",
                 },
             ],
@@ -321,7 +321,7 @@ def test_truespan_service_search_integrates_decision_filter_and_mode_override(
 
     # 1. Force evaluation via decision_mode="always" on fake query -> abstains cleanly
     r_fake = svc.search(
-        {"user_id": "demo:companion", "query": "搬家 杭三鲜 火星殖民", "decision_mode": "always"}
+        {"user_id": "demo:companion", "query": "乔迁 菌菇炖鸡 火星殖民", "decision_mode": "always"}
     )
     if r_fake["decision_filter"]["triggered"]:
         assert r_fake["abstained"] is True
@@ -331,7 +331,7 @@ def test_truespan_service_search_integrates_decision_filter_and_mode_override(
     # 2. Explicit decision_mode="off" bypasses filter for A/B benchmark comparison
     before_calls = len(calls)
     r_off = svc.search(
-        {"user_id": "demo:companion", "query": "搬家 杭三鲜", "decision_mode": "off"}
+        {"user_id": "demo:companion", "query": "乔迁 菌菇炖鸡", "decision_mode": "off"}
     )
     assert len(calls) == before_calls
     assert r_off["abstained"] is False

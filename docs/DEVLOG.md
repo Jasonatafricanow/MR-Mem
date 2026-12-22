@@ -205,7 +205,7 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 
 1. **三层拒答与去噪门控（`src/mr_mem_aml/truespan/decision_filter.py`、`engine.py`、`service.py`）**：
    - **Gate 0 本地零云端短路**：当 `engine.py` 暴露的 `fallback_argmax_used == True` 时，在 `uncertain / always` 模式下直接本地短路拒答（`0` 次云端调用、`0` 成本、`abstained = True`），彻底拦截无证据 `argmax` 兜底噪音。
-   - **Gate 1 精准触发策略**：移除无条件 `len(summaries) <= 8` 触发，保留 `max_z < 6.5` 或问句/时间地点锚点线索触发；确保高置信单点查询零延迟直出（实测 `示例城区 招牌面` `152ms`、`0` 次云端调用），同时对错位时间/地点对抗问句保持拦截。
+   - **Gate 1 精准触发策略**：移除无条件 `len(summaries) <= 8` 触发，保留 `max_z < 6.5` 或问句/时间地点锚点线索触发；确保高置信单点查询零延迟直出（实测 `青川 手工面` `152ms`、`0` 次云端调用），同时对错位时间/地点对抗问句保持拦截。
    - **Gate 2 28+8 近期并入候选与全图 5 类边 BFS 闭包**：单次 `noul` 前向评估上限扩展至 `28` 块并强制并入最新 `8` 个活跃块以保护近期事件；仅保留种子命中块及与 `seed_kept` 在全图 5 类有向边（`updates / updated_by / after / continued_by / conflict_with`）下连通的 BFS 闭包块，同步剥离孤立 `spans`；`service.py` 显式透出 `updates / after / continued_by` 并由 `Mind-Runtime v0.3.2` `_select_truespan_rows` 与 `xiyue-pi` 做宿主侧 5 类边因果链保护。
    - **安全与默认契约**：`MR_MEM_TRUESPAN_DECISION_MODE` 默认值保持 `"off"`（100% 本地零外发）；出站请求经 `PrivacyPolicy`（`egress_scrub` / `egress_redact_pii`）前置脱敏且强制要求 Paid Tier 零留存密钥；异常 fail-soft 不阻塞主检索。
 2. **双基准实测验收（`SLQ 60` + 现网 `Companion-18` 对抗集）**：

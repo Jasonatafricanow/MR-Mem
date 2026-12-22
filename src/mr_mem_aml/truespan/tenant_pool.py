@@ -361,11 +361,15 @@ class TenantTrueSpanPool:
             privacy=privacy,
             decision_filter=decision_filter,
         )
-        iso = (
-            tenant_isolation
-            if tenant_isolation is not None
-            else ((src.get("MR_MEM_TENANT_ISOLATION") or "shared").strip().lower() or "shared")
-        )
+        env_iso = (src.get("MR_MEM_TENANT_ISOLATION") or "").strip().lower()
+        if tenant_isolation is not None:
+            iso = tenant_isolation.strip().lower() or "shared"
+        elif env_iso:
+            iso = env_iso
+        elif (src.get("MR_MEM_SCOPED_TOKENS_JSON") or "").strip() and opts.sqlite_path is None:
+            iso = "per_user"
+        else:
+            iso = "shared"
         if max_loaded_tenants is None:
             raw_max = (src.get("MR_MEM_MAX_LOADED_TENANTS") or "").strip()
             eff_max = int(raw_max) if raw_max else DEFAULT_MAX_LOADED_TENANTS

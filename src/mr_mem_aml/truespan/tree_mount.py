@@ -13,7 +13,6 @@ entity redaction, and renders 4 strictly volatility-monotonic segments:
 from __future__ import annotations
 
 import fnmatch
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -29,17 +28,16 @@ from ._utils import (
 )
 from .colocated_redaction import build_forgets_text_redactor
 from .project_tree import ProjectNode, ProjectTreeForest
-from .security import InvalidRequest, redact_pii_text, redact_secrets
+from .security import (
+    InvalidRequest,
+    block_matches_tenant_and_scope,
+    extract_explicit_user_id,
+    scrub_abstract_only_text,
+    should_enforce_shared_user_filter,
+)
 from .stretch import SQLiteStretchStore
 from .tree_anchors import _extract_module_identifiers
 from .tree_store import ModuleSOP
-
-_URI_OR_ABS_PATH_RE = re.compile(
-    r"(?:https?|file|workdesk|ssh|s3)://[^\s\"'<>）)】\]]+"
-    r"|[A-Za-z]:\\[^\s\"'<>）)】\]]+"
-    r"|(?<![A-Za-z0-9_])/(?:[A-Za-z0-9_.-]+/){2,}[A-Za-z0-9_.-]+",
-    re.IGNORECASE,
-)
 
 
 def _parse_bounded_int(
@@ -82,6 +80,7 @@ class TreeMountRequest:
     max_frontier: int
     as_of: str | None
     disallow_raw_spans: bool
+    explicit_user_id: str | None = None
 
     @classmethod
     def from_payload(
@@ -92,10 +91,8 @@ class TreeMountRequest:
     ) -> TreeMountRequest:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
-        raw_uid = payload.get("user_id")
-        if raw_uid is not None and not isinstance(raw_uid, str):
-            raise InvalidRequest("user_id must be a string")
-        user_id = (raw_uid or "default").strip() or "default"
+        explicit_user_id = extract_explicit_user_id(payload)
+        user_id = explicit_user_id or "default"
 
         raw_scope = payload.get("scope")
         if raw_scope is not None and not isinstance(raw_scope, str):
@@ -162,6 +159,7 @@ class TreeMountRequest:
             max_frontier=_parse_bounded_int(payload, "max_frontier", default=6, lo=0, hi=64),
             as_of=as_of,
             disallow_raw_spans=disallow_raw,
+            explicit_user_id=explicit_user_id,
         )
 
 
@@ -218,8 +216,7 @@ def _render_cache_aligned_blocks(
 
 
 def _scrub_abstract_only_text(text: str) -> str:
-    cleaned = _URI_OR_ABS_PATH_RE.sub("[REDACTED_URI]", str(text or ""))
-    return redact_pii_text(redact_secrets(cleaned))
+    return scrub_abstract_only_text(str(text or ""))
 
 
 def project_tree_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -493,12 +490,53 @@ def execute_tree_mount(
         store = service.runtime.store
         if not store.blocks:
             return empty_tree_mount_response(req)
+        scope_index: Mapping[str, Mapping[str, Any]] | None = None
+        need_scope_index = req.scope is not None or (
+            getattr(service, "tenant_isolation", "shared") == "shared"
+            and req.explicit_user_id is not None
+        )
+        if need_scope_index:
+            scope_index = service._read_scope_index_locked()
+        enforce_user = should_enforce_shared_user_filter(
+            getattr(service, "tenant_isolation", "shared"),
+            req.explicit_user_id,
+            scope_index,
+        )
+        is_filtered = enforce_user or req.scope is not None
+
         st_repo = SQLiteStretchStore(service.sqlite_path)
         stretches = st_repo.load_stretches()
         links = st_repo.load_stretch_links()
+        if is_filtered:
+            allowed_sb_ids = {
+                b.global_id
+                for b in store.blocks
+                if b.lifecycle == "active"
+                and not b.forgets
+                and block_matches_tenant_and_scope(
+                    b,
+                    scope_index,
+                    user_id=req.explicit_user_id,
+                    scope=req.scope,
+                    enforce_user=enforce_user,
+                )
+            }
+            stretches = [
+                st
+                for st in stretches
+                if st.member_sb_ids and all(mid in allowed_sb_ids for mid in st.member_sb_ids)
+            ]
+            kept_st_ids = {st.stretch_id for st in stretches}
+            links = [
+                lk
+                for lk in links
+                if lk.stretch_a_id in kept_st_ids and lk.stretch_b_id in kept_st_ids
+            ]
+
         forest = service.get_or_build_project_forest(
             profile_mode=eff_mode,
             scope=req.scope,
+            user_id=(req.explicit_user_id if enforce_user else None),
             as_of=req.as_of,
             stretches=stretches or None,
             stretch_links=links or None,
@@ -535,8 +573,8 @@ def execute_tree_mount(
             if _sop_has_live_support(s, store)
             and set(s.support_sb_ids) <= (visible_sb_set | set(sb_by_id.keys()))
         ]
-        if req.scope is not None:
-            # Fail-closed: drop any SOP referencing an SB outside the scoped tree's active set
+        if is_filtered:
+            # Fail-closed: drop any SOP referencing an SB outside the tenant/scoped tree's active set
             all_sops = [s for s in all_sops if set(s.support_sb_ids) <= visible_sb_set]
 
         repo_sops = [
