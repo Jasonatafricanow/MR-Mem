@@ -715,7 +715,11 @@ class TenantTrueSpanPool:
     def consensus_resolve(
         self, payload: Mapping[str, Any], *, principal: Principal | None = None
     ) -> dict[str, Any]:
-        return self.consensus.resolve(payload, principal=principal)
+        return self.consensus.resolve(
+            payload,
+            principal=principal,
+            source_liveness_checker=self._is_source_sb_live,
+        )
 
     def consensus_alias(
         self, payload: Mapping[str, Any], *, principal: Principal | None = None

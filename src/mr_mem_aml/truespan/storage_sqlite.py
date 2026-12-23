@@ -1238,6 +1238,12 @@ class SQLiteTrueSpanRepository:
                     preserve_stage_d_siblings=True,
                 )
             newly_archived_forgets = {
+                gid
+                for gid, snap in prev_sb_snapshots.items()
+                if snap[0] != "archived"
+                and gid in store.block_by_id
+                and store.block_by_id[gid].lifecycle == "archived"
+            } | {
                 dst
                 for b in store.blocks
                 for dst in b.forgets

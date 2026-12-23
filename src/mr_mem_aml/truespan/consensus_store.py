@@ -37,6 +37,7 @@ from .security import (
     _URI_OR_ABS_PATH_RE,
     InvalidRequest,
     contains_secret,
+    extract_pii_matches,
     redact_pii_text,
     redact_secrets,
     scrub_abstract_only_text,
@@ -159,8 +160,17 @@ def normalize_subject_key(raw: Any, *, field_name: str = "subject_key") -> str:
     val = raw.strip()
     if not _SUBJECT_KEY_RE.match(val):
         raise InvalidRequest(f"{field_name} has invalid syntax: {raw!r}")
-    if contains_secret(val) or "://" in val or _BASIC_AUTH_URI_RE.search(val):
-        raise InvalidRequest(f"{field_name} must not contain secrets or raw URIs")
+    if (
+        contains_secret(val)
+        or "://" in val
+        or ":/" in val
+        or _BASIC_AUTH_URI_RE.search(val)
+        or _URI_OR_ABS_PATH_RE.search(val)
+        or extract_pii_matches(val)
+    ):
+        raise InvalidRequest(
+            f"{field_name} must not contain secrets, PII, raw URIs, or absolute paths"
+        )
     return val
 
 
@@ -743,7 +753,7 @@ class SQLiteConsensusStore:
         ep_rows: list[dict[str, Any]] = []
         active_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
         last_resolved_row: dict[str, Any] | None = None
-        last_activity_ms: int | None = None
+        last_fail_or_rec_ms: int | None = None
         last_decay_ms: int = int(self.default_decay_hours * 3600_000)
 
         for r in surviving:
@@ -752,7 +762,8 @@ class SQLiteConsensusStore:
             r_decay_ms = max(1000, int(r_decay_h * 3600_000))
             if kind == "failure" and (
                 (not active_buckets and last_resolved_row is not None)
-                or (last_activity_ms is not None and (cur_ms - last_activity_ms) > last_decay_ms)
+                or (last_fail_or_rec_ms is not None and (cur_ms - last_fail_or_rec_ms) > last_decay_ms)
+                or (not active_buckets and ep_rows and (cur_ms - int(ep_rows[-1]["observed_at_ms"])) > r_decay_ms)
             ):
                 ep_rows, last_resolved_row = [], None
                 active_buckets.clear()
@@ -762,13 +773,11 @@ class SQLiteConsensusStore:
             if kind == "failure":
                 active_buckets.setdefault(bucket, []).append(r)
                 last_resolved_row = None
-                last_activity_ms, last_decay_ms = self._effective_seen_ms(r, eval_now_ms), r_decay_ms
-            elif kind == "probe_ok":
-                last_activity_ms = max(last_activity_ms or cur_ms, cur_ms)
+                last_fail_or_rec_ms, last_decay_ms = self._effective_seen_ms(r, eval_now_ms), r_decay_ms
             elif kind == "recovery":
                 if self._apply_incident_recovery(r, active_buckets):
                     last_resolved_row = r
-                last_activity_ms = cur_ms
+                last_fail_or_rec_ms = cur_ms
 
         earliest, latest = ep_rows[0], ep_rows[-1]
         label = next((str(r["subject_label"]) for r in reversed(ep_rows) if r["subject_label"]), canonical_key)
@@ -820,9 +829,15 @@ class SQLiteConsensusStore:
             or len(fail_methods) >= 2
             or (last_fail_ms - first_fail_ms) >= self.min_recurrence_ms
         )
-        eff_scope = str(latest_fail["scope_constraint"] or "") or (
-            f"observed_on:{next(iter(fail_devices))}" if len(fail_devices) == 1 else "global"
-        )
+        explicit_scope = str(latest_fail["scope_constraint"] or "")
+        if explicit_scope:
+            eff_scope = explicit_scope
+        elif len(fail_devices) == 1:
+            eff_scope = "" if self.pool_policy == "personal" else f"observed_on:{next(iter(fail_devices))}"
+        elif len(fail_devices) >= 2:
+            eff_scope = "global"
+        else:
+            eff_scope = ""
         decay_h = float(latest_fail["decay_hours"]) if latest_fail["decay_hours"] is not None else self.default_decay_hours
         expires_ms = last_fail_ms + int(decay_h * 3600_000)
         return {
@@ -907,10 +922,13 @@ class SQLiteConsensusStore:
             )
         if lane in ("steady_fact", "steady_boundary"):
             return self._build_steady_projection(canonical_key, lane, surviving, clamp=clamp, now_iso=now_iso)
-        if surviving[-1]["category"] == "trip_or_phase":
-            return self._build_trip_projection(canonical_key, surviving, clamp=clamp, now_iso=now_iso)
+        active_cat = str(surviving[-1]["category"])
+        cat_rows = [r for r in surviving if str(r["category"]) == active_cat]
+        if active_cat == "trip_or_phase":
+            cat_rows.sort(key=lambda r: (int(r["observed_at_ms"]), int(r["seq"])))
+            return self._build_trip_projection(canonical_key, cat_rows, clamp=clamp, now_iso=now_iso)
         return self._build_incident_projection(
-            canonical_key, surviving, eval_now_ms=eval_now_ms, clamp=clamp, now_iso=now_iso
+            canonical_key, cat_rows, eval_now_ms=eval_now_ms, clamp=clamp, now_iso=now_iso
         )
 
     def _rebuild_lane_locked(
@@ -1157,6 +1175,35 @@ class SQLiteConsensusStore:
             raise InvalidRequest("decay_hours must be a finite positive number")
         return float(decay_hours)
 
+    def get_lane_category(self, subject_key: str, lane: str) -> str | None:
+        norm_key = normalize_subject_key(subject_key)
+        with self._read_conn() as conn:
+            canonical_key = self._resolve_canonical_key_locked(conn, norm_key)
+            row = conn.execute(
+                "SELECT category FROM consensus_projections WHERE subject_key = ? AND lane = ?;",
+                (canonical_key, lane),
+            ).fetchone()
+            return str(row["category"]) if row is not None else None
+
+    @staticmethod
+    def _check_bounded_category_conflict_locked(
+        conn: sqlite3.Connection, *, canonical_key: str, eff_cat: str, srv_now_ms: int
+    ) -> None:
+        row = conn.execute(
+            "SELECT category, status, expires_at_ms FROM consensus_projections WHERE subject_key = ? AND lane = 'bounded';",
+            (canonical_key,),
+        ).fetchone()
+        if row is None:
+            return
+        ex_cat = str(row["category"])
+        ex_status = str(row["status"])
+        ex_exp = row["expires_at_ms"]
+        is_live = ex_status in ("observing", "active") and (ex_exp is None or int(ex_exp) > srv_now_ms)
+        if is_live and ex_cat != eff_cat:
+            raise InvalidRequest(
+                f"bounded category conflict on {canonical_key!r}: live projection is {ex_cat!r}, cannot write {eff_cat!r}"
+            )
+
     def record_trace(
         self,
         *,
@@ -1248,6 +1295,10 @@ class SQLiteConsensusStore:
             target_summary = self._validate_target_trace_locked(
                 conn, target_trace_id=clean_target_tid, canonical_key=canonical_key, lane=eff_lane
             )
+            if eff_lane == "bounded":
+                self._check_bounded_category_conflict_locked(
+                    conn, canonical_key=canonical_key, eff_cat=eff_cat, srv_now_ms=srv_now_ms
+                )
             cool_res = self._try_coalesce_cooldown_locked(
                 conn,
                 all_keys=all_keys,
@@ -1427,13 +1478,27 @@ class SQLiteConsensusStore:
             all_del = sorted(ids)
             qm = ",".join("?" for _ in all_del)
             affected_rows = conn.execute(
-                f"SELECT DISTINCT subject_key, lane, summary FROM public_traces WHERE trace_id IN ({qm});",
+                f"SELECT DISTINCT subject_key, lane, summary, kind, target_trace_id FROM public_traces WHERE trace_id IN ({qm});",
                 all_del,
             ).fetchall()
             del_summary_hashes = sorted({normalize_summary_hash(str(r["summary"])) for r in affected_rows})
             conn.execute(
                 f"DELETE FROM consensus_rejections WHERE target_trace_id IN ({qm});", all_del
             )
+            for r in affected_rows:
+                if str(r["kind"]) != "retraction":
+                    continue
+                if r["target_trace_id"]:
+                    conn.execute(
+                        "DELETE FROM consensus_rejections WHERE target_trace_id = ?;",
+                        (str(r["target_trace_id"]),),
+                    )
+                else:
+                    canon_r = self._resolve_canonical_key_locked(conn, str(r["subject_key"]))
+                    conn.execute(
+                        "DELETE FROM consensus_rejections WHERE subject_key = ? AND lane = ? AND target_trace_id IS NULL AND reason = ?;",
+                        (canon_r, str(r["lane"]), str(r["summary"])),
+                    )
             if del_summary_hashes:
                 qmh = ",".join("?" for _ in del_summary_hashes)
                 conn.execute(

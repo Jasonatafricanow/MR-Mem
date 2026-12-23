@@ -1224,7 +1224,10 @@ def test_p1_5_budget_caps_and_mcp_search_schema(tmp_path: Path) -> None:
         mgr.close()
 
     # Verify MCP memory_search schema accepts consensus parameters cleanly
-    backend = _TrueSpanV41EmbeddedBackend(data_dir=str(tmp_path / "mcp_data"))
+    backend = _TrueSpanV41EmbeddedBackend(
+        data_dir=str(tmp_path / "mcp_data"),
+        consensus_bindings={"jason:*": ["jason:commons"]},
+    )
     mcp = MrMemMcpServer(backend=backend, user_id="jason:xiyue")
     try:
         tools = {t["name"]: t for t in mcp._tool_definitions()}
@@ -1899,3 +1902,510 @@ def test_r2_mcp_embedded_forgets_cascade_and_search_preauth_consensus_pools(tmp_
         target_pool_ids=["workbench:commons"],
     )
     assert ok is False
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Carbon Independent Audit Regressions (P1-1..4 & P2-1..3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_carbon_p1_1_extend_self_forgets_privacy_cascade(tmp_path: Path) -> None:
+    """P1-1: op='extend' with forgets=['SELF'] archives open-frontier SB and purges consensus."""
+    pool = TenantTrueSpanPool(
+        data_dir=tmp_path,
+        tenant_isolation="per_user",
+        encode_fn=_fake_encode,
+        vector_dim=16,
+        compile_fn=None,
+        add_fallback_mode="deterministic",
+        consensus_bindings={"jason:*": ["jason:commons"]},
+    )
+    admin = _admin_principal()
+    try:
+        r1 = pool.add(
+            {
+                "user_id": "jason:xiyue",
+                "session_id": "s_ext",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "My private pet is EXTEND_SECRET_PET_777.",
+                        "timestamp": "2026-12-20T10:00:00Z",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "Owns EXTEND_SECRET_PET_777.",
+                        }
+                    ],
+                },
+            }
+        )
+        sb_id = r1["touched_ids"][0]
+        pool.consensus_observe(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.extend_pet",
+                "lane": "steady_fact",
+                "summary": "Owns EXTEND_SECRET_PET_777.",
+                "origin_provenance": {"origin_tenant": "jason:xiyue", "origin_sb_id": sb_id},
+            },
+            principal=admin,
+        )
+        # Retract open-frontier sb_id via op="extend" + forgets=["SELF"]
+        r2 = pool.add(
+            {
+                "user_id": "jason:xiyue",
+                "session_id": "s_ext",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Actually forget EXTEND_SECRET_PET_777.",
+                        "timestamp": "2026-12-21T10:00:00Z",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "extend",
+                            "target_id": sb_id,
+                            "forgets": ["SELF"],
+                            "anchors": ["user"],
+                            "text": "Retracted pet record.",
+                        }
+                    ],
+                },
+            }
+        )
+        assert r2["admission_path"] == "body_inline_zero_llm"
+        v = pool.consensus_view({"pool_id": "jason:commons"}, principal=admin)["consensus_view"]
+        assert v["steady"] == []
+        commons_db = pool.consensus._get_or_open_store("jason:commons").db_path
+        assert b"EXTEND_SECRET_PET_777" not in commons_db.read_bytes()
+    finally:
+        pool.close()
+
+
+def test_r3_carbon_p1_2_resolve_origin_provenance_h1_and_purge(tmp_path: Path) -> None:
+    """P1-2: /v1/consensus/resolve validates origin_provenance H1 liveness & cascades on purge."""
+    pool = TenantTrueSpanPool(
+        data_dir=tmp_path,
+        tenant_isolation="per_user",
+        encode_fn=_fake_encode,
+        vector_dim=16,
+        compile_fn=None,
+        add_fallback_mode="deterministic",
+        consensus_bindings={"jason:*": ["jason:commons"]},
+    )
+    admin = _admin_principal()
+    try:
+        pool.consensus_observe(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.residence",
+                "lane": "steady_fact",
+                "summary": "Lives in Hangzhou.",
+            },
+            principal=admin,
+        )
+        r_move = pool.add(
+            {
+                "user_id": "jason:xiyue",
+                "session_id": "s_mv",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "I moved to RESOLVE_CITY_999.",
+                        "timestamp": "2026-12-22T10:00:00Z",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "Moved to RESOLVE_CITY_999.",
+                        }
+                    ],
+                },
+            }
+        )
+        sb_move = r_move["touched_ids"][0]
+
+        # H1 liveness rejects nonexistent SB on resolve()
+        with pytest.raises(InvalidRequest):
+            pool.consensus_resolve(
+                {
+                    "pool_id": "jason:commons",
+                    "subject_key": "life.residence",
+                    "lane": "steady_fact",
+                    "evolution_kind": "state_change",
+                    "summary": "Bogus move.",
+                    "origin_provenance": {"origin_tenant": "jason:xiyue", "origin_sb_id": "N9999"},
+                },
+                principal=admin,
+            )
+
+        # Valid origin_provenance on resolve() succeeds & links to purge_links
+        pool.consensus_resolve(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.residence",
+                "lane": "steady_fact",
+                "evolution_kind": "state_change",
+                "summary": "Moved to RESOLVE_CITY_999.",
+                "origin_provenance": {"origin_tenant": "jason:xiyue", "origin_sb_id": sb_move},
+            },
+            principal=admin,
+        )
+        v_before = pool.consensus_view({"pool_id": "jason:commons"}, principal=admin)[
+            "consensus_view"
+        ]
+        assert v_before["steady"][0]["summary"] == "Moved to RESOLVE_CITY_999."
+
+        # Private purge physically deletes the resolve state_change & restores Hangzhou!
+        pool.purge({"user_id": "jason:xiyue"})
+        v_after = pool.consensus_view({"pool_id": "jason:commons"}, principal=admin)[
+            "consensus_view"
+        ]
+        assert v_after["steady"][0]["summary"] == "Lives in Hangzhou."
+        commons_db = pool.consensus._get_or_open_store("jason:commons").db_path
+        assert b"RESOLVE_CITY_999" not in commons_db.read_bytes()
+    finally:
+        pool.close()
+
+
+def test_r3_carbon_p1_3_bounded_category_collision_and_resolve_inference(tmp_path: Path) -> None:
+    """P1-3: trip_or_phase vs incident collision rejected (400); resolve infers trip category."""
+    mgr = ConsensusPoolManager(data_dir=tmp_path)
+    try:
+        admin = _admin_principal()
+        w1 = _worker_principal("agent:w1", pools=("jason:commons", "workbench:commons"))
+        now_ms = now_utc_ms()
+
+        # Seed active trip_or_phase
+        mgr.observe(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.active_trip",
+                "lane": "bounded",
+                "category": "trip_or_phase",
+                "kind": "fact",
+                "effective_from": ms_to_utc_iso(now_ms - 3_600_000),
+                "expected_until": ms_to_utc_iso(now_ms + 86_400_000),
+                "summary": "Business trip to Nairobi.",
+            },
+            principal=admin,
+        )
+        # Posting probe_ok / incident onto live trip_or_phase MUST fail with 400!
+        with pytest.raises(InvalidRequest):
+            mgr.observe(
+                {
+                    "pool_id": "jason:commons",
+                    "subject_key": "life.active_trip",
+                    "lane": "bounded",
+                    "category": "incident",
+                    "kind": "probe_ok",
+                    "summary": "Accidental probe_ok on trip key.",
+                },
+                principal=w1,
+            )
+        # Active trip survives intact!
+        v_trip = mgr.view({"pool_id": "jason:commons"}, principal=admin)["consensus_view"]
+        assert len(v_trip["active_bounded"]) == 1
+        assert v_trip["active_bounded"][0]["category"] == "trip_or_phase"
+        assert v_trip["active_bounded"][0]["status"] == "active"
+
+        # resolve() omitting category on trip_or_phase infers trip_or_phase for state_change!
+        r_upd = mgr.resolve(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.active_trip",
+                "lane": "bounded",
+                "evolution_kind": "state_change",
+                "effective_from": ms_to_utc_iso(now_ms - 3_600_000),
+                "expected_until": ms_to_utc_iso(now_ms + 172_800_000),
+                "summary": "Extended business trip to Nairobi by 1 day.",
+            },
+            principal=admin,
+        )
+        assert r_upd["projection"]["category"] == "trip_or_phase"
+        assert "Extended" in r_upd["projection"]["current_summary"]
+
+        # Conversely, active incident rejects conflicting trip_or_phase write!
+        mgr.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "endpoint.busy:443",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "device_id": "win:JSCSR",
+                "summary": "Busy 503.",
+            },
+            principal=w1,
+        )
+        with pytest.raises(InvalidRequest):
+            mgr.observe(
+                {
+                    "pool_id": "workbench:commons",
+                    "subject_key": "endpoint.busy:443",
+                    "lane": "bounded",
+                    "category": "trip_or_phase",
+                    "kind": "fact",
+                    "summary": "Conflicting trip on incident key.",
+                },
+                principal=admin,
+            )
+
+        # After trip is resolved, a later incident on same key starts clean with trace_count=1
+        mgr.resolve(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.active_trip",
+                "lane": "bounded",
+                "kind": "recovery",
+                "summary": "Returned home.",
+            },
+            principal=admin,
+        )
+        r_inc = mgr.observe(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.active_trip",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "summary": "New unrelated incident.",
+            },
+            principal=w1,
+        )
+        assert r_inc["projection"]["category"] == "incident"
+        assert r_inc["projection"]["trace_count"] == 1
+    finally:
+        mgr.close()
+
+
+def test_r3_carbon_p1_4_and_p2_hardening(tmp_path: Path) -> None:
+    """P1-4 (MCP single-tenant lock) + P2-1 (subject_key path/PII) + P2-2 + P2-3."""
+    from mr_mem.client import MrMemValidationError
+
+    # --- P1-4 + P2-3 (MCP single-tenant consensus isolation & strict types) ---
+    backend = _TrueSpanV41EmbeddedBackend(
+        data_dir=str(tmp_path / "mcp_lock"),
+        consensus_bindings={"jason:*": ["jason:commons"], "workbench:*": ["workbench:commons"]},
+    )
+    admin = _admin_principal()
+    try:
+        backend.consensus.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "resource.secret.key",
+                "lane": "steady_boundary",
+                "summary": "Workbench internal boundary.",
+            },
+            principal=admin,
+        )
+        mcp_locked = MrMemMcpServer(
+            backend=backend, user_id="jason:xiyue", allow_multi_user=False
+        )
+        # Single-tenant lock blocks unauthorized consensus_pools override!
+        with pytest.raises(ForbiddenRequest):
+            mcp_locked._call_tool(
+                "memory_search",
+                {"query": "boundary", "consensus_pools": ["workbench:commons"]},
+            )
+        # JSON-RPC handle_message returns isError=True cleanly
+        rpc_err = mcp_locked.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": "boundary", "consensus_pools": ["workbench:commons"]},
+                },
+            }
+        )
+        assert rpc_err is not None and rpc_err["result"]["isError"] is True
+
+        # P2-3: non-string consensus_pools & bool consensus_max_chars rejected!
+        with pytest.raises(MrMemValidationError):
+            mcp_locked._call_tool(
+                "memory_search", {"query": "test", "consensus_pools": [123]}
+            )
+        with pytest.raises(MrMemValidationError):
+            mcp_locked._call_tool(
+                "memory_search", {"query": "test", "consensus_max_chars": True}
+            )
+
+        # Multi-user MCP explicitly allows cross-pool consensus_pools
+        mcp_multi = MrMemMcpServer(backend=backend, user_id="jason:xiyue", allow_multi_user=True)
+        out_multi = mcp_multi._call_tool(
+            "memory_search",
+            {"query": "boundary", "consensus_pools": ["workbench:commons"]},
+        )
+        assert len(out_multi["consensus_view"]["steady"]) == 1
+    finally:
+        backend.close()
+
+    # Empty bindings + allow_multi_user=False fails closed on explicit consensus_pools
+    backend_empty = _TrueSpanV41EmbeddedBackend(data_dir=str(tmp_path / "mcp_empty"))
+    try:
+        mcp_empty = MrMemMcpServer(
+            backend=backend_empty, user_id="jason:xiyue", allow_multi_user=False
+        )
+        ok_plain = mcp_empty._call_tool("memory_search", {"query": "hello"})
+        assert "consensus_view" not in ok_plain
+        with pytest.raises(ForbiddenRequest):
+            mcp_empty._call_tool(
+                "memory_search",
+                {"query": "hello", "consensus_pools": ["workbench:commons"]},
+            )
+    finally:
+        backend_empty.close()
+
+    # --- P2-1, P2-2, P2-3 on ConsensusPoolManager ---
+    mgr = ConsensusPoolManager(data_dir=tmp_path / "p2_mgr")
+    try:
+        w1 = _worker_principal("agent:w1", pools=("jason:commons", "workbench:commons"))
+        # P2-1: Reject embedded POSIX path, drive path, and phone PII in subject_key
+        for bad_key in ("host:/Users/alice/secret", "C:/Windows/System32", "user.13812345678"):
+            with pytest.raises(InvalidRequest):
+                mgr.observe(
+                    {
+                        "pool_id": "workbench:commons",
+                        "subject_key": bad_key,
+                        "lane": "bounded",
+                        "category": "incident",
+                        "kind": "failure",
+                        "summary": "Bad subject key test.",
+                    },
+                    principal=w1,
+                )
+
+        # P2-2A: probe_ok heartbeats must NOT extend expired failure episode into promotion!
+        t0 = now_utc_ms() - 10_800_000  # 3h ago
+        mgr.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "endpoint.probe_exp:443",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "device_id": "win:JSCSR",
+                "decay_hours": 1.0,
+                "observed_at": ms_to_utc_iso(t0),
+                "summary": "Old Device A failure.",
+            },
+            principal=w1,
+        )
+        mgr.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "endpoint.probe_exp:443",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "probe_ok",
+                "device_id": "linux:NAS",
+                "observed_at": ms_to_utc_iso(t0 + 3_000_000),  # +50m
+                "summary": "NAS healthy probe.",
+            },
+            principal=w1,
+        )
+        r_c = mgr.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "endpoint.probe_exp:443",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "device_id": "mac:MBP",
+                "decay_hours": 1.0,
+                "observed_at": ms_to_utc_iso(t0 + 5_400_000),  # +90m (> 1h decay!)
+                "summary": "Single blip on MBP after Device A expired.",
+            },
+            principal=w1,
+        )
+        assert r_c["projection"]["status"] == "observing"
+        assert r_c["projection"]["distinct_devices"] == 1
+
+        # P2-2B: 0-device observing blip gets scope_constraint="" (not "global"),
+        # and personal pool 1-device incident does NOT expose observed_on:<device>!
+        r_0dev = mgr.observe(
+            {
+                "pool_id": "workbench:commons",
+                "subject_key": "endpoint.nodev:443",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "summary": "No-device failure.",
+            },
+            principal=w1,
+        )
+        assert r_0dev["projection"]["scope_constraint"] == ""
+
+        r_pers = mgr.observe(
+            {
+                "pool_id": "jason:commons",
+                "subject_key": "life.home_wifi",
+                "lane": "bounded",
+                "category": "incident",
+                "kind": "failure",
+                "device_id": "iphone-jason",
+                "summary": "Home WiFi dropped.",
+            },
+            principal=w1,
+        )
+        assert r_pers["projection"]["scope_constraint"] == ""
+
+        # P2-3: build_search_overlay rejects non-string consensus_pools items with 400
+        with pytest.raises(InvalidRequest):
+            mgr.build_search_overlay(
+                {"query": "test", "consensus_pools": [123]},
+                target_user_id="jason:xiyue",
+                principal=admin,
+            )
+    finally:
+        mgr.close()
+
+    # P2-3 HTTP layer: non-string consensus_pools / pool_ids rejected with HTTP 400
+    http_pool = TenantTrueSpanPool(
+        data_dir=tmp_path / "p2_http",
+        tenant_isolation="per_user",
+        encode_fn=_fake_encode,
+        vector_dim=16,
+        compile_fn=None,
+        add_fallback_mode="deterministic",
+    )
+    policy = PrincipalAuthPolicy(auth_token="tok_g", admin_token="tok_a", host="127.0.0.1")
+    hcls = make_handler(None, None, truespan_service=http_pool, auth_policy=policy)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), hcls)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        st_s400, _ = _http_post(
+            port,
+            "/v1/memory/search",
+            {"user_id": "jason:xiyue", "query": "test", "consensus_pools": [123]},
+            token="tok_a",
+        )
+        assert st_s400 == 400
+        st_v400, _ = _http_post(
+            port,
+            "/v1/consensus/view",
+            {"pool_ids": [123]},
+            token="tok_a",
+        )
+        assert st_v400 == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        http_pool.close()

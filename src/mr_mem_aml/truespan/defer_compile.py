@@ -524,6 +524,7 @@ def compile_deferred_job(
                 window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
                 compile_profile=job.engine_profile, raw_compiler_response=safe_raw_out,
                 max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
+                origin_tenant=job.user_id,
             )
             from mr_mem_aml.truespan.epistemic_classifier import (
                 record_window_epistemic_and_evolution,
@@ -850,6 +851,7 @@ def fast_persist_deferred_spans(
             max_cumulative_spans=service.max_spans_per_sb,
             encode_fn=None,
             span_assets=span_assets_by_sid or None,
+            origin_tenant=user_id,
         )
         if spans and hasattr(service, "_register_spans_in_dedup_index_locked"):
             service._register_spans_in_dedup_index_locked(spans)

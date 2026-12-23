@@ -1254,6 +1254,26 @@ if not ({spec.audit_event for spec in _TRUESPAN_POST_ROUTES.values()} <= _VALID_
     raise AssertionError("Unregistered AuditLedger event in _TRUESPAN_POST_ROUTES")
 
 
+def _extract_consensus_pool_ids(payload: object) -> tuple[list[str] | None, str | None]:
+    if not isinstance(payload, dict):
+        return None, None
+    raw_pool = payload.get("pool_id")
+    if raw_pool is not None and not isinstance(raw_pool, str):
+        return None, "pool_id must be a nonempty string"
+    merged: list[str] = []
+    for key in ("consensus_pools", "pool_ids"):
+        raw = payload.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, list) or any(not isinstance(p, str) or not p.strip() for p in raw):
+            return None, f"{key} must be a list of nonempty strings"
+        for p in raw:
+            ps = p.strip()
+            if ps not in merged:
+                merged.append(ps)
+    return (merged if merged else None), None
+
+
 def make_handler(
     host: RuntimeHost | None,
     token: str | None,
@@ -1375,19 +1395,10 @@ def make_handler(
             raw_scope = payload.get("scope") if isinstance(payload, dict) else None
             scope_str = raw_scope.strip() if isinstance(raw_scope, str) else ""
             raw_pool = payload.get("pool_id") if isinstance(payload, dict) else None
+            pool_ids_list, pool_err = _extract_consensus_pool_ids(payload)
+            if pool_err is not None:
+                return self._send(400, {"error": pool_err})
             pool_str = raw_pool.strip() if isinstance(raw_pool, str) else ""
-            pool_ids_list: list[str] | None = None
-            if isinstance(payload, dict):
-                merged_pools: list[str] = []
-                for _pk in ("consensus_pools", "pool_ids"):
-                    _rv = payload.get(_pk)
-                    if isinstance(_rv, list):
-                        for _p in _rv:
-                            _ps = _p.strip() if isinstance(_p, str) else ""
-                            if _ps and _ps not in merged_pools:
-                                merged_pools.append(_ps)
-                if merged_pools:
-                    pool_ids_list = merged_pools
 
             if route not in _ALL_KNOWN_POST_ROUTES:
                 return self._send(404, {"error": "not found"})

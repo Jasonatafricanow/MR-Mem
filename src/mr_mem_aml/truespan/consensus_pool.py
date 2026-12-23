@@ -305,6 +305,51 @@ class ConsensusPoolManager:
             )
         return orig_tenant, orig_sb_id
 
+    def _record_trace_with_provenance(
+        self,
+        *,
+        pool_id: str,
+        payload: Mapping[str, Any],
+        principal: Principal | None,
+        source_liveness_checker: Callable[[str, str, Sequence[str] | None], bool] | None,
+        trace_kwargs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        caller_scopes = (
+            principal.allowed_scopes if (principal is not None and principal.kind == "scoped") else None
+        )
+        orig_tenant, orig_sb_id = self._validate_origin_provenance(
+            payload.get("origin_provenance"),
+            principal=principal,
+            caller_scopes=caller_scopes,
+            source_liveness_checker=source_liveness_checker,
+        )
+
+        pre_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        if orig_tenant and orig_sb_id:
+            self.purge_ledger.record_link(
+                origin_tenant=orig_tenant, origin_sb_id=orig_sb_id, pool_id=pool_id, trace_id=pre_trace_id
+            )
+
+        store = self._get_or_open_store(pool_id)
+        try:
+            res = store.record_trace(**dict(trace_kwargs), trace_id=pre_trace_id)
+        except BaseException:
+            if orig_tenant and orig_sb_id:
+                self.purge_ledger.delete_link_by_trace(pool_id=pool_id, trace_id=pre_trace_id)
+            raise
+
+        if orig_tenant and orig_sb_id:
+            self._finalize_origin_link(
+                pool_id=pool_id,
+                orig_tenant=orig_tenant,
+                orig_sb_id=orig_sb_id,
+                pre_trace_id=pre_trace_id,
+                actual_tid=str(res["trace_id"]),
+                caller_scopes=caller_scopes,
+                source_liveness_checker=source_liveness_checker,
+            )
+        return res
+
     def observe(
         self,
         payload: Mapping[str, Any],
@@ -331,64 +376,34 @@ class ConsensusPoolManager:
         self._authorize_observe_lane_and_kind(
             pool_id=pool_id, lane=lane, cat=cat, raw_kind=raw_kind, principal=principal
         )
-
-        caller_scopes = (
-            principal.allowed_scopes if (principal is not None and principal.kind == "scoped") else None
-        )
-        orig_tenant, orig_sb_id = self._validate_origin_provenance(
-            payload.get("origin_provenance"),
-            principal=principal,
-            caller_scopes=caller_scopes,
-            source_liveness_checker=source_liveness_checker,
-        )
-
-        pre_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
-        if orig_tenant and orig_sb_id:
-            self.purge_ledger.record_link(
-                origin_tenant=orig_tenant, origin_sb_id=orig_sb_id, pool_id=pool_id, trace_id=pre_trace_id
-            )
-
         actor_id = principal.principal_id if principal is not None else "anonymous"
-        store = self._get_or_open_store(pool_id)
-        try:
-            res = store.record_trace(
-                subject_key=payload.get("subject_key", ""),
-                lane=lane,
-                stability_class=stab,
-                category=cat,
-                kind=raw_kind,
-                summary=payload.get("summary"),
-                recorded_by_principal_id=actor_id,
-                origin_channel=derive_origin_channel(principal),
-                subject_label=str(payload.get("subject_label") or ""),
-                device_id=str(payload.get("device_id") or ""),
-                method_profile=payload.get("method_profile"),
-                scope_constraint=str(payload.get("scope_constraint") or ""),
-                outcome_code=str(payload.get("outcome_code") or ""),
-                observed_at=payload.get("observed_at"),
-                effective_from=payload.get("effective_from"),
-                expected_until=payload.get("expected_until"),
-                decay_hours=payload.get("decay_hours"),
-                idempotency_key=payload.get("idempotency_key"),
-                trace_id=pre_trace_id,
-                now_ms_override=now_ms_override,
-            )
-        except BaseException:
-            if orig_tenant and orig_sb_id:
-                self.purge_ledger.delete_link_by_trace(pool_id=pool_id, trace_id=pre_trace_id)
-            raise
-
-        if orig_tenant and orig_sb_id:
-            self._finalize_origin_link(
-                pool_id=pool_id,
-                orig_tenant=orig_tenant,
-                orig_sb_id=orig_sb_id,
-                pre_trace_id=pre_trace_id,
-                actual_tid=str(res["trace_id"]),
-                caller_scopes=caller_scopes,
-                source_liveness_checker=source_liveness_checker,
-            )
-        return res
+        return self._record_trace_with_provenance(
+            pool_id=pool_id,
+            payload=payload,
+            principal=principal,
+            source_liveness_checker=source_liveness_checker,
+            trace_kwargs={
+                "subject_key": payload.get("subject_key", ""),
+                "lane": lane,
+                "stability_class": stab,
+                "category": cat,
+                "kind": raw_kind,
+                "summary": payload.get("summary"),
+                "recorded_by_principal_id": actor_id,
+                "origin_channel": derive_origin_channel(principal),
+                "subject_label": str(payload.get("subject_label") or ""),
+                "device_id": str(payload.get("device_id") or ""),
+                "method_profile": payload.get("method_profile"),
+                "scope_constraint": str(payload.get("scope_constraint") or ""),
+                "outcome_code": str(payload.get("outcome_code") or ""),
+                "observed_at": payload.get("observed_at"),
+                "effective_from": payload.get("effective_from"),
+                "expected_until": payload.get("expected_until"),
+                "decay_hours": payload.get("decay_hours"),
+                "idempotency_key": payload.get("idempotency_key"),
+                "now_ms_override": now_ms_override,
+            },
+        )
 
     def _finalize_origin_link(
         self,
@@ -412,14 +427,25 @@ class ConsensusPoolManager:
             self.enqueue_privacy_purge(origin_tenant=orig_tenant, origin_sb_ids=[orig_sb_id])
             self.drain_purge_outbox()
             raise InvalidRequest(
-                f"origin_provenance invalidated concurrently during observe: {orig_tenant}/{orig_sb_id}"
+                f"origin_provenance invalidated concurrently during consensus write: {orig_tenant}/{orig_sb_id}"
             )
+
+    def _infer_bounded_resolve_category(
+        self, *, pool_id: str, payload: Mapping[str, Any], default_cat: str
+    ) -> str:
+        if payload.get("category") is not None or not self._pool_exists(pool_id):
+            return default_cat
+        existing = self._get_or_open_store(pool_id).get_lane_category(
+            payload.get("subject_key", ""), "bounded"
+        )
+        return existing if existing in ("trip_or_phase", "incident") else default_cat
 
     def resolve(
         self,
         payload: Mapping[str, Any],
         *,
         principal: Principal | None = None,
+        source_liveness_checker: Callable[[str, str, Sequence[str] | None], bool] | None = None,
         now_ms_override: int | None = None,
     ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
@@ -440,6 +466,7 @@ class ConsensusPoolManager:
                 raise ForbiddenRequest("forbidden: mutating or retracting steady lanes requires consensus.admin")
         else:
             self._check_pool_access(principal, pool_id, ("consensus.resolve", "consensus.admin"))
+            cat = self._infer_bounded_resolve_category(pool_id=pool_id, payload=payload, default_cat=cat)
 
         raw_kind = str(payload.get("kind") or "").strip().lower()
         if not raw_kind:
@@ -456,32 +483,36 @@ class ConsensusPoolManager:
             raise InvalidRequest("bounded incident resolve accepts 'recovery' or 'retraction'")
 
         actor_id = principal.principal_id if principal is not None else "anonymous"
-        channel = derive_origin_channel(principal)
-        store = self._get_or_open_store(pool_id)
-        return store.record_trace(
-            subject_key=payload.get("subject_key", ""),
-            lane=lane,
-            stability_class=stab,
-            category=cat,
-            kind=raw_kind,
-            summary=payload.get("summary") or payload.get("reason") or "resolved",
-            recorded_by_principal_id=actor_id,
-            origin_channel=channel,
-            subject_label=str(payload.get("subject_label") or ""),
-            device_id=str(payload.get("device_id") or ""),
-            method_profile=payload.get("method_profile"),
-            scope_constraint=str(payload.get("scope_constraint") or ""),
-            outcome_code=str(payload.get("outcome_code") or ""),
-            observed_at=payload.get("observed_at"),
-            effective_from=payload.get("effective_from"),
-            expected_until=payload.get("expected_until"),
-            decay_hours=payload.get("decay_hours"),
-            target_trace_id=payload.get("target_trace_id"),
-            idempotency_key=payload.get("idempotency_key"),
-            rejection_reason=payload.get("reason"),
-            rejection_scope=payload.get("rejection_scope"),
-            rejection_support_signature=str(payload.get("support_signature") or ""),
-            now_ms_override=now_ms_override,
+        return self._record_trace_with_provenance(
+            pool_id=pool_id,
+            payload=payload,
+            principal=principal,
+            source_liveness_checker=source_liveness_checker,
+            trace_kwargs={
+                "subject_key": payload.get("subject_key", ""),
+                "lane": lane,
+                "stability_class": stab,
+                "category": cat,
+                "kind": raw_kind,
+                "summary": payload.get("summary") or payload.get("reason") or "resolved",
+                "recorded_by_principal_id": actor_id,
+                "origin_channel": derive_origin_channel(principal),
+                "subject_label": str(payload.get("subject_label") or ""),
+                "device_id": str(payload.get("device_id") or ""),
+                "method_profile": payload.get("method_profile"),
+                "scope_constraint": str(payload.get("scope_constraint") or ""),
+                "outcome_code": str(payload.get("outcome_code") or ""),
+                "observed_at": payload.get("observed_at"),
+                "effective_from": payload.get("effective_from"),
+                "expected_until": payload.get("expected_until"),
+                "decay_hours": payload.get("decay_hours"),
+                "target_trace_id": payload.get("target_trace_id"),
+                "idempotency_key": payload.get("idempotency_key"),
+                "rejection_reason": payload.get("reason"),
+                "rejection_scope": payload.get("rejection_scope"),
+                "rejection_support_signature": str(payload.get("support_signature") or ""),
+                "now_ms_override": now_ms_override,
+            },
         )
 
     def alias(
@@ -570,6 +601,24 @@ class ConsensusPoolManager:
             out["omitted_bounded"] = omitted_bounded
         return out
 
+    @staticmethod
+    def _parse_pool_list(payload: Mapping[str, Any]) -> list[str]:
+        raw_pool = payload.get("pool_id")
+        raw_pools = payload.get("pool_ids") if "pool_ids" in payload else payload.get("consensus_pools")
+        pool_list: list[str] = []
+        if raw_pool is not None:
+            pool_list.append(normalize_pool_id(raw_pool))
+        if raw_pools is not None:
+            if not isinstance(raw_pools, (list, tuple)):
+                raise InvalidRequest("pool_ids must be a list of pool_id strings")
+            for p in raw_pools:
+                pid = normalize_pool_id(p)
+                if pid not in pool_list:
+                    pool_list.append(pid)
+        if not pool_list:
+            raise InvalidRequest("pool_id (or pool_ids) is required")
+        return pool_list
+
     def view(
         self,
         payload: Mapping[str, Any],
@@ -581,19 +630,7 @@ class ConsensusPoolManager:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._drain_if_pending()
-
-        raw_pool = payload.get("pool_id")
-        raw_pools = payload.get("pool_ids") if "pool_ids" in payload else payload.get("consensus_pools")
-        pool_list: list[str] = []
-        if isinstance(raw_pool, str) and raw_pool.strip():
-            pool_list.append(normalize_pool_id(raw_pool))
-        if isinstance(raw_pools, (list, tuple)):
-            for p in raw_pools:
-                pid = normalize_pool_id(p)
-                if pid not in pool_list:
-                    pool_list.append(pid)
-        if not pool_list:
-            raise InvalidRequest("pool_id (or pool_ids) is required")
+        pool_list = self._parse_pool_list(payload)
 
         for pid in pool_list:
             self._check_pool_access(principal, pid, ("consensus.read", "consensus.admin"))
@@ -693,9 +730,11 @@ class ConsensusPoolManager:
         raw_explicit = payload.get("consensus_pools")
         explicit_pools: Sequence[str] | None = None
         if raw_explicit is not None:
-            if not isinstance(raw_explicit, (list, tuple)):
-                raise InvalidRequest("consensus_pools must be a list of pool_id strings")
-            explicit_pools = [str(p) for p in raw_explicit]
+            if not isinstance(raw_explicit, (list, tuple)) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_explicit
+            ):
+                raise InvalidRequest("consensus_pools must be a list of nonempty pool_id strings")
+            explicit_pools = list(raw_explicit)
 
         pools = self.resolve_overlay_pools(
             target_user_id=target_user_id, explicit_pools=explicit_pools, principal=principal

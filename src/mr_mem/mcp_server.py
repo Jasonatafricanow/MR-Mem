@@ -21,6 +21,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -384,7 +385,12 @@ class _TrueSpanV41BackendBase:
     compiler_configured: bool | None = None
 
     def _dispatch(
-        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
+        self,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        defer_compile: bool = False,
+        consensus_principal: Any = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -432,6 +438,7 @@ class _TrueSpanV41BackendBase:
         consensus_pools: list[str] | None = None,
         consensus_subject_prefixes: list[str] | None = None,
         consensus_max_chars: int | None = None,
+        consensus_principal: Any = None,
     ) -> dict[str, Any]:
         payload = _omit_none(
             {
@@ -453,7 +460,7 @@ class _TrueSpanV41BackendBase:
             consensus_subject_prefixes=consensus_subject_prefixes,
             consensus_max_chars=consensus_max_chars,
         )
-        return self._dispatch("search", payload)
+        return self._dispatch("search", payload, consensus_principal=consensus_principal)
 
     def sleep(
         self,
@@ -505,11 +512,18 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
         data_dir: str | None = None,
         compile_profile: str | None = None,
         scope_compile_profiles: dict[str, str] | None = None,
+        consensus_bindings: Mapping[str, Sequence[str]] | str | None = None,
+        locked_user_id: str | None = None,
     ) -> None:
         from mr_mem_aml.truespan.consensus_pool import ConsensusPoolManager
         from mr_mem_aml.truespan.service import TrueSpanV41Service
 
         self.compiler_configured = False
+        self._locked_user_id = (
+            locked_user_id.strip()
+            if isinstance(locked_user_id, str) and locked_user_id.strip()
+            else None
+        )
         if sqlite_path:
             self.service = TrueSpanV41Service(
                 sqlite_path=sqlite_path,
@@ -528,7 +542,9 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
                 if data_dir
                 else self.service.repo.db_path.parent
             )
-        self.consensus = ConsensusPoolManager.from_env(data_dir=consensus_root)
+        self.consensus = ConsensusPoolManager.from_env(
+            data_dir=consensus_root, bindings=consensus_bindings
+        )
 
         def _mcp_pre_purge(uid: str, p_ids: set[str], t_ids: set[str], whole: bool) -> None:
             self.consensus.enqueue_privacy_purge(
@@ -560,16 +576,42 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
             post_commit_forgets_drain=self.consensus.drain_purge_outbox,
         )
 
+    def _build_locked_consensus_principal(self, uid: str) -> Any:
+        from mr_mem_aml.truespan.security import Principal
+
+        bound_pools = tuple(
+            self.consensus.resolve_overlay_pools(
+                target_user_id=uid, explicit_pools=None, principal=None
+            )
+        )
+        return Principal(
+            principal_id=f"mcp:{uid}",
+            kind="scoped",
+            user_ids=(uid,),
+            allowed_scopes=("*",),
+            capabilities=frozenset({"consensus.read"}),
+            allowed_consensus_pools=bound_pools,
+        )
+
     def _dispatch(
-        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
+        self,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        defer_compile: bool = False,
+        consensus_principal: Any = None,
     ) -> dict[str, Any]:
         if op == "add":
             return self.service.add(payload, defer_compile=defer_compile)
         if op == "search":
             res = self.service.search(payload)
+            eff_pr = consensus_principal
+            if eff_pr is None and self._locked_user_id is not None:
+                eff_pr = self._build_locked_consensus_principal(self._locked_user_id)
             overlay = self.consensus.build_search_overlay(
                 payload,
                 target_user_id=str(payload.get("user_id") or ""),
+                principal=eff_pr,
             )
             if overlay is not None:
                 res = dict(res)
@@ -639,7 +681,12 @@ class _TrueSpanV41RemoteBackend(_TrueSpanV41BackendBase):
             raise MrMemError(f"Request to {path} failed: {exc.reason}") from exc
 
     def _dispatch(
-        self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
+        self,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        defer_compile: bool = False,
+        consensus_principal: Any = None,
     ) -> dict[str, Any]:
         return self._req("POST", f"/v1/memory/{op}", payload)
 
@@ -1375,6 +1422,38 @@ class MrMemMcpServer:
             )
         return tools
 
+    @staticmethod
+    def _parse_consensus_search_args(
+        arguments: dict[str, Any],
+    ) -> tuple[bool | None, list[str] | None, list[str] | None, int | None]:
+        raw_ic = arguments.get("include_consensus")
+        if raw_ic is not None and not isinstance(raw_ic, bool):
+            raise MrMemValidationError("include_consensus must be a boolean")
+        raw_cp = arguments.get("consensus_pools")
+        cp: list[str] | None = None
+        if raw_cp is not None:
+            if not isinstance(raw_cp, list) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_cp
+            ):
+                raise MrMemValidationError("consensus_pools must be a list of nonempty strings")
+            cp = [p.strip() for p in raw_cp]
+        raw_pf = arguments.get("consensus_subject_prefixes")
+        pf: list[str] | None = None
+        if raw_pf is not None:
+            if not isinstance(raw_pf, list) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_pf
+            ):
+                raise MrMemValidationError(
+                    "consensus_subject_prefixes must be a list of nonempty strings"
+                )
+            pf = [p.strip() for p in raw_pf]
+        raw_mc = arguments.get("consensus_max_chars")
+        if raw_mc is not None and (
+            isinstance(raw_mc, bool) or not isinstance(raw_mc, int) or raw_mc < 200
+        ):
+            raise MrMemValidationError("consensus_max_chars must be an integer >= 200")
+        return raw_ic, cp, pf, raw_mc
+
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "memory_search":
             uid = self._resolve_user(arguments)
@@ -1394,6 +1473,17 @@ class MrMemMcpServer:
             as_of = arguments.get("as_of")
             if self._is_truespan_v41:
                 preset = arguments.get("preset", "v4.1_interactive")
+                inc_c, c_pools, c_prefixes, c_max_chars = self._parse_consensus_search_args(
+                    arguments
+                )
+                c_principal = (
+                    self.backend._build_locked_consensus_principal(uid)
+                    if (
+                        not self.allow_multi_user
+                        and isinstance(self.backend, _TrueSpanV41EmbeddedBackend)
+                    )
+                    else None
+                )
                 return self.backend.search(
                     user_id=uid,
                     query=query,
@@ -1419,26 +1509,11 @@ class MrMemMcpServer:
                         if arguments.get("standing_max_chars") is not None
                         else None
                     ),
-                    include_consensus=(
-                        bool(arguments["include_consensus"])
-                        if arguments.get("include_consensus") is not None
-                        else None
-                    ),
-                    consensus_pools=(
-                        [str(p) for p in arguments["consensus_pools"]]
-                        if isinstance(arguments.get("consensus_pools"), list)
-                        else None
-                    ),
-                    consensus_subject_prefixes=(
-                        [str(p) for p in arguments["consensus_subject_prefixes"]]
-                        if isinstance(arguments.get("consensus_subject_prefixes"), list)
-                        else None
-                    ),
-                    consensus_max_chars=(
-                        int(arguments["consensus_max_chars"])
-                        if arguments.get("consensus_max_chars") is not None
-                        else None
-                    ),
+                    include_consensus=inc_c,
+                    consensus_pools=c_pools,
+                    consensus_subject_prefixes=c_prefixes,
+                    consensus_max_chars=c_max_chars,
+                    consensus_principal=c_principal,
                 )
             top_k = arguments.get("top_k", 8)
             if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
@@ -1835,6 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
                 data_dir=args.data_dir,
                 compile_profile=args.compile_profile,
                 scope_compile_profiles=scope_profiles,
+                locked_user_id=(None if args.allow_multi_user else args.user_id),
             )
     elif args.url:
         backend = _RemoteBackend(
