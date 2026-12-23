@@ -20,87 +20,22 @@ _EDGE_PARTICLES = "为叫是的了与和及在于把将对给从到中上下这�
 
 _GENERIC_STOPWORDS: frozenset[str] = frozenset(
     {
-        "临时",
-        "备忘",
-        "临时备忘",
-        "记录",
-        "临时记录",
-        "旧版",
-        "旧的",
-        "历史",
-        "先前",
-        "之前",
-        "已经",
-        "已暂存",
-        "暂存",
-        "删除",
-        "遗忘",
-        "清除",
-        "作废",
-        "抹掉",
-        "用户",
-        "助手",
-        "合作方",
-        "我们",
-        "你们",
-        "他们",
-        "这个",
-        "那个",
-        "这些",
-        "那些",
-        "一条",
-        "两条",
-        "几条",
-        "还有",
-        "另外",
-        "以及",
-        "或者",
-        "并且",
-        "因为",
-        "所以",
-        "如果",
-        "需要",
-        "要求",
-        "确认",
-        "以后",
-        "不再",
-        "保留",
-        "规则",
-        "规则名",
-        "账号",
-        "测试账号",
-        "域名",
-        "调试域名",
-        "暗语",
-        "联络暗语",
-        "小区",
-        "口号",
-        "活动口号",
-        "名称",
-        "名字",
-        "内容",
-        "信息",
-        "配置",
-        "参数",
-        "方案",
-        "项目",
-        "问题",
-        "the",
-        "and",
-        "for",
-        "with",
-        "from",
-        "that",
-        "this",
-        "old",
-        "temp",
-        "test",
-        "user",
-        "note",
-        "record",
-        "item",
+        "临时", "备忘", "临时备忘", "记录", "临时记录", "旧版", "旧的", "历史",
+        "先前", "之前", "已经", "已暂存", "暂存", "删除", "遗忘", "清除",
+        "作废", "抹掉", "用户", "助手", "合作方", "我们", "你们", "他们",
+        "这个", "那个", "这些", "那些", "一条", "两条", "几条", "还有",
+        "另外", "以及", "或者", "并且", "因为", "所以", "如果", "需要",
+        "要求", "确认", "以后", "不再", "保留", "规则", "规则名", "账号",
+        "测试账号", "域名", "调试域名", "暗语", "联络暗语", "小区", "口号",
+        "活动口号", "名称", "名字", "内容", "信息", "配置", "参数", "方案",
+        "项目", "问题",
+        "the", "and", "for", "with", "from", "that", "this", "old", "temp",
+        "test", "user", "note", "record", "item",
     }
 )
+
+
+_SHORT_NUMERIC_FRAG_RE = re.compile(r"^[\d.,:%+-]+$")
 
 
 def _is_ascii_word_char(ch: str) -> bool:
@@ -214,6 +149,10 @@ def _extract_forgotten_terms(
         if len(cleaned) < 2:
             continue
         if cleaned.isascii() and len(cleaned) < 3:
+            continue
+        if _SHORT_NUMERIC_FRAG_RE.fullmatch(cleaned) and (
+            len(cleaned) < 4 or cleaned.startswith(".") or cleaned.endswith(".")
+        ):
             continue
         if cleaned in _GENERIC_STOPWORDS or cleaned.lower() in _GENERIC_STOPWORDS:
             continue
@@ -329,9 +268,23 @@ def build_colocated_span_redactor(store: Any) -> Callable[[Any], str]:
         for fb in fblocks:
             if fb.text:
                 f_parts.append(fb.text)
-            for fsid in fb.spans:
-                if fsid in store.sealed_span_ids and fsid in store.span_by_id:
-                    f_parts.append(store.span_by_id[fsid].full_text)
+            sealed_fb_spans = [
+                store.span_by_id[fsid]
+                for fsid in fb.spans
+                if fsid in store.sealed_span_ids and fsid in store.span_by_id
+            ]
+            has_non_assistant_src = bool(fb.text) or any(
+                fsp.role != "assistant" for fsp in sealed_fb_spans
+            )
+            for fsp in sealed_fb_spans:
+                if (
+                    fsp.role == "assistant"
+                    and sp.role == "user"
+                    and sp.span_id not in fb.spans
+                    and has_non_assistant_src
+                ):
+                    continue
+                f_parts.append(fsp.full_text)
         forgotten_src = "\n".join(f_parts)
         masked = _mask_span_text(sp.full_text, forgotten_src, active_protected)
         if masked != sp.full_text:

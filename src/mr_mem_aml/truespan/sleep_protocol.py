@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from mr_mem_aml.truespan.contract import (
+    FORGET_DIRECTIVE_GUARD_RE,
     ContractViolation,
     close_orphan_assistant_evidence,
     extract_noop_span_ids,
@@ -40,6 +41,7 @@ from mr_mem_aml.truespan.defer_compile import (
     backfill_missing_span_vectors,
     read_pending_deferred_jobs,
 )
+from mr_mem_aml.truespan.engine import tokenize_mixed
 from mr_mem_aml.truespan.inspiration_trigger import (
     DEFAULT_INSPIRATION_TTL_DAYS,
     MODE_PACKAGE_CAPS,
@@ -309,72 +311,61 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         return True
 
     with service._sleep_lock:
-        # Stage 1: Pending deferred_compile raw-span windows (must settle before Phase-1 Stage D)
+        # Stage 1: Pending deferred_compile raw-span windows (causal wave-batching before Stage D)
         pending_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _pjob_visible(j)]
         if pending_jobs:
             def_tasks: list[dict[str, Any]] = []
             task_contexts: dict[str, dict[str, Any]] = {}
             with service._state_lock:
+                store_s1, stops = service.runtime.store, service.runtime._SELF_FORGET_STOPWORDS
+                df_cap = max(2, len(pending_jobs) // 5) if len(pending_jobs) >= 4 else 999999
+                pend_df: dict[str, int] = {}
+                job_toks: dict[str, set[str]] = {}
+                for pj in pending_jobs[: max_tasks * 3]:
+                    txt = " ".join(store_s1.span_by_id[s].full_text for s in pj.span_ids if s in store_s1.span_by_id)
+                    ts = {t for t in tokenize_mixed(txt) if len(t) >= 2 and t not in stops}
+                    job_toks[pj.window_sha256] = ts
+                    for t in ts:
+                        pend_df[t] = pend_df.get(t, 0) + 1
+                batch_sessions: set[str] = set()
+                batch_rare: set[str] = set()
                 for pjob in pending_jobs:
                     if len(def_tasks) >= max_tasks:
                         break
                     compile_sha = _sha256_text(f"deferred_compile:{pjob.window_sha256}")
                     conn = service.repo._connect()
                     try:
-                        done_row = conn.execute(
-                            "SELECT 1 FROM window_commits WHERE window_sha256 = ?;",
-                            (compile_sha,),
-                        ).fetchone()
+                        done_row = conn.execute("SELECT 1 FROM window_commits WHERE window_sha256 = ?;", (compile_sha,)).fetchone()
                     finally:
                         conn.close()
                     if done_row is not None:
                         _remove_pending_job(service.repo, pjob.window_sha256)
                         continue
-                    target_spans, online_prep, frontier_ids, sessions_in_batch = (
-                        _build_deferred_window_prep_locked(
-                            service, pjob, need_llm_prompt=True
-                        )
+                    win_txt = " ".join(store_s1.span_by_id[s].full_text for s in pjob.span_ids if s in store_s1.span_by_id)
+                    rare_ts = {t for t in job_toks.get(pjob.window_sha256, ()) if pend_df.get(t, 0) <= df_cap}
+                    ov = rare_ts & batch_rare
+                    if def_tasks and (
+                        pjob.session_id in batch_sessions
+                        or FORGET_DIRECTIVE_GUARD_RE.search(win_txt)
+                        or len(ov) >= 2
+                        or any(len(t) >= 4 for t in ov)
+                    ):
+                        break
+                    target_spans, online_prep, frontier_ids, sessions_in_batch = _build_deferred_window_prep_locked(
+                        service, pjob, need_llm_prompt=True
                     )
                     if not target_spans or online_prep is None:
                         _remove_pending_job(service.repo, pjob.window_sha256)
                         continue
                     tid = f"D{len(def_tasks) + 1}"
-                    def_tasks.append(
-                        {
-                            "task_id": tid,
-                            "kind": "deferred_compile",
-                            "window_id": pjob.window_id,
-                            "span_count": len(target_spans),
-                            "prompt": str(online_prep["prompt"]),
-                        }
-                    )
-                    task_contexts[tid] = {
-                        "job": pjob,
-                        "target_spans": target_spans,
-                        "online_prep": online_prep,
-                        "frontier_ids": frontier_ids,
-                        "sessions_in_batch": sessions_in_batch,
-                    }
+                    def_tasks.append({"task_id": tid, "kind": "deferred_compile", "window_id": pjob.window_id, "span_count": len(target_spans), "prompt": str(online_prep["prompt"])})
+                    task_contexts[tid] = {"job": pjob, "target_spans": target_spans, "online_prep": online_prep, "frontier_ids": frontier_ids, "sessions_in_batch": sessions_in_batch}
+                    batch_sessions.update(sessions_in_batch)
+                    batch_rare.update(rare_ts)
             if def_tasks:
-                vis_remaining = [
-                    j for j in read_pending_deferred_jobs(service.repo) if _pjob_visible(j)
-                ]
-                remaining_jobs = max(0, len(vis_remaining) - len(def_tasks))
-                job_id = _store_job(
-                    service,
-                    {
-                        **owner_meta,
-                        "stage": "deferred_compile",
-                        "tasks": task_contexts,
-                    },
-                )
-                return {
-                    "ok": True,
-                    "stage": "deferred_compile",
-                    "job_id": job_id,
-                    "remaining_after_batch": remaining_jobs,
-                    "tasks": def_tasks,
-                }
+                vis_remaining = [j for j in read_pending_deferred_jobs(service.repo) if _pjob_visible(j)]
+                job_id = _store_job(service, {**owner_meta, "stage": "deferred_compile", "tasks": task_contexts})
+                return {"ok": True, "stage": "deferred_compile", "job_id": job_id, "remaining_after_batch": max(0, len(vis_remaining) - len(def_tasks)), "tasks": def_tasks}
 
         # Deterministic Phase-1 consolidation (Stage-D trajectories + WAL patch, 0 LLM)
         phase1_body: dict[str, Any] | None = None
@@ -403,6 +394,10 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 )
                 if cog_pkt is not None:
                     return cog_pkt
+            if discover_tree_sops and as_of_clean is None and req_scope is None and not explicit_user_id and service.runtime.store.blocks:
+                service.get_or_build_project_forest(
+                    profile_mode=service._default_tree_profile_mode(req_scope), persist=True,
+                )
             with service._state_lock:
                 integrity = service.repo.verify_integrity()
                 healthy = all(v == 0 for v in integrity.values())
@@ -836,7 +831,12 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
             if cog_pkt is not None:
                 return cog_pkt
 
-        # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
+        # Stage 5: Done — finalize pending sweep, watermarks, project forest persistence, and integrity
+        if not is_filtered and as_of_clean is None and service.runtime.store.blocks:
+            service.get_or_build_project_forest(
+                profile_mode=service._default_tree_profile_mode(req_scope),
+                stretches=live_stored or None, stretch_links=stored_links or None, persist=True,
+            )
         if not is_filtered:
             service._sleep_protocol_links_minted = False
             service._sleep_protocol_cards_upgraded = False
@@ -1034,7 +1034,12 @@ def _commit_deferred_compile(
                             if nf and nf not in normed:
                                 normed.append(nf)
                         cb.facets = normed
-                service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans)
+                _, _, allowed_fg = service._resolve_tenant_scope_filter_locked(
+                    explicit_user_id=pjob.user_id, scope=pjob.scope
+                )
+                service.runtime.resolve_orphan_self_forgets(
+                    compiled_sbs, target_spans, allowed_prior_ids=allowed_fg
+                )
                 safe_raw_out = redact_secrets(raw_out)
                 if service.privacy.ingest_mode == "strict_pii":
                     safe_raw_out = redact_pii_text(safe_raw_out)

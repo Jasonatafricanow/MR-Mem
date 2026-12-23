@@ -516,7 +516,7 @@ def compile_deferred_job(
                             normed.append(nf)
                     cb.facets = normed
 
-            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans)
+            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans, allowed_prior_ids=service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)[2])
 
             safe_raw_out = redact_secrets(raw_out)
             if service.privacy.ingest_mode == "strict_pii":

@@ -481,7 +481,11 @@ def execute_tree_mount(
     """Execute `POST /v1/memory/tree` with prefix-cache byte alignment and fail-closed redaction."""
     req = TreeMountRequest.from_payload(payload, enforced_read_tier=enforced_read_tier)
     if req.profile_mode == "auto":
-        resolved = service._resolve_profile(user_id=req.user_id, scope=req.scope)
+        resolved = service._resolve_profile(
+            user_id=req.user_id,
+            request_override=None,
+            scope=req.scope,
+        )
         eff_mode = "work" if resolved is CompileProfile.WORK else "companion"
     else:
         eff_mode = req.profile_mode

@@ -12,7 +12,10 @@ from typing import Any
 
 import numpy as np
 
-from mr_mem_aml.truespan.colocated_redaction import build_colocated_span_redactor
+from mr_mem_aml.truespan.colocated_redaction import (
+    build_colocated_span_redactor,
+    build_forgets_text_redactor,
+)
 from mr_mem_aml.truespan.contract import (
     FORGET_DIRECTIVE_GUARD_RE as _FORGET_DIRECTIVE_GUARD_RE,
 )
@@ -400,9 +403,11 @@ def collect_forget_tombstones_locked(
             scored.append((best_probe_sc, bi, b))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
+    redact_tombstone = build_forgets_text_redactor(store) if scored else (lambda txt: txt)
     out: list[dict[str, Any]] = []
     for _sc, _bi, b in scored[:max_tombstones]:
-        directive = (b.text or "").strip()
+        raw_directive = (b.text or "").strip()
+        directive = redact_tombstone(raw_directive).strip() if raw_directive else ""
         if not directive:
             directive = "The user explicitly asked to forget prior details on this topic."
         if not directive.startswith("[FORGET]"):
@@ -1609,6 +1614,11 @@ def execute_service_search(
                 if req.has_time_window and req.include_noop:
                     sp_entry["is_noop"] = sp.span_id in noop_sids_out
                 spans_out.append(sp_entry)
+
+        if not req.has_time_window and req.readout_mode != "compiled_first":
+            summaries.sort(key=lambda s: -float(s.get("z_score") or 0.0))
+            sp_z = {sid: float(s.get("z_score") or 0.0) for s in reversed(summaries) for sid in s.get("spans") or ()}
+            spans_out.sort(key=lambda sp: (-sp_z.get(sp["span_id"], -1e9), 0 if sp.get("role") == "user" else 1))
 
         compiled_cognition: list[dict[str, Any]] = []
         if req.readout_mode == "compiled_first" and not req.has_time_window:
