@@ -491,21 +491,25 @@ def export_timeline_for_service(
                 for st in effective_stretches
                 if any(mid in ordered_set for mid in st.member_sb_ids)
             ]
+            selected_stretch_ids = {st.stretch_id for st in rel_stretches}
+            # Hydrate visible linked peer stretches so stretch_links never emit dangling stretch IDs.
+            vis_st_by_id = {st.stretch_id: st for st in effective_stretches}
+            hydrated_ids = set(selected_stretch_ids)
+            for lk in visible_links:
+                if is_filtered and not (lk.stretch_a_id in vis_st_by_id and lk.stretch_b_id in vis_st_by_id):
+                    continue
+                if lk.stretch_a_id in selected_stretch_ids or lk.stretch_b_id in selected_stretch_ids:
+                    for pid in (lk.stretch_a_id, lk.stretch_b_id):
+                        if pid not in hydrated_ids and pid in vis_st_by_id:
+                            rel_stretches.append(vis_st_by_id[pid])
+                            hydrated_ids.add(pid)
             rel_stretches.sort(
                 key=lambda s: (s.occurred_start or "", s.occurred_end or "", s.stretch_id)
             )
+            def _ab(val: str) -> str:
+                return scrub_abstract_only_text(val) if (is_abstract_only and val) else val
+
             for st in rel_stretches:
-                selected_stretch_ids.add(st.stretch_id)
-                st_summary = (
-                    scrub_abstract_only_text(st.stretch_summary)
-                    if is_abstract_only
-                    else st.stretch_summary
-                )
-                st_ops = (
-                    [scrub_abstract_only_text(t) for t in st.operator_tags]
-                    if is_abstract_only
-                    else list(st.operator_tags)
-                )
                 stretches_out.append(
                     {
                         "stretch_id": st.stretch_id,
@@ -516,21 +520,13 @@ def export_timeline_for_service(
                         "session_ids": list(st.session_ids),
                         "is_closed": bool(st.is_closed),
                         "is_process_bearing": bool(st.is_process_bearing),
-                        "stretch_summary": st_summary,
+                        "stretch_summary": _ab(st.stretch_summary),
                         "arc_type": st.arc_type,
-                        "operator_tags": st_ops,
-                        "slot_expectation": scrub_abstract_only_text(st.slot_expectation)
-                        if (is_abstract_only and st.slot_expectation)
-                        else st.slot_expectation,
-                        "slot_rupture": scrub_abstract_only_text(st.slot_rupture)
-                        if (is_abstract_only and st.slot_rupture)
-                        else st.slot_rupture,
-                        "slot_diagnosis": scrub_abstract_only_text(st.slot_diagnosis)
-                        if (is_abstract_only and st.slot_diagnosis)
-                        else st.slot_diagnosis,
-                        "slot_operator": scrub_abstract_only_text(st.slot_operator)
-                        if (is_abstract_only and st.slot_operator)
-                        else st.slot_operator,
+                        "operator_tags": [_ab(t) for t in st.operator_tags],
+                        "slot_expectation": _ab(st.slot_expectation),
+                        "slot_rupture": _ab(st.slot_rupture),
+                        "slot_diagnosis": _ab(st.slot_diagnosis),
+                        "slot_operator": _ab(st.slot_operator),
                         "occurred_start": st.occurred_start,
                         "occurred_end": st.occurred_end,
                         "known_at": st.known_at,

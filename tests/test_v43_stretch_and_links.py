@@ -1133,6 +1133,201 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertGreaterEqual(snap.all_chains[0].authority.contradiction_pressure, 1)
         self.assertFalse(snap.all_chains[0].authority.meets_floors(max_contradiction=0))
 
+    def test_fallback_no_bridge_fallthrough_and_degenerate_slot_guard(self) -> None:
+        """Fallback cards must not fall through into CROSS_SESSION_BRIDGE, and
+        placeholder-saturated/markdown-shell slots must be excluded from analogies."""
+        from mr_mem_aml.truespan.stretch import (
+            _deterministic_fallback_card,
+            has_degenerate_structure_card,
+            is_degenerate_structure_slot,
+        )
+
+        # 1. Degenerate slot guard catches markdown/link shells & placeholder black holes
+        self.assertTrue(is_degenerate_structure_slot("目标对象 在目标对象中目标对象"))
+        self.assertTrue(is_degenerate_structure_slot("## 定量阈值. 目标组件 [目标组件](定量阈值"))
+        self.assertTrue(is_degenerate_structure_slot("```python\nprint(1)"))
+        self.assertFalse(is_degenerate_structure_slot("表层代理信号与真实状态背离导致静默漏报"))
+        self.assertFalse(is_degenerate_structure_slot("目标组件 默认在 定量阈值 正常输出"))
+
+        # 2. Cross-domain fallback cards must NOT fall through into CROSS_SESSION_BRIDGE,
+        #    and placeholder-saturated cards must NOT collide in SURFACE2_ANALOGY
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(
+                1, "早餐选择豆浆油条引发碳水焦虑排查记录",
+                session_id="s_fb1", ts="2026-08-01T10:00:00Z",
+            ),
+            _mk_span(
+                2, "晚餐米饭热量统计表层估算异常排查记录",
+                session_id="s_fb2", ts="2026-08-10T10:00:00Z",
+            ),
+            _mk_span(
+                3, "数据库迁移表结构遗漏核验事件",
+                session_id="s_dg1", ts="2026-08-15T10:00:00Z",
+            ),
+            _mk_span(
+                4, "前端样式模板渲染错位排查事件",
+                session_id="s_dg2", ts="2026-08-20T10:00:00Z",
+            ),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], "早餐排查异常并复盘记录", session_id="s_fb1", facets=["饮食"]),
+            _mk_sb("B2", ["M2.1"], "晚餐热量异常并复盘记录", session_id="s_fb2", facets=["饮食"]),
+            _mk_sb("B3", ["M3.1"], "数据库迁移排查异常修复", session_id="s_dg1"),
+            _mk_sb("B4", ["M4.1"], "前端样式错位排查修复", session_id="s_dg2"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        for st in stretches:
+            st.is_closed = True
+            st.is_process_bearing = True
+        fb1, fb2, dg1, dg2 = stretches
+        for st in (fb1, fb2):
+            c_fb = _deterministic_fallback_card(store, st, [])
+            st.arc_type, st.operator_tags = c_fb.arc_type, list(c_fb.operator_tags)
+            st.slot_expectation = c_fb.slot_expectation
+            st.slot_rupture = c_fb.slot_rupture
+            st.slot_diagnosis = c_fb.slot_diagnosis
+            st.slot_operator = c_fb.slot_operator
+        for st in (dg1, dg2):
+            st.arc_type = "SILENT_BLINDSPOT"
+            st.operator_tags = ["SILENT_DROP"]
+            st.slot_expectation = "表层正常"
+            st.slot_rupture = "目标对象 在目标对象中目标对象"
+            st.slot_diagnosis = "排查"
+            st.slot_operator = "## 定量阈值 目标组件 [目标组件](定量阈值"
+            self.assertTrue(has_degenerate_structure_card(st))
+
+        # Orthogonal summaries (mc=0.0 < 0.35), identical slot vectors for fb1/fb2 & dg1/dg2
+        basis = np.eye(4, dtype=np.float32)
+        sum_map = {st.stretch_summary: basis[i] for i, st in enumerate(stretches)}
+
+        def _enc(texts: list[str]) -> np.ndarray:
+            return np.stack([sum_map.get(t, basis[0]) for t in texts], axis=0)
+
+        cands, _ = prescreen_stretch_pairs(store, stretches, _enc, corpus_matter_mean=None)
+        self.assertEqual(cands, [])
+
+    def test_adaptive_dispersion_scale_preserves_dense_and_unblocks_sparse(self) -> None:
+        """_adaptive_disp_scale keeps 1.0 on dense encoders and scales proportionally on sparse."""
+        from mr_mem_aml.truespan.stretch import _adaptive_disp_scale
+
+        # Small pool (< 10) always keeps 1.0
+        small_mat = np.eye(6, dtype=np.float32)
+        self.assertEqual(_adaptive_disp_scale(small_mat, list(range(6))), 1.0)
+
+        # Dense encoder (symmetrized std >= 0.14) keeps 1.0
+        rng = np.random.default_rng(7)
+        dense_sim = rng.normal(0.0, 0.26, size=(24, 24)).astype(np.float32)
+        dense_sim = 0.5 * (dense_sim + dense_sim.T)
+        np.fill_diagonal(dense_sim, 1.0)
+        self.assertEqual(_adaptive_disp_scale(dense_sim, list(range(24))), 1.0)
+
+        # Sparse n-gram encoder (symmetrized std ~ 0.05) scales proportionally (~0.35)
+        sparse_sim = rng.normal(0.0, 0.07, size=(24, 24)).astype(np.float32)
+        sparse_sim = 0.5 * (sparse_sim + sparse_sim.T)
+        np.fill_diagonal(sparse_sim, 1.0)
+        sc = _adaptive_disp_scale(sparse_sim, list(range(24)))
+        self.assertGreaterEqual(sc, 0.25)
+        self.assertLess(sc, 0.55)
+
+    def test_closeout_bridge_48h_gap_and_anti_hallucination_prompts(self) -> None:
+        """Closeout guards: <48h overnight bridges blocked when n>=8; prompts guard fidelity."""
+        from mr_mem_aml.truespan.stretch import (
+            Stretch,
+            build_pairwise_verification_prompt,
+            build_stretch_extraction_prompt,
+        )
+
+        p_ext = build_stretch_extraction_prompt(
+            [
+                {
+                    "stretch_id": "S1",
+                    "needs_summary": False,
+                    "member_texts": ["测试"],
+                    "forbidden_terms": [],
+                }
+            ]
+        )
+        self.assertIn("事实保真", p_ext)
+        self.assertIn("尚未闭环", p_ext)
+
+        store = TrueSpanStore()
+        dates = [
+            "2026-08-01T10:00:00Z",
+            "2026-08-02T04:00:00Z",  # 18h after #0 (overnight -> blocked!)
+            "2026-08-05T10:00:00Z",  # 96h after #0 (4 days -> allowed!)
+            "2026-08-10T10:00:00Z",
+            "2026-08-15T10:00:00Z",
+            "2026-08-20T10:00:00Z",
+            "2026-08-25T10:00:00Z",
+            "2026-08-30T10:00:00Z",
+        ]
+        spans = [
+            _mk_span(i + 1, f"事件{i}", session_id=f"sg_{i}", ts=d)
+            for i, d in enumerate(dates)
+        ]
+        c_sbs = [
+            _mk_sb(f"B{i + 1}", [f"M{i + 1}.1"], f"系统事件{i}", session_id=f"sg_{i}")
+            for i in range(8)
+        ]
+        store.ingest_window(spans, c_sbs)
+
+        stretches: list[Stretch] = []
+        vmap: dict[str, np.ndarray] = {}
+        # S1, S2, S3 share same domain (mc ~ 0.72, below 0.94 verbatim-recap cap); S4..S8 orthogonal
+        dom_vecs = [
+            np.array([0.85, 0.5268, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+            np.array([0.85, 0, 0.5268, 0, 0, 0, 0, 0], dtype=np.float32),
+            np.array([0.85, 0, 0, 0.5268, 0, 0, 0, 0], dtype=np.float32),
+        ]
+        for i, blk in enumerate(store.blocks):
+            st = Stretch(
+                stretch_id=f"S{i + 1}",
+                stretch_sha256=f"sha_gap_{i}",
+                head_sb_id=blk.global_id,
+                tail_sb_id=blk.global_id,
+                member_sb_ids=[blk.global_id],
+                session_ids=[blk.session_id],
+                occurred_start=blk.timestamp,
+                occurred_end=blk.timestamp,
+                known_at=blk.timestamp,
+                is_closed=True,
+                is_process_bearing=True,
+                stretch_summary=f"GAP_SUM_{i}",
+                arc_type="SILENT_BLINDSPOT",
+                operator_tags=["STATE_STALENESS"],
+                slot_expectation=f"E_{i}",
+                slot_rupture=f"R_{i}",
+                slot_diagnosis=f"D_{i}",
+                slot_operator=f"O_{i}",
+            )
+            stretches.append(st)
+            if i < 3:
+                vec = dom_vecs[i]
+            else:
+                vec = np.zeros(8, dtype=np.float32)
+                vec[i] = 1.0
+            vmap[st.stretch_summary] = vec
+            for prefix in ("E_", "R_", "D_", "O_"):
+                vmap[f"{prefix}{i}"] = vec
+
+        cands, _ = prescreen_stretch_pairs(
+            store,
+            stretches,
+            lambda ts: np.stack([vmap[t] for t in ts], axis=0),
+            corpus_matter_mean=None,
+        )
+        bridge_pairs = {
+            (c["stretch_a"].stretch_id, c["stretch_b"].stretch_id)
+            for c in cands
+            if c["link_kind"] == "CROSS_SESSION_BRIDGE"
+        }
+        self.assertNotIn(("S1", "S2"), bridge_pairs)  # 18h overnight blocked
+        self.assertIn(("S1", "S3"), bridge_pairs)  # 96h multi-day allowed
+        p_ver = build_pairwise_verification_prompt(cands[:1])
+        self.assertIn("隔日顺延", p_ver)
+
 
 if __name__ == "__main__":
     unittest.main()

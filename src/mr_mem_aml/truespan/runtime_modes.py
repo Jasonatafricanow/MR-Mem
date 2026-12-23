@@ -1140,102 +1140,106 @@ class DynamicSessionRuntime:
     )
 
     def resolve_orphan_self_forgets(
-        self,
-        compiled_sbs: Sequence[CompiledSB],
-        window_spans: Sequence[Span],
+        self, compiled_sbs: Sequence[CompiledSB], window_spans: Sequence[Span], *, allowed_prior_ids: set[str] | None = None
     ) -> list[str]:
-        """Resolve orphan `forgets: ["SELF"]` directives back to adjacent high-affinity active
-        same-session block(s) so online streaming never seals only the command while leaking the target."""
+        """Resolve orphan `forgets: ["SELF"]` to same-session or high-precision cross-session active block(s)."""
         resolved_targets: list[str] = []
         sp_by_id = {sp.span_id: sp for sp in window_spans}
         active_by_sess: dict[str, list[int]] = defaultdict(list)
         for bi, b in enumerate(self.store.blocks):
             if b.lifecycle == "active":
                 active_by_sess[b.session_id].append(bi)
-
         ro = self.readout() if self.store.blocks else None
+        id_to_bi = {b.global_id: i for i, b in enumerate(self.store.blocks)}
+
+        def _blk_text(b: Any) -> str:
+            return f"{b.text} {' '.join(self.store.span_by_id[s].full_text for s in b.spans if s in self.store.span_by_id)}".strip()
+
+        def _toks(txt: str) -> set[str]:
+            return {t for t in tokenize_mixed(txt) if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS}
+
+        def _best_cos(vecs: np.ndarray, q_vec: np.ndarray, idx: int, bi_m: int | None) -> float:
+            cos = float(vecs[idx] @ q_vec) if len(vecs) > idx else 0.0
+            if ro is not None and bi_m is not None and bi_m < len(ro.v_sbs) and q_vec.shape[0] == ro.v_sbs.shape[1]:
+                cos = max(cos, float(ro.v_sbs[bi_m] @ q_vec))
+            return cos
+
         for idx_cb, cb in enumerate(compiled_sbs):
-            if cb.op != "new" or not cb.forgets:
+            if cb.op != "new" or not cb.forgets or not all(r.strip().upper() == "SELF" for r in cb.forgets):
                 continue
-            if not all(r.strip().upper() == "SELF" for r in cb.forgets):
-                continue
-            cb_spans = [sp_by_id[sid] for sid in cb.spans if sid in sp_by_id]
-            user_txt = " ".join(sp.full_text for sp in cb_spans if sp.role == "user").strip()
+            user_txt = " ".join(sp_by_id[sid].full_text for sid in cb.spans if sid in sp_by_id and sp_by_id[sid].role == "user").strip()
             probe_txt = f"{cb.text} {user_txt}".strip()
             if not FORGET_DIRECTIVE_GUARD_RE.search(probe_txt):
                 continue
+            probe_toks = _toks(probe_txt)
 
-            # Candidate pool: recent active store blocks in the same session + earlier same-window blocks
-            cand_entries: list[tuple[str, str, int]] = []
-            sess_bis = active_by_sess.get(cb.session_id, [])[-8:]
-            for rev_rank, bi in enumerate(reversed(sess_bis)):
-                b = self.store.blocks[bi]
-                span_txt = " ".join(
-                    self.store.span_by_id[sid].full_text
-                    for sid in b.spans
-                    if sid in self.store.span_by_id
-                )
-                cand_entries.append((b.global_id, f"{b.text} {span_txt}".strip(), rev_rank + 1))
+            # 1) Same-session active blocks + earlier same-window blocks
+            cand_entries: list[tuple[str, str, int]] = [
+                (self.store.blocks[bi].global_id, _blk_text(self.store.blocks[bi]), rev_rank + 1)
+                for rev_rank, bi in enumerate(reversed(active_by_sess.get(cb.session_id, [])[-8:]))
+                if allowed_prior_ids is None or self.store.blocks[bi].global_id in allowed_prior_ids
+            ]
             for prev_cb in reversed(compiled_sbs[:idx_cb]):
                 if prev_cb.session_id == cb.session_id and not prev_cb.forgets and prev_cb.op == "new":
-                    p_txt = " ".join(
-                        sp_by_id[sid].full_text for sid in prev_cb.spans if sid in sp_by_id
-                    )
+                    p_txt = " ".join(sp_by_id[s].full_text for s in prev_cb.spans if s in sp_by_id)
                     cand_entries.insert(0, (prev_cb.id, f"{prev_cb.text} {p_txt}".strip(), 1))
-            if not cand_entries:
-                continue
 
-            probe_toks = {
-                t
-                for t in tokenize_mixed(probe_txt)
-                if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
-            }
-            if not probe_toks and self._ANAPHORIC_FORGET_RE.search(probe_txt):
-                target_id = cand_entries[0][0]
-                cb.forgets = [target_id]
-                resolved_targets.append(target_id)
+            if cand_entries and not probe_toks and self._ANAPHORIC_FORGET_RE.search(probe_txt):
+                cb.forgets = [cand_entries[0][0]]
+                resolved_targets.append(cand_entries[0][0])
                 continue
+            if cand_entries:
+                vecs = self.encode_fn([probe_txt] + [c[1] for c in cand_entries])
+                scored: list[tuple[float, int, str]] = []
+                for c_i, (cid, ctext, rec_dist) in enumerate(cand_entries):
+                    cos = _best_cos(vecs, vecs[0], c_i + 1, id_to_bi.get(cid))
+                    ov = len(probe_toks & _toks(ctext))
+                    prox = 0.08 if rec_dist == 1 else (0.04 if rec_dist == 2 else 0.0)
+                    if ov >= 1 or cos >= 0.30 or (rec_dist <= 2 and cos >= 0.15):
+                        scored.append((cos + 0.18 * ov + prox, -rec_dist, cid))
+                if not scored and self._ANAPHORIC_FORGET_RE.search(probe_txt):
+                    cb.forgets = [cand_entries[0][0]]
+                    resolved_targets.append(cand_entries[0][0])
+                    continue
+                if scored:
+                    scored.sort(key=lambda x: (-x[0], -x[1]))
+                    picked = [scored[0][2]] + [cid for sc, _, cid in scored[1:2] if sc >= max(0.45, 0.85 * scored[0][0]) and cid != scored[0][2]]
+                    cb.forgets = picked
+                    resolved_targets.extend(picked)
+                    continue
 
-            texts = [probe_txt] + [c[1] for c in cand_entries]
-            vecs = self.encode_fn(texts)
-            q_vec = vecs[0]
-            scored: list[tuple[float, int, str]] = []
-            for c_i, (cid, ctext, rec_dist) in enumerate(cand_entries):
-                cos = float(vecs[c_i + 1] @ q_vec) if len(vecs) > c_i + 1 else 0.0
-                if ro is not None and cid in self.store.block_by_id:
-                    bi_m = next(
-                        (i for i, b in enumerate(self.store.blocks) if b.global_id == cid), None
-                    )
-                    if (
-                        bi_m is not None
-                        and bi_m < len(ro.v_sbs)
-                        and q_vec.shape[0] == ro.v_sbs.shape[1]
-                    ):
-                        cos = max(cos, float(ro.v_sbs[bi_m] @ q_vec))
-                c_toks = {
-                    t
-                    for t in tokenize_mixed(ctext)
-                    if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
-                }
-                ov = len(probe_toks & c_toks)
-                prox_bonus = 0.08 if rec_dist == 1 else (0.04 if rec_dist == 2 else 0.0)
-                score = cos + 0.18 * ov + prox_bonus
-                if ov >= 1 or cos >= 0.30 or (rec_dist <= 2 and cos >= 0.15):
-                    scored.append((score, -rec_dist, cid))
-            if not scored and self._ANAPHORIC_FORGET_RE.search(probe_txt):
-                target_id = cand_entries[0][0]
-                cb.forgets = [target_id]
-                resolved_targets.append(target_id)
+            # 2) Cross-session high-precision fallback (DF-filtered salient tokens + cosine gate)
+            cb_ts = max((sp_by_id[s].timestamp for s in cb.spans if s in sp_by_id and sp_by_id[s].timestamp), default="")
+            prior_blks = [
+                (bi, b, _blk_text(b)) for bi, b in enumerate(self.store.blocks)
+                if probe_toks and b.lifecycle == "active" and not b.standing and not b.forgets
+                and b.session_id != cb.session_id
+                and (allowed_prior_ids is None or b.global_id in allowed_prior_ids)
+                and not (cb_ts and b.timestamp and b.timestamp > cb_ts)
+            ]
+            if not prior_blks:
                 continue
-            if scored:
-                scored.sort(key=lambda x: (-x[0], -x[1]))
-                top_sc = scored[0][0]
-                picked = [scored[0][2]]
-                for sc, _, cid in scored[1:2]:
-                    if sc >= max(0.45, 0.85 * top_sc) and cid not in picked:
-                        picked.append(cid)
-                cb.forgets = picked
-                resolved_targets.extend(picked)
+            blk_tok_map = {b.global_id: _toks(txt) for _, b, txt in prior_blks}
+            df_cnt = Counter(t for ts in blk_tok_map.values() for t in ts)
+            salient_probe = {t for t in probe_toks if df_cnt.get(t, 0) <= max(3, len(prior_blks) // 5)}
+            pre_cands = [
+                (sum(1 for t in hit if len(t) >= 4 or any(ch.isdigit() for ch in t)), len(hit), bi, b.global_id, txt)
+                for bi, b, txt in prior_blks if (hit := salient_probe & blk_tok_map[b.global_id])
+            ]
+            if not pre_cands:
+                continue
+            pre_cands.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+            top_pre = pre_cands[:16]
+            vecs = self.encode_fn([probe_txt] + [c[4] for c in top_pre])
+            x_scored = [
+                (cos + 0.16 * ov + 0.12 * rare_ov, bi, cid)
+                for c_i, (rare_ov, ov, bi, cid, _) in enumerate(top_pre)
+                if ((cos := _best_cos(vecs, vecs[0], c_i + 1, bi)) >= 0.30 and ov >= 2) or (rare_ov >= 1 and cos >= 0.45)
+            ]
+            if x_scored:
+                x_scored.sort(key=lambda x: (-x[0], -x[1]))
+                cb.forgets = [x_scored[0][2]]
+                resolved_targets.append(x_scored[0][2])
         return resolved_targets
 
     def commit_micro_window(

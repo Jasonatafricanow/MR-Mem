@@ -441,6 +441,7 @@ def purge_truespan_store(
         "dirtied_tree_nodes": 0,
         "purged_tree_sops": 0,
     }
+    cog_purge_stats: dict[str, int] = {}
     remaining_spans = 0
     remaining_sbs = 0
 
@@ -770,17 +771,9 @@ def purge_truespan_store(
                     if x not in target_span_ids
                 ]
                 conn.execute(
-                    "UPDATE session_frontiers "
-                    "SET open_frontier_ids_json = ?, rolled_over_ids_json = ?, "
-                    "pending_span_ids_json = ?, updated_at = ? "
-                    "WHERE session_id = ?;",
-                    (
-                        json.dumps(open_ids, ensure_ascii=False),
-                        json.dumps(rolled_ids, ensure_ascii=False),
-                        json.dumps(pend_ids, ensure_ascii=False),
-                        now,
-                        fsid,
-                    ),
+                    "UPDATE session_frontiers SET open_frontier_ids_json = ?, rolled_over_ids_json = ?, "
+                    "pending_span_ids_json = ?, updated_at = ? WHERE session_id = ?;",
+                    (json.dumps(open_ids, ensure_ascii=False), json.dumps(rolled_ids, ensure_ascii=False), json.dumps(pend_ids, ensure_ascii=False), now, fsid),
                 )
 
             # 8. Update scope index in schema_meta
@@ -817,18 +810,21 @@ def purge_truespan_store(
                 orphaned_asset_sha256s = sorted(affected_asset_sha256s - still_active)
             repo.recompute_corpus_stats(conn, surviving_store)
 
+            from .cognition_store import purge_cognition_tables_in_tx
             from .tree_store import purge_project_tree_tables_in_tx
 
+            clear_all_derived = remaining_spans == 0 and remaining_sbs == 0
+            trimmed_set = set(trimmed_sb_surviving.keys())
             tree_purge_stats = purge_project_tree_tables_in_tx(
-                conn,
-                purged_sb_ids=purged_sb_ids,
-                trimmed_sb_ids=set(trimmed_sb_surviving.keys()),
-                clear_all=(remaining_spans == 0 and remaining_sbs == 0),
+                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
+            )
+            cog_purge_stats = purge_cognition_tables_in_tx(
+                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
             )
 
-            purged_spans_count = len(target_span_ids)
-            purged_sbs_count = len(purged_sb_ids)
-            trimmed_sbs_count = len(trimmed_sb_surviving)
+            purged_spans_count, purged_sbs_count, trimmed_sbs_count = (
+                len(target_span_ids), len(purged_sb_ids), len(trimmed_sb_surviving),
+            )
 
     # 10. Binary zeroing & WAL truncation (+ VACUUM on whole-tenant / whole-session purge)
     if purged_spans_count > 0 or purged_sbs_count > 0:
@@ -837,14 +833,13 @@ def purge_truespan_store(
         repo.verify_integrity()
 
     out_res: dict[str, Any] = {
-        "status": "ok",
-        "user_id": uid,
-        "purged_spans": purged_spans_count,
-        "purged_sbs": purged_sbs_count,
-        "trimmed_sbs": trimmed_sbs_count,
-        "purged_span_assets": purged_span_assets_count,
+        "status": "ok", "user_id": uid,
+        "purged_spans": purged_spans_count, "purged_sbs": purged_sbs_count,
+        "trimmed_sbs": trimmed_sbs_count, "purged_span_assets": purged_span_assets_count,
         "orphaned_asset_sha256s": orphaned_asset_sha256s,
     }
     if any(tree_purge_stats.values()):
         out_res.update(tree_purge_stats)
+    if any(cog_purge_stats.values()):
+        out_res.update(cog_purge_stats)
     return out_res

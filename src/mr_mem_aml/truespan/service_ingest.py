@@ -567,7 +567,7 @@ def _commit_add_window_locked(
         service._proposal_telemetry["compiler_llm_calls"] += plan.compiler_llm_calls
 
     _normalize_compiled_facets_locked(service, plan.compiled_sbs)
-    service.runtime.resolve_orphan_self_forgets(plan.compiled_sbs, plan.spans)
+    service.runtime.resolve_orphan_self_forgets(plan.compiled_sbs, plan.spans, allowed_prior_ids=service._resolve_tenant_scope_filter_locked(explicit_user_id=req.explicit_user_id, scope=req.scope)[2])
     span_assets_by_sid = _build_span_assets_by_sid(
         plan.spans, orig_rel_by_sid, start_idx, req.attachments_by_idx
     )

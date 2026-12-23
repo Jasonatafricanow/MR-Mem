@@ -59,7 +59,10 @@ from mr_mem_aml.truespan.stretch import (
     SQLiteStretchStore,
     Stretch,
     StretchLink,
+    _adaptive_disp_scale,
     compute_pair_sha256,
+    has_degenerate_structure_card,
+    is_degenerate_structure_slot,
     is_deterministic_fallback_card,
 )
 
@@ -153,48 +156,81 @@ class InspirationCandidate:
 # ---------------------------------------------------------------------------
 
 
+def _record_sb_edges(
+    gid: str,
+    updates: Sequence[str],
+    after: Sequence[str],
+    valid_ids: Mapping[str, Any],
+    upd_preds: dict[str, set[str]],
+    after_preds: dict[str, set[str]],
+    after_succs: dict[str, set[str]],
+) -> None:
+    for p in updates:
+        if p and p != gid and p in valid_ids:
+            upd_preds[gid].add(p)
+    for p in after:
+        if p and p != gid and p in valid_ids:
+            after_preds[gid].add(p)
+            after_succs[p].add(gid)
+
+
+def _finalize_linear_preds(
+    ord_map: dict[str, int],
+    upd_preds: dict[str, set[str]],
+    after_preds: dict[str, set[str]],
+    after_succs: dict[str, set[str]],
+) -> tuple[dict[str, set[str]], dict[str, int]]:
+    """Keep all ``updates`` edges plus strictly linear (deg-1) ``after`` edges to prevent percolation."""
+    preds: dict[str, set[str]] = defaultdict(set)
+    for gid in ord_map:
+        preds[gid].update(upd_preds.get(gid, ()))
+        ap_set = after_preds.get(gid)
+        if ap_set and len(ap_set) == 1:
+            ap = next(iter(ap_set))
+            if len(after_succs.get(ap, ())) == 1:
+                preds[gid].add(ap)
+    return preds, ord_map
+
+
 def _build_predecessor_graph(
     repository: TrueSpanStore | SQLiteTrueSpanRepository | Mapping[str, StoredSB],
 ) -> tuple[dict[str, set[str]], dict[str, int]]:
-    """Return ``(predecessors_by_sb, order_by_sb)`` following ``after`` and ``updates``."""
-    preds: dict[str, set[str]] = defaultdict(set)
+    """Return ``(predecessors_by_sb, order_by_sb)`` over ``updates`` and unbranched ``after`` chains."""
     ord_map: dict[str, int] = {}
+    upd_preds: dict[str, set[str]] = defaultdict(set)
+    after_preds: dict[str, set[str]] = defaultdict(set)
+    after_succs: dict[str, set[str]] = defaultdict(set)
 
     if isinstance(repository, TrueSpanStore):
         for idx, blk in enumerate(repository.blocks):
             ord_map[blk.global_id] = idx
-            preds.setdefault(blk.global_id, set())
-            for p in (*blk.after, *blk.updates):
-                if p and p != blk.global_id and p in repository.block_by_id:
-                    preds[blk.global_id].add(p)
-        return preds, ord_map
+            _record_sb_edges(blk.global_id, blk.updates, blk.after, repository.block_by_id, upd_preds, after_preds, after_succs)
+        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
 
     if isinstance(repository, SQLiteTrueSpanRepository):
         conn = repository._connect()
         try:
             for r in conn.execute("SELECT global_id, sb_ord FROM semantic_blocks;").fetchall():
-                gid = str(r["global_id"])
-                ord_map[gid] = int(r["sb_ord"])
-                preds.setdefault(gid, set())
+                ord_map[str(r["global_id"])] = int(r["sb_ord"])
             for r in conn.execute(
-                "SELECT src_id, dst_id FROM governance_edges WHERE edge_kind IN ('after', 'updates');"
+                "SELECT src_id, dst_id, edge_kind FROM governance_edges WHERE edge_kind IN ('after', 'updates');"
             ).fetchall():
-                src = str(r["src_id"])
-                dst = str(r["dst_id"])
+                src, dst, kind = str(r["src_id"]), str(r["dst_id"]), str(r["edge_kind"])
                 if src and dst and src != dst:
-                    preds[src].add(dst)
+                    if kind == "updates":
+                        upd_preds[src].add(dst)
+                    else:
+                        after_preds[src].add(dst)
+                        after_succs[dst].add(src)
         finally:
             conn.close()
-        return preds, ord_map
+        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
 
     if isinstance(repository, Mapping):
         for idx, (gid, blk) in enumerate(repository.items()):
             ord_map[gid] = idx
-            preds.setdefault(gid, set())
-            for p in (*getattr(blk, "after", ()), *getattr(blk, "updates", ())):
-                if p and p != gid and p in repository:
-                    preds[gid].add(p)
-        return preds, ord_map
+            _record_sb_edges(gid, getattr(blk, "updates", ()), getattr(blk, "after", ()), repository, upd_preds, after_preds, after_succs)
+        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
 
     raise TypeError(f"Unsupported repository type for canonical_lineage_root: {type(repository)!r}")
 
@@ -392,48 +428,22 @@ def check_inspiration_hard_gates(
 
     # ---- H1: Live Canonical Support ----
     if not candidate.support_sb_ids:
-        return HardGateResult(
-            passed=False,
-            failed_gate="H1",
-            reason="empty_support_sb_ids",
-            pair_sig=pair_sig,
-            root_anchors=root_anchors,
-        )
+        return HardGateResult(passed=False, failed_gate="H1", reason="empty_support_sb_ids", pair_sig=pair_sig, root_anchors=root_anchors)
     for st in candidate.stretches:
         if as_of_ep is not None and st.known_at:
             st_ep = _parse_epoch(st.known_at)
             if st_ep is not None and st_ep > as_of_ep + 1e-6:
-                return HardGateResult(
-                    passed=False,
-                    failed_gate="H1",
-                    reason=f"future_stretch:{st.stretch_id}:{st.known_at}",
-                    pair_sig=pair_sig,
-                    root_anchors=root_anchors,
-                )
+                return HardGateResult(passed=False, failed_gate="H1", reason=f"future_stretch:{st.stretch_id}:{st.known_at}", pair_sig=pair_sig, root_anchors=root_anchors)
     if as_of_ep is not None and candidate.metadata.get("derived_known_at"):
         dk_ep = _parse_epoch(str(candidate.metadata["derived_known_at"]))
         if dk_ep is not None and dk_ep > as_of_ep + 1e-6:
-            return HardGateResult(
-                passed=False,
-                failed_gate="H1",
-                reason=f"future_derived_link:{candidate.metadata['derived_known_at']}",
-                pair_sig=pair_sig,
-                root_anchors=root_anchors,
-            )
+            return HardGateResult(passed=False, failed_gate="H1", reason=f"future_derived_link:{candidate.metadata['derived_known_at']}", pair_sig=pair_sig, root_anchors=root_anchors)
 
     sessions_seen: list[str] = []
     for sb_id in candidate.support_sb_ids:
-        ok, why = _is_sb_live_canonical(
-            sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
-        )
+        ok, why = _is_sb_live_canonical(sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
         if not ok:
-            return HardGateResult(
-                passed=False,
-                failed_gate="H1",
-                reason=why,
-                pair_sig=pair_sig,
-                root_anchors=root_anchors,
-            )
+            return HardGateResult(passed=False, failed_gate="H1", reason=why, pair_sig=pair_sig, root_anchors=root_anchors)
         blk = store.block_by_id[sb_id]
         if blk.session_id and blk.session_id not in sessions_seen:
             sessions_seen.append(blk.session_id)
@@ -441,34 +451,16 @@ def check_inspiration_hard_gates(
     distinct_sessions = tuple(sessions_seen)
 
     # ---- H2: Non-Trivial Tension Gate ----
-    has_live_conflict = _has_dual_live_contradicts(
-        candidate.support_sb_ids, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
-    )
+    has_live_conflict = _has_dual_live_contradicts(candidate.support_sb_ids, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
     if not has_live_conflict:
         if not candidate.stretches:
-            return HardGateResult(
-                passed=False,
-                failed_gate="H2",
-                reason="missing_process_stretches",
-                pair_sig=pair_sig,
-                distinct_sessions=distinct_sessions,
-                root_anchors=root_anchors,
-            )
+            return HardGateResult(passed=False, failed_gate="H2", reason="missing_process_stretches", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
         for st in candidate.stretches:
             arch = (st.arc_type or "NONE").strip().upper()
             is_open_frontier = not st.is_closed
             if not is_open_frontier and not st.is_process_bearing:
-                return HardGateResult(
-                    passed=False,
-                    failed_gate="H2",
-                    reason=f"not_process_bearing:{st.stretch_id}",
-                    pair_sig=pair_sig,
-                    distinct_sessions=distinct_sessions,
-                    root_anchors=root_anchors,
-                )
+                return HardGateResult(passed=False, failed_gate="H2", reason=f"not_process_bearing:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
             if arch in _TRIVIAL_ARCHETYPES:
-                # Allow open frontier S_cur in PREFIX_HAZARD_CHECK only if it explicitly carries
-                # unresolved rupture/tension text (never ROUTINE_LINEAR!).
                 if (
                     candidate.trigger_kind == TRIGGER_PREFIX_HAZARD
                     and is_open_frontier
@@ -476,53 +468,19 @@ def check_inspiration_hard_gates(
                     and (
                         bool(st.slot_rupture.strip())
                         or bool(_UNRESOLVED_TENSION_CUE_RE.search(st.stretch_summary or ""))
-                        or any(
-                            bool(
-                                _UNRESOLVED_TENSION_CUE_RE.search(
-                                    store.block_by_id[m].text
-                                )
-                            )
-                            for m in st.member_sb_ids
-                            if m in store.block_by_id
-                        )
+                        or any(bool(_UNRESOLVED_TENSION_CUE_RE.search(store.block_by_id[m].text)) for m in st.member_sb_ids if m in store.block_by_id)
                     )
                 ):
                     continue
-                return HardGateResult(
-                    passed=False,
-                    failed_gate="H2",
-                    reason=f"trivial_archetype:{st.stretch_id}:{arch or 'NONE'}",
-                    pair_sig=pair_sig,
-                    distinct_sessions=distinct_sessions,
-                    root_anchors=root_anchors,
-                )
-            has_r_or_t = (
-                bool(st.slot_rupture.strip())
-                or bool(st.slot_operator.strip())
-                or bool(st.slot_diagnosis.strip())
-                or is_open_frontier
-            )
+                return HardGateResult(passed=False, failed_gate="H2", reason=f"trivial_archetype:{st.stretch_id}:{arch or 'NONE'}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+            has_r_or_t = bool(st.slot_rupture.strip()) or bool(st.slot_operator.strip()) or bool(st.slot_diagnosis.strip()) or is_open_frontier
             if not has_r_or_t:
-                return HardGateResult(
-                    passed=False,
-                    failed_gate="H2",
-                    reason=f"missing_rupture_or_tension_slot:{st.stretch_id}",
-                    pair_sig=pair_sig,
-                    distinct_sessions=distinct_sessions,
-                    root_anchors=root_anchors,
-                )
+                return HardGateResult(passed=False, failed_gate="H2", reason=f"missing_rupture_or_tension_slot:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
 
     # ---- H3: Cross-Session Independence ----
     min_sessions = 3 if candidate.trigger_kind == TRIGGER_SURFACE3_RECURRENCE else 2
     if len(distinct_sessions) < min_sessions:
-        return HardGateResult(
-            passed=False,
-            failed_gate="H3",
-            reason=f"insufficient_sessions:{len(distinct_sessions)}<{min_sessions}",
-            pair_sig=pair_sig,
-            distinct_sessions=distinct_sessions,
-            root_anchors=root_anchors,
-        )
+        return HardGateResult(passed=False, failed_gate="H3", reason=f"insufficient_sessions:{len(distinct_sessions)}<{min_sessions}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
     if (
         candidate.trigger_kind in (TRIGGER_PREFIX_HAZARD, TRIGGER_CROSS_DOMAIN)
         and len(candidate.stretches) >= 2
@@ -872,7 +830,8 @@ def _discover_prefix_hazard_candidates(
         is_recent = (st_epochs[idx] >= recency_floor and st_epochs[idx] > 0.0) or (idx in recent_tail_set)
 
         if is_open or (is_recent and (has_tension_text or has_live_conf or arch not in _TRIVIAL_ARCHETYPES)):
-            if bool(_stretch_effective_rupture_text(st, store)):
+            eff_rup = _stretch_effective_rupture_text(st, store)
+            if eff_rup and not (st.slot_rupture.strip() and is_degenerate_structure_slot(st.slot_rupture)):
                 cur_indices.append(idx)
 
         if (
@@ -880,6 +839,7 @@ def _discover_prefix_hazard_candidates(
             and st.is_process_bearing
             and arch not in _TRIVIAL_ARCHETYPES
             and not is_deterministic_fallback_card(st)
+            and not has_degenerate_structure_card(st)
             and bool(st.slot_rupture.strip())
             and bool(st.slot_operator.strip())
         ):
@@ -893,10 +853,13 @@ def _discover_prefix_hazard_candidates(
     pos_of = {idx: pos for pos, idx in enumerate(all_idx)}
     rup_texts = [_stretch_effective_rupture_text(stretches[i], store) for i in all_idx]
 
+    rup_scale = 1.0
     if encode_fn is not None and rup_texts:
         alpha = min(1.0, max(0.0, (len(all_idx) - 8) / 16.0))
         v_rup = _normalize_center_rows(encode_fn(rup_texts), shrink_alpha=alpha)
         rup_sim = (v_rup @ v_rup.T).astype(np.float32)
+        if alpha >= 0.5:
+            rup_scale = _adaptive_disp_scale(rup_sim, list(range(len(all_idx))))
     else:
         # Lexical fallback when encode_fn is omitted
         toks = [set(tokenize_mixed(t)) for t in rup_texts]
@@ -931,7 +894,7 @@ def _discover_prefix_hazard_candidates(
                 continue
             rc = float(rup_sim[pos_of[ci], pos_of[hi]])
             tag_ov = len(sc_tags & set(sh.operator_tags))
-            eff_min = (min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos
+            eff_min = ((min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos) * rup_scale
             if rc < eff_min:
                 continue
             open_bonus = 0.20 if not sc.is_closed else 0.0
@@ -981,26 +944,39 @@ def _discover_cross_domain_bridge_candidates(
     stretch_links: Sequence[StretchLink],
     *,
     project_forest: ProjectTreeForest | None,
-    min_analogy_conf: float = 0.82,
-    min_bridge_conf: float = 0.80,
+    min_analogy_conf: float = 0.72,
+    min_bridge_conf: float = 0.75,
+    min_bridge_gap_hours: float = 48.0,
+    include_same_domain_bridges: bool = False,
 ) -> list[InspirationCandidate]:
-    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (high-confidence ``SURFACE2_ANALOGY`` or delayed root-cause bridge)."""
+    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (verified cross-domain ``SURFACE2_ANALOGY``; same-domain bridges opt-in)."""
     st_by_id = {s.stretch_id: s for s in stretches}
+    enforce_gap = len(stretches) >= 8 and min_bridge_gap_hours > 0.0
     candidates: list[InspirationCandidate] = []
     for lk in stretch_links:
-        sa = st_by_id.get(lk.stretch_a_id)
-        sb = st_by_id.get(lk.stretch_b_id)
+        sa, sb = st_by_id.get(lk.stretch_a_id), st_by_id.get(lk.stretch_b_id)
         if sa is None or sb is None:
+            continue
+        if (
+            is_deterministic_fallback_card(sa)
+            or is_deterministic_fallback_card(sb)
+            or has_degenerate_structure_card(sa)
+            or has_degenerate_structure_card(sb)
+        ):
             continue
         if lk.link_kind == "SURFACE2_ANALOGY":
             if lk.confidence < min_analogy_conf:
                 continue
-        elif lk.link_kind == "CROSS_SESSION_BRIDGE":
+        elif lk.link_kind == "CROSS_SESSION_BRIDGE" and include_same_domain_bridges:
             if lk.confidence < min_bridge_conf:
                 continue
+            if enforce_gap:
+                ea = _parse_epoch(sa.occurred_end or sa.known_at) or 0.0
+                eb = _parse_epoch(sb.occurred_end or sb.known_at) or 0.0
+                if ea > 0.0 and eb > 0.0 and abs(ea - eb) < min_bridge_gap_hours * 3600.0:
+                    continue
         else:
             continue
-
         support_ids = tuple(dict.fromkeys([*sa.member_sb_ids, *sb.member_sb_ids]))
         trees = tuple(
             dict.fromkeys(
@@ -1010,25 +986,83 @@ def _discover_cross_domain_bridge_candidates(
         priority = float(lk.confidence) + (0.08 if lk.link_kind == "SURFACE2_ANALOGY" else 0.05)
         candidates.append(
             InspirationCandidate(
-                trigger_kind=TRIGGER_CROSS_DOMAIN,
-                support_sb_ids=support_ids,
-                stretches=(sa, sb),
-                anchor_tree_ids=trees,
-                priority_score=round(priority, 4),
+                trigger_kind=TRIGGER_CROSS_DOMAIN, support_sb_ids=support_ids, stretches=(sa, sb),
+                anchor_tree_ids=trees, priority_score=round(priority, 4),
                 stretch_pair_sha256=compute_pair_sha256(sa.stretch_sha256, sb.stretch_sha256),
                 metadata={
-                    "link_id": lk.link_id,
-                    "link_kind": lk.link_kind,
-                    "confidence": float(lk.confidence),
-                    "rationale": lk.rationale,
-                    "slot_alignment": dict(lk.slot_alignment),
+                    "link_id": lk.link_id, "link_kind": lk.link_kind, "confidence": float(lk.confidence),
+                    "rationale": lk.rationale, "slot_alignment": dict(lk.slot_alignment),
                     "derived_known_at": lk.derived_known_at,
                 },
             )
         )
-
     candidates.sort(key=lambda c: (-c.priority_score, c.metadata.get("link_id", "")))
     return candidates
+
+
+def _compute_slot_sim_matrix(
+    stretches: Sequence[Stretch],
+    encode_fn: Callable[[list[str]], np.ndarray] | None,
+) -> tuple[np.ndarray, bool]:
+    """Compute pairwise structural slot similarity matrix and whether centering was applied."""
+    texts = [f"{s.slot_rupture.strip()} {s.slot_operator.strip()}".strip() for s in stretches]
+    if encode_fn is not None and texts:
+        alpha = min(1.0, max(0.0, (len(texts) - 8) / 16.0))
+        vecs = _normalize_center_rows(encode_fn(texts), shrink_alpha=alpha)
+        return (vecs @ vecs.T).astype(np.float32), alpha >= 0.5
+    toks = [set(tokenize_mixed(t)) for t in texts]
+    n = len(texts)
+    sim = np.zeros((n, n), dtype=np.float32)
+    for a in range(n):
+        for b in range(n):
+            if toks[a] and toks[b]:
+                sim[a, b] = len(toks[a] & toks[b]) / math.sqrt(len(toks[a]) * len(toks[b]))
+    return sim, False
+
+
+def _pick_coherent_cohort(
+    ordered: Sequence[Stretch],
+    st_epochs: Mapping[str, float],
+    idx_of: Mapping[str, int],
+    sim_mat: np.ndarray,
+    *,
+    is_tree_group: bool,
+    centered: bool,
+    ref_ep: float,
+    recency_floor: float,
+    disp_scale: float = 1.0,
+) -> tuple[list[Stretch], float, int] | None:
+    """Select a semantically coherent >=3-session sub-cohort instead of coarse global mega-buckets."""
+    base_min = (0.20 if centered else 0.30) if is_tree_group else (0.38 if centered else 0.45)
+    min_sim = base_min * (disp_scale if centered else 1.0)
+    seeds = [s for s in reversed(ordered) if ref_ep <= 0.0 or st_epochs[s.stretch_id] <= 0.0 or st_epochs[s.stretch_id] >= recency_floor]
+    best: tuple[float, list[Stretch], int] | None = None
+    for seed in seeds[:6]:
+        si = idx_of[seed.stretch_id]
+        nbrs = [m for m in ordered if m.stretch_id == seed.stretch_id or float(sim_mat[si, idx_of[m.stretch_id]]) >= min_sim]
+        sess_all = {sid for m in nbrs for sid in m.session_ids if sid}
+        if len(sess_all) < 3:
+            continue
+        picked: list[Stretch] = []
+        used_sess: set[str] = set()
+        for m in nbrs:
+            ms = set(m.session_ids)
+            if ms - used_sess:
+                picked.append(m)
+                used_sess.update(ms)
+            if len(picked) >= 3:
+                break
+        if seed not in picked:
+            picked.append(seed)
+        if len(picked) < 3:
+            continue
+        pairs = [float(sim_mat[idx_of[picked[a].stretch_id], idx_of[picked[b].stretch_id]]) for a in range(len(picked)) for b in range(a + 1, len(picked))]
+        mean_sim = sum(pairs) / max(len(pairs), 1)
+        if mean_sim < min_sim:
+            continue
+        if best is None or mean_sim > best[0]:
+            best = (mean_sim, picked, len(sess_all))
+    return (best[1], best[0], best[2]) if best is not None else None
 
 
 def _discover_recurrence_upgrade_candidates(
@@ -1038,115 +1072,77 @@ def _discover_recurrence_upgrade_candidates(
     project_forest: ProjectTreeForest | None,
     as_of_ep: float | None,
     recency_window_days: float = 21.0,
+    encode_fn: Callable[[list[str]], np.ndarray] | None = None,
 ) -> list[InspirationCandidate]:
-    """Trigger 3: ``SURFACE3_RECURRENCE_UPGRADE`` (>= 3 independent sessions in same tree or (arc, mech))."""
-    non_routine: list[Stretch] = []
-    for st in stretches:
-        arch = (st.arc_type or "NONE").strip().upper()
-        if arch in _TRIVIAL_ARCHETYPES:
-            continue
-        if not st.is_process_bearing:
-            continue
-        if is_deterministic_fallback_card(st):
-            continue
-        if not (st.slot_rupture.strip() or st.slot_operator.strip()):
-            continue
-        non_routine.append(st)
-
+    """Trigger 3: ``SURFACE3_RECURRENCE_UPGRADE`` (>= 3 coherent sessions in same tree or (arc, mech))."""
+    non_routine = [
+        st for st in stretches
+        if (st.arc_type or "NONE").strip().upper() not in _TRIVIAL_ARCHETYPES
+        and st.is_process_bearing
+        and not is_deterministic_fallback_card(st)
+        and not has_degenerate_structure_card(st)
+        and bool(st.slot_rupture.strip())
+        and bool(st.slot_operator.strip())
+    ]
     if len(non_routine) < 3:
         return []
-
-    st_epochs = {
-        st.stretch_id: (_parse_epoch(st.known_at) or _parse_epoch(st.occurred_end) or 0.0)
-        for st in non_routine
-    }
+    st_epochs = {st.stretch_id: (_parse_epoch(st.known_at) or _parse_epoch(st.occurred_end) or 0.0) for st in non_routine}
     ref_ep = as_of_ep if as_of_ep is not None else max(st_epochs.values(), default=0.0)
     recency_floor = ref_ep - recency_window_days * 86400.0 if ref_ep > 0.0 else 0.0
+    sim_mat, centered = _compute_slot_sim_matrix(non_routine, encode_fn)
+    disp_scale = _adaptive_disp_scale(sim_mat, list(range(len(non_routine)))) if centered else 1.0
+    idx_of = {st.stretch_id: i for i, st in enumerate(non_routine)}
+    tree_ids = {t.tree_id for t in project_forest.trees} if project_forest is not None else set()
 
-    # Group by (tree_id, primary_mech_tag) and by (arc_type, primary_mech_tag)
     groups: dict[tuple[str, str], list[Stretch]] = defaultdict(list)
     for st in non_routine:
         mech_tag = st.operator_tags[0] if st.operator_tags else st.arc_type
-        trees = _stretch_anchor_trees(st, project_forest)
-        for tid in trees:
+        for tid in _stretch_anchor_trees(st, project_forest):
             groups[(tid, mech_tag)].append(st)
         groups[(st.arc_type, mech_tag)].append(st)
 
     candidates: list[InspirationCandidate] = []
     seen_member_sets: set[tuple[str, ...]] = set()
-
     for (group_key, mech_tag), members in sorted(groups.items()):
-        # Order chronologically
         ordered = sorted(members, key=lambda s: (st_epochs[s.stretch_id], s.stretch_id))
-        sess_set: set[str] = set()
-        for s in ordered:
-            for mid in s.member_sb_ids:
-                blk = store.block_by_id.get(mid)
-                if blk is not None and blk.session_id:
-                    sess_set.add(blk.session_id)
-        if len(sess_set) < 3:
+        is_tree_group = group_key in tree_ids
+        picked_res = _pick_coherent_cohort(
+            ordered, st_epochs, idx_of, sim_mat, is_tree_group=is_tree_group,
+            centered=centered, ref_ep=ref_ep, recency_floor=recency_floor, disp_scale=disp_scale,
+        )
+        if picked_res is None:
             continue
-
-        latest_ep = max(st_epochs[s.stretch_id] for s in ordered)
-        if ref_ep > 0.0 and latest_ep > 0.0 and latest_ep < recency_floor:
-            continue
-
-        # Select representative stretches (earliest 2 distinct sessions + latest distinct session, up to 5)
-        picked: list[Stretch] = []
-        picked_sessions: set[str] = set()
-        for s in ordered:
-            s_sess = set(s.session_ids)
-            if s_sess - picked_sessions:
-                picked.append(s)
-                picked_sessions.update(s_sess)
-            if len(picked) >= 3:
-                break
-        if ordered[-1] not in picked:
-            picked.append(ordered[-1])
-        if len(picked) < 3:
-            for s in ordered:
-                if s not in picked:
-                    picked.append(s)
-                if len(picked) >= 3:
-                    break
-
+        picked, mean_sim, coh_sessions = picked_res
         mkey = tuple(sorted(s.stretch_id for s in picked))
         if mkey in seen_member_sets:
             continue
         seen_member_sets.add(mkey)
-
         support_ids = tuple(dict.fromkeys(mid for s in picked for mid in s.member_sb_ids))
-        anchor_trees: list[str] = []
-        if project_forest is not None and any(t.tree_id == group_key for t in project_forest.trees):
-            anchor_trees.append(group_key)
+        anchor_trees = [group_key] if is_tree_group else []
         for s in picked:
             for tid in _stretch_anchor_trees(s, project_forest):
                 if tid not in anchor_trees:
                     anchor_trees.append(tid)
-
-        is_tree_group = group_key in anchor_trees
-        priority = 0.78 + 0.04 * min(len(sess_set), 6) + (0.06 if is_tree_group else 0.0)
+        priority = 0.55 + 0.30 * max(0.0, min(1.0, mean_sim)) + (0.05 if is_tree_group else 0.0)
         candidates.append(
             InspirationCandidate(
-                trigger_kind=TRIGGER_SURFACE3_RECURRENCE,
-                support_sb_ids=support_ids,
-                stretches=tuple(picked),
-                anchor_tree_ids=tuple(anchor_trees),
-                tree_id_or_archetype=group_key,
-                primary_mech_tag=mech_tag,
-                priority_score=round(priority, 4),
+                trigger_kind=TRIGGER_SURFACE3_RECURRENCE, support_sb_ids=support_ids,
+                stretches=tuple(picked), anchor_tree_ids=tuple(anchor_trees),
+                tree_id_or_archetype=group_key, primary_mech_tag=mech_tag, priority_score=round(priority, 4),
                 metadata={
-                    "group_key": group_key,
-                    "primary_mech_tag": mech_tag,
-                    "distinct_session_count": len(sess_set),
-                    "total_group_stretches": len(ordered),
-                    "is_tree_group": is_tree_group,
+                    "group_key": group_key, "primary_mech_tag": mech_tag,
+                    "distinct_session_count": coh_sessions, "total_group_stretches": len(ordered),
+                    "coherent_mean_sim": round(mean_sim, 4), "is_tree_group": is_tree_group,
                 },
             )
         )
-
     candidates.sort(key=lambda c: (-c.priority_score, c.tree_id_or_archetype, c.primary_mech_tag))
     return candidates
+
+
+def _clip_prompt_text(text: str, limit: int = 240) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
 
 
 def _build_interpreter_prompt(
@@ -1154,19 +1150,18 @@ def _build_interpreter_prompt(
     *,
     store: TrueSpanStore,
 ) -> tuple[str, int]:
-    """Build egress-scrubbed interpreter prompt for a bounded candidate batch.
-
-    Returns ``(scrubbed_prompt, leak_count_after_scrub)``.
-    """
+    """Build egress-scrubbed bounded interpreter prompt for a candidate batch."""
     lines = [
         "你是慢路径主动灵感解释器。请基于以下通过四道硬门禁的结构候选，为每条候选判断是否有足够信息量生成可证伪、非空洞的主动探讨提示。",
         "",
         "## 严格输出规范（宁缺毋滥）",
-        "1. 若候选仅为泛泛的常规流程或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）。",
-        "2. `PREFIX_HAZARD_CHECK`：基于历史段 `O_hist / T_hist` 针对当前前沿 `P_cur -> R_cur` 写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
-        "3. `CROSS_DOMAIN_BRIDGE`：简明点出跨项目结构同构或延迟根因合龙点，给出 1 句探讨性对照核查。",
-        "4. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
-        "5. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
+        "1. 若候选仅为泛泛的常规流程、同项目顺延续做或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）；严禁把未证实落地的改动或草稿写成既成事实。",
+        "2. **反事实增量铁律**：做严格反事实核对——若删去历史段（或段 A），当前段（或段 B）自身已包含全部核查步骤与结论（零净增量“事后诸葛亮”），必须判 `REJECT`。",
+        "3. **具体靶点铁律**：严禁输出无具体落脚点的泛泛清单（如“排查其余入口/其他模块”）；若两段均已彻底结案且无明确在研载体或未闭合风险，必须判 `REJECT`。",
+        "4. `PREFIX_HAZARD_CHECK`：仅当历史段 `O_hist` 提供了当前前沿 `P_cur -> R_cur` 尚未想到的增量核查抓手时，写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
+        "5. `CROSS_DOMAIN_BRIDGE`：仅针对仍存在在研延伸或未闭合风险的跨领域结构同构给出 1 句具体对照核查。",
+        "6. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
+        "7. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
         "",
         '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"UNKNOWN"|"REJECT","content":"...","reason":"1句依据"}]`',
         "",
@@ -1176,38 +1171,24 @@ def _build_interpreter_prompt(
         lines.append(f"### {cid} | trigger_kind={cand.trigger_kind}")
         if cand.trigger_kind == TRIGGER_PREFIX_HAZARD and len(cand.stretches) >= 2:
             sc, sh = cand.stretches[0], cand.stretches[1]
-            lines.extend(
-                [
-                    f"[当前前沿段] 摘要: {sc.stretch_summary or _stretch_effective_rupture_text(sc, store)}",
-                    f"  预期P: {sc.slot_expectation} | 偏差R: {sc.slot_rupture} | 现处置: {sc.slot_operator}",
-                    f"[历史已收口段] 摘要: {sh.stretch_summary}",
-                    f"  预期P: {sh.slot_expectation} | 偏差R: {sh.slot_rupture} | 诊断: {sh.slot_diagnosis} | 处置O: {sh.slot_operator}",
-                ]
-            )
+            lines.extend([
+                f"[当前前沿段] 摘要: {_clip_prompt_text(sc.stretch_summary or _stretch_effective_rupture_text(sc, store))}",
+                f"  预期P: {_clip_prompt_text(sc.slot_expectation, 140)} | 偏差R: {_clip_prompt_text(sc.slot_rupture, 140)} | 现处置: {_clip_prompt_text(sc.slot_operator, 140)}",
+                f"[历史已收口段] 摘要: {_clip_prompt_text(sh.stretch_summary)}",
+                f"  预期P: {_clip_prompt_text(sh.slot_expectation, 140)} | 偏差R: {_clip_prompt_text(sh.slot_rupture, 140)} | 诊断: {_clip_prompt_text(sh.slot_diagnosis, 140)} | 处置O: {_clip_prompt_text(sh.slot_operator, 140)}",
+            ])
         elif cand.trigger_kind == TRIGGER_CROSS_DOMAIN and len(cand.stretches) >= 2:
             sa, sb = cand.stretches[0], cand.stretches[1]
-            lines.extend(
-                [
-                    f"[关联类型] {cand.metadata.get('link_kind', '')} | 依据: {cand.metadata.get('rationale', '')}",
-                    f"[段A] 摘要: {sa.stretch_summary} | R: {sa.slot_rupture} | O: {sa.slot_operator}",
-                    f"[段B] 摘要: {sb.stretch_summary} | R: {sb.slot_rupture} | O: {sb.slot_operator}",
-                ]
-            )
+            lines.extend([
+                f"[关联类型] {cand.metadata.get('link_kind', '')} | 依据: {_clip_prompt_text(str(cand.metadata.get('rationale', '')), 180)}",
+                f"[段A] 摘要: {_clip_prompt_text(sa.stretch_summary)} | R: {_clip_prompt_text(sa.slot_rupture, 140)} | O: {_clip_prompt_text(sa.slot_operator, 140)}",
+                f"[段B] 摘要: {_clip_prompt_text(sb.stretch_summary)} | R: {_clip_prompt_text(sb.slot_rupture, 140)} | O: {_clip_prompt_text(sb.slot_operator, 140)}",
+            ])
         else:
-            lines.append(
-                f"[复现同群] group={cand.tree_id_or_archetype} | mech={cand.primary_mech_tag} | "
-                f"sessions={cand.metadata.get('distinct_session_count', 0)}"
-            )
+            lines.append(f"[复现同群] group={cand.tree_id_or_archetype} | mech={cand.primary_mech_tag} | sessions={cand.metadata.get('distinct_session_count', 0)}")
             for idx, st in enumerate(cand.stretches[:4], start=1):
-                lines.append(
-                    f"  [复现实例{idx}] 摘要: {st.stretch_summary} | R: {st.slot_rupture} | O: {st.slot_operator}"
-                )
-
-    raw_prompt = "\n".join(lines)
-    scrubbed = scrub_egress_text(
-        raw_prompt, trust_zone="cloud", redact_credentials=True, redact_pii=True
-    )
-    scrubbed = redact_pii_text(redact_secrets(scrubbed))
+                lines.append(f"  [复现实例{idx}] 摘要: {_clip_prompt_text(st.stretch_summary, 200)} | R: {_clip_prompt_text(st.slot_rupture, 120)} | O: {_clip_prompt_text(st.slot_operator, 120)}")
+    scrubbed = redact_pii_text(redact_secrets(scrub_egress_text("\n".join(lines), trust_zone="cloud", redact_credentials=True, redact_pii=True)))
     leaks = int(contains_secret(scrubbed)) + len(extract_pii_matches(scrubbed))
     return scrubbed, leaks
 
@@ -1300,8 +1281,9 @@ def discover_sleep_inspirations(
     ttl_days: int = DEFAULT_INSPIRATION_TTL_DAYS,
     recency_window_days: float = 21.0,
     min_rupture_cos: float = 0.40,
-    min_analogy_conf: float = 0.82,
-    min_bridge_conf: float = 0.80,
+    min_analogy_conf: float = 0.72,
+    min_bridge_conf: float = 0.75,
+    include_same_domain_bridges: bool = False,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     revalidation_lock: threading.RLock | threading.Lock | None = None,
     live_store_fn: Callable[[], TrueSpanStore] | None = None,
@@ -1406,6 +1388,7 @@ def discover_sleep_inspirations(
         project_forest=project_forest,
         min_analogy_conf=min_analogy_conf,
         min_bridge_conf=min_bridge_conf,
+        include_same_domain_bridges=include_same_domain_bridges,
     )
     cands_recur = _discover_recurrence_upgrade_candidates(
         store,
@@ -1413,6 +1396,7 @@ def discover_sleep_inspirations(
         project_forest=project_forest,
         as_of_ep=as_of_ep,
         recency_window_days=recency_window_days,
+        encode_fn=encode_fn,
     )
     raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
 

@@ -1348,6 +1348,7 @@ def build_stretch_extraction_prompt(
         "   - `slot_operator`：最终落地的结构性修补算子或边界重算规约。",
         "   - **绝对脱域禁词铁律**：四个槽位中只允许使用抽象角色变量（如“主链路、表层探针、真实状态、守卫门禁、下游消费端、独立回执、外部对照、刚性约束、使能前提、跨层外推、异构备份、目标组件、业务对象”），**严禁出现任何具体业务名词、领域实体、文件名/代码标识符、数字或日期**，尤其严禁出现每段列出的 `forbidden_terms`！",
         "   - **反套话铁律**：严禁对不同经历段复用相同的固定模板句式（如反复套用同一开头或结尾），每段的四槽位必须精准刻画该段独有的因果失真与修补机制。",
+        "   - **事实保真与禁止脑补铁律**：`slot_diagnosis` 与 `slot_operator` 必须严格忠实于输入步骤中**已实际发生、已验证或已落地执行**的排查与修补，严禁把未证实的请求、半途中断的测试或理想化口号脑补成“已落地门禁/已收口”；若全段尚无明确闭环或仅停留在待验证提问，必须标为 `ROUTINE_LINEAR`，或在 `slot_operator` 如实写明“尚未闭环、停留在待验证阶段”。",
         "",
         '仅输出严格 JSON 数组：`[{"stretch_id":"S1","stretch_summary":"...","arc_type":"...","operator_tags":["..."],"slot_expectation":"...","slot_rupture":"...","slot_diagnosis":"...","slot_operator":"..."}]`',
         "",
@@ -1520,6 +1521,39 @@ def _match_offline_operators(joined: str) -> tuple[list[str], str] | None:
     return matched_ops, arc
 
 
+_PLACEHOLDER_TOKENS: tuple[str, ...] = ("定量阈值", "目标组件", "目标对象")
+_DEGENERATE_SHELL_RE = re.compile(
+    r"(?:```|(?:^|\s)#{1,6}\s|\|[\s:-]{2,}\||\[[^\]]{1,60}\]\(|\]\([^\)]*$|"
+    r"</?mr_mem_[a-z_]+|TEST\s+RESULTS|\bYou are\s)",
+    re.IGNORECASE,
+)
+
+
+def is_degenerate_structure_slot(text: str) -> bool:
+    """True if a 4-slot string is markdown/shell noise or placeholder-saturated boilerplate."""
+    s = (text or "").strip()
+    if not s or _DEGENERATE_SHELL_RE.search(s):
+        return True
+    ph_hits = sum(s.count(tok) for tok in _PLACEHOLDER_TOKENS)
+    if ph_hits >= 3:
+        return True
+    if ph_hits >= 1:
+        rem = s
+        for tok in _PLACEHOLDER_TOKENS:
+            rem = rem.replace(tok, "")
+        rem_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", rem))
+        if (ph_hits >= 2 and rem_chars < 6) or rem_chars < 4:
+            return True
+    return False
+
+
+def has_degenerate_structure_card(st: Stretch) -> bool:
+    """True if a process-bearing stretch holds placeholder-saturated or shell-noise core slots."""
+    return is_degenerate_structure_slot(st.slot_rupture) or is_degenerate_structure_slot(
+        st.slot_operator
+    )
+
+
 def _offline_structural_card(
     store: TrueSpanStore,
     st: Stretch,
@@ -1543,7 +1577,11 @@ def _offline_structural_card(
     if not joined or not _CJK_PROCESS_CUE_RE.search(joined):
         return _deterministic_fallback_card(store, st, banned_terms)
     matched = _match_offline_operators(joined)
-    clauses = [c.strip() for c in re.split(r"[。；;！!？?\n|]+", joined) if len(c.strip()) >= 12]
+    clauses = [
+        c.strip()
+        for c in re.split(r"[。；;！!？?\n|]+", joined)
+        if len(c.strip()) >= 12 and not _DEGENERATE_SHELL_RE.search(c.strip())
+    ]
     if matched is None or len(clauses) < 2:
         return _deterministic_fallback_card(store, st, banned_terms)
     matched_ops, arc = matched
@@ -1582,6 +1620,8 @@ def _offline_structural_card(
         lint_structure_card(clean_card, banned_terms)
         or len(clean_card.slot_rupture.strip()) < 10
         or len(clean_card.slot_operator.strip()) < 10
+        or is_degenerate_structure_slot(clean_card.slot_rupture)
+        or is_degenerate_structure_slot(clean_card.slot_operator)
     ):
         return _deterministic_fallback_card(store, st, banned_terms)
     return clean_card
@@ -1762,6 +1802,19 @@ def extract_stretch_cards(
 # ==============================================================================
 
 
+def _adaptive_disp_scale(sim_mat: np.ndarray, idx: Sequence[int], ref_std: float = 0.14) -> float:
+    """Scale raw cosine thresholds proportionally for low-dispersion sparse/n-gram encoders.
+
+    Dense semantic encoders (off-diagonal std >= 0.14) and small test pools (< 10) keep 1.0.
+    """
+    if len(idx) < 10:
+        return 1.0
+    sub = sim_mat[np.ix_(idx, idx)]
+    iu = np.triu_indices(len(idx), k=1)
+    sd = float(np.std(sub[iu]))
+    return max(0.25, min(1.0, sd / ref_std)) if sd > 1e-6 else 1.0
+
+
 def _center_and_normalize(
     vecs: np.ndarray,
     *,
@@ -1845,6 +1898,7 @@ def prescreen_stretch_pairs(
     max_bridge_pairs: int = 18,
     max_total_pairs: int = 50,
     max_per_stretch: int = 5,
+    min_bridge_gap_hours: float = 48.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """v4.3.1 Dual-Lane Vector-First Pre-Screening (0 LLM calls, strictly `<= 50` pairs budget).
 
@@ -1896,10 +1950,11 @@ def prescreen_stretch_pairs(
         shrink_alpha=1.0 if eff_matter_mean is not None else 0.0,
     )
 
-    # Shrinkage-stabilized slot centering over REAL (non-fallback) cards so legacy placeholder
-    # boilerplate cards cannot hijack the 4-slot centroid or flood Lane 1 with cos=1.0 clones.
+    # Shrinkage-stabilized slot centering over REAL (non-fallback, non-degenerate) cards so
+    # boilerplate or placeholder-saturated cards cannot hijack the centroid or flood Lane 1/2.
     is_fallback = [is_deterministic_fallback_card(s) for s in eligible]
-    real_idx = [i for i, fb in enumerate(is_fallback) if not fb]
+    is_degenerate = [is_fallback[i] or has_degenerate_structure_card(s) for i, s in enumerate(eligible)]
+    real_idx = [i for i, deg in enumerate(is_degenerate) if not deg]
     n_slot_base = len(real_idx) if len(real_idx) >= 2 else n_elig
     slot_alpha = min(1.0, max(0.0, (n_slot_base - 10) / 20.0))
     raw_exp = encode_fn([s.slot_expectation for s in eligible])
@@ -1951,14 +2006,23 @@ def prescreen_stretch_pairs(
     op_to_exp_sim = (v_op_sh @ v_exp_sh.T).astype(np.float32)
 
     # Respect caller negative overrides (e.g. unit tests forcing submission), else smooth floor
+    # calibrated to encoder dispersion so sparse n-gram encoders do not suffer 0-recall blackout
+    # on clean non-template semantic cards while dense neural encoders keep exact 1.0 thresholds.
+    scale_r = _adaptive_disp_scale(rup_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_o = _adaptive_disp_scale(op_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_m = _adaptive_disp_scale(m_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_iso = min(scale_r, scale_o)
+    eff_matter_max = matter_analogy_max_cos * scale_m
+    eff_bridge_cont_min = 0.25 * scale_m
+    eff_bridge_mc_min = 0.45 * scale_m
     if rupture_min_cos < 0.0 or operator_min_cos < 0.0:
         eff_an_rup = rupture_min_cos
         eff_an_op = operator_min_cos
         eff_iso_floor = min(rupture_min_cos, operator_min_cos)
     else:
-        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * rupture_min_cos
-        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * operator_min_cos
-        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * 0.22
+        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * (rupture_min_cos * scale_r)
+        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * (operator_min_cos * scale_o)
+        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * (0.22 * scale_iso)
 
     # Bounded 2-hop local causal neighborhood over `after + updates` (prevents O(N) global
     # giant-component percolation across multi-month stores while still blocking 1- and 2-hop chains).
@@ -2067,7 +2131,8 @@ def prescreen_stretch_pairs(
                 and not stretch_ws_prefixes[i].isdisjoint(stretch_ws_prefixes[j])
             )
 
-            if mc < matter_analogy_max_cos and not is_fallback[i] and not is_fallback[j]:
+            is_same_domain = (mc >= eff_matter_max) or (scale_m < 0.7 and idf_ov >= 0.10)
+            if not is_same_domain and not is_degenerate[i] and not is_degenerate[j]:
                 # Suppress same-project/same-day incident echoes in SURFACE2_ANALOGY so genuinely
                 # cross-domain structural isomorphisms win the top frontier slots.
                 if time_gap_sec < 7200.0 and (same_ws or idf_ov >= 0.08):
@@ -2077,13 +2142,13 @@ def prescreen_stretch_pairs(
                     filtered_analogy_same_domain += 1
                     continue
 
-                eff_mech_bonus = 0.06 if slot_alpha >= 0.5 else 0.35
+                eff_mech_bonus = (0.06 * scale_iso) if slot_alpha >= 0.5 else 0.35
                 score_iso = max(
                     min(rc, oc),
                     0.45 * rc + 0.55 * oc + eff_mech_bonus * mech_overlap,
                 )
                 # On centered multi-session stores (slot_alpha >= 0.5), require BOTH rupture & operator
-                # to clear floor and cap tag tie-breaker at 0.06 so cross-rule dual-slot analogies compete fairly.
+                # to clear floor and cap tag tie-breaker so cross-rule dual-slot analogies compete fairly.
                 slot_ok = (
                     (rc >= eff_an_rup and oc >= eff_an_op)
                     if slot_alpha >= 0.5
@@ -2108,10 +2173,21 @@ def prescreen_stretch_pairs(
                             "diagnosis_cos": round(dc, 4),
                             "idf_overlap": round(idf_ov, 4),
                             "tag_overlap": tag_ov,
-                            "score": round(domain_factor * (score_iso + 0.02 * max(0, tag_ov - 1)), 4),
+                            "score": round(domain_factor * (score_iso + 0.02 * scale_iso * max(0, tag_ov - 1)), 4),
                         }
                     )
-            elif mc <= matter_bridge_max_cos:
+            elif (
+                is_same_domain
+                and mc <= matter_bridge_max_cos
+                and not is_fallback[i]
+                and not is_fallback[j]
+            ):
+                if (
+                    n_elig >= 8
+                    and min_bridge_gap_hours > 0.0
+                    and time_gap_sec < min_bridge_gap_hours * 3600.0
+                ):
+                    continue
                 if ti <= tj:
                     early_idx, late_idx = i, j
                 else:
@@ -2121,7 +2197,7 @@ def prescreen_stretch_pairs(
                     float(rup_sim[early_idx, late_idx]),
                     float(m_sim[early_idx, late_idx]),
                 )
-                if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
+                if cont_sim >= eff_bridge_cont_min and (idf_ov >= 0.05 or mc >= eff_bridge_mc_min):
                     # Skip near-verbatim duplicate recaps (e.g. adjacent wake-* status clones)
                     # and gently discount high-overlap recaps so genuine multi-day evolutions win.
                     if mc >= 0.94:
@@ -2214,10 +2290,10 @@ def build_pairwise_verification_prompt(batch_pairs: Sequence[dict[str, Any]]) ->
         "## 裁决标准（宁缺毋滥）",
         "1. 当 `candidate_kind = SURFACE2_ANALOGY`（跨域结构同构）：",
         "   - 仅当 A 与 B 属于**不同具体事项/领域**，且两者在“预期与表层探针如何掩盖真相（Expectation + Rupture）”以及“如何核验并落地结构修补（Diagnosis + Operator）”上存在**清晰、非平庸的因果关系同构**时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，必须判 `REJECT`。",
+        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，或某侧槽位疑为脑补未落地口号而与摘要事实不符，必须判 `REJECT`。",
         "2. 当 `candidate_kind = CROSS_SESSION_BRIDGE`（同域跨场断链桥接）：",
-        "   - 仅当 A 与 B 跨越不同会话且确实在**连续推进、排查、回滚或演化同一个底层系统/问题/标的**（属于同一条长期演进脉络却缺失显式连边）时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是同属一个大技术栈或泛行业话题、但并非同一具体问题的因果延续，必须判 `REJECT`。",
+        "   - 仅当 A 与 B 跨越不同会话且存在明确的多日延迟根因合龙、同类缺陷复发回溯或跨阶段架构演化因果链（而非隔日顺延推进常规工单）时，判 `ACCEPT`（confidence >= 0.72）。",
+        "   - 若只是同属一个技术栈、常规隔日续做或并非同一具体根因链的延续，必须判 `REJECT`。",
         "",
         '仅输出严格 JSON 数组：`[{"pair_id":"P1","verdict":"ACCEPT"|"REJECT","confidence":0.88,"slot_alignment":{"expectation":"...","rupture":"...","diagnosis":"...","operator":"..."},"rationale":"1句简明依据"}]`',
         "",
@@ -2363,15 +2439,18 @@ def consolidate_sleep_stretches(
                     )
                     if ok:
                         dk = _max_iso([sa.known_at, sb.known_at])
+                        raw_conf = (
+                            0.5 * (cand["rupture_cos"] + cand["operator_cos"])
+                            if cand["link_kind"] == "SURFACE2_ANALOGY"
+                            else float(cand.get("score", 0.0))
+                        )
                         new_links.append(
                             StretchLink(
                                 link_id=f"SL_{cand['pair_sha256'][:12]}",
                                 stretch_a_id=sa.stretch_id,
                                 stretch_b_id=sb.stretch_id,
                                 link_kind=cand["link_kind"],
-                                confidence=round(
-                                    min(0.99, 0.5 * (cand["rupture_cos"] + cand["operator_cos"])), 4
-                                ),
+                                confidence=round(min(0.99, max(0.0, raw_conf)), 4),
                                 slot_alignment={
                                     "rupture_cos": cand["rupture_cos"],
                                     "operator_cos": cand["operator_cos"],
