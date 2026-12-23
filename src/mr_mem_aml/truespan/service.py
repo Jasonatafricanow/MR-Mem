@@ -97,6 +97,7 @@ from mr_mem_aml.truespan.service_guards import (
     execute_dismiss_inspiration,
     execute_prepare_turn_context,
     execute_release_inspiration,
+    execute_reopen_inspiration_rejection,
     execute_reserve_inspiration,
     extract_inspiration_settlement_ids,
     filter_store_by_scope,
@@ -145,6 +146,7 @@ class TrueSpanV41Service:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         canonical_facets: Sequence[str] = (),
         max_open_frontier_spans: int = 12,
@@ -221,14 +223,24 @@ class TrueSpanV41Service:
             self.sleep_llm_model = (
                 (sleep_llm_model or "custom-sleep-llm") if sleep_llm_fn is not None else None
             )
-        if span_dedup_enabled is None:
-            self.span_dedup_enabled: bool = parse_env_bool(
+        self.offline_structural_sleep: bool = (
+            bool(offline_structural_sleep)
+            if offline_structural_sleep is not None
+            else parse_env_bool(
+                os.environ.get("MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP"),
+                default=False,
+                name="MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP",
+            )
+        )
+        self.span_dedup_enabled: bool = (
+            bool(span_dedup_enabled)
+            if span_dedup_enabled is not None
+            else parse_env_bool(
                 os.environ.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
                 default=True,
                 name="MR_MEM_TRUESPAN_SPAN_DEDUP",
             )
-        else:
-            self.span_dedup_enabled = bool(span_dedup_enabled)
+        )
         if decision_filter is _UNSET_DECISION_FILTER:
             self.decision_filter: GeminiDecisionFilter | None = GeminiDecisionFilter.from_env(
                 privacy=self.privacy
@@ -339,6 +351,11 @@ class TrueSpanV41Service:
             return self.repo.read_scope_index(conn)
         finally:
             conn.close()
+
+    def _default_tree_profile_mode(self, scope: str | None = None) -> str:
+        sc = (scope or "").strip().lower()
+        is_work = sc.startswith("work:") or self.runtime.compile_profile == "work" or self.default_compile_profile == "work"
+        return "work" if is_work else "companion"
 
     def _collect_open_frontier_ids_locked(self) -> set[str]:
         out: set[str] = set()
@@ -490,11 +507,11 @@ class TrueSpanV41Service:
                 )
 
             cache_key = (
-                mode,
-                clean_scope or "*",
-                clean_user if enforce_user else "*",
+                mode, clean_scope or "*", clean_user if enforce_user else "*",
                 bool(stretches or stretch_links),
             )
+            if not is_filtered and self.sqlite_path.exists() and self.get_project_tree_store().is_rebuild_in_progress():
+                self._tree_full_rebuild_needed = True
             cached = self._tree_forest_cache.get(cache_key)
             if cached is not None and not self._tree_full_rebuild_needed:
                 cached_gen, cached_forest = cached
@@ -568,24 +585,19 @@ class TrueSpanV41Service:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         audit_ledger: AuditLedger | None = None,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
     ) -> TrueSpanV41Service:
         opts = TrueSpanRuntimeOptions.from_env(
-            env,
-            data_dir=data_dir,
-            compile_profile=compile_profile,
-            scope_compile_profiles=scope_compile_profiles,
-            encode_fn=encode_fn,
-            compile_fn=compile_fn,
-            add_fallback_mode=add_fallback_mode,
-            sleep_llm_fn=sleep_llm_fn,
-            sleep_llm_model=sleep_llm_model,
-            span_dedup_enabled=span_dedup_enabled,
-            privacy=privacy,
-            decision_filter=decision_filter,
+            env, data_dir=data_dir, compile_profile=compile_profile,
+            scope_compile_profiles=scope_compile_profiles, encode_fn=encode_fn,
+            compile_fn=compile_fn, add_fallback_mode=add_fallback_mode,
+            sleep_llm_fn=sleep_llm_fn, sleep_llm_model=sleep_llm_model,
+            offline_structural_sleep=offline_structural_sleep,
+            span_dedup_enabled=span_dedup_enabled, privacy=privacy, decision_filter=decision_filter,
         )
         db_path = opts.sqlite_path or (opts.data_dir / "truespan_v41.sqlite")
         return cls(
@@ -807,20 +819,22 @@ class TrueSpanV41Service:
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         with self._compile_lock, self._state_lock:
             res = purge_truespan_store(
-                self.repo,
-                self.runtime,
-                user_id=uid,
-                scope=payload.get("scope"),
-                session_id=payload.get("session_id"),
-                msg_ids=payload.get("msg_ids"),
+                self.repo, self.runtime, user_id=uid, scope=payload.get("scope"),
+                session_id=payload.get("session_id"), msg_ids=payload.get("msg_ids"),
                 span_ids=payload.get("span_ids"),
-                strict_retract_contaminated_sb=bool(
-                    payload.get("strict_retract_contaminated_sb", True)
-                ),
+                strict_retract_contaminated_sb=bool(payload.get("strict_retract_contaminated_sb", True)),
                 tenant_isolation=self.tenant_isolation,
             )
             self._invalidate_span_dedup_index_locked()
             self.bump_tree_gen(force_full_invalidate=True)
+            if payload.get("include_invalidation_receipt") or any(
+                int(res.get(k, 0)) for k in ("purged_tree_bindings", "purged_tree_nodes", "dirtied_tree_nodes", "purged_tree_sops", "purged_inspirations")
+            ):
+                res["invalidation_receipt"] = {
+                    "purged_sbs": int(res.get("purged_sbs", 0)), "trimmed_sbs": int(res.get("trimmed_sbs", 0)),
+                    "dirtied_tree_nodes": int(res.get("dirtied_tree_nodes", 0)), "purged_tree_sops": int(res.get("purged_tree_sops", 0)),
+                    "invalidated_inspirations": int(res.get("purged_inspirations", 0)),
+                }
             return res
 
     @staticmethod
@@ -859,13 +873,18 @@ class TrueSpanV41Service:
         return execute_release_inspiration(self, payload, enforced_read_tier=enforced_read_tier)
 
     def dismiss_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED and record root sig."""
+        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED (broad or narrow)."""
         return execute_dismiss_inspiration(self, payload, enforced_read_tier=enforced_read_tier)
+
+    def reopen_inspiration_rejection(
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/reopen: lift a narrow derivation rejection preserving audit."""
+        return execute_reopen_inspiration_rejection(
+            self, payload, enforced_read_tier=enforced_read_tier
+        )
 
     def _consolidate_phase1_unlocked(
         self,
@@ -982,26 +1001,31 @@ class TrueSpanV41Service:
                     stretch_links=lk_list or None,
                     persist=(not is_filtered_sop),
                 )
+                live_sop_sb_ids = self._live_sop_sb_ids_locked() if (not is_filtered_sop and eff_as_of is None) else None
                 body["tree_sop_report"] = induce_tree_sops_offline(
-                    tree_forest,
-                    self.get_project_tree_store(),
+                    tree_forest, self.get_project_tree_store(),
                     known_at=eff_as_of or _utc_now_iso(),
+                    live_sb_ids=live_sop_sb_ids, store=self.runtime.store,
                 )
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
             if discover_insp:
                 body["inspiration_report"] = self._run_incremental_inspiration_discovery_unlocked(
                     mode=insp_mode_raw,
-                    as_of=(
-                        str(explicit_as_of).strip()
-                        if isinstance(explicit_as_of, str) and explicit_as_of.strip()
-                        else None
-                    ),
-                    now=req.get("now"),
-                    explicit_user_id=explicit_user_id,
-                    scope=req_scope,
+                    as_of=(str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None),
+                    now=req.get("now"), explicit_user_id=explicit_user_id, scope=req_scope,
+                    offline_structural=(bool(req["offline_structural_sleep"]) if req.get("offline_structural_sleep") is not None else self.offline_structural_sleep),
                 )
             return body
+
+    def _live_sop_sb_ids_locked(self) -> set[str]:
+        with self._state_lock:
+            st = self.runtime.store
+            sealed = st.sealed_span_ids
+            return {
+                b.global_id for b in st.blocks
+                if b.lifecycle == "active" and not b.forgets and not (b.spans and all(s in sealed for s in b.spans))
+            }
 
     def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """POST /v1/memory/sleep/prepare: agent-driven pull packet for sleep curation (0 LLM)."""
@@ -1016,15 +1040,12 @@ class TrueSpanV41Service:
         return _sleep_commit(self, payload)
 
     def _run_incremental_inspiration_discovery_unlocked(
-        self,
-        *,
-        mode: str,
-        as_of: str | None = None,
-        now: Any = None,
-        explicit_user_id: str | None = None,
-        scope: str | None = None,
+        self, *, mode: str, as_of: str | None = None, now: Any = None,
+        explicit_user_id: str | None = None, scope: str | None = None,
+        offline_structural: bool | None = None,
     ) -> dict[str, Any]:
         """Watermark-gated sleep inspiration discovery with unlocked LLM I/O and optimistic H1 commit."""
+        eff_offline = self.offline_structural_sleep if offline_structural is None else bool(offline_structural)
         eff_now = now if now is not None else datetime.now(UTC)
         as_of_ep = _parse_iso_epoch(as_of)
 
@@ -1146,12 +1167,12 @@ class TrueSpanV41Service:
 
         built = [
             st
-            for st in build_stretches_from_store(store_snap, as_of=as_of)
-            if st.member_sb_ids
-            and all(
-                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
-                for mid in st.member_sb_ids
+            for st in build_stretches_from_store(
+                store_snap, as_of=as_of,
+                stage_d_directed_edges=getattr(self.runtime, "_cached_stage_d_directed_edges", None) or None,
             )
+            if st.member_sb_ids
+            and all(_is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0] for mid in st.member_sb_ids)
         ]
         fresh = [
             st
@@ -1167,29 +1188,19 @@ class TrueSpanV41Service:
                 try:
                     extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)
                 except Exception as exc:  # noqa: BLE001 — fail-soft to deterministic cards
-                    log.warning(
-                        "sleep extract_stretch_cards LLM failed; falling back to deterministic: %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
-                    extract_stretch_cards(store_snap, fresh, llm_fn=None)
+                    log.warning("sleep extract_stretch_cards LLM failed; falling back to deterministic: %s", sanitize_log_text(str(exc), limit=200))
+                    extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=eff_offline)
             else:
-                extract_stretch_cards(store_snap, fresh, llm_fn=None)
+                extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=eff_offline)
         upgraded_fallback: list[Any] = []
-        if self.sleep_llm_fn is not None:
-            fb_candidates = [
-                st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)
-            ][:36]
+        if self.sleep_llm_fn is not None or eff_offline:
+            fb_candidates = [st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)][:36]
             if fb_candidates:
                 try:
-                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn)
-                    upgraded_fallback = [
-                        st for st in fb_candidates if not is_deterministic_fallback_card(st)
-                    ]
+                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn, offline_structural=(self.sleep_llm_fn is None and eff_offline))
+                    upgraded_fallback = [st for st in fb_candidates if not is_deterministic_fallback_card(st)]
                 except Exception as exc:  # noqa: BLE001 — fail-soft on legacy card upgrade
-                    log.warning(
-                        "sleep fallback-card re-extraction failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
+                    log.warning("sleep fallback-card re-extraction failed (fail-soft): %s", sanitize_log_text(str(exc), limit=200))
         effective_stretches = [*live_stored, *fresh] if fresh else live_stored
 
         new_stretch_links = []
@@ -1198,17 +1209,14 @@ class TrueSpanV41Service:
         stretch_llm_calls = 0
         stretch_consol_ok = False
         effective_links = list(stored_links)
-        if self.sleep_llm_fn is not None:
+        if self.sleep_llm_fn is not None or eff_offline:
             if len(effective_stretches) >= 2:
                 try:
                     consol_res = consolidate_sleep_stretches(
-                        store_snap,
-                        effective_stretches,
-                        self.encode_fn,
-                        llm_fn=self.sleep_llm_fn,
-                        stretch_repo=None,
-                        existing_links=stored_links,
-                        rejected_pair_shas=stored_rejected_shas,
+                        store_snap, effective_stretches, self.encode_fn,
+                        llm_fn=self.sleep_llm_fn, stretch_repo=None,
+                        existing_links=stored_links, rejected_pair_shas=stored_rejected_shas,
+                        allow_deterministic_offline=(self.sleep_llm_fn is None and eff_offline),
                     )
                     new_stretch_links = list(consol_res["new_links"])
                     new_rejected_pairs = list(consol_res["new_rejected"])
@@ -1217,22 +1225,16 @@ class TrueSpanV41Service:
                     stretch_llm_calls = int(consol_res["llm_calls"])
                     stretch_consol_ok = True
                 except Exception as exc:  # noqa: BLE001 — fail-soft on sleep stretch consolidation
-                    log.warning(
-                        "sleep consolidate_sleep_stretches failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
+                    log.warning("sleep consolidate_sleep_stretches failed (fail-soft): %s", sanitize_log_text(str(exc), limit=200))
             else:
                 stretch_consol_ok = True
 
         project_forest = None
         if store_snap.blocks:
+            pt_cfg = ProjectTreeConfig.for_work_profile() if self._default_tree_profile_mode(scope) == "work" else ProjectTreeConfig()
             project_forest = build_emergent_project_trees(
-                store_snap,
-                self.encode_fn,
-                precomputed_sb_vecs=pre_vecs,
-                stretches=effective_stretches,
-                stretch_links=effective_links,
-                as_of=as_of,
+                store_snap, self.encode_fn, config=pt_cfg, precomputed_sb_vecs=pre_vecs,
+                stretches=effective_stretches, stretch_links=effective_links, as_of=as_of,
             )
 
         disc = discover_sleep_inspirations(

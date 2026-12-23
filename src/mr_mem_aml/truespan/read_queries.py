@@ -460,44 +460,43 @@ def build_macro_overview_locked(
         from mr_mem_aml.truespan.timeline_export import load_effective_stretches
 
         effective_stretches, stored_links = load_effective_stretches(
-            store,
-            svc.sqlite_path,
-            as_of_raw=as_of_raw,
-            vis_ids=vis_ids,
+            store, svc.sqlite_path, as_of_raw=as_of_raw, vis_ids=vis_ids,
             strict_vis=(enforce_user or req_scope is not None),
+            stage_d_directed_edges=getattr(svc.runtime, "_cached_stage_d_directed_edges", None) or None,
         )
     except (sqlite3.Error, ValueError, OSError):
         log.warning("stretch overlay load failed during macro overview", exc_info=True)
-        effective_stretches = []
-        stored_links = []
+        effective_stretches, stored_links = [], []
 
     trees_out: list[dict[str, Any]] = []
+    cross_analogies_out: list[dict[str, Any]] = []
+    sops_out: list[dict[str, Any]] = []
     try:
         forest = svc.get_or_build_project_forest(
-            profile_mode="companion",
-            scope=req_scope,
-            user_id=(user_id if enforce_user else None),
-            as_of=as_of_raw,
-            precomputed_sb_vecs=pre_vecs,
-            stretches=effective_stretches or None,
+            profile_mode=svc._default_tree_profile_mode(req_scope),
+            scope=req_scope, user_id=(user_id if enforce_user else None), as_of=as_of_raw,
+            precomputed_sb_vecs=pre_vecs, stretches=effective_stretches or None,
             stretch_links=stored_links or None,
         )
         for node in forest.trees[:12]:
             node_vis = [gid for gid in node.active_sb_ids if gid in vis_ids]
             if not node_vis:
                 continue
-            trees_out.append(
-                {
-                    "tree_id": node.tree_id,
-                    "label": node.root_signature or ", ".join(node.root_anchors[:4]),
-                    "sb_count": len(node_vis),
-                    "start_ts": node.start_ts,
-                    "end_ts": node.end_ts,
-                    "member_ids": node_vis[:12],
-                    "stretch_ids": list(node.stretch_ids),
-                    "bridge_link_ids": list(node.bridge_link_ids),
-                }
-            )
+            trees_out.append({
+                "tree_id": node.tree_id, "stable_key": node.stable_key,
+                "label": node.root_signature or ", ".join(node.root_anchors[:4]),
+                "sb_count": len(node_vis), "start_ts": node.start_ts, "end_ts": node.end_ts,
+                "member_ids": node_vis[:12], "stretch_ids": list(node.stretch_ids),
+                "bridge_link_ids": list(node.bridge_link_ids),
+                "contract_count": len(node.contracts), "scar_count": len(node.scars),
+            })
+        cross_analogies_out = [dict(a) for a in forest.cross_tree_analogies[:8]]
+        if svc.sqlite_path.exists():
+            vis_sops = [
+                s.to_dict() for s in svc.get_project_tree_store().load_sops(as_of=as_of_raw)
+                if not s.support_sb_ids or all(gid in vis_ids for gid in s.support_sb_ids)
+            ]
+            sops_out = vis_sops[:8]
     except Exception:  # noqa: BLE001 - fail-soft macro overview projection
         log.warning("build_emergent_project_trees failed during macro overview", exc_info=True)
         trees_out = []
@@ -635,12 +634,15 @@ def build_macro_overview_locked(
                 lines.append(r_trim)
                 used += len(r_trim) + 1
 
-    return {
-        "trees": trees_out,
-        "stretches": stretches_out,
-        "timeline": timeline_out,
-        "rendered_text": "\n".join(lines),
+    mo_res: dict[str, Any] = {
+        "trees": trees_out, "stretches": stretches_out,
+        "timeline": timeline_out, "rendered_text": "\n".join(lines),
     }
+    if cross_analogies_out:
+        mo_res["cross_tree_analogies"] = cross_analogies_out
+    if sops_out:
+        mo_res["sops"] = sops_out
+    return mo_res
 
 _PROPOSAL_CTX_KEYS: tuple[str, ...] = (
     "open_frontier",
@@ -1109,35 +1111,42 @@ def _run_time_window_retrieval(
     )
 
 
+def _ensure_unlabeled_surface3_overlay(svc: Any, store: Any, ro: Any) -> None:
+    """Lazily merge label-free geometric Surface-3 cohorts onto `ro.surface3_groups` once per store gen."""
+    cur_gen = int(getattr(svc, "_store_gen", 0))
+    if getattr(ro, "_unlabeled_s3_gen", -1) == cur_gen or len(ro.v_sbs) != len(store.blocks):
+        return
+    ro._unlabeled_s3_gen = cur_gen
+    active_sessions = {b.session_id for b in store.blocks if b.lifecycle == "active" and b.session_id}
+    if len(active_sessions) < 3:
+        return
+    from .surface3_cohorts import discover_unlabeled_surface3_cohorts, merge_surface3_groups
+
+    pre_vecs = {b.global_id: ro.v_sbs[bi] for bi, b in enumerate(store.blocks) if b.lifecycle == "active"}
+    base_groups = ro._build_surface3_groups()
+    s3_res = discover_unlabeled_surface3_cohorts(
+        store, svc.encode_fn, existing_surface3_groups=base_groups, precomputed_sb_vecs=pre_vecs,
+    )
+    if s3_res.cohorts:
+        ro.surface3_groups = merge_surface3_groups(base_groups, s3_res.cohorts, encode_fn=svc.encode_fn)
+
+
 def _run_hybrid_retrieval(
-    svc: Any,
-    store: Any,
-    ro: Any,
-    req: SearchRequest,
-    *,
-    active_sb_mask: np.ndarray | None,
-    visible_span_mask: np.ndarray | None,
-    sb_full_visible_mask: np.ndarray | None,
-    eff_sb_mask: np.ndarray,
-    eff_sp_mask: np.ndarray,
-    n_active_vis: int,
+    svc: Any, store: Any, ro: Any, req: SearchRequest, *,
+    active_sb_mask: np.ndarray | None, visible_span_mask: np.ndarray | None,
+    sb_full_visible_mask: np.ndarray | None, eff_sb_mask: np.ndarray,
+    eff_sp_mask: np.ndarray, n_active_vis: int,
 ) -> _RetrievalPassResult:
     """Hybrid Null-Z retrieval plus small-corpus cold-start & unbound raw-fallback guards."""
+    _ensure_unlabeled_surface3_overlay(svc, store, ro)
     cfg = req.preset_cfg
     q_clean = req.query.strip()
     res = ro.retrieve_pure_mechanism(
-        q_clean,
-        z_sig=cfg["z_sig"],
-        z_span_or=cfg["z_span_or"],
-        z_dir_or=cfg["z_dir_or"],
-        sup_deref_z=cfg["sup_deref_z"],
-        raw_fallback_z=cfg["raw_fallback_z"],
-        dag_hop2_z=cfg["dag_hop2_z"],
-        s3_struct_min_seeds=cfg["s3_struct_min_seeds"],
-        stage_d_siblings=svc.runtime._cached_stage_d_siblings or None,
-        stage_d_z=cfg["stage_d_z"],
-        active_sb_mask=active_sb_mask,
-        visible_span_mask=visible_span_mask,
+        q_clean, z_sig=cfg["z_sig"], z_span_or=cfg["z_span_or"], z_dir_or=cfg["z_dir_or"],
+        sup_deref_z=cfg["sup_deref_z"], raw_fallback_z=cfg["raw_fallback_z"],
+        dag_hop2_z=cfg["dag_hop2_z"], s3_struct_min_seeds=cfg["s3_struct_min_seeds"],
+        stage_d_siblings=svc.runtime._cached_stage_d_siblings or None, stage_d_z=cfg["stage_d_z"],
+        active_sb_mask=active_sb_mask, visible_span_mask=visible_span_mask,
         sb_full_visible_mask=sb_full_visible_mask,
     )
     raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
@@ -1446,25 +1455,14 @@ def execute_service_search(
 
         pass_res = (
             _run_time_window_retrieval(
-                store,
-                req,
-                eff_sb_mask=eff_sb_mask,
-                eff_sp_mask=eff_sp_mask,
-                eff_full_sb_vis=eff_full_sb_vis,
-                visible_span_mask=visible_span_mask,
+                store, req, eff_sb_mask=eff_sb_mask, eff_sp_mask=eff_sp_mask,
+                eff_full_sb_vis=eff_full_sb_vis, visible_span_mask=visible_span_mask,
             )
             if req.has_time_window
             else _run_hybrid_retrieval(
-                svc,
-                store,
-                ro,
-                req,
-                active_sb_mask=active_sb_mask,
-                visible_span_mask=visible_span_mask,
-                sb_full_visible_mask=sb_full_visible_mask,
-                eff_sb_mask=eff_sb_mask,
-                eff_sp_mask=eff_sp_mask,
-                n_active_vis=n_active_vis,
+                svc, store, ro, req, active_sb_mask=active_sb_mask,
+                visible_span_mask=visible_span_mask, sb_full_visible_mask=sb_full_visible_mask,
+                eff_sb_mask=eff_sb_mask, eff_sp_mask=eff_sp_mask, n_active_vis=n_active_vis,
             )
         )
         retrieval_mode = pass_res.retrieval_mode

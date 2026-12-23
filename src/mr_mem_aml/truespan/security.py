@@ -1417,7 +1417,7 @@ VALID_EVENT_TYPES = frozenset(
         "inspiration_reserve",
         "inspiration_consume",
         "inspiration_release",
-        "inspiration_dismiss",
+        "inspiration_dismiss", "inspiration_reopen",
     }
 )
 GENESIS_HASH = "0" * 64

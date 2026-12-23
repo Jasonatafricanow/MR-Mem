@@ -32,13 +32,10 @@ def _ts_le_epoch(ts: str | None, as_of_ep: float | None) -> bool:
 
 
 def load_effective_stretches(
-    store: TrueSpanStore,
-    sqlite_path: Path,
-    *,
-    as_of_raw: str | None = None,
-    as_of_ep: float | None = None,
-    vis_ids: Collection[str] | None = None,
-    strict_vis: bool = False,
+    store: TrueSpanStore, sqlite_path: Path, *,
+    as_of_raw: str | None = None, as_of_ep: float | None = None,
+    vis_ids: Collection[str] | None = None, strict_vis: bool = False,
+    stage_d_directed_edges: Collection[tuple[str, str]] | None = None,
 ) -> tuple[list[Any], list[Any]]:
     """Merge persisted SQLite stretches/links with live DAG stretches without member-set duplicates."""
     eff_ep = as_of_ep
@@ -50,11 +47,9 @@ def load_effective_stretches(
     def _members_visible(member_ids: Collection[str]) -> bool:
         if vis_ids is None:
             return True
-        if strict_vis:
-            return bool(member_ids) and all(mid in vis_ids for mid in member_ids)
-        return any(mid in vis_ids for mid in member_ids)
+        return (bool(member_ids) and all(mid in vis_ids for mid in member_ids)) if strict_vis else any(mid in vis_ids for mid in member_ids)
 
-    live_built = build_stretches_from_store(store, as_of=as_of_raw)
+    live_built = build_stretches_from_store(store, as_of=as_of_raw, stage_d_directed_edges=stage_d_directed_edges)
     if not sqlite_path.exists():
         return (
             [
@@ -291,23 +286,19 @@ def export_timeline_for_service(
         visible_links: list[Any] = []
         if vis_by_id and (include_stretches or include_project_tree or tree_id_filter or expand_hops > 0):
             effective_stretches, visible_links = load_effective_stretches(
-                store,
-                svc.sqlite_path,
-                as_of_raw=as_of_raw,
-                as_of_ep=as_of_ep,
-                vis_ids=vis_by_id,
-                strict_vis=is_filtered,
+                store, svc.sqlite_path, as_of_raw=as_of_raw, as_of_ep=as_of_ep,
+                vis_ids=vis_by_id, strict_vis=is_filtered,
+                stage_d_directed_edges=getattr(svc.runtime, "_cached_stage_d_directed_edges", None) or None,
             )
 
         forest = None
         if vis_by_id and (include_project_tree or tree_id_filter):
+            raw_pm = payload.get("profile_mode")
+            eff_pm = raw_pm.strip() if isinstance(raw_pm, str) and raw_pm.strip() else svc._default_tree_profile_mode(req_scope)
             forest = svc.get_or_build_project_forest(
-                profile_mode="companion",
-                scope=req_scope,
-                user_id=(explicit_user_id if enforce_user else None),
-                as_of=as_of_raw,
-                precomputed_sb_vecs=pre_vecs,
-                stretches=effective_stretches or None,
+                profile_mode=eff_pm, scope=req_scope,
+                user_id=(explicit_user_id if enforce_user else None), as_of=as_of_raw,
+                precomputed_sb_vecs=pre_vecs, stretches=effective_stretches or None,
                 stretch_links=visible_links or None,
             )
 

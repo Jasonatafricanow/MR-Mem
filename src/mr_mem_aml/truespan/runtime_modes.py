@@ -1367,19 +1367,13 @@ class DynamicSessionRuntime:
                 occ_ts = known_ts
             b_blocks.append(
                 BitemporalBlock(
-                    block_id=b.global_id,
-                    text=b.text,
-                    domain="work",
-                    session_id=b.session_id,
-                    raw_span_ids=tuple(b.spans),
-                    occurred_start=occ_ts,
-                    occurred_end=occ_ts,
-                    known_at=known_ts,
-                    explicit_after=tuple(b.after),
-                    updates=tuple(b.updates),
-                    forgets=tuple(b.forgets),
-                    facets=tuple(b.facets),
-                    standing=b.standing,
+                    block_id=b.global_id, text=b.text,
+                    domain=("companion" if self.compile_profile == "companion" else "work"),
+                    session_id=b.session_id, raw_span_ids=tuple(b.spans),
+                    occurred_start=occ_ts, occurred_end=occ_ts, known_at=known_ts,
+                    explicit_after=tuple(b.after), updates=tuple(b.updates),
+                    contradicts=tuple(b.contradicts), forgets=tuple(b.forgets),
+                    facets=tuple(b.facets), standing=b.standing,
                 )
             )
 
@@ -1392,6 +1386,7 @@ class DynamicSessionRuntime:
             rt = BitemporalA4RRuntime(encode_matter_fn=self.encode_fn)
             rt.add_blocks(b_blocks)
             snap = rt.snapshot_at(known_cutoff)
+            self._cached_stage_d_directed_edges = [(u, v) for u, v, _ in snap.directed_edges]
             mature_line_count = len(snap.mature_lines)
 
             existing_edges = {

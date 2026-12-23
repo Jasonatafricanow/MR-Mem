@@ -76,6 +76,7 @@ class TrueSpanRuntimeOptions:
     add_fallback_mode: str
     sleep_llm_fn: Callable[[str], str] | None
     sleep_llm_model: str | None
+    offline_structural_sleep: bool
     span_dedup_enabled: bool
     privacy: PrivacyPolicy
     decision_filter: GeminiDecisionFilter | None
@@ -93,6 +94,7 @@ class TrueSpanRuntimeOptions:
         add_fallback_mode: str | None = None,
         sleep_llm_fn: Callable[[str], str] | None = _UNSET,
         sleep_llm_model: str | None = None,
+        offline_structural_sleep: bool | None = None,
         span_dedup_enabled: bool | None = None,
         privacy: PrivacyPolicy | Mapping[str, Any] | None = None,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
@@ -143,14 +145,15 @@ class TrueSpanRuntimeOptions:
             resolved_sleep_fn = sleep_llm_fn
             resolved_sleep_model = sleep_llm_model
 
+        eff_offline_sleep = (
+            bool(offline_structural_sleep)
+            if offline_structural_sleep is not None
+            else parse_env_bool(src.get("MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP"), default=False, name="MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP")
+        )
         eff_span_dedup = (
             bool(span_dedup_enabled)
             if span_dedup_enabled is not None
-            else parse_env_bool(
-                src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"),
-                default=True,
-                name="MR_MEM_TRUESPAN_SPAN_DEDUP",
-            )
+            else parse_env_bool(src.get("MR_MEM_TRUESPAN_SPAN_DEDUP"), default=True, name="MR_MEM_TRUESPAN_SPAN_DEDUP")
         )
         eff_privacy = (
             privacy
@@ -163,21 +166,14 @@ class TrueSpanRuntimeOptions:
             else decision_filter
         )
         return cls(
-            data_dir=root,
-            sqlite_path=sqlite_path,
-            compile_profile=prof,
-            scope_compile_profiles=scopes,
-            encode_fn=resolved_encode,
-            encoder_id=resolved_enc_id,
-            vector_dim=resolved_dim,
-            compile_fn=resolved_compile,
-            compiler_model=resolved_compiler_model,
-            add_fallback_mode=eff_fallback_mode,
-            sleep_llm_fn=resolved_sleep_fn,
+            data_dir=root, sqlite_path=sqlite_path, compile_profile=prof,
+            scope_compile_profiles=scopes, encode_fn=resolved_encode,
+            encoder_id=resolved_enc_id, vector_dim=resolved_dim,
+            compile_fn=resolved_compile, compiler_model=resolved_compiler_model,
+            add_fallback_mode=eff_fallback_mode, sleep_llm_fn=resolved_sleep_fn,
             sleep_llm_model=sleep_llm_model or resolved_sleep_model,
-            span_dedup_enabled=eff_span_dedup,
-            privacy=eff_privacy,
-            decision_filter=eff_decision,
+            offline_structural_sleep=eff_offline_sleep, span_dedup_enabled=eff_span_dedup,
+            privacy=eff_privacy, decision_filter=eff_decision,
         )
 
     def common_kwargs(self) -> dict[str, Any]:
@@ -192,6 +188,7 @@ class TrueSpanRuntimeOptions:
             "add_fallback_mode": self.add_fallback_mode,
             "sleep_llm_fn": self.sleep_llm_fn,
             "sleep_llm_model": self.sleep_llm_model,
+            "offline_structural_sleep": self.offline_structural_sleep,
             "span_dedup_enabled": self.span_dedup_enabled,
             "privacy": self.privacy,
             "decision_filter": self.decision_filter,

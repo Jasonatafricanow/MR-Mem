@@ -33,6 +33,7 @@ from ._utils import (
     sha256_text,
     utc_now_iso,
 )
+from .bitemporal_a4r import AuthorityProfile, pareto_admit_and_converge
 from .engine import StoredSB, TrueSpanStore
 from .project_tree import ProjectNode, ProjectTreeForest
 from .security import scrub_egress_text
@@ -55,46 +56,39 @@ def _jloads_list(raw: Any) -> list[Any]:
         return []
 
 
-_UPSERT_NODE_SQL = """
-INSERT INTO project_tree_nodes(
-    stable_key, parent_key, profile_mode, depth, root_signature,
-    root_anchors_json, contracts_json, scars_json, frontier_json,
-    active_sb_ids_json, stretch_ids_json, bridge_link_ids_json,
-    dirty, built_gen, start_ts, end_ts, updated_at
+_UPSERT_NODE_SQL = """INSERT INTO project_tree_nodes(
+    stable_key, parent_key, profile_mode, depth, root_signature, root_anchors_json,
+    contracts_json, scars_json, frontier_json, active_sb_ids_json, stretch_ids_json,
+    bridge_link_ids_json, dirty, built_gen, start_ts, end_ts, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
 ON CONFLICT(stable_key) DO UPDATE SET
-    parent_key = excluded.parent_key, profile_mode = excluded.profile_mode,
-    depth = excluded.depth, root_signature = excluded.root_signature,
-    root_anchors_json = excluded.root_anchors_json, contracts_json = excluded.contracts_json,
-    scars_json = excluded.scars_json, frontier_json = excluded.frontier_json,
-    active_sb_ids_json = excluded.active_sb_ids_json, stretch_ids_json = excluded.stretch_ids_json,
-    bridge_link_ids_json = excluded.bridge_link_ids_json, dirty = 0,
-    built_gen = excluded.built_gen, start_ts = excluded.start_ts,
-    end_ts = excluded.end_ts, updated_at = excluded.updated_at;
-"""
+    parent_key = excluded.parent_key, profile_mode = excluded.profile_mode, depth = excluded.depth,
+    root_signature = excluded.root_signature, root_anchors_json = excluded.root_anchors_json,
+    contracts_json = excluded.contracts_json, scars_json = excluded.scars_json,
+    frontier_json = excluded.frontier_json, active_sb_ids_json = excluded.active_sb_ids_json,
+    stretch_ids_json = excluded.stretch_ids_json, bridge_link_ids_json = excluded.bridge_link_ids_json,
+    dirty = 0, built_gen = excluded.built_gen, start_ts = excluded.start_ts,
+    end_ts = excluded.end_ts, updated_at = excluded.updated_at;"""
 
-_UPSERT_BINDING_SQL = """
-INSERT INTO project_tree_bindings(
+_UPSERT_BINDING_SQL = """INSERT INTO project_tree_bindings(
     sb_global_id, stable_key, parent_key, role_slot, module_key, bound_gen, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(sb_global_id) DO UPDATE SET
-    stable_key = excluded.stable_key, parent_key = excluded.parent_key,
-    role_slot = excluded.role_slot, module_key = excluded.module_key,
-    bound_gen = excluded.bound_gen, updated_at = excluded.updated_at;
-"""
+    stable_key = excluded.stable_key, parent_key = excluded.parent_key, role_slot = excluded.role_slot,
+    module_key = excluded.module_key, bound_gen = excluded.bound_gen, updated_at = excluded.updated_at;"""
 
-_UPSERT_SOP_SQL = """
-INSERT INTO project_tree_sops(
-    sop_id, sop_sha256, stable_key, module_glob, trigger_condition, anti_pattern,
-    required_guard, ratchet_candidate, recurrence_count, support_sb_ids_json, known_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+_UPSERT_SOP_SQL = """INSERT INTO project_tree_sops(
+    sop_id, sop_sha256, stable_key, module_glob, trigger_condition, anti_pattern, required_guard,
+    ratchet_candidate, recurrence_count, support_sb_ids_json, known_at, revision_num, parent_sop_sha256
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(sop_sha256) DO UPDATE SET
     module_glob = excluded.module_glob, trigger_condition = excluded.trigger_condition,
     anti_pattern = excluded.anti_pattern, required_guard = excluded.required_guard,
-    ratchet_candidate = MAX(project_tree_sops.ratchet_candidate, excluded.ratchet_candidate),
+    ratchet_candidate = excluded.ratchet_candidate,
     recurrence_count = MAX(project_tree_sops.recurrence_count, excluded.recurrence_count),
-    support_sb_ids_json = excluded.support_sb_ids_json, known_at = excluded.known_at;
-"""
+    support_sb_ids_json = excluded.support_sb_ids_json, known_at = excluded.known_at,
+    revision_num = MAX(project_tree_sops.revision_num, excluded.revision_num),
+    parent_sop_sha256 = CASE WHEN excluded.parent_sop_sha256 <> '' THEN excluded.parent_sop_sha256 ELSE project_tree_sops.parent_sop_sha256 END;"""
 
 
 @dataclass(frozen=True)
@@ -112,29 +106,26 @@ class ModuleSOP:
     recurrence_count: int = 1
     support_sb_ids: tuple[str, ...] = ()
     known_at: str = ""
+    revision_num: int = 1
+    parent_sop_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "sop_id": self.sop_id,
-            "sop_sha256": self.sop_sha256,
-            "stable_key": self.stable_key,
-            "module_glob": self.module_glob,
-            "trigger_condition": self.trigger_condition,
-            "anti_pattern": self.anti_pattern,
-            "required_guard": self.required_guard,
+            "sop_id": self.sop_id, "sop_sha256": self.sop_sha256, "stable_key": self.stable_key,
+            "module_glob": self.module_glob, "trigger_condition": self.trigger_condition,
+            "anti_pattern": self.anti_pattern, "required_guard": self.required_guard,
             "ratchet_candidate": bool(self.ratchet_candidate),
             "recurrence_count": int(self.recurrence_count),
-            "support_sb_ids": list(self.support_sb_ids),
-            "known_at": self.known_at,
+            "support_sb_ids": list(self.support_sb_ids), "known_at": self.known_at,
+            "revision_num": int(self.revision_num), "parent_sop_sha256": self.parent_sop_sha256,
         }
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> ModuleSOP:
+        keys = set(row.keys())
         return cls(
-            sop_id=str(row["sop_id"]),
-            sop_sha256=str(row["sop_sha256"]),
-            stable_key=str(row["stable_key"]),
-            module_glob=str(row["module_glob"] or "*"),
+            sop_id=str(row["sop_id"]), sop_sha256=str(row["sop_sha256"]),
+            stable_key=str(row["stable_key"]), module_glob=str(row["module_glob"] or "*"),
             trigger_condition=str(row["trigger_condition"] or ""),
             anti_pattern=str(row["anti_pattern"] or ""),
             required_guard=str(row["required_guard"] or ""),
@@ -142,6 +133,8 @@ class ModuleSOP:
             recurrence_count=int(row["recurrence_count"] or 1),
             support_sb_ids=tuple(str(x) for x in _jloads_list(row["support_sb_ids_json"]) if str(x)),
             known_at=str(row["known_at"] or ""),
+            revision_num=int(row["revision_num"] or 1) if "revision_num" in keys else 1,
+            parent_sop_sha256=str(row["parent_sop_sha256"] or "") if "parent_sop_sha256" in keys else "",
         )
 
 
@@ -170,24 +163,17 @@ class PersistedTreeNode:
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> PersistedTreeNode:
         return cls(
-            stable_key=str(row["stable_key"]),
-            parent_key=str(row["parent_key"] or ""),
-            profile_mode=str(row["profile_mode"]),
-            depth=int(row["depth"]),
+            stable_key=str(row["stable_key"]), parent_key=str(row["parent_key"] or ""),
+            profile_mode=str(row["profile_mode"]), depth=int(row["depth"]),
             root_signature=str(row["root_signature"] or ""),
             root_anchors=tuple(str(x) for x in _jloads_list(row["root_anchors_json"])),
             contracts=tuple(str(x) for x in _jloads_list(row["contracts_json"])),
-            scars=tuple(
-                ScarRecord.from_dict(x)
-                for x in _jloads_list(row["scars_json"])
-                if isinstance(x, Mapping)
-            ),
+            scars=tuple(ScarRecord.from_dict(x) for x in _jloads_list(row["scars_json"]) if isinstance(x, Mapping)),
             frontier=tuple(str(x) for x in _jloads_list(row["frontier_json"])),
             active_sb_ids=tuple(str(x) for x in _jloads_list(row["active_sb_ids_json"])),
             stretch_ids=tuple(str(x) for x in _jloads_list(row["stretch_ids_json"])),
             bridge_link_ids=tuple(str(x) for x in _jloads_list(row["bridge_link_ids_json"])),
-            dirty=bool(int(row["dirty"] or 0)),
-            built_gen=int(row["built_gen"] or 0),
+            dirty=bool(int(row["dirty"] or 0)), built_gen=int(row["built_gen"] or 0),
             start_ts=float(row["start_ts"]) if row["start_ts"] is not None else None,
             end_ts=float(row["end_ts"]) if row["end_ts"] is not None else None,
             updated_at=str(row["updated_at"] or ""),
@@ -219,58 +205,36 @@ class SQLiteProjectTreeStore:
     """Rebuildable derived persistence layer for ProjectTree v2 (`secure_delete=True`)."""
 
     DDL_STATEMENTS: tuple[str, ...] = (
-        """
-        CREATE TABLE IF NOT EXISTS project_tree_bindings (
-            sb_global_id    TEXT PRIMARY KEY,
-            stable_key      TEXT NOT NULL,
-            parent_key      TEXT NOT NULL DEFAULT '',
-            role_slot       TEXT NOT NULL CHECK (
-                role_slot IN ('contract', 'scar', 'frontier', 'spine', 'tentative')
-            ),
-            module_key      TEXT NOT NULL DEFAULT '',
-            bound_gen       INTEGER NOT NULL,
-            updated_at      TEXT NOT NULL
-        );
-        """,
+        """CREATE TABLE IF NOT EXISTS project_tree_bindings (
+            sb_global_id TEXT PRIMARY KEY, stable_key TEXT NOT NULL,
+            parent_key TEXT NOT NULL DEFAULT '',
+            role_slot TEXT NOT NULL CHECK (role_slot IN ('contract', 'scar', 'frontier', 'spine', 'tentative')),
+            module_key TEXT NOT NULL DEFAULT '', bound_gen INTEGER NOT NULL, updated_at TEXT NOT NULL
+        );""",
         "CREATE INDEX IF NOT EXISTS idx_pt_bindings_key ON project_tree_bindings(stable_key, role_slot);",
-        """
-        CREATE TABLE IF NOT EXISTS project_tree_nodes (
-            stable_key           TEXT PRIMARY KEY,
-            parent_key           TEXT NOT NULL DEFAULT '',
-            profile_mode         TEXT NOT NULL CHECK (profile_mode IN ('companion', 'work')),
-            depth                INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 3),
-            root_signature       TEXT NOT NULL,
-            root_anchors_json    TEXT NOT NULL DEFAULT '[]',
-            contracts_json       TEXT NOT NULL DEFAULT '[]',
-            scars_json           TEXT NOT NULL DEFAULT '[]',
-            frontier_json        TEXT NOT NULL DEFAULT '[]',
-            active_sb_ids_json   TEXT NOT NULL DEFAULT '[]',
-            stretch_ids_json     TEXT NOT NULL DEFAULT '[]',
+        """CREATE TABLE IF NOT EXISTS project_tree_nodes (
+            stable_key TEXT PRIMARY KEY, parent_key TEXT NOT NULL DEFAULT '',
+            profile_mode TEXT NOT NULL CHECK (profile_mode IN ('companion', 'work')),
+            depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 3), root_signature TEXT NOT NULL,
+            root_anchors_json TEXT NOT NULL DEFAULT '[]', contracts_json TEXT NOT NULL DEFAULT '[]',
+            scars_json TEXT NOT NULL DEFAULT '[]', frontier_json TEXT NOT NULL DEFAULT '[]',
+            active_sb_ids_json TEXT NOT NULL DEFAULT '[]', stretch_ids_json TEXT NOT NULL DEFAULT '[]',
             bridge_link_ids_json TEXT NOT NULL DEFAULT '[]',
-            dirty                INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1)),
-            built_gen            INTEGER NOT NULL,
-            start_ts             REAL,
-            end_ts               REAL,
-            updated_at           TEXT NOT NULL
-        );
-        """,
+            dirty INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1)),
+            built_gen INTEGER NOT NULL, start_ts REAL, end_ts REAL, updated_at TEXT NOT NULL
+        );""",
         "CREATE INDEX IF NOT EXISTS idx_pt_nodes_mode_dirty ON project_tree_nodes(profile_mode, dirty);",
-        """
-        CREATE TABLE IF NOT EXISTS project_tree_sops (
-            sop_id               TEXT PRIMARY KEY,
-            sop_sha256           TEXT NOT NULL UNIQUE,
-            stable_key           TEXT NOT NULL,
-            module_glob          TEXT NOT NULL DEFAULT '*',
-            trigger_condition    TEXT NOT NULL,
-            anti_pattern         TEXT NOT NULL,
-            required_guard       TEXT NOT NULL,
-            ratchet_candidate    INTEGER NOT NULL DEFAULT 0 CHECK (ratchet_candidate IN (0, 1)),
-            recurrence_count     INTEGER NOT NULL DEFAULT 1,
-            support_sb_ids_json  TEXT NOT NULL,
-            known_at             TEXT NOT NULL
-        );
-        """,
+        """CREATE TABLE IF NOT EXISTS project_tree_sops (
+            sop_id TEXT PRIMARY KEY, sop_sha256 TEXT NOT NULL UNIQUE, stable_key TEXT NOT NULL,
+            module_glob TEXT NOT NULL DEFAULT '*', trigger_condition TEXT NOT NULL,
+            anti_pattern TEXT NOT NULL, required_guard TEXT NOT NULL,
+            ratchet_candidate INTEGER NOT NULL DEFAULT 0 CHECK (ratchet_candidate IN (0, 1)),
+            recurrence_count INTEGER NOT NULL DEFAULT 1, support_sb_ids_json TEXT NOT NULL,
+            known_at TEXT NOT NULL, revision_num INTEGER NOT NULL DEFAULT 1,
+            parent_sop_sha256 TEXT NOT NULL DEFAULT ''
+        );""",
         "CREATE INDEX IF NOT EXISTS idx_pt_sops_key ON project_tree_sops(stable_key, known_at);",
+        "CREATE TABLE IF NOT EXISTS project_tree_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL, updated_at TEXT NOT NULL);",
     )
 
     def __init__(self, db_path: str | Path) -> None:
@@ -291,6 +255,27 @@ class SQLiteProjectTreeStore:
         with self._tx() as conn:
             for stmt in self.DDL_STATEMENTS:
                 conn.execute(stmt)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(project_tree_sops);").fetchall()}
+            for cname, cddl in (("revision_num", "INTEGER NOT NULL DEFAULT 1"), ("parent_sop_sha256", "TEXT NOT NULL DEFAULT ''")):
+                if cname not in cols:
+                    conn.execute(f"ALTER TABLE project_tree_sops ADD COLUMN {cname} {cddl};")
+
+    def is_rebuild_in_progress(self) -> bool:
+        """LCE PR #59 fail-closed check: True if a prior tree rebuild exited before completion."""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT meta_value FROM project_tree_meta WHERE meta_key = 'rebuild_in_progress';").fetchone()
+            return row is not None and str(row["meta_value"]) == "1"
+        finally:
+            conn.close()
+
+    def set_rebuild_in_progress(self, active: bool) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO project_tree_meta(meta_key, meta_value, updated_at) VALUES ('rebuild_in_progress', ?, ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at;",
+                ("1" if active else "0", utc_now_iso()),
+            )
 
     def persist_forest(self, forest: ProjectTreeForest, *, built_gen: int) -> None:
         """Persist all nodes & SB bindings for `forest.profile_mode` with `dirty = 0`."""
@@ -298,34 +283,25 @@ class SQLiteProjectTreeStore:
         all_nodes = _flatten_nodes(forest.trees)
         with self._tx() as conn:
             conn.execute(
-                "DELETE FROM project_tree_nodes WHERE profile_mode = ?;",
-                (forest.profile_mode,),
+                "INSERT INTO project_tree_meta(meta_key, meta_value, updated_at) VALUES ('rebuild_in_progress', '1', ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '1', updated_at = excluded.updated_at;",
+                (now,),
             )
+            conn.execute("DELETE FROM project_tree_nodes WHERE profile_mode = ?;", (forest.profile_mode,))
             for node in all_nodes:
                 if not node.stable_key:
                     continue
                 conn.execute(
                     _UPSERT_NODE_SQL,
                     (
-                        node.stable_key,
-                        node.parent_key,
-                        forest.profile_mode,
-                        max(1, min(3, int(node.depth))),
-                        node.root_signature,
-                        _jdumps(list(node.root_anchors)),
-                        _jdumps(list(node.contracts)),
-                        _jdumps([s.to_dict() for s in node.scars]),
-                        _jdumps(list(node.frontier)),
-                        _jdumps(list(node.active_sb_ids)),
-                        _jdumps(list(node.stretch_ids)),
-                        _jdumps(list(node.bridge_link_ids)),
-                        int(built_gen),
-                        node.start_ts,
-                        node.end_ts,
-                        now,
+                        node.stable_key, node.parent_key, forest.profile_mode,
+                        max(1, min(3, int(node.depth))), node.root_signature,
+                        _jdumps(list(node.root_anchors)), _jdumps(list(node.contracts)),
+                        _jdumps([s.to_dict() for s in node.scars]), _jdumps(list(node.frontier)),
+                        _jdumps(list(node.active_sb_ids)), _jdumps(list(node.stretch_ids)),
+                        _jdumps(list(node.bridge_link_ids)), int(built_gen), node.start_ts, node.end_ts, now,
                     ),
                 )
-            # Bind root SBs first, then let Depth-2 children refine specific bindings
             for node in sorted(all_nodes, key=lambda n: (1 if n.parent_key else 0, n.stable_key)):
                 if not node.stable_key:
                     continue
@@ -333,37 +309,25 @@ class SQLiteProjectTreeStore:
                 for gid in node.active_sb_ids:
                     conn.execute(
                         _UPSERT_BINDING_SQL,
-                        (
-                            gid,
-                            node.stable_key,
-                            node.parent_key,
-                            _node_role_slot(node, gid),
-                            mod_key,
-                            int(built_gen),
-                            now,
-                        ),
+                        (gid, node.stable_key, node.parent_key, _node_role_slot(node, gid), mod_key, int(built_gen), now),
                     )
+            conn.execute(
+                "INSERT INTO project_tree_meta(meta_key, meta_value, updated_at) VALUES ('rebuild_in_progress', '0', ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at;",
+                (now,),
+            )
 
-    def load_nodes(
-        self,
-        profile_mode: str | None = None,
-        *,
-        dirty_only: bool = False,
-    ) -> list[PersistedTreeNode]:
+    def load_nodes(self, profile_mode: str | None = None, *, dirty_only: bool = False) -> list[PersistedTreeNode]:
         conn = self._connect()
         try:
-            clauses: list[str] = []
-            params: list[Any] = []
+            clauses, params = [], []
             if profile_mode is not None:
                 clauses.append("profile_mode = ?")
                 params.append(profile_mode)
             if dirty_only:
                 clauses.append("dirty = 1")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = conn.execute(
-                f"SELECT * FROM project_tree_nodes {where} ORDER BY stable_key ASC;",
-                params,
-            ).fetchall()
+            rows = conn.execute(f"SELECT * FROM project_tree_nodes {where} ORDER BY stable_key ASC;", params).fetchall()
             return [PersistedTreeNode.from_row(r) for r in rows]
         finally:
             conn.close()
@@ -546,36 +510,19 @@ class SQLiteProjectTreeStore:
                 key=lambda g: (sb_by_id[g].timestamp, g),
             )
             uniq_sb_set = set(uniq_sbs)
-            node_sublines = [
-                forest.sublines[sl_id]
-                for sl_id in node.subline_ids
-                if sl_id in forest.sublines
-            ]
+            node_sublines = [forest.sublines[sl_id] for sl_id in node.subline_ids if sl_id in forest.sublines]
             matched_stretches = sorted(
-                (
-                    st
-                    for st in (stretches or ())
-                    if any(gid in uniq_sb_set for gid in st.member_sb_ids)
-                ),
+                (st for st in (stretches or ()) if any(gid in uniq_sb_set for gid in st.member_sb_ids)),
                 key=lambda s: (s.occurred_start, s.occurred_end, s.stretch_id),
             )
             contracts, scars, frontier, tentative = derive_four_slots(
-                store,
-                uniq_sbs,
-                node_sublines,
-                matched_stretches,
-                open_frontier_ids,
+                store, uniq_sbs, node_sublines, matched_stretches, open_frontier_ids,
             )
             patched = dc_replace(
-                node,
-                children=new_children,
-                active_sb_ids=tuple(uniq_sbs),
+                node, children=new_children, active_sb_ids=tuple(uniq_sbs),
                 active_sb_share=len(uniq_sbs) / max(n_active, 1),
                 stretch_ids=tuple(s.stretch_id for s in matched_stretches) or node.stretch_ids,
-                contracts=contracts,
-                scars=scars,
-                frontier=frontier,
-                tentative_sb_ids=tentative,
+                contracts=contracts, scars=scars, frontier=frontier, tentative_sb_ids=tentative,
             )
             updated_nodes.append(patched)
             return patched
@@ -585,24 +532,19 @@ class SQLiteProjectTreeStore:
             with self._tx() as conn:
                 for node in updated_nodes:
                     conn.execute(
-                        "UPDATE project_tree_nodes SET contracts_json = ?, scars_json = ?, "
-                        "frontier_json = ?, active_sb_ids_json = ?, stretch_ids_json = ?, "
-                        "dirty = 0, built_gen = ?, updated_at = ? WHERE stable_key = ?;",
+                        "UPDATE project_tree_nodes SET contracts_json = ?, scars_json = ?, frontier_json = ?, "
+                        "active_sb_ids_json = ?, stretch_ids_json = ?, dirty = 0, built_gen = ?, updated_at = ? "
+                        "WHERE stable_key = ?;",
                         (
-                            _jdumps(list(node.contracts)),
-                            _jdumps([s.to_dict() for s in node.scars]),
-                            _jdumps(list(node.frontier)),
-                            _jdumps(list(node.active_sb_ids)),
-                            _jdumps(list(node.stretch_ids)),
-                            int(built_gen),
-                            now,
-                            node.stable_key,
+                            _jdumps(list(node.contracts)), _jdumps([s.to_dict() for s in node.scars]),
+                            _jdumps(list(node.frontier)), _jdumps(list(node.active_sb_ids)),
+                            _jdumps(list(node.stretch_ids)), int(built_gen), now, node.stable_key,
                         ),
                     )
                     for gid in node.active_sb_ids:
                         conn.execute(
-                            "UPDATE project_tree_bindings SET role_slot = ?, bound_gen = ?, "
-                            "updated_at = ? WHERE sb_global_id = ? AND stable_key = ?;",
+                            "UPDATE project_tree_bindings SET role_slot = ?, bound_gen = ?, updated_at = ? "
+                            "WHERE sb_global_id = ? AND stable_key = ?;",
                             (_node_role_slot(node, gid), int(built_gen), now, gid, node.stable_key),
                         )
 
@@ -628,26 +570,37 @@ class SQLiteProjectTreeStore:
                 conn.execute(
                     _UPSERT_SOP_SQL,
                     (
-                        sop.sop_id,
-                        sop.sop_sha256,
-                        sop.stable_key,
-                        sop.module_glob or "*",
-                        sop.trigger_condition,
-                        sop.anti_pattern,
-                        sop.required_guard,
-                        1 if sop.ratchet_candidate else 0,
-                        max(1, int(sop.recurrence_count)),
-                        _jdumps(sup_sorted),
-                        sop.known_at or now,
+                        sop.sop_id, sop.sop_sha256, sop.stable_key, sop.module_glob or "*",
+                        sop.trigger_condition, sop.anti_pattern, sop.required_guard,
+                        1 if sop.ratchet_candidate else 0, max(1, int(sop.recurrence_count)),
+                        _jdumps(sup_sorted), sop.known_at or now,
+                        max(1, int(sop.revision_num)), sop.parent_sop_sha256 or "",
                     ),
                 )
         return len(sops)
 
+    def prune_stale_sops(self, live_sb_ids: AbstractSet[str]) -> int:
+        """Remove persisted `project_tree_sops` rows whose support SBs are no longer live/active."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT sop_id, support_sb_ids_json FROM project_tree_sops;"
+            ).fetchall()
+            stale_ids = [
+                str(r["sop_id"])
+                for r in rows
+                if not (sups := [str(x) for x in _jloads_list(r["support_sb_ids_json"]) if str(x)])
+                or any(gid not in live_sb_ids for gid in sups)
+            ]
+            if not stale_ids:
+                return 0
+            conn.executemany(
+                "DELETE FROM project_tree_sops WHERE sop_id = ?;",
+                [(sid,) for sid in stale_ids],
+            )
+            return len(stale_ids)
+
     def load_sops(
-        self,
-        *,
-        stable_key: str | None = None,
-        as_of: str | None = None,
+        self, *, stable_key: str | None = None, as_of: str | None = None
     ) -> list[ModuleSOP]:
         conn = self._connect()
         try:
@@ -657,20 +610,14 @@ class SQLiteProjectTreeStore:
                     (stable_key,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM project_tree_sops ORDER BY sop_id ASC;"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM project_tree_sops ORDER BY sop_id ASC;").fetchall()
             out = [ModuleSOP.from_row(r) for r in rows]
         finally:
             conn.close()
         as_of_ep = parse_epoch(as_of)
         if as_of_ep is None:
             return out
-        return [
-            s
-            for s in out
-            if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6
-        ]
+        return [s for s in out if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6]
 
 
 def purge_project_tree_tables_in_tx(
@@ -756,26 +703,13 @@ def purge_project_tree_tables_in_tx(
             surv_contracts = [g for g in node.contracts if g not in purged_sb_ids]
             surv_frontier = [g for g in node.frontier if g not in purged_sb_ids]
             surv_scars = [
-                s.to_dict()
-                for s in node.scars
-                if s.falsified_sb_id not in touched_ids
-                and not (set(s.refuting_sb_ids) & touched_ids)
+                s.to_dict() for s in node.scars
+                if s.falsified_sb_id not in touched_ids and not (set(s.refuting_sb_ids) & touched_ids)
             ]
             conn.execute(
-                """
-                UPDATE project_tree_nodes
-                SET contracts_json = ?, scars_json = ?, frontier_json = ?,
-                    active_sb_ids_json = ?, dirty = 1, updated_at = ?
-                WHERE stable_key = ?;
-                """,
-                (
-                    json.dumps(surv_contracts, ensure_ascii=False),
-                    json.dumps(surv_scars, ensure_ascii=False),
-                    json.dumps(surv_frontier, ensure_ascii=False),
-                    json.dumps(surv_sbs, ensure_ascii=False),
-                    now,
-                    node.stable_key,
-                ),
+                "UPDATE project_tree_nodes SET contracts_json = ?, scars_json = ?, frontier_json = ?, "
+                "active_sb_ids_json = ?, dirty = 1, updated_at = ? WHERE stable_key = ?;",
+                (_jdumps(surv_contracts), _jdumps(surv_scars), _jdumps(surv_frontier), _jdumps(surv_sbs), now, node.stable_key),
             )
             stats["dirtied_tree_nodes"] += 1
 
@@ -810,11 +744,44 @@ def _scar_module_keys(scar: ScarRecord) -> list[str]:
     return keys
 
 
+def _compute_scar_cluster_authority(
+    group: Sequence[ScarRecord],
+    store: TrueSpanStore,
+) -> tuple[int, AuthorityProfile]:
+    """LCE F07/F08 independent-support folding + 5D AuthorityProfile over a recurring scar cluster."""
+    by_id = store.block_by_id
+    indep_keys: set[str] = set()
+    sessions: set[str] = set()
+    guard_ids: set[str] = set()
+    recip = 0
+    for sc in group:
+        sids = [x for x in (sc.falsified_sb_id, *sc.refuting_sb_ids) if x and x in by_id]
+        sc_sess = sorted({by_id[x].session_id for x in sids if by_id[x].session_id})
+        sessions.update(sc_sess)
+        indep_keys.add("|".join(sc_sess) if sc_sess else sc.scar_id)
+        if sc.refuting_sb_ids:
+            recip += 1
+            guard_ids.update(x for x in sc.refuting_sb_ids if x in by_id)
+    contra = sum(
+        1 for b in store.blocks
+        if b.lifecycle == "active" and not b.forgets and (set(b.contradicts) & guard_ids)
+    )
+    indep = len(indep_keys)
+    return indep, AuthorityProfile(
+        independent_support=indep,
+        reciprocal_support=recip,
+        context_support=max(len(sessions), 1 if indep else 0),
+        derivation_stability=len(group),
+        contradiction_pressure=contra,
+    )
+
+
 def discover_scar_sop_clusters(
     forest: ProjectTreeForest,
     *,
     existing_by_sha: Mapping[str, ModuleSOP] | None = None,
     known_at: str = "",
+    store: TrueSpanStore | None = None,
 ) -> list[tuple[ModuleSOP, list[ScarRecord]]]:
     """Scan `ProjectNode.scars` for recurring hard failures (`>= 2`) needing SOP induction/upgrade."""
     existing = existing_by_sha or {}
@@ -832,69 +799,61 @@ def discover_scar_sop_clusters(
                 uniq_scars.append(sc)
         if len(uniq_scars) < 2:
             continue
-
-        # Count shared module keys across scars in this tree so aliases coalesce into one bucket
         mod_freq: dict[str, int] = {}
-        scar_keys: list[list[str]] = []
-        for sc in uniq_scars:
-            ks = _scar_module_keys(sc)
-            scar_keys.append(ks)
+        scar_keys = [_scar_module_keys(sc) for sc in uniq_scars]
+        for ks in scar_keys:
             for k in ks:
                 mod_freq[k] = mod_freq.get(k, 0) + 1
-
         buckets: dict[str, list[ScarRecord]] = {}
         for sc, ks in zip(uniq_scars, scar_keys, strict=True):
-            shared = [k for k in ks if mod_freq.get(k, 0) >= 2]
-            if shared:
-                shared.sort(key=lambda k: (-mod_freq[k], -len(k), k))
-                bkey = shared[0]
-            else:
-                bkey = "*"
-            buckets.setdefault(bkey, []).append(sc)
-
+            shared = sorted((k for k in ks if mod_freq.get(k, 0) >= 2), key=lambda k: (-mod_freq[k], -len(k), k))
+            buckets.setdefault(shared[0] if shared else "*", []).append(sc)
         for mod_glob in sorted(buckets.keys()):
             group = sorted(buckets[mod_glob], key=lambda s: s.scar_id)
             if len(group) < 2:
                 continue
-            sup_set: set[str] = set()
-            for sc in group:
-                if sc.falsified_sb_id:
-                    sup_set.add(sc.falsified_sb_id)
-                sup_set.update(sc.refuting_sb_ids)
+            sup_set = {x for sc in group for x in (sc.falsified_sb_id, *sc.refuting_sb_ids) if x}
             support_sbs = tuple(sorted(sup_set, key=sb_num_sort_key))
             if not support_sbs:
                 continue
-
             sop_sha = sha256_text(f"sop_v1|{root.stable_key}|{mod_glob}")
             prev = existing.get(sop_sha)
+            if store is not None:
+                indep_cnt, auth = _compute_scar_cluster_authority(group, store)
+                pareto = pareto_admit_and_converge(
+                    [(f"SOP_{sop_sha[:10]}", auth)], min_independent=3, min_reciprocal=1, min_context=2, min_stability=2
+                )
+                ratchet_ok, rec_count = (pareto["status"] == "CONVERGED"), max(1, indep_cnt)
+            else:
+                ratchet_ok, rec_count = (len(group) >= 3), len(group)
             if (
                 prev is not None
-                and len(group) <= prev.recurrence_count
+                and rec_count <= prev.recurrence_count
                 and set(support_sbs) <= set(prev.support_sb_ids)
+                and ratchet_ok == prev.ratchet_candidate
             ):
                 continue
-
+            rev_num = (prev.revision_num + 1) if prev is not None else 1
+            parent_sha = (
+                sha256_text(f"{prev.trigger_condition}|{prev.anti_pattern}|{prev.required_guard}|{','.join(prev.support_sb_ids)}")
+                if prev is not None
+                else ""
+            )
             anti_parts = list(dict.fromkeys(sc.rupture_summary.strip() for sc in group if sc.rupture_summary.strip()))
             guard_parts = list(dict.fromkeys(sc.guard_summary.strip() for sc in group if sc.guard_summary.strip()))
-            draft = ModuleSOP(
-                sop_id=f"SOP_{sop_sha[:10]}",
-                sop_sha256=sop_sha,
-                stable_key=root.stable_key,
-                module_glob=mod_glob,
-                trigger_condition=_truncate_sop_text(
-                    f"Modifying or debugging {mod_glob} in {root.stable_key}", 200
+            candidates.append((
+                ModuleSOP(
+                    sop_id=f"SOP_{sop_sha[:10]}", sop_sha256=sop_sha, stable_key=root.stable_key,
+                    module_glob=mod_glob,
+                    trigger_condition=_truncate_sop_text(f"Modifying or debugging {mod_glob} in {root.stable_key}", 200),
+                    anti_pattern=_truncate_sop_text(" ; ".join(anti_parts), 220),
+                    required_guard=_truncate_sop_text(" ; ".join(guard_parts) or "Verify guard against prior falsified runs", 220),
+                    ratchet_candidate=ratchet_ok, recurrence_count=rec_count,
+                    support_sb_ids=support_sbs, known_at=eff_known,
+                    revision_num=rev_num, parent_sop_sha256=parent_sha,
                 ),
-                anti_pattern=_truncate_sop_text(" ; ".join(anti_parts), 220),
-                required_guard=_truncate_sop_text(
-                    " ; ".join(guard_parts) or "Verify guard against prior falsified runs", 220
-                ),
-                ratchet_candidate=(len(group) >= 3),
-                recurrence_count=len(group),
-                support_sb_ids=support_sbs,
-                known_at=eff_known,
-            )
-            candidates.append((draft, group))
-
+                group,
+            ))
     return candidates
 
 
@@ -903,60 +862,63 @@ def induce_tree_sops_offline(
     tree_store: SQLiteProjectTreeStore,
     *,
     known_at: str = "",
+    live_sb_ids: AbstractSet[str] | None = None,
+    store: TrueSpanStore | None = None,
 ) -> dict[str, Any]:
-    """Pure offline zero-LLM deterministic SOP induction for single-stage `sleep()`."""
+    """Pure offline zero-LLM deterministic SOP induction + stale-SOP pruning for `sleep()`."""
+    pruned = tree_store.prune_stale_sops(live_sb_ids) if live_sb_ids is not None else 0
     existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
-    clusters = discover_scar_sop_clusters(
-        forest, existing_by_sha=existing_by_sha, known_at=known_at
-    )
+    clusters = discover_scar_sop_clusters(forest, existing_by_sha=existing_by_sha, known_at=known_at, store=store)
     sops = [draft for draft, _ in clusters]
     if sops:
         tree_store.upsert_sops(sops)
     return {
         "discovered_sops": len(sops),
+        "pruned_stale_sops": pruned,
         "ratchet_candidates": sum(1 for s in sops if s.ratchet_candidate),
         "sop_ids": [s.sop_id for s in sops],
     }
 
 
-def build_tree_scar_sop_prompt(draft_sop: ModuleSOP, scars: Sequence[ScarRecord]) -> str:
-    """Build an egress-scrubbed `+Error` error-analyst prompt for host subscription refinement."""
+def build_tree_scar_sop_prompt(
+    draft_sop: ModuleSOP, scars: Sequence[ScarRecord], *, previous_sop: ModuleSOP | None = None
+) -> str:
+    """Build an egress-scrubbed `+Error` prompt supporting B1+M4->B2 incremental revision & `UNKNOWN`."""
     lines = [
         "You are an engineering error analyst. Synthesize ONE concise (<240 chars per field) "
         "operational SOP JSON object with keys `trigger_condition`, `anti_pattern`, `required_guard` "
-        "(or reply `USE_DRAFT` if the deterministic draft is already crisp).",
+        "(reply `USE_DRAFT` if the deterministic draft is already crisp, or `UNKNOWN` if evidence is insufficient).",
         f"Scope: stable_key={draft_sop.stable_key} module_glob={draft_sop.module_glob} "
-        f"recurrence={draft_sop.recurrence_count}",
-        "Observed failure trajectories:",
+        f"recurrence={draft_sop.recurrence_count} rev={draft_sop.revision_num}",
     ]
-    for idx, sc in enumerate(scars, start=1):
+    if previous_sop is not None:
         lines.append(
-            f"{idx}. [{sc.kind}] rupture={sc.rupture_summary} -> guard={sc.guard_summary}"
+            f"Previous Accepted SOP (B1 rev={previous_sop.revision_num}): "
+            + _jdumps({
+                "trigger_condition": previous_sop.trigger_condition,
+                "anti_pattern": previous_sop.anti_pattern,
+                "required_guard": previous_sop.required_guard,
+            })
         )
-    lines.append(
-        "Draft JSON: "
-        + json.dumps(
-            {
-                "trigger_condition": draft_sop.trigger_condition,
-                "anti_pattern": draft_sop.anti_pattern,
-                "required_guard": draft_sop.required_guard,
-            },
-            ensure_ascii=False,
-        )
-    )
-    return scrub_egress_text(
-        "\n".join(lines),
-        trust_zone="cloud",
-        redact_credentials=True,
-        redact_pii=True,
-    )
+    lines.extend([
+        "Observed failure trajectories (M4):",
+        *(f"{i}. [{sc.kind}] rupture={sc.rupture_summary} -> guard={sc.guard_summary}" for i, sc in enumerate(scars, 1)),
+        "Draft JSON: " + _jdumps({
+            "trigger_condition": draft_sop.trigger_condition,
+            "anti_pattern": draft_sop.anti_pattern,
+            "required_guard": draft_sop.required_guard,
+        }),
+    ])
+    return scrub_egress_text("\n".join(lines), trust_zone="cloud", redact_credentials=True, redact_pii=True)
 
 
-def parse_tree_scar_sop_response(raw_output: str, draft_sop: ModuleSOP) -> ModuleSOP:
-    """Parse host-refined JSON `{trigger_condition, anti_pattern, required_guard}` with draft fallback."""
+def parse_tree_scar_sop_response(raw_output: str, draft_sop: ModuleSOP) -> ModuleSOP | None:
+    """Parse refined SOP JSON; returns `None` on explicit `UNKNOWN` (LCE Semantic UNKNOWN)."""
     txt = (raw_output or "").strip()
     if not txt or txt.upper() == "USE_DRAFT":
         return draft_sop
+    if txt.upper() == "UNKNOWN":
+        return None
     lo, hi = txt.find("{"), txt.rfind("}")
     if lo == -1 or hi < lo:
         return draft_sop
@@ -966,6 +928,8 @@ def parse_tree_scar_sop_response(raw_output: str, draft_sop: ModuleSOP) -> Modul
         return draft_sop
     if not isinstance(obj, Mapping):
         return draft_sop
+    if str(obj.get("status") or "").strip().upper() == "UNKNOWN":
+        return None
     trig = _truncate_sop_text(str(obj.get("trigger_condition") or draft_sop.trigger_condition), 240)
     anti = _truncate_sop_text(str(obj.get("anti_pattern") or draft_sop.anti_pattern), 240)
     guard = _truncate_sop_text(str(obj.get("required_guard") or draft_sop.required_guard), 240)

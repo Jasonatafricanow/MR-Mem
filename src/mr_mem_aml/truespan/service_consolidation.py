@@ -55,14 +55,12 @@ def _snapshot_phase1_inputs_locked(
 
 
 def _compute_bitemporal_mature_lines(
-    service: TrueSpanV41Service,
-    store_snap: TrueSpanStore,
-    cached_vec_by_text: dict[str, np.ndarray],
-    *,
-    as_of: str,
-) -> tuple[list[tuple[str, tuple[str, ...]]], int]:
+    service: TrueSpanV41Service, store_snap: TrueSpanStore,
+    cached_vec_by_text: dict[str, np.ndarray], *, as_of: str,
+) -> tuple[list[tuple[str, tuple[str, ...]]], int, list[tuple[str, str]]]:
     b_blocks: list[BitemporalBlock] = []
     off_diagonal_count = 0
+    dom = "companion" if (service.runtime.compile_profile == "companion" or service.default_compile_profile == "companion") else "work"
     for b in store_snap.blocks:
         if b.lifecycle != "active":
             continue
@@ -75,24 +73,16 @@ def _compute_bitemporal_mature_lines(
             occ_ts = known_ts
         b_blocks.append(
             BitemporalBlock(
-                block_id=b.global_id,
-                text=b.text,
-                domain="work",
-                session_id=b.session_id,
-                raw_span_ids=tuple(b.spans),
-                occurred_start=occ_ts,
-                occurred_end=occ_ts,
-                known_at=known_ts,
-                explicit_after=tuple(b.after),
-                updates=tuple(b.updates),
-                forgets=tuple(b.forgets),
-                facets=tuple(b.facets),
-                standing=b.standing,
+                block_id=b.global_id, text=b.text, domain=dom, session_id=b.session_id,
+                raw_span_ids=tuple(b.spans), occurred_start=occ_ts, occurred_end=occ_ts,
+                known_at=known_ts, explicit_after=tuple(b.after), updates=tuple(b.updates),
+                contradicts=tuple(b.contradicts), forgets=tuple(b.forgets),
+                facets=tuple(b.facets), standing=b.standing,
             )
         )
 
     if len(b_blocks) < 2:
-        return [], off_diagonal_count
+        return [], off_diagonal_count, []
 
     def _cached_encode_matter(texts: list[str]) -> np.ndarray:
         if not texts:
@@ -108,7 +98,8 @@ def _compute_bitemporal_mature_lines(
     rt_a4r.add_blocks(b_blocks)
     snap_a4r = rt_a4r.snapshot_at(as_of)
     mature_lines_ids = [(ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines]
-    return mature_lines_ids, off_diagonal_count
+    directed_edges = [(u, v) for u, v, _ in snap_a4r.directed_edges]
+    return mature_lines_ids, off_diagonal_count, directed_edges
 
 
 def _snap_active_facets_locked(
@@ -272,7 +263,7 @@ def consolidate_phase1_unlocked(
     )
 
     # Phase 1B: Heavy BitemporalA4R trajectory computation outside _state_lock
-    mature_lines_ids, off_diagonal_count = _compute_bitemporal_mature_lines(
+    mature_lines_ids, off_diagonal_count, directed_edges = _compute_bitemporal_mature_lines(
         service, store_snap, cached_vec_by_text, as_of=as_of
     )
 
@@ -304,6 +295,7 @@ def consolidate_phase1_unlocked(
             service.runtime._cached_stage_d_siblings = merged_sibs
         else:
             service.runtime._cached_stage_d_siblings = dict(sibs)
+            service.runtime._cached_stage_d_directed_edges = list(directed_edges)
             service.runtime._last_consolidated_sb_idx = len(store.blocks)
         if service.runtime._readout_cache is not None and mutated_sb_ids:
             service.runtime._last_sync_telemetry = (

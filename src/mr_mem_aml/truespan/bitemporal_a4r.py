@@ -52,6 +52,7 @@ class BitemporalBlock:
     derived_known_at: str | None = None
     explicit_after: tuple[str, ...] = ()
     updates: tuple[str, ...] = ()
+    contradicts: tuple[str, ...] = ()
     forgets: tuple[str, ...] = ()
     facets: tuple[str, ...] = ()
     standing: bool = False
@@ -962,24 +963,22 @@ class BitemporalA4RRuntime:
             dom_counts[b.domain] += 1
         dom_hint = max(dom_counts.items(), key=lambda kv: kv[1])[0]
         latest_known = max(b.effective_derived_known_at for b in blks)
-
+        folded_ids = {b.block_id for b in folded}
+        contra_pairs = {
+            tuple(sorted((b.block_id, cid)))
+            for b in blks for cid in b.contradicts
+            if cid in folded_ids and cid != b.block_id
+        }
         auth = AuthorityProfile(
             independent_support=indep_sup,
-            reciprocal_support=max(
-                recip_cnt, 1 if is_directed and any(b.explicit_after for b in blks) else 0
-            ),
+            reciprocal_support=max(recip_cnt, 1 if is_directed and any(b.explicit_after for b in blks) else 0),
             context_support=ctx_sup,
             derivation_stability=max(stability, 1 if is_directed else 0),
-            contradiction_pressure=0,
+            contradiction_pressure=len(contra_pairs),
         )
         return LineTrajectory(
-            line_id=line_id,
-            block_ids=tuple(b.block_id for b in blks),
-            is_directed=is_directed,
-            domain_hint=dom_hint,
-            edge_cosines=edge_cos,
-            head_tail_cosine=ht_cos,
-            temporal_span_days=span_days,
-            authority=auth,
-            derived_known_at=latest_known,
+            line_id=line_id, block_ids=tuple(b.block_id for b in blks),
+            is_directed=is_directed, domain_hint=dom_hint, edge_cosines=edge_cos,
+            head_tail_cosine=ht_cos, temporal_span_days=span_days,
+            authority=auth, derived_known_at=latest_known,
         )

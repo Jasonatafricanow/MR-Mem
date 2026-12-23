@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import threading
+import unicodedata
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -99,6 +101,19 @@ class InspirationRecord:
         return InspirationMaterial(material_id=self.material_id, content=self.content)
 
 
+def compute_support_signature(support_sb_ids: Sequence[str]) -> str:
+    """LCE order-independent canonical support-closure hash (reopens automatically on new evidence)."""
+    norm = sorted({str(x).strip() for x in support_sb_ids if str(x).strip()})
+    payload = json.dumps(norm, ensure_ascii=False, separators=(",", ":"))
+    return "sup_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_proposal_content_hash(content: str) -> str:
+    """Normalized NFKC/casefold content hash for narrow derivation-level rejection matching."""
+    norm = " ".join(unicodedata.normalize("NFKC", str(content or "")).casefold().split())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+
+
 @dataclass(frozen=True)
 class RejectedInspiration:
     """Permanent negative-constraint entry stored in ``rejected_inspirations``."""
@@ -109,6 +124,21 @@ class RejectedInspiration:
     dismissed_material_id: str = ""
     reason: str = ""
     rejected_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedProposalRejection:
+    """LCE narrow derivation-level rejection: suppresses (scope_key, content_hash, support_signature)."""
+
+    rejection_id: str
+    scope_key: str
+    content_hash: str
+    support_signature: str
+    reason: str = ""
+    authority_ref: str = "user"
+    rejected_at: str = ""
+    reopened_at: str | None = None
+    reopening_authority_ref: str | None = None
 
 
 class SQLiteInspirationStore:
@@ -165,6 +195,20 @@ class SQLiteInspirationStore:
             updated_at              TEXT NOT NULL
         );
         """,
+        """
+        CREATE TABLE IF NOT EXISTS derived_proposal_rejections (
+            rejection_id            TEXT PRIMARY KEY,
+            scope_key               TEXT NOT NULL,
+            content_hash            TEXT NOT NULL,
+            support_signature       TEXT NOT NULL,
+            reason                  TEXT NOT NULL DEFAULT '',
+            authority_ref           TEXT NOT NULL DEFAULT 'user',
+            rejected_at             TEXT NOT NULL,
+            reopened_at             TEXT,
+            reopening_authority_ref TEXT
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_dpr_lookup ON derived_proposal_rejections(scope_key, content_hash, support_signature, reopened_at);",
     )
 
     def __init__(self, db_path: str | Path) -> None:
@@ -207,31 +251,15 @@ class SQLiteInspirationStore:
     def _row_to_record(r: sqlite3.Row) -> InspirationRecord:
         keys = set(r.keys())
         return InspirationRecord(
-            material_id=str(r["material_id"]),
-            pair_sig=str(r["pair_sig"]),
-            trigger_kind=str(r["trigger_kind"]),
-            content=str(r["content"]),
+            material_id=str(r["material_id"]), pair_sig=str(r["pair_sig"]),
+            trigger_kind=str(r["trigger_kind"]), content=str(r["content"]),
             anchor_tree_ids=tuple(str(x) for x in json.loads(r["anchor_tree_ids_json"] or "[]")),
             support_sb_ids=tuple(str(x) for x in json.loads(r["support_sb_ids_json"] or "[]")),
-            created_at=str(r["created_at"]),
-            expires_at=str(r["expires_at"]),
-            status=str(r["status"]),
-            priority_score=float(r["priority_score"]),
-            reserved_wake_id=(
-                str(r["reserved_wake_id"])
-                if "reserved_wake_id" in keys and r["reserved_wake_id"] is not None
-                else None
-            ),
-            reserved_at=(
-                str(r["reserved_at"])
-                if "reserved_at" in keys and r["reserved_at"] is not None
-                else None
-            ),
-            consumed_at=(
-                str(r["consumed_at"])
-                if "consumed_at" in keys and r["consumed_at"] is not None
-                else None
-            ),
+            created_at=str(r["created_at"]), expires_at=str(r["expires_at"]),
+            status=str(r["status"]), priority_score=float(r["priority_score"]),
+            reserved_wake_id=(str(r["reserved_wake_id"]) if "reserved_wake_id" in keys and r["reserved_wake_id"] is not None else None),
+            reserved_at=(str(r["reserved_at"]) if "reserved_at" in keys and r["reserved_at"] is not None else None),
+            consumed_at=(str(r["consumed_at"]) if "consumed_at" in keys and r["consumed_at"] is not None else None),
         )
 
     def insert_material(self, record: InspirationRecord) -> None:
@@ -241,28 +269,16 @@ class SQLiteInspirationStore:
             raise ValueError(f"Unsupported status: {record.status!r}")
         with self._tx() as conn:
             conn.execute(
-                """
-                INSERT OR REPLACE INTO inspiration_materials(
-                    material_id, pair_sig, trigger_kind, content,
-                    anchor_tree_ids_json, support_sb_ids_json, priority_score,
-                    created_at, expires_at, status,
-                    reserved_wake_id, reserved_at, consumed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
+                "INSERT OR REPLACE INTO inspiration_materials("
+                "material_id, pair_sig, trigger_kind, content, anchor_tree_ids_json, "
+                "support_sb_ids_json, priority_score, created_at, expires_at, status, "
+                "reserved_wake_id, reserved_at, consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?);",
                 (
-                    record.material_id,
-                    record.pair_sig,
-                    record.trigger_kind,
-                    record.content,
+                    record.material_id, record.pair_sig, record.trigger_kind, record.content,
                     json.dumps(list(record.anchor_tree_ids), ensure_ascii=False),
                     json.dumps(list(record.support_sb_ids), ensure_ascii=False),
-                    float(record.priority_score),
-                    record.created_at,
-                    record.expires_at,
-                    record.status,
-                    record.reserved_wake_id,
-                    record.reserved_at,
-                    record.consumed_at,
+                    float(record.priority_score), record.created_at, record.expires_at,
+                    record.status, record.reserved_wake_id, record.reserved_at, record.consumed_at,
                 ),
             )
 
@@ -600,17 +616,19 @@ class SQLiteInspirationStore:
             else (store is not None or bool(verify_only))
         )
 
-        def _finish(detail: dict[str, Any]) -> Any:
-            if want_detail:
-                return detail
-            return detail["material_id"] if detail["consumed"] else None
+        def _finish(
+            consumed: bool, valid: bool, inv: bool, mid: str | None, rmid: str | None, st_v: str | None, why: str
+        ) -> Any:
+            detail = {
+                "consumed": consumed, "valid": valid, "invalidated_by_support": inv,
+                "material_id": mid, "rejected_material_id": rmid, "status": st_v, "reason": why,
+            }
+            return detail if want_detail else (mid if consumed else None)
 
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM inspiration_materials "
-                "WHERE reserved_wake_id = ? "
-                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
-                "         created_at DESC;",
+                "SELECT * FROM inspiration_materials WHERE reserved_wake_id = ? "
+                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, created_at DESC;",
                 (clean_wake,),
             ).fetchall()
             rec: InspirationRecord | None = None
@@ -620,137 +638,46 @@ class SQLiteInspirationStore:
                     rec = cand
                     break
             if rec is None:
-                return _finish(
-                    {
-                        "consumed": False,
-                        "valid": False,
-                        "invalidated_by_support": False,
-                        "material_id": None,
-                        "rejected_material_id": None,
-                        "status": None,
-                        "reason": "not_found",
-                    }
-                )
-            mat_id = rec.material_id
-            st = rec.status
+                return _finish(False, False, False, None, None, None, "not_found")
+            mat_id, st = rec.material_id, rec.status
             if st == "RESERVED":
                 exp_ep = _parse_epoch(rec.expires_at)
                 if exp_ep is not None and now_ep > exp_ep:
                     conn.execute(
-                        "UPDATE inspiration_materials "
-                        "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
-                        "WHERE material_id = ? AND status = 'RESERVED';",
+                        "UPDATE inspiration_materials SET status = 'EXPIRED', reserved_wake_id = NULL, "
+                        "reserved_at = NULL WHERE material_id = ? AND status = 'RESERVED';",
                         (mat_id,),
                     )
-                    return _finish(
-                        {
-                            "consumed": False,
-                            "valid": False,
-                            "invalidated_by_support": False,
-                            "material_id": None,
-                            "rejected_material_id": mat_id,
-                            "status": "EXPIRED",
-                            "reason": "expired",
-                        }
-                    )
+                    return _finish(False, False, False, None, mat_id, "EXPIRED", "expired")
                 if store is not None:
                     support_ok = bool(rec.support_sb_ids)
                     fail_why = "" if support_ok else "empty_support_sb_ids"
                     if support_ok:
                         for sb_id in rec.support_sb_ids:
-                            ok_sb, why_sb = _is_sb_live_canonical(
-                                sb_id,
-                                store,
-                                as_of_ep=as_of_ep,
-                                span_timestamps=span_timestamps,
-                            )
+                            ok_sb, why_sb = _is_sb_live_canonical(sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
                             if not ok_sb:
-                                support_ok = False
-                                fail_why = why_sb or f"stale_support:{sb_id}"
+                                support_ok, fail_why = False, (why_sb or f"stale_support:{sb_id}")
                                 break
                     if not support_ok:
                         conn.execute(
-                            "UPDATE inspiration_materials "
-                            "SET status = 'INVALIDATED_BY_SUPPORT', "
-                            "    reserved_wake_id = NULL, reserved_at = NULL "
-                            "WHERE material_id = ? AND status = 'RESERVED';",
+                            "UPDATE inspiration_materials SET status = 'INVALIDATED_BY_SUPPORT', "
+                            "reserved_wake_id = NULL, reserved_at = NULL WHERE material_id = ? AND status = 'RESERVED';",
                             (mat_id,),
                         )
-                        return _finish(
-                            {
-                                "consumed": False,
-                                "valid": False,
-                                "invalidated_by_support": True,
-                                "material_id": None,
-                                "rejected_material_id": mat_id,
-                                "status": "INVALIDATED_BY_SUPPORT",
-                                "reason": fail_why,
-                            }
-                        )
+                        return _finish(False, False, True, None, mat_id, "INVALIDATED_BY_SUPPORT", fail_why)
                 if verify_only:
-                    return _finish(
-                        {
-                            "consumed": True,
-                            "valid": True,
-                            "invalidated_by_support": False,
-                            "material_id": mat_id,
-                            "rejected_material_id": None,
-                            "status": "RESERVED",
-                            "reason": "",
-                        }
-                    )
+                    return _finish(True, True, False, mat_id, None, "RESERVED", "")
                 conn.execute(
-                    "UPDATE inspiration_materials "
-                    "SET status = 'CONSUMED', reserved_at = NULL, consumed_at = ? "
-                    "WHERE material_id = ? AND status = 'RESERVED';",
+                    "UPDATE inspiration_materials SET status = 'CONSUMED', reserved_at = NULL, "
+                    "consumed_at = ? WHERE material_id = ? AND status = 'RESERVED';",
                     (now_iso, mat_id),
                 )
-                return _finish(
-                    {
-                        "consumed": True,
-                        "valid": True,
-                        "invalidated_by_support": False,
-                        "material_id": mat_id,
-                        "rejected_material_id": None,
-                        "status": "CONSUMED",
-                        "reason": "",
-                    }
-                )
+                return _finish(True, True, False, mat_id, None, "CONSUMED", "")
             if st == "CONSUMED":
-                return _finish(
-                    {
-                        "consumed": True,
-                        "valid": True,
-                        "invalidated_by_support": False,
-                        "material_id": mat_id,
-                        "rejected_material_id": None,
-                        "status": "CONSUMED",
-                        "reason": "already_consumed",
-                    }
-                )
+                return _finish(True, True, False, mat_id, None, "CONSUMED", "already_consumed")
             if st == "INVALIDATED_BY_SUPPORT":
-                return _finish(
-                    {
-                        "consumed": False,
-                        "valid": False,
-                        "invalidated_by_support": True,
-                        "material_id": None,
-                        "rejected_material_id": mat_id,
-                        "status": "INVALIDATED_BY_SUPPORT",
-                        "reason": "already_invalidated_by_support",
-                    }
-                )
-            return _finish(
-                {
-                    "consumed": False,
-                    "valid": False,
-                    "invalidated_by_support": False,
-                    "material_id": None,
-                    "rejected_material_id": mat_id,
-                    "status": st,
-                    "reason": f"status_{st.lower()}",
-                }
-            )
+                return _finish(False, False, True, None, mat_id, "INVALIDATED_BY_SUPPORT", "already_invalidated_by_support")
+            return _finish(False, False, False, None, mat_id, st, f"status_{st.lower()}")
 
     def release_for_wake(
         self,
@@ -852,46 +779,81 @@ class SQLiteInspirationStore:
         now_s = rej.rejected_at or _iso_utc(_utc_now())
         with self._tx() as conn:
             conn.execute(
-                """
-                INSERT OR IGNORE INTO rejected_inspirations(
-                    pair_sig, trigger_kind, root_anchors_json,
-                    dismissed_material_id, reason, rejected_at
-                ) VALUES (?, ?, ?, ?, ?, ?);
-                """,
+                "INSERT OR IGNORE INTO rejected_inspirations("
+                "pair_sig, trigger_kind, root_anchors_json, dismissed_material_id, reason, rejected_at"
+                ") VALUES (?, ?, ?, ?, ?, ?);",
                 (
-                    rej.pair_sig,
-                    rej.trigger_kind,
+                    rej.pair_sig, rej.trigger_kind,
                     json.dumps(list(rej.root_anchors), ensure_ascii=False),
-                    rej.dismissed_material_id,
-                    rej.reason,
-                    now_s,
+                    rej.dismissed_material_id, rej.reason, now_s,
                 ),
             )
+
+    def record_derivation_rejection(
+        self, scope_key: str, content: str, support_sb_ids: Sequence[str],
+        *, reason: str = "", authority_ref: str = "user", now: str | datetime | None = None,
+    ) -> str:
+        """Record an audit-preserving narrow rejection for `(scope_key, content_hash, support_signature)`."""
+        c_hash = compute_proposal_content_hash(content)
+        s_sig = compute_support_signature(support_sb_ids)
+        now_s = _iso_utc(_utc_now(now))
+        rej_id = "dpr_" + hashlib.sha256(f"{scope_key}|{c_hash}|{s_sig}|{now_s}".encode()).hexdigest()[:16]
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO derived_proposal_rejections("
+                "rejection_id, scope_key, content_hash, support_signature, reason, authority_ref, rejected_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?);",
+                (rej_id, scope_key.strip(), c_hash, s_sig, reason.strip(), authority_ref.strip() or "user", now_s),
+            )
+        return rej_id
+
+    def is_derivation_rejected(
+        self, scope_key: str, content: str, support_sb_ids: Sequence[str]
+    ) -> bool:
+        """True iff exact `(scope_key, content_hash, support_signature)` has an active unreopened rejection."""
+        c_hash = compute_proposal_content_hash(content)
+        s_sig = compute_support_signature(support_sb_ids)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM derived_proposal_rejections "
+                "WHERE scope_key = ? AND content_hash = ? AND support_signature = ? AND reopened_at IS NULL LIMIT 1;",
+                (scope_key.strip(), c_hash, s_sig),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def reopen_derivation_rejection(
+        self, rejection_id: str, *, authority_ref: str = "user", now: str | datetime | None = None
+    ) -> bool:
+        """Lift a narrow rejection while preserving immutable audit history."""
+        now_s = _iso_utc(_utc_now(now))
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE derived_proposal_rejections SET reopened_at = ?, reopening_authority_ref = ? "
+                "WHERE rejection_id = ? AND reopened_at IS NULL;",
+                (now_s, authority_ref.strip() or "user", rejection_id.strip()),
+            )
+            return cur.rowcount > 0
 
     def load_rejected_sigs(self) -> set[str]:
         conn = self._connect()
         try:
-            return {
-                str(r["pair_sig"])
-                for r in conn.execute("SELECT pair_sig FROM rejected_inspirations;").fetchall()
-            }
+            return {str(r["pair_sig"]) for r in conn.execute("SELECT pair_sig FROM rejected_inspirations;").fetchall()}
         finally:
             conn.close()
 
     def load_rejected_records(self) -> list[RejectedInspiration]:
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM rejected_inspirations ORDER BY rejected_at ASC, pair_sig ASC;"
-            ).fetchall()
+            rows = conn.execute("SELECT * FROM rejected_inspirations ORDER BY rejected_at ASC, pair_sig ASC;").fetchall()
             return [
                 RejectedInspiration(
-                    pair_sig=str(r["pair_sig"]),
-                    trigger_kind=str(r["trigger_kind"]),
+                    pair_sig=str(r["pair_sig"]), trigger_kind=str(r["trigger_kind"]),
                     root_anchors=tuple(str(x) for x in json.loads(r["root_anchors_json"] or "[]")),
                     dismissed_material_id=str(r["dismissed_material_id"]),
-                    reason=str(r["reason"]),
-                    rejected_at=str(r["rejected_at"]),
+                    reason=str(r["reason"]), rejected_at=str(r["rejected_at"]),
                 )
                 for r in rows
             ]
@@ -903,7 +865,7 @@ class SQLiteInspirationStore:
         try:
             rows = conn.execute(
                 "SELECT pair_sig FROM inspiration_materials "
-                "WHERE status IN ('PENDING', 'RESERVED', 'CONSUMED', 'DISMISSED');"
+                "WHERE status IN ('PENDING', 'RESERVED', 'CONSUMED');"
             ).fetchall()
             return {str(r["pair_sig"]) for r in rows}
         finally:

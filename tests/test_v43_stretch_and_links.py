@@ -933,6 +933,206 @@ class V43StretchAndLinksTests(unittest.TestCase):
         # Genuine cross-domain pair (s0, s4) MUST survive cleanly
         self.assertEqual(pair_ids.get(tuple(sorted((s0, s4)))), "SURFACE2_ANALOGY")
 
+    def test_bounded_2hop_neighborhood_prevents_global_percolation(self) -> None:
+        """Bounded 2-hop neighborhood blocks 1- and 2-hop chains while unblocking 3+-hop pairs."""
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(
+                i + 1,
+                f"跨月独立实验记录{i}",
+                session_id=f"s_chain_{i}",
+                ts=f"2026-0{i + 3}-01T10:00:00Z",
+            )
+            for i in range(4)
+        ]
+        # Connect B1 <- B2 <- B3 <- B4 in one chain (global Union-Find merges all 4!)
+        c_sbs = [
+            _mk_sb(
+                "B1", ["M1.1"], "量化排查发现静默漏报改为独立回执", session_id="s_chain_0"
+            ),
+            _mk_sb(
+                "B2",
+                ["M2.1"],
+                "日志管线中间过渡检查点记录",
+                session_id="s_chain_1",
+                after=["B1"],
+            ),
+            _mk_sb(
+                "B3",
+                ["M3.1"],
+                "网络转发中间过渡检查点记录",
+                session_id="s_chain_2",
+                after=["B2"],
+            ),
+            _mk_sb(
+                "B4",
+                ["M4.1"],
+                "健康记账表层校验失真改为独立回执",
+                session_id="s_chain_3",
+                after=["B3"],
+            ),
+        ]
+        store.ingest_window(spans, c_sbs)
+        # Construct 4 single-SB stretches along the 4-node chain (dist 1, 2, 3)
+        from mr_mem_aml.truespan.stretch import Stretch
+
+        stretches = []
+        vecs: dict[str, np.ndarray] = {
+            "R_SHARED": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            "O_SHARED": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            "E_SHARED": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+            "D_SHARED": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        }
+        basis = np.eye(4, dtype=np.float32)
+        for i, blk in enumerate(store.blocks):
+            st = Stretch(
+                stretch_id=f"S{i + 1}",
+                stretch_sha256=f"sha_chain_{i}",
+                head_sb_id=blk.global_id,
+                tail_sb_id=blk.global_id,
+                member_sb_ids=[blk.global_id],
+                session_ids=[blk.session_id],
+                occurred_start=blk.timestamp,
+                occurred_end=blk.timestamp,
+                known_at=blk.timestamp,
+                is_closed=True,
+                is_process_bearing=True,
+                stretch_summary=f"CHAIN_SUM_{i}",
+                arc_type="SILENT_BLINDSPOT",
+                operator_tags=["INDEPENDENT_RECEIPT_AUDIT"],
+                slot_expectation="E_SHARED",
+                slot_rupture="R_SHARED",
+                slot_diagnosis="D_SHARED",
+                slot_operator="O_SHARED",
+            )
+            stretches.append(st)
+            vecs[st.stretch_summary] = basis[i]
+
+        cands, _ = prescreen_stretch_pairs(
+            store,
+            stretches,
+            lambda ts: np.stack([vecs[t] for t in ts], axis=0),
+            corpus_matter_mean=None,
+        )
+        pairs = {
+            tuple(sorted((c["stretch_a"].stretch_id, c["stretch_b"].stretch_id))) for c in cands
+        }
+        self.assertNotIn(("S1", "S2"), pairs)  # 1-hop blocked
+        self.assertNotIn(("S1", "S3"), pairs)  # 2-hop blocked
+        self.assertIn(("S1", "S4"), pairs)  # 3-hop unblocked (no giant-component percolation)
+
+    def test_offline_structural_card_zero_skeleton_and_fallback_isolation(self) -> None:
+        """offline_structural=True strips headers, avoids templates, and isolates 0-rule cards."""
+        from mr_mem_aml.truespan.stretch import is_deterministic_fallback_card
+
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(1, "排查静默丢包", session_id="s_off_1", ts="2026-08-01T10:00:00Z"),
+            _mk_span(2, "普通过程记录", session_id="s_off_2", ts="2026-08-15T10:00:00Z"),
+        ]
+        c_sbs = [
+            _mk_sb(
+                "B1",
+                ["M1.1"],
+                "[事件记录 | 运维] 用户：原本以为通知通道稳定运行；"
+                "但结果静默漏报且无报错；排查发现队列满后被静默吞掉；"
+                "最终改为落盘独立回执对账。",
+                session_id="s_off_1",
+            ),
+            _mk_sb(
+                "B2",
+                ["M2.1"],
+                "今天排查了一下周会安排，最后确定改成周四下午开会并同步到日历。",
+                session_id="s_off_2",
+            ),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        for st in stretches:
+            st.is_closed = True
+            st.is_process_bearing = True
+        extract_stretch_cards(store, stretches, llm_fn=None, offline_structural=True)
+        by_sess = {st.session_ids[0]: st for st in stretches}
+        matched = by_sess["s_off_1"]
+        unmatched = by_sess["s_off_2"]
+        self.assertFalse(is_deterministic_fallback_card(matched))
+        self.assertIn("SILENT_DROP", matched.operator_tags)
+        self.assertNotIn("[事件记录", matched.slot_expectation)
+        self.assertNotIn("用户：", matched.slot_expectation)
+        self.assertTrue(len(matched.slot_rupture) >= 10 and len(matched.slot_operator) >= 10)
+        self.assertTrue(is_deterministic_fallback_card(unmatched))
+
+    def test_offline_structural_sleep_option_defaults_fail_closed(self) -> None:
+        """TrueSpanRuntimeOptions defaults offline_structural_sleep=False and parses env opt-in."""
+        from mr_mem_aml.truespan.options import TrueSpanRuntimeOptions
+
+        opts_default = TrueSpanRuntimeOptions.from_env(
+            {}, encode_fn=lambda ts: np.ones((len(ts), 4), dtype=np.float32)
+        )
+        self.assertFalse(opts_default.offline_structural_sleep)
+        self.assertFalse(opts_default.common_kwargs()["offline_structural_sleep"])
+
+        opts_optin = TrueSpanRuntimeOptions.from_env(
+            {"MR_MEM_TRUESPAN_OFFLINE_STRUCTURAL_SLEEP": "1"},
+            encode_fn=lambda ts: np.ones((len(ts), 4), dtype=np.float32),
+        )
+        self.assertTrue(opts_optin.offline_structural_sleep)
+        self.assertTrue(opts_optin.common_kwargs()["offline_structural_sleep"])
+
+    def test_p05_lce_temporal_unknown_and_bitemporal_contradiction_pressure(self) -> None:
+        """P0.5: LCE F11 Temporal UNKNOWN boundary + real contradiction_pressure in A4R."""
+        from mr_mem_aml.truespan.bitemporal_a4r import (
+            BitemporalA4RRuntime,
+            BitemporalBlock,
+        )
+
+        # 1. Temporal UNKNOWN: undated standalone block with no causal edges -> not process-bearing
+        store = TrueSpanStore()
+        rich_txt = "排查量化行情静默丢包根因并改为独立回执对账机制完成彻底修复"
+        spans = [
+            _mk_span(1, rich_txt, session_id="s_u1", ts=""),
+            _mk_span(2, rich_txt, session_id="s_u2", ts="2026-08-01T10:00:00Z"),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], rich_txt, session_id="s_u1"),
+            _mk_sb("B2", ["M2.1"], rich_txt, session_id="s_u2"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        by_sess = {st.session_ids[0]: st for st in build_stretches_from_store(store)}
+        self.assertFalse(by_sess["s_u1"].is_process_bearing)
+        self.assertTrue(by_sess["s_u2"].is_process_bearing)
+
+        # 2. BitemporalA4R real contradiction_pressure blocks max_contradiction=0 floor
+        rt = BitemporalA4RRuntime(
+            encode_matter_fn=lambda ts: np.ones((len(ts), 4), dtype=np.float32) / 2.0
+        )
+        rt.add_blocks(
+            [
+                BitemporalBlock(
+                    block_id="b1",
+                    session_id="s1",
+                    domain="work",
+                    text="采用方案甲作为默认重试策略",
+                    occurred_start="2026-08-01T10:00:00Z",
+                    known_at="2026-08-01T10:00:00Z",
+                ),
+                BitemporalBlock(
+                    block_id="b2",
+                    session_id="s2",
+                    domain="work",
+                    text="推翻方案甲并改用退避队列",
+                    occurred_start="2026-08-02T10:00:00Z",
+                    known_at="2026-08-02T10:00:00Z",
+                    explicit_after=("b1",),
+                    contradicts=("b1",),
+                ),
+            ]
+        )
+        snap = rt.snapshot_at("2026-08-05T00:00:00Z")
+        self.assertEqual(len(snap.all_chains), 1)
+        self.assertGreaterEqual(snap.all_chains[0].authority.contradiction_pressure, 1)
+        self.assertFalse(snap.all_chains[0].authority.meets_floors(max_contradiction=0))
+
 
 if __name__ == "__main__":
     unittest.main()

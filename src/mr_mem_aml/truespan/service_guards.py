@@ -372,43 +372,55 @@ def execute_release_inspiration(
 
 
 def execute_dismiss_inspiration(
-    service: TrueSpanV41Service,
-    payload: Mapping[str, Any],
-    *,
-    enforced_read_tier: str | None = None,
+    service: TrueSpanV41Service, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
 ) -> dict[str, Any]:
     explicit_user_id, req_scope = _parse_scoped_inspiration_request(
         service, payload, enforced_read_tier=enforced_read_tier
     )
     material_id = _require_nonempty_str(payload, "material_id")
     raw_reason = payload.get("reason")
-    reason = (
-        raw_reason.strip()
-        if isinstance(raw_reason, str) and raw_reason.strip()
-        else "user_dismissed"
+    reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else "user_dismissed"
+    raw_outcome = payload.get("outcome")
+    if raw_outcome is not None and not isinstance(raw_outcome, str):
+        raise InvalidRequest("outcome must be a string")
+    outcome = "REJECTED_DERIVATION" if bool(payload.get("narrow_only", False)) else (
+        raw_outcome.strip().upper() if isinstance(raw_outcome, str) and raw_outcome.strip() else "DISMISSED"
     )
-    now_val = payload.get("now")
     with service._state_lock:
         _, _, allowed_sb_ids = service._resolve_tenant_scope_filter_locked(
-            explicit_user_id=explicit_user_id,
-            scope=req_scope,
+            explicit_user_id=explicit_user_id, scope=req_scope
         )
-        insp_store = service.get_inspiration_store()
-        res = settle_inspiration_feedback(
-            insp_store,
-            material_id,
-            "DISMISSED",
-            reason=reason,
-            store=service.runtime.store,
-            now=now_val,
-            allowed_sb_ids=allowed_sb_ids,
-        )
+        try:
+            res = settle_inspiration_feedback(
+                service.get_inspiration_store(), material_id, outcome, reason=reason,
+                store=service.runtime.store, now=payload.get("now"), allowed_sb_ids=allowed_sb_ids,
+            )
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
         dismissed = bool(res.get("found") and res.get("dismissed"))
-        return {
-            "ok": True,
-            "dismissed": dismissed,
+        out: dict[str, Any] = {
+            "ok": True, "dismissed": dismissed,
             "pair_sig": str(res["pair_sig"]) if dismissed and res.get("pair_sig") else None,
+            "rejected_recorded": bool(res.get("rejected_recorded", False)),
         }
+        if res.get("derivation_rejection_id"):
+            out["derivation_rejection_id"] = str(res["derivation_rejection_id"])
+        return out
+
+
+def execute_reopen_inspiration_rejection(
+    service: TrueSpanV41Service, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        raise InvalidRequest("JSON object required")
+    enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+    rej_id = _require_nonempty_str(payload, "rejection_id")
+    auth_ref = str(payload.get("authority_ref") or "user").strip() or "user"
+    with service._state_lock:
+        reopened = service.get_inspiration_store().reopen_derivation_rejection(
+            rej_id, authority_ref=auth_ref, now=payload.get("now")
+        )
+        return {"ok": True, "reopened": reopened, "rejection_id": rej_id}
 
 
 def _format_block_lines(store: TrueSpanStore, block_ids: AbstractSet[str]) -> list[str]:
@@ -454,16 +466,11 @@ def _build_turn_cards(
         blk = store.block_by_id.get(gid)
         if blk is None:
             continue
-        open_frontier_cards.append(
-            {
-                "global_id": blk.global_id,
-                "session_id": blk.session_id,
-                "span_count": len(blk.spans),
-                "max_spans": max_spans_per_sb,
-                "facets": list(blk.facets),
-                "text": blk.text,
-            }
-        )
+        open_frontier_cards.append({
+            "global_id": blk.global_id, "session_id": blk.session_id,
+            "span_count": len(blk.spans), "max_spans": max_spans_per_sb,
+            "facets": list(blk.facets), "text": blk.text,
+        })
     open_frontier_cards = open_frontier_cards[-max(1, int(max_frontier)) :]
 
     ordered_woken_ids = sorted(rolled_ids | woken_ids, key=_sb_sort_key)
@@ -472,17 +479,13 @@ def _build_turn_cards(
         blk = store.block_by_id.get(gid)
         if blk is None:
             continue
-        wakeup_cards.append(
-            {
-                "global_id": blk.global_id,
-                "session_id": blk.session_id,
-                "standing": bool(blk.standing),
-                "rolled_over": gid in rolled_ids,
-                "facets": list(blk.facets),
-                "conflict_with": sorted(set(blk.contradicts) | set(blk.contradicted_by)),
-                "text": blk.text,
-            }
-        )
+        wakeup_cards.append({
+            "global_id": blk.global_id, "session_id": blk.session_id,
+            "standing": bool(blk.standing), "rolled_over": gid in rolled_ids,
+            "facets": list(blk.facets),
+            "conflict_with": sorted(set(blk.contradicts) | set(blk.contradicted_by)),
+            "text": blk.text,
+        })
     return open_frontier_cards, wakeup_cards
 
 
@@ -515,11 +518,9 @@ def _select_turn_inspiration_locked(
             and (allowed_sb_ids is None or b.global_id in allowed_sb_ids)
         }
         forest = service.get_or_build_project_forest(
-            profile_mode="companion",
-            scope=scope,
-            user_id=(eff_uid if enforce_user else None),
-            as_of=as_of,
-            precomputed_sb_vecs=pre_vecs,
+            profile_mode=service._default_tree_profile_mode(scope),
+            scope=scope, user_id=(eff_uid if enforce_user else None),
+            as_of=as_of, precomputed_sb_vecs=pre_vecs,
         )
         for mid in matched_sb_ids:
             if allowed_sb_ids is not None and mid not in allowed_sb_ids:
@@ -528,15 +529,9 @@ def _select_turn_inspiration_locked(
                 if tid not in matched_trees:
                     matched_trees.append(tid)
     mat, _ = select_preturn_inspiration_piggyback(
-        query.strip(),
-        inspiration_store=insp_store,
-        store=service.runtime.store,
-        readout=ro_for_insp,
-        project_forest=forest,
-        matched_tree_ids=matched_trees,
-        query_sb_z_scores=query_sb_z_scores,
-        as_of=as_of,
-        allowed_sb_ids=allowed_sb_ids,
+        query.strip(), inspiration_store=insp_store, store=service.runtime.store,
+        readout=ro_for_insp, project_forest=forest, matched_tree_ids=matched_trees,
+        query_sb_z_scores=query_sb_z_scores, as_of=as_of, allowed_sb_ids=allowed_sb_ids,
     )
     return mat.to_dict() if mat is not None else None
 

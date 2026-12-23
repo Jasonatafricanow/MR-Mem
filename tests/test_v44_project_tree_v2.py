@@ -1639,6 +1639,497 @@ def test_pt5_tentative_draft_promotion_and_refutation_lifecycle(tmp_path: Path) 
         svc.close()
 
 
+def test_pt4_sleep_and_prepare_prune_stale_sops_safely(tmp_path: Path) -> None:
+    """Unfiltered sleep() & sleep_prepare() prune persisted SOPs whose support SBs were forgotten;
+    filtered as_of sleep preserves them."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "pt4_sop_gc.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        add_fallback_mode="deterministic",
+        sleep_llm_fn=None,
+    )
+    try:
+        r1 = svc.add(
+            {
+                "scope": "work:mr-mem",
+                "session_id": "s_sop_1",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-01T10:00:00Z",
+                        "content": "src/mr_mem_aml/truespan/tree_store.py 伤疤一",
+                    }
+                ],
+            }
+        )
+        sb1 = r1["touched_ids"][0]
+        tree_store = svc.get_project_tree_store()
+        tree_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_STALE_1",
+                    sop_sha256="sha_stale_sop_1",
+                    stable_key="pt_work_mr_mem",
+                    module_glob="truespan/tree_store.py",
+                    trigger_condition="editing tree_store",
+                    anti_pattern="stale sop remains",
+                    required_guard="prune on unfiltered sleep",
+                    ratchet_candidate=False,
+                    recurrence_count=2,
+                    support_sb_ids=(sb1,),
+                    known_at="2026-12-01T12:00:00Z",
+                )
+            ]
+        )
+        # Forget sb1 so SOP_STALE_1 loses live support
+        fgt_txt = "用户要求遗忘旧记录伤疤一并物理封存"
+        r_fgt = svc.add(
+            {
+                "scope": "work:mr-mem",
+                "session_id": "s_sop_2",
+                "source_kind": "user_authored",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-02T10:00:00Z",
+                        "content": fgt_txt,
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forgets",
+                            "forgets": [sb1],
+                            "anchors": ["user"],
+                            "text": fgt_txt,
+                        }
+                    ],
+                },
+            }
+        )
+        assert r_fgt["admission_path"] == "body_inline_zero_llm"
+        # Historical as_of sleep MUST NOT prune persisted SOP rows
+        rep_filtered = svc.sleep(
+            {"as_of": "2026-12-01T23:59:59Z", "discover_inspirations": False}
+        )
+        assert rep_filtered["tree_sop_report"]["pruned_stale_sops"] == 0
+        assert len(tree_store.load_sops()) == 1
+
+        # Unfiltered sleep() MUST prune stale persisted SOP rows
+        rep_full = svc.sleep({"discover_inspirations": False})
+        assert rep_full["tree_sop_report"]["pruned_stale_sops"] == 1
+        assert tree_store.load_sops() == []
+
+        # Re-insert stale SOP and confirm sleep_prepare() also prunes on unfiltered full-store run
+        tree_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_STALE_2",
+                    sop_sha256="sha_stale_sop_2",
+                    stable_key="pt_work_mr_mem",
+                    module_glob="truespan/tree_store.py",
+                    trigger_condition="editing tree_store",
+                    anti_pattern="stale sop remains",
+                    required_guard="prune on sleep_prepare",
+                    ratchet_candidate=False,
+                    recurrence_count=2,
+                    support_sb_ids=(sb1,),
+                    known_at="2026-12-01T12:00:00Z",
+                )
+            ]
+        )
+        assert len(tree_store.load_sops()) == 1
+        svc.sleep_prepare({})
+        assert tree_store.load_sops() == []
+    finally:
+        svc.close()
+
+
+def test_p05_lce_pareto_scar_authority_and_contradiction_blocks_ratchet(tmp_path: Path) -> None:
+    """P0.5: LCE F07/F08 independent-support folding + 5D Pareto convergence + B1+M4->B2."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "p05_pareto_sop.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+
+        def _add_scar(sess: str, ts: str, wrong: str, fix: str) -> str:
+            rw = svc.add(
+                {
+                    "user_id": "u_p05",
+                    "scope": "work:mr-mem",
+                    "session_id": sess,
+                    "messages": [{"role": "user", "timestamp": ts, "content": wrong}],
+                }
+            )
+            wid = rw["touched_ids"][0]
+            rf = svc.add(
+                {
+                    "user_id": "u_p05",
+                    "scope": "work:mr-mem",
+                    "session_id": sess,
+                    "messages": [{"role": "user", "timestamp": ts, "content": fix}],
+                    "contradicts": [wid],
+                }
+            )
+            return rf["touched_ids"][0]
+
+        # 3 scars in the SAME session -> folded to independent_support=1 -> NOT ratchet_candidate
+        g1 = _add_scar(
+            "s_same",
+            "2026-12-01T10:00:00Z",
+            "src/mr_mem_aml/truespan/purge.py 同场踩坑一：未删WAL残影",
+            "证伪 src/mr_mem_aml/truespan/purge.py 同场踩坑一：需开 secure_delete",
+        )
+        _add_scar(
+            "s_same",
+            "2026-12-01T10:10:00Z",
+            "src/mr_mem_aml/truespan/purge.py 同场踩坑二：漏清派生表",
+            "证伪 src/mr_mem_aml/truespan/purge.py 同场踩坑二：事务内联清派生表",
+        )
+        _add_scar(
+            "s_same",
+            "2026-12-01T10:20:00Z",
+            "src/mr_mem_aml/truespan/purge.py 同场踩坑三：顺序颠倒",
+            "证伪 src/mr_mem_aml/truespan/purge.py 同场踩坑三：先清再 truncate",
+        )
+
+        s1 = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert s1["tree_sop_report"]["discovered_sops"] == 1
+        assert s1["tree_sop_report"]["ratchet_candidates"] == 0
+        sop1 = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")[0]
+        assert sop1.recurrence_count == 1
+        assert sop1.ratchet_candidate is False
+        assert sop1.revision_num == 1
+
+        # Idempotent repeat sleep without new scars does NOT bump revision_num
+        s1_rep = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert s1_rep["tree_sop_report"]["discovered_sops"] == 0
+
+        # 2 new independent sessions -> independent_support=3 -> Pareto CONVERGED + rev 2
+        _add_scar(
+            "s_ind2",
+            "2026-12-02T10:00:00Z",
+            "src/mr_mem_aml/truespan/purge.py 独立场次踩坑四：漏清 trimmed",
+            "证伪 src/mr_mem_aml/truespan/purge.py 独立场次踩坑四：补齐 trimmed 清理",
+        )
+        _add_scar(
+            "s_ind3",
+            "2026-12-03T10:00:00Z",
+            "src/mr_mem_aml/truespan/purge.py 独立场次踩坑五：未更新索引",
+            "证伪 src/mr_mem_aml/truespan/purge.py 独立场次踩坑五：同步重建索引",
+        )
+        s2 = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert s2["tree_sop_report"]["ratchet_candidates"] == 1
+        sop2 = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")[0]
+        assert sop2.sop_id == sop1.sop_id
+        assert sop2.recurrence_count == 3
+        assert sop2.ratchet_candidate is True
+        assert sop2.revision_num == 2
+        assert sop2.parent_sop_sha256 != ""
+
+        # Active contradiction against guard SB -> contradiction_pressure>=1 -> demotes ratchet
+        svc.add(
+            {
+                "user_id": "u_p05",
+                "scope": "work:mr-mem",
+                "session_id": "s_contra",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-04T10:00:00Z",
+                        "content": "src/mr_mem_aml/truespan/purge.py 质疑旧守卫会拖慢归档吞吐",
+                    }
+                ],
+                "contradicts": [g1],
+            }
+        )
+        s3 = svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert s3["tree_sop_report"]["ratchet_candidates"] == 0
+        sop3 = svc.get_project_tree_store().load_sops(stable_key="pt_work_mr_mem")[0]
+        assert sop3.ratchet_candidate is False
+    finally:
+        svc.close()
+
+
+def test_p05_lce_b1_m4_prompt_unknown_rebuild_gate_and_purge_receipt(tmp_path: Path) -> None:
+    """P0.5: B1+M4->B2 prompt, Semantic UNKNOWN, PR #59 rebuild_in_progress gate, purge receipt."""
+    from mr_mem_aml.truespan.tree_store import (
+        build_tree_scar_sop_prompt,
+        parse_tree_scar_sop_response,
+    )
+
+    prev = ModuleSOP(
+        sop_id="SOP_1",
+        sop_sha256="sha_1",
+        stable_key="pt_work_mr_mem",
+        module_glob="purge.py",
+        trigger_condition="editing purge.py",
+        anti_pattern="old bug",
+        required_guard="old guard",
+        revision_num=1,
+    )
+    draft = ModuleSOP(
+        sop_id="SOP_1",
+        sop_sha256="sha_1",
+        stable_key="pt_work_mr_mem",
+        module_glob="purge.py",
+        trigger_condition="editing purge.py",
+        anti_pattern="old + new bug",
+        required_guard="new guard",
+        revision_num=2,
+        parent_sop_sha256="parent_sha",
+    )
+    scar = ScarRecord(
+        scar_id="sc1",
+        kind="contradicted",
+        falsified_sb_id="N1",
+        refuting_sb_ids=("N2",),
+        stretch_id=None,
+        module_ids=("purge.py",),
+        rupture_summary="leak",
+        guard_summary="zero bytes",
+    )
+    prompt = build_tree_scar_sop_prompt(draft, [scar], previous_sop=prev)
+    assert "Previous Accepted SOP (B1 rev=1)" in prompt
+    assert parse_tree_scar_sop_response("UNKNOWN", draft) is None
+    assert parse_tree_scar_sop_response('{"status": "UNKNOWN"}', draft) is None
+    assert parse_tree_scar_sop_response("USE_DRAFT", draft) == draft
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "p05_gate_receipt.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        r1 = svc.add(
+            {
+                "user_id": "u_gate",
+                "scope": "work:mr-mem",
+                "session_id": "s_g1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-01T10:00:00Z",
+                        "content": "src/mr_mem_aml/truespan/purge.py 踩坑一：删行漏清缓存",
+                    }
+                ],
+            }
+        )
+        svc.add(
+            {
+                "user_id": "u_gate",
+                "scope": "work:mr-mem",
+                "session_id": "s_g1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-01T10:10:00Z",
+                        "content": "证伪 src/mr_mem_aml/truespan/purge.py 踩坑一：必须清缓存",
+                    }
+                ],
+                "contradicts": [r1["touched_ids"][0]],
+            }
+        )
+        r3 = svc.add(
+            {
+                "user_id": "u_gate",
+                "scope": "work:mr-mem",
+                "session_id": "s_g2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-02T10:00:00Z",
+                        "content": "src/mr_mem_aml/truespan/purge.py 踩坑二：漏清派生表",
+                    }
+                ],
+            }
+        )
+        svc.add(
+            {
+                "user_id": "u_gate",
+                "scope": "work:mr-mem",
+                "session_id": "s_g2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-12-02T10:10:00Z",
+                        "content": "证伪 src/mr_mem_aml/truespan/purge.py 踩坑二：事务内联清理",
+                    }
+                ],
+                "contradicts": [r3["touched_ids"][0]],
+            }
+        )
+
+        # Sleep prepare + commit UNKNOWN -> 0 committed, 1 unknown_sops
+        prep = svc.sleep_prepare(
+            {"discover_inspirations": False, "discover_tree_sops": True, "run_phase1": True}
+        )
+        assert prep["stage"] == "tree_scar_sop" and len(prep["tasks"]) == 1
+        tid = prep["tasks"][0]["task_id"]
+        comm = svc.sleep_commit(
+            {"job_id": prep["job_id"], "results": [{"task_id": tid, "output": "UNKNOWN"}]}
+        )
+        assert comm["committed_sops"] == 0
+        assert comm["unknown_sops"] == 1
+        assert svc.get_project_tree_store().load_sops() == []
+
+        # LCE PR #59 crash gate: dirty rebuild_in_progress forces full rebuild & clears flag
+        f1 = svc.get_or_build_project_forest(profile_mode="work")
+        ts = svc.get_project_tree_store()
+        assert ts.is_rebuild_in_progress() is False
+        ts.set_rebuild_in_progress(True)
+        assert ts.is_rebuild_in_progress() is True
+        f2 = svc.get_or_build_project_forest(profile_mode="work")
+        assert f2 is not f1
+        assert ts.is_rebuild_in_progress() is False
+
+        # Unified invalidation_receipt on purge()
+        p_res = svc.purge({"user_id": "u_gate", "span_ids": [r1["span_ids"][0]]})
+        receipt = p_res["invalidation_receipt"]
+        assert receipt["purged_sbs"] == 1
+        assert set(receipt.keys()) == {
+            "purged_sbs",
+            "trimmed_sbs",
+            "dirtied_tree_nodes",
+            "purged_tree_sops",
+            "invalidated_inspirations",
+        }
+    finally:
+        svc.close()
+
+
+def test_p1_unlabeled_surface3_live_wiring_work_profile_and_macro_sops(tmp_path: Path) -> None:
+    """P1: live unlabeled Surface-3 overlay, work-profile macro_overview with SOPs/scars,
+    and MCP memory_sleep optional flags."""
+    from mr_mem.mcp_server import MrMemMcpServer, _TrueSpanV41EmbeddedBackend
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "p1_wiring.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        # 4 distinct-session recurring unlabeled cron incidents (0 facets)
+        for i in range(1, 5):
+            svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_cron_{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-0{i}T09:00:00Z",
+                            "content": (
+                                f"定时任务 cron 调度批次_{i} 执行失败并触发超时告警需要排查重试"
+                            ),
+                        }
+                    ],
+                }
+            )
+        # 2 distinct-session scars on purge.py to induce an SOP
+        for idx in (1, 2):
+            rw = svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_sc_{idx}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-1{idx}T10:00:00Z",
+                            "content": (
+                                f"src/mr_mem_aml/truespan/purge.py 踩坑_{idx}：删除遗留残影"
+                            ),
+                        }
+                    ],
+                }
+            )
+            svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_sc_{idx}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-1{idx}T10:15:00Z",
+                            "content": (
+                                f"证伪 src/mr_mem_aml/truespan/purge.py 踩坑_{idx}：必须先清树表"
+                            ),
+                        }
+                    ],
+                    "contradicts": [rw["touched_ids"][0]],
+                }
+            )
+
+        svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert hasattr(svc.runtime, "_cached_stage_d_directed_edges")
+
+        res = svc.search(
+            {
+                "user_id": "u_p1",
+                "scope": "work:mr-mem",
+                "query": "定时任务 cron 调度失败排查",
+                "overview_mode": "always",
+            }
+        )
+        # Unlabeled Surface-3 overlay populated live readout without raw facets
+        ro = svc.runtime.readout()
+        assert getattr(ro, "_unlabeled_s3_gen", -1) == svc._store_gen
+        mo = res["macro_overview"]
+        assert any(t["stable_key"] == "pt_work_mr_mem" for t in mo["trees"])
+        assert all("scar_count" in t and "contract_count" in t for t in mo["trees"])
+        assert len(mo.get("sops", [])) == 1
+
+        exp = svc.export_timeline({"user_id": "u_p1", "scope": "work:mr-mem"})
+        assert any(t["stable_key"] == "pt_work_mr_mem" for t in exp["project_trees"])
+    finally:
+        svc.close()
+
+    # MCP memory_sleep forwards optional flags while keeping exact 6 default tool names
+    mcp_db = tmp_path / "p1_mcp_sleep.sqlite"
+    backend = _TrueSpanV41EmbeddedBackend(sqlite_path=str(mcp_db), compile_profile="work")
+    try:
+        mcp = MrMemMcpServer(backend, user_id="u_mcp")
+        assert [t["name"] for t in mcp._tool_definitions()] == [
+            "memory_add",
+            "memory_search",
+            "memory_sleep",
+            "memory_status",
+            "memory_session_search",
+            "memory_tree",
+        ]
+        sl = mcp._call_tool(
+            "memory_sleep",
+            {
+                "discover_inspirations": True,
+                "inspiration_mode": "daydream",
+                "discover_tree_sops": True,
+                "offline_structural_sleep": True,
+            },
+        )
+        assert sl["status"] == "ok"
+        assert sl["inspiration_report"]["mode"] == "daydream"
+    finally:
+        backend.close()
+
+
 def test_project_tree_v2_module_loc_ratchet() -> None:
     """Anti-entropy LOC ratchet: every active TrueSpan module has a tight monotonic ceiling."""
     truespan_dir = Path(__file__).resolve().parents[1] / "src" / "mr_mem_aml" / "truespan"
