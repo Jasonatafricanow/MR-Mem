@@ -2139,7 +2139,7 @@ def test_project_tree_v2_module_loc_ratchet() -> None:
         "bitemporal_a4r.py": 985,
         "body_proposal.py": 1612,
         "cognition_compiler.py": 1068,
-        "cognition_readout.py": 875,
+        "cognition_readout.py": 975,
         "cognition_store.py": 1240,
         "colocated_redaction.py": 420,
         "compiler_backends.py": 1019,

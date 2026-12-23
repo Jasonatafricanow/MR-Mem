@@ -1203,3 +1203,86 @@ def test_multibatch_sleep_prepare_advances_watermark_on_unknown_without_looping(
         assert pkt2["tasks"][0]["lineage_id"] != lid1
     finally:
         svc.close()
+
+
+def test_macro_baseline_pins_top_anchors_orders_spans_and_prioritizes_source_msg_ids(
+    tmp_path: Path,
+) -> None:
+    svc = _make_service(tmp_path)
+    try:
+        sb_ids: list[str] = []
+        # Add 26 distinct sessions so Null-Z retrieval activates (n_active >= 24)
+        for idx in range(1, 21):
+            r = _add_msg(
+                svc,
+                session_id=f"BG_{idx:02d}",
+                text=f"Background note {idx} about routine server housekeeping log rotation.",
+                timestamp=f"2026-06-{idx:02d}T10:00:00Z",
+            )
+            sb_ids.append(r["touched_ids"][0])
+
+        macro_sbs: list[str] = []
+        for idx in range(1, 6):
+            r = _add_msg(
+                svc,
+                session_id=f"MC_{idx:02d}",
+                text=f"General project planning discussion round {idx} about quarterly roadmap.",
+                timestamp=f"2026-07-{idx:02d}T10:00:00Z",
+            )
+            macro_sbs.append(r["touched_ids"][0])
+
+        # 6th SB in the macro Baseline holds an exact high-salience numeric detail
+        r_needle = _add_msg(
+            svc,
+            session_id="MC_06",
+            text=(
+                "Specific audit finding: spare card 80019 had 18420.50 overdue balance "
+                "assigned to advisor ZhaoHeng on 2026-11-27."
+            ),
+            timestamp="2026-11-27T10:00:00Z",
+        )
+        needle_sb = r_needle["touched_ids"][0]
+        macro_sbs.append(needle_sb)
+        needle_sid = svc.runtime.store.block_by_id[needle_sb].spans[0]
+        needle_mid = svc.runtime.store.span_by_id[needle_sid].msg_id
+
+        # Commit a macro Baseline covering all 6 MC_* SBs without the exact card number
+        svc.commit_cognition(
+            {
+                "lineage_id": "cog_macro_roadmap",
+                "content": (
+                    "Long-running quarterly roadmap and financial ops coordination overview."
+                ),
+                "supporting_sb_ids": macro_sbs,
+                "known_at": "2026-11-28T00:00:00Z",
+            }
+        )
+
+        cf = svc.search(
+            {
+                "query": "spare card 80019 overdue balance 18420.50 ZhaoHeng",
+                "readout_mode": "compiled_first",
+            }
+        )
+        assert cf["compiled_cognition"], "Expected macro baseline to be selected"
+        top_cc = cf["compiled_cognition"][0]
+        # Query-prioritized source_msg_ids puts the exact matching needle msg_id first
+        assert "source_msg_ids" in top_cc and top_cc["source_msg_ids"][0] == needle_mid
+        # Top-3 anchor preservation keeps the needle span & puts it at index 0 of spans
+        assert cf["spans"] and cf["spans"][0]["msg_id"] == needle_mid
+        needle_summary = next(s for s in cf["summaries"] if s["global_id"] == needle_sb)
+        assert needle_summary.get("pinned_top_anchor") is True
+        assert needle_summary.get("covered_by_baseline") == top_cc["baseline_id"]
+
+        # `abstract_only` MUST omit `source_msg_ids` and strip raw spans
+        cf_abs = svc.search(
+            {
+                "query": "spare card 80019 overdue balance 18420.50 ZhaoHeng",
+                "readout_mode": "compiled_first",
+            },
+            enforced_read_tier="abstract_only",
+        )
+        assert cf_abs["spans"] == []
+        assert all("source_msg_ids" not in c for c in cf_abs["compiled_cognition"])
+    finally:
+        svc.close()

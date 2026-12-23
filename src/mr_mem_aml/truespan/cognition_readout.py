@@ -50,8 +50,11 @@ from .tree_mount import _render_cache_aligned_blocks
 
 VALID_READOUT_MODES: frozenset[str] = frozenset({"evidence_only", "compiled_first"})
 _DEFAULT_COMPILED_LIMIT = 5
-_SUPPORT_RANK_WINDOW = 12
+_SUPPORT_RANK_WINDOW = 24
 _MIN_SEMANTIC_COS = 0.52
+_PINNED_TOP_ANCHOR_K = 3
+_MACRO_BASELINE_MIN_SBS = 6
+_MAX_SOURCE_MSG_IDS = 12
 
 
 def resolve_readout_mode(payload: Mapping[str, Any]) -> str:
@@ -201,7 +204,7 @@ def _score_compiled_candidates(
     explicit_user_id: str | None,
     enforce_user: bool,
     sealed_or_forgotten: AbstractSet[str],
-) -> list[tuple[int, int, float, float, CognitionBaseline, bool, list[str], str]]:
+) -> list[tuple[float, int, float, CognitionBaseline, bool, list[str], str]]:
     store = svc.runtime.store
     visible: list[tuple[CognitionBaseline, bool, list[str]]] = []
     for eff in effective_baselines:
@@ -225,10 +228,13 @@ def _score_compiled_candidates(
             q_vec = (qv / qn) if qn > 1e-8 else qv
             b_vecs = _get_cached_baseline_vecs(svc, [eff for eff, _, _ in visible])
 
-    scored: list[tuple[int, int, float, float, CognitionBaseline, bool, list[str], str]] = []
+    scored: list[tuple[float, int, float, CognitionBaseline, bool, list[str], str]] = []
     for eff, ev_complete, stale_sbs in visible:
-        best_rank = min((rank_of_sb[g] for g in eff.supporting_sb_ids if g in rank_of_sb), default=10**9)
-        best_z = max((z_of_sb[g] for g in eff.supporting_sb_ids if g in z_of_sb), default=0.0)
+        matched_sbs = [g for g in eff.supporting_sb_ids if g in rank_of_sb]
+        best_rank = min((rank_of_sb[g] for g in matched_sbs), default=10**9)
+        top_zs = sorted((max(0.0, z_of_sb[g]) for g in matched_sbs), reverse=True)[:3]
+        best_z = top_zs[0] if top_zs else 0.0
+        extra_z = sum(top_zs[1:])
         by_support = best_rank <= _SUPPORT_RANK_WINDOW
         sem_cos = 0.0
         if q_vec is not None:
@@ -239,9 +245,75 @@ def _score_compiled_candidates(
         if not (by_support or by_semantic):
             continue
         route = "both" if (by_support and by_semantic) else ("support" if by_support else "semantic")
-        scored.append((0 if route == "both" else 1, best_rank, -best_z, -sem_cos, eff, ev_complete, stale_sbs, route))
-    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4].lineage_id))
+        rank_tie = (1.0 / (1.0 + best_rank)) if best_rank < 10**8 else 0.0
+        blend = (
+            best_z + 0.35 * extra_z + 2.5 * max(0.0, sem_cos) + (1.5 if route == "both" else 0.0) + rank_tie
+        )
+        scored.append((-blend, best_rank, -sem_cos, eff, ev_complete, stale_sbs, route))
+    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3].lineage_id))
     return scored
+
+
+def _collect_prioritized_source_msg_ids(
+    store: Any,
+    supporting_sb_ids: Sequence[str],
+    *,
+    z_of_sb: Mapping[str, float],
+    limit: int = _MAX_SOURCE_MSG_IDS,
+) -> list[str]:
+    """Return query-prioritized provenance `msg_id`s (matched SBs first, then newest SBs)."""
+    ordered = sorted(
+        supporting_sb_ids,
+        key=lambda g: (0 if g in z_of_sb else 1, -float(z_of_sb.get(g, 0.0)), -sb_num_sort_key(g)[0]),
+    )
+    sealed = store.sealed_span_ids
+    mids: list[str] = []
+    seen: set[str] = set()
+    for gid in ordered:
+        blk = store.block_by_id.get(gid)
+        if blk is None:
+            continue
+        for sid in blk.spans:
+            if sid in sealed:
+                continue
+            sp = store.span_by_id.get(sid)
+            if sp is not None and sp.msg_id and sp.msg_id not in seen:
+                seen.add(sp.msg_id)
+                mids.append(sp.msg_id)
+                if len(mids) >= limit:
+                    return mids
+    return mids
+
+
+def _sort_spans_by_relevance(
+    summaries: Sequence[Mapping[str, Any]],
+    spans_out: list[dict[str, Any]],
+    *,
+    pinned_sb_ids: AbstractSet[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Order `compiled_first` spans by pinned/conflict anchor first, then parent SB `z_score` DESC."""
+    if len(spans_out) <= 1:
+        return spans_out
+    span_prio: dict[str, tuple[int, float]] = {}
+    for s in summaries:
+        gid = str(s["global_id"])
+        is_hi = 1 if (gid in pinned_sb_ids or bool(s.get("conflict_with"))) else 0
+        z = float(s.get("z_score") or 0.0)
+        for sid in s.get("spans") or ():
+            prev = span_prio.get(str(sid))
+            if prev is None or (is_hi, z) > prev:
+                span_prio[str(sid)] = (is_hi, z)
+    return [
+        sp
+        for _, sp in sorted(
+            enumerate(spans_out),
+            key=lambda it: (
+                -span_prio.get(str(it[1]["span_id"]), (0, -1e9))[0],
+                -span_prio.get(str(it[1]["span_id"]), (0, -1e9))[1],
+                it[0],
+            ),
+        )
+    ]
 
 
 def _compress_covered_spans(
@@ -249,6 +321,8 @@ def _compress_covered_spans(
     summaries: list[dict[str, Any]],
     spans_out: list[dict[str, Any]],
     covered_sb_to_bid: Mapping[str, str],
+    *,
+    pinned_sb_ids: AbstractSet[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     keep_span_ids: set[str] = set()
     for s in summaries:
@@ -259,9 +333,33 @@ def _compress_covered_spans(
         )
         if gid in covered_sb_to_bid and not has_conflict:
             s["covered_by_baseline"] = covered_sb_to_bid[gid]
+            if gid in pinned_sb_ids:
+                s["pinned_top_anchor"] = True
+                keep_span_ids.update(str(sid) for sid in (s.get("spans") or ()))
         else:
             keep_span_ids.update(str(sid) for sid in (s.get("spans") or ()))
-    return [sp for sp in spans_out if bool(sp.get("raw_fallback")) or str(sp["span_id"]) in keep_span_ids]
+    kept = [sp for sp in spans_out if bool(sp.get("raw_fallback")) or str(sp["span_id"]) in keep_span_ids]
+    return _sort_spans_by_relevance(summaries, kept, pinned_sb_ids=pinned_sb_ids)
+
+
+def _find_delta_sb_ids(
+    store: Any, summaries: Sequence[Mapping[str, Any]], sup_set: AbstractSet[str]
+) -> list[str]:
+    delta_ids: list[str] = []
+    for s in summaries:
+        gid = str(s["global_id"])
+        if gid in sup_set:
+            continue
+        blk = store.block_by_id.get(gid)
+        neighbors = (
+            set(s.get("updates") or ()) | set(s.get("updated_by") or ())
+            | set(s.get("after") or ()) | set(s.get("continued_by") or ())
+            | set(s.get("conflict_with") or ())
+            | (set(blk.contradicts) | set(blk.contradicted_by) if blk is not None else set())
+        )
+        if neighbors & sup_set:
+            delta_ids.append(gid)
+    return sorted(delta_ids, key=sb_num_sort_key)
 
 
 def select_compiled_cognition_locked(
@@ -310,24 +408,14 @@ def select_compiled_cognition_locked(
 
     compiled_out: list[dict[str, Any]] = []
     covered_sb_to_bid: dict[str, str] = {}
-    for _t, _r, _nz, neg_cos, eff, ev_complete, stale_sbs, route in scored[:compiled_limit]:
+    macro_covered_sbs: set[str] = set()
+    for _nb, _r, neg_cos, eff, ev_complete, stale_sbs, route in scored[:compiled_limit]:
         sup_set = set(eff.supporting_sb_ids)
+        is_macro = len(sup_set) >= _MACRO_BASELINE_MIN_SBS
         for gid in sup_set:
             covered_sb_to_bid.setdefault(gid, eff.baseline_id)
-        delta_ids: list[str] = []
-        for s in summaries:
-            gid = str(s["global_id"])
-            if gid in sup_set:
-                continue
-            blk = store.block_by_id.get(gid)
-            neighbors = (
-                set(s.get("updates") or ()) | set(s.get("updated_by") or ())
-                | set(s.get("after") or ()) | set(s.get("continued_by") or ())
-                | set(s.get("conflict_with") or ())
-                | (set(blk.contradicts) | set(blk.contradicted_by) if blk is not None else set())
-            )
-            if neighbors & sup_set:
-                delta_ids.append(gid)
+            if is_macro:
+                macro_covered_sbs.add(gid)
         item: dict[str, Any] = {
             "baseline_id": eff.baseline_id, "lineage_id": eff.lineage_id,
             "revision_number": eff.revision_number, "stable_key": eff.stable_key,
@@ -335,10 +423,14 @@ def select_compiled_cognition_locked(
             "applicability": redact(eff.applicability) if eff.applicability else "",
             "unresolved": redact(eff.unresolved) if eff.unresolved else "",
             "supporting_sb_ids": list(eff.supporting_sb_ids),
-            "delta_sb_ids": sorted(delta_ids, key=sb_num_sort_key),
+            "delta_sb_ids": _find_delta_sb_ids(store, summaries, sup_set),
             "evidence_complete": ev_complete, "known_at": eff.known_at,
             "match_route": route, "semantic_cos": round(-neg_cos, 4),
         }
+        if not is_abstract_only:
+            item["source_msg_ids"] = _collect_prioritized_source_msg_ids(
+                store, eff.supporting_sb_ids, z_of_sb=z_of_sb
+            )
         if stale_sbs:
             item["stale_support_sb_ids"] = stale_sbs
         if is_temporal_evolution and eff.revision_number > 1:
@@ -349,9 +441,18 @@ def select_compiled_cognition_locked(
                 item["earlier_revisions"] = earlier
         compiled_out.append(item)
 
-    if expand_compiled_spans or not spans_out:
+    pinned_top_sbs = {
+        gid
+        for gid, pos in rank_of_sb.items()
+        if pos <= _PINNED_TOP_ANCHOR_K and z_of_sb.get(gid, 0.0) > 0.0 and gid in macro_covered_sbs
+    }
+    if not spans_out:
         return compiled_out, spans_out
-    return compiled_out, _compress_covered_spans(store, summaries, spans_out, covered_sb_to_bid)
+    if expand_compiled_spans:
+        return compiled_out, _sort_spans_by_relevance(summaries, spans_out, pinned_sb_ids=pinned_top_sbs)
+    return compiled_out, _compress_covered_spans(
+        store, summaries, spans_out, covered_sb_to_bid, pinned_sb_ids=pinned_top_sbs
+    )
 
 
 def prepend_compiled_cognition_data_items(
