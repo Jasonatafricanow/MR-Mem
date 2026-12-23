@@ -287,6 +287,7 @@ class TrueSpanV41Service:
         self._cognition_store: Any | None = None
         self._epistemic_store: Any | None = None
         self._line_splice_store: Any | None = None
+        self._metabolism_store: Any | None = None
         self._store_gen: int = 0
         self._tree_forest_cache: dict[
             tuple[str, str, str | None, bool], tuple[int, ProjectTreeForest]
@@ -386,6 +387,21 @@ class TrueSpanV41Service:
     def active_threads(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         from mr_mem_aml.truespan.thread_modes import execute_service_active_threads
         return execute_service_active_threads(self, payload)
+
+    def get_metabolism_store(self) -> Any:
+        from mr_mem_aml.truespan.memory_metabolism import SQLiteMetabolismStore
+        with self._state_lock:
+            if self._metabolism_store is None:
+                self._metabolism_store = SQLiteMetabolismStore(self.sqlite_path)
+            return self._metabolism_store
+
+    def metabolism_audit(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.memory_metabolism import execute_service_metabolism_audit
+        return execute_service_metabolism_audit(self, payload)
+
+    def promote_provisional_sb(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.memory_metabolism import execute_service_promote_provisional
+        return execute_service_promote_provisional(self, payload, enforced_read_tier=enforced_read_tier)
 
     def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
         conn = self.repo._connect()
@@ -859,7 +875,7 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
-        with self._compile_lock, self._state_lock:
+        with self._sleep_lock, self._compile_lock, self._state_lock:
             res = purge_truespan_store(
                 self.repo, self.runtime, user_id=uid, scope=payload.get("scope"),
                 session_id=payload.get("session_id"), msg_ids=payload.get("msg_ids"),
@@ -952,20 +968,12 @@ class TrueSpanV41Service:
         return execute_commit_explicit_cognition(self, payload, enforced_read_tier=enforced_read_tier)
 
     def _consolidate_phase1_unlocked(
-        self,
-        *,
-        as_of: str,
-        auto_wire: bool = False,
-        explicit_user_id: str | None = None,
-        scope: str | None = None,
+        self, *, as_of: str, auto_wire: bool = False,
+        explicit_user_id: str | None = None, scope: str | None = None,
     ) -> dict[str, Any]:
         """Run deterministic Phase-1 Stage-D consolidation + WAL patch (caller holds `_sleep_lock`)."""
         return consolidate_phase1_unlocked(
-            self,
-            as_of=as_of,
-            auto_wire=auto_wire,
-            explicit_user_id=explicit_user_id,
-            scope=scope,
+            self, as_of=as_of, auto_wire=auto_wire, explicit_user_id=explicit_user_id, scope=scope,
         )
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1063,6 +1071,11 @@ class TrueSpanV41Service:
                     explicit_user_id=explicit_user_id, scope=req_scope,
                     offline_deterministic=bool(req.get("offline_cognition_deterministic", False)),
                     force_scan=bool(req.get("force_scan", False)),
+                )
+            if bool(req.get("run_metabolism_audit", False)):
+                eff_as_of_m = str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None
+                body["metabolism_report"] = self.metabolism_audit(
+                    {"user_id": explicit_user_id, "scope": req_scope, "as_of": eff_as_of_m, "now": req.get("now"), "persist_decay_states": True}
                 )
             return body
 
@@ -1291,7 +1304,7 @@ class TrueSpanV41Service:
             encode_fn=self.encode_fn, llm_fn=self.sleep_llm_fn, mode=mode.upper(),
             as_of=as_of, now=eff_now, revalidation_lock=self._state_lock,
             live_store_fn=lambda: self.runtime.store, skip_initial_revalidation=True,
-            epistemic_store=self.get_epistemic_store(),
+            epistemic_store=self.get_epistemic_store(), metabolism_store=self.get_metabolism_store(),
         )
 
         # Step 3: Optimistic H1 revalidation for fresh stretches + stretch links + pending sweep + watermarks

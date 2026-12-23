@@ -7,6 +7,7 @@ Covers Puzzle 3b (bitemporal mid-chain edge splicing + CallableLineProjector) an
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -431,9 +432,12 @@ def test_layered_3mode_separation_introspective_daydream_dream_and_purge(tmp_pat
             }
         )
         assert sl_intro2["introspection_report"]["created_count"] == 0
-        # QA search NEVER leaks introspective reflections
+        # QA search NEVER leaks introspective reflections (inspect actual response payload!)
         sr = svc.search({"user_id": "u1", "query": "机械键盘和慢查询巡检"})
-        assert INTROSPECTIVE_PREFIX not in str(sr.get("formatted_context") or "")
+        assert len(sr.get("summaries") or []) >= 1
+        sr_blob = json.dumps(sr, ensure_ascii=False)
+        assert "机械键盘" in sr_blob or "慢查询" in sr_blob
+        assert INTROSPECTIVE_PREFIX not in sr_blob
 
         # ---- Mode 2 vs Mode 3: DAYDREAM (active Thread hazard ONLY) vs DREAM (full analogy + all)
         store = svc.runtime.store

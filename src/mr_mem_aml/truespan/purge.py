@@ -823,7 +823,7 @@ def purge_truespan_store(
                 conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
             )
             purge_pathb_sidecar_tables_in_tx(
-                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
+                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, purged_span_ids=target_span_ids, clear_all=clear_all_derived,
             )
 
             purged_spans_count, purged_sbs_count, trimmed_sbs_count = (

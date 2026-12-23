@@ -872,40 +872,21 @@ class TenantTrueSpanPool:
             )
         if not self._tenant_exists(uid):
             empty_sleep: dict[str, Any] = {
-                "status": "ok",
-                "healthy": True,
-                "engine_mode": "truespan_v41",
-                "user_id": uid,
+                "status": "ok", "healthy": True, "engine_mode": "truespan_v41", "user_id": uid,
                 "integrity": {
-                    "leaked_active_bindings": 0,
-                    "oversized_atomic_sbs": 0,
-                    "illegal_self_loops": 0,
-                    "updates_contradicts_collision": 0,
-                    "corrupted_vector_blobs": 0,
+                    "leaked_active_bindings": 0, "oversized_atomic_sbs": 0, "illegal_self_loops": 0,
+                    "updates_contradicts_collision": 0, "corrupted_vector_blobs": 0,
                 },
                 "consolidation": {
-                    "consolidated_from_sb_idx": 0,
-                    "consolidated_to_sb_idx": 0,
-                    "facets_snapped": 0,
-                    "off_diagonal_bitemporal_blocks": 0,
-                    "mature_lines": 0,
-                    "uncovered_cross_session_drift_pairs": [],
+                    "consolidated_from_sb_idx": 0, "consolidated_to_sb_idx": 0, "facets_snapped": 0,
+                    "off_diagonal_bitemporal_blocks": 0, "mature_lines": 0, "uncovered_cross_session_drift_pairs": [],
                 },
-                "store_stats": {
-                    "spans": 0,
-                    "blocks": 0,
-                    "active_blocks": 0,
-                    "sealed_spans": 0,
-                    "noop_spans": 0,
-                },
+                "store_stats": {"spans": 0, "blocks": 0, "active_blocks": 0, "sealed_spans": 0, "noop_spans": 0},
             }
             if discover_insp:
-                empty_sleep["inspiration_report"] = {
-                    "mode": insp_mode_raw,
-                    "new_active_sbs": 0,
-                    "discovered_materials": 0,
-                    "pending_materials": 0,
-                }
+                empty_sleep["inspiration_report"] = {"mode": insp_mode_raw, "new_active_sbs": 0, "discovered_materials": 0, "pending_materials": 0}
+            if insp_mode_raw == "introspective" and (discover_insp or bool(req.get("run_introspection", False))):
+                empty_sleep["introspection_report"] = {"mode": "introspective", "non_factual_only": True, "canonical_writes": 0, "inspiration_pool_writes": 0, "baseline_writes": 0, "created_count": 0, "open_reflections_total": 0, "created_reflections": []}
             return empty_sleep
         with self.lease(uid) as svc:
             return svc.sleep(req)
@@ -1059,15 +1040,28 @@ class TenantTrueSpanPool:
             ),
         )
 
-    def tree_mount(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
-        """Multi-tenant router for POST /v1/memory/tree (prefix-cache-aligned subtree mount)."""
+    def tree_mount(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         from .tree_mount import TreeMountRequest, empty_tree_mount_response
-
         parsed_req = TreeMountRequest.from_payload(payload, enforced_read_tier=enforced_read_tier)
         return self._dispatch_tenant_call(
             lambda svc, r: svc.tree_mount(r, enforced_read_tier=enforced_read_tier),
-            payload,
-            empty_fn=lambda _u, _r: empty_tree_mount_response(parsed_req),
+            payload, empty_fn=lambda _u, _r: empty_tree_mount_response(parsed_req),
         )
+
+    def epistemic_snapshot(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.epistemic_snapshot(r), payload, require_mapping=False, empty_fn=lambda _u, _r: {"ok": True, "counts": {"day": 0, "past": 0, "confirmed_fact": 0, "retracted": 0}, "blocks": [], "evolution_edges": []})
+
+    def splice_late_arrival(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.splice_late_arrival(r), payload, empty_fn=lambda _u, _r: {"ok": False, "spliced": False, "reason": "unknown_tenant"})
+
+    def project_local_line(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.project_local_line(r), payload, empty_fn=lambda _u, _r: {"ok": True, "seed_sb_ids": [], "node_ids": [], "hop_distances": {}, "edges": [], "omitted_ancestor_count": 0, "omitted_descendant_count": 0, "truncated": False})
+
+    def active_threads(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.active_threads(r), payload, require_mapping=False, empty_fn=lambda _u, _r: {"ok": True, "active_count": 0, "dormant_count": 0, "settled_count": 0, "expired_unconfirmed_count": 0, "active_threads": [], "dormant_threads": [], "settled_sb_ids": [], "expired_unconfirmed_sb_ids": []})
+
+    def metabolism_audit(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.metabolism_audit(r), payload, require_mapping=False, empty_fn=lambda _u, _r: {"ok": True, "standing_decay": {"warm_count": 0, "cold_count": 0, "warm": [], "cold": []}, "noop_rescan": {"scanned_noop_user_spans": 0, "created_count": 0, "open_total": 0, "canonical_writes": 0}, "provenance": {"total_tracked": 0, "provisional_count": 0, "promoted_count": 0, "rejected_count": 0, "records": []}})
+
+    def promote_provisional_sb(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(lambda svc, r: svc.promote_provisional_sb(r, enforced_read_tier=enforced_read_tier), payload, empty_fn=lambda _u, _r: {"ok": False, "updated": False, "reason": "unknown_tenant"})

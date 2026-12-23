@@ -290,6 +290,15 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         raise InvalidRequest(
             f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'introspective', 'daydream', or 'dream'"
         )
+    if insp_mode_raw == "introspective" and (discover_insp or bool(req.get("run_introspection", False))):
+        from .thread_modes import execute_service_introspection
+        with service._sleep_lock:
+            intro = execute_service_introspection(
+                service, as_of=as_of_clean, now=req.get("now"),
+                explicit_user_id=explicit_user_id, scope=req_scope,
+                dormant_after_days=float(req.get("dormant_after_days", 14.0)),
+            )
+        return {"ok": True, "stage": "done", "healthy": True, "tasks": [], "introspection_report": intro}
     run_phase1 = bool(req.get("run_phase1", True))
     raw_max_tasks = req.get("max_tasks", 1)
     try:
@@ -690,16 +699,16 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         )
         if should_discover:
             mode_norm = insp_mode_raw.upper()
+            hard_cap = MODE_PACKAGE_CAPS[mode_norm]
             raw_mi = req.get("max_inspirations")
             if raw_mi is not None:
                 try:
-                    eff_cap = max(1, min(24, int(raw_mi)))
+                    mi_val = max(1, min(24, int(raw_mi)))
+                    eff_cap = min(mi_val, hard_cap) if mode_norm == "DAYDREAM" else mi_val
                 except (TypeError, ValueError) as exc:
-                    raise InvalidRequest(
-                        "max_inspirations must be an integer between 1 and 24"
-                    ) from exc
+                    raise InvalidRequest("max_inspirations must be an integer between 1 and 24") from exc
             else:
-                eff_cap = MODE_PACKAGE_CAPS[mode_norm]
+                eff_cap = hard_cap
             visible_stretches = [
                 st
                 for st in live_stored
@@ -727,44 +736,29 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 if store_snap.blocks
                 else None
             )
+            ep_store, meta_store = service.get_epistemic_store(), service.get_metabolism_store()
+            now_iso_s4 = _iso_utc(now_dt)
+            is_daydream = mode_norm == "DAYDREAM"
             cands_prefix = _discover_prefix_hazard_candidates(
-                store_snap,
-                visible_stretches,
-                service.encode_fn,
-                project_forest=project_forest,
-                as_of_ep=as_of_ep,
+                store_snap, visible_stretches, service.encode_fn, project_forest=project_forest,
+                as_of_ep=as_of_ep, recency_window_days=(14.0 if is_daydream else 21.0),
+                epistemic_store=ep_store, now=now_iso_s4, as_of=as_of_clean,
             )
-            cands_cross = _discover_cross_domain_bridge_candidates(
-                visible_stretches,
-                visible_links,
-                project_forest=project_forest,
-            )
-            cands_recur = _discover_recurrence_upgrade_candidates(
-                store_snap,
-                visible_stretches,
-                project_forest=project_forest,
-                as_of_ep=as_of_ep,
-                encode_fn=service.encode_fn,
-            )
+            cands_cross = [] if is_daydream else _discover_cross_domain_bridge_candidates(visible_stretches, visible_links, project_forest=project_forest)
+            cands_recur = [] if is_daydream else _discover_recurrence_upgrade_candidates(store_snap, visible_stretches, project_forest=project_forest, as_of_ep=as_of_ep, encode_fn=service.encode_fn)
             raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
 
             graph_cache = _build_predecessor_graph(store_snap)
             rejected_sigs = insp_store.load_rejected_sigs()
             existing_pool_sigs = insp_store.load_active_or_consumed_sigs()
-            rejected_stretch_shas = (
-                insp_store.load_rejected_stretch_pair_shas() | stretch_repo.load_rejected_pair_shas()
-            )
+            rejected_stretch_shas = insp_store.load_rejected_stretch_pair_shas() | stretch_repo.load_rejected_pair_shas()
             h1_to_h4: list[tuple[Any, Any]] = []
             seen_sigs: set[str] = set()
             for cand in raw_candidates:
                 g_full = check_inspiration_hard_gates(
-                    cand,
-                    store_snap,
-                    as_of=as_of_clean,
-                    rejected_sigs=rejected_sigs,
-                    rejected_stretch_pair_shas=rejected_stretch_shas,
-                    existing_pool_sigs=existing_pool_sigs,
-                    _graph_cache=graph_cache,
+                    cand, store_snap, as_of=as_of_clean, rejected_sigs=rejected_sigs,
+                    rejected_stretch_pair_shas=rejected_stretch_shas, existing_pool_sigs=existing_pool_sigs,
+                    _graph_cache=graph_cache, epistemic_store=ep_store, metabolism_store=meta_store, now=now_iso_s4,
                 )
                 if not g_full.passed or g_full.pair_sig in seen_sigs:
                     continue
@@ -1044,23 +1038,17 @@ def _commit_deferred_compile(
                 if service.privacy.ingest_mode == "strict_pii":
                     safe_raw_out = redact_pii_text(safe_raw_out)
                 commit_res = service.repo.commit_window(
-                    service.runtime.store,
-                    [],
-                    compiled_sbs,
-                    noop_span_ids=noop_sids,
-                    window_id=compile_wid,
-                    window_sha256=compile_sha,
-                    mode="dynamic",
-                    compile_profile=pjob.engine_profile,
-                    raw_compiler_response=safe_raw_out,
-                    max_cumulative_spans=service.max_spans_per_sb,
-                    encode_fn=service.encode_fn,
+                    service.runtime.store, [], compiled_sbs, noop_span_ids=noop_sids,
+                    window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
+                    compile_profile=pjob.engine_profile, raw_compiler_response=safe_raw_out,
+                    max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
                 )
-                service.repo.save_runtime_state(
-                    service.runtime,
-                    sync_store=False,
-                    touched_sessions=sessions_in_batch,
-                )
+                from .epistemic_classifier import record_window_epistemic_and_evolution
+                from .memory_metabolism import record_window_provenance_and_standing
+                record_window_epistemic_and_evolution(service.runtime.store, service.get_epistemic_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=getattr(pjob, "epistemic_hint", None) or None, allowed_sb_ids=allowed_fg)
+                record_window_provenance_and_standing(service.runtime.store, service.get_metabolism_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=getattr(pjob, "provenance_hint", None) or None, allowed_sb_ids=allowed_fg)
+                service.repo.save_runtime_state(service.runtime, sync_store=False, touched_sessions=sessions_in_batch)
+                service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"])
                 _remove_pending_job(service.repo, pjob.window_sha256)
         backfill_missing_span_vectors(service, pjob.span_ids)
         compiled_windows += 1
@@ -1323,8 +1311,9 @@ def _commit_inspirations(
 
     accepted, rejected, unknown, omitted, stale_dropped = 0, 0, 0, 0, 0
     with service._state_lock:
-        insp_store = service.get_inspiration_store()
+        insp_store, ep_store_c, meta_store_c = service.get_inspiration_store(), service.get_epistemic_store(), service.get_metabolism_store()
         commit_store = service.runtime.store
+        blocked_prov_c = meta_store_c.load_unverified_provisional_ids(as_of=as_of_clean)
         live_rejected = insp_store.load_rejected_sigs()
         live_pool = insp_store.load_active_or_consumed_sigs()
         for cid, cand in batch_items:
@@ -1349,6 +1338,8 @@ def _commit_inspirations(
                 continue
             if not cand.support_sb_ids or any(
                 not _is_sb_live_canonical(sb_id, commit_store, as_of_ep=as_of_ep)[0]
+                or sb_id in blocked_prov_c
+                or ep_store_c.is_retracted_by_correction(sb_id, as_of=as_of_clean, store=commit_store)[0]
                 for sb_id in cand.support_sb_ids
             ):
                 stale_dropped += 1

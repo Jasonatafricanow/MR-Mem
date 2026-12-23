@@ -229,6 +229,7 @@ def purge_pathb_sidecar_tables_in_tx(
     *,
     purged_sb_ids: Collection[str],
     trimmed_sb_ids: Collection[str] = (),
+    purged_span_ids: Collection[str] = (),
     clear_all: bool = False,
 ) -> dict[str, int]:
     """Atomic cascade purge across ALL Path B sidecar tables inside `purge_truespan_store()` TX."""
@@ -238,6 +239,13 @@ def purge_pathb_sidecar_tables_in_tx(
     stats.update(
         purge_line_splice_tables_in_tx(
             conn, purged_sb_ids=purged_sb_ids, clear_all=clear_all
+        )
+    )
+    from .memory_metabolism import purge_metabolism_tables_in_tx
+
+    stats.update(
+        purge_metabolism_tables_in_tx(
+            conn, purged_sb_ids=purged_sb_ids, purged_span_ids=purged_span_ids, clear_all=clear_all
         )
     )
     has_intro = (
@@ -251,8 +259,8 @@ def purge_pathb_sidecar_tables_in_tx(
             stats["purged_introspective_reflections"] = conn.execute(
                 "DELETE FROM introspective_reflections;"
             ).rowcount
-        elif purged_sb_ids:
-            dead_set = {str(x) for x in purged_sb_ids if str(x).strip()}
+        elif purged_sb_ids or trimmed_sb_ids:
+            dead_set = {str(x) for x in (*purged_sb_ids, *trimmed_sb_ids) if str(x).strip()}
             rows = conn.execute(
                 "SELECT reflection_id, support_sb_ids_json FROM introspective_reflections;"
             ).fetchall()
@@ -407,8 +415,8 @@ class SQLiteLineSpliceStore:
             # 1. Retire any active direct revision `parent -> child` from `known_at` forward
             updated = conn.execute(
                 "UPDATE line_edge_revisions SET retired_at = ?, spliced_by_sb_id = ? "
-                "WHERE parent_sb_id = ? AND child_sb_id = ? AND (retired_at IS NULL OR retired_at > ?);",
-                (known_at, mid_sb_id, parent_sb_id, child_sb_id, known_at),
+                "WHERE parent_sb_id = ? AND child_sb_id = ? AND retired_at IS NULL;",
+                (known_at, mid_sb_id, parent_sb_id, child_sb_id),
             ).rowcount
             if updated == 0:
                 # Record a retired canonical_sync tombstone so `as_of < known_at` keeps canonical `P->C`
@@ -530,6 +538,8 @@ def splice_late_arrival_edge(
         return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "missing_sb")
     if len({parent_sb_id, mid_sb_id, child_sb_id}) != 3:
         return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "duplicate_ids")
+    if not all(_sb_is_visible(b, store) for b in (p_blk, m_blk, c_blk)):
+        return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "inactive_or_sealed_sb")
 
     # Enforce strict occurred_at partial order: occurred(P) <= occurred(mid) <= occurred(C)
     p_occ, m_occ, c_occ = _sb_occurred_epoch(p_blk), _sb_occurred_epoch(m_blk), _sb_occurred_epoch(c_blk)
@@ -538,12 +548,17 @@ def splice_late_arrival_edge(
     if m_occ is not None and c_occ is not None and m_occ > c_occ + 1e-6:
         return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "mid_postdates_child_occurred")
 
-    # Verify `parent -> child` exists in the effective graph prior to splice and adding `P->M->C` is acyclic
+    # Verify `parent -> child` exists prior to splice, is not a canonical `updates` edge, and stays acyclic at eff_known & latest
     graph = build_effective_causal_graph(store, splice_store, as_of=eff_known)
-    if (parent_sb_id, child_sb_id) not in graph.edge_kinds:
+    cur_ekind = graph.edge_kinds.get((parent_sb_id, child_sb_id))
+    if cur_ekind is None:
         return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "parent_child_edge_not_active")
-    if _is_reachable(graph.children, child_sb_id, mid_sb_id) or _is_reachable(graph.children, mid_sb_id, parent_sb_id):
-        return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "cycle_detected")
+    if cur_ekind == "updates":
+        return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "cannot_splice_updates_edge")
+    full_graph = build_effective_causal_graph(store, splice_store, as_of=None)
+    for g_chk in (graph, full_graph):
+        if _is_reachable(g_chk.children, child_sb_id, mid_sb_id) or _is_reachable(g_chk.children, mid_sb_id, parent_sb_id):
+            return SpliceResult(False, parent_sb_id, mid_sb_id, child_sb_id, eff_known, False, "cycle_detected")
 
     base_known = max(str(p_blk.timestamp or ""), str(c_blk.timestamp or "")) or eff_known
     written = splice_store.record_splice(
@@ -726,8 +741,17 @@ class CallableLineProjector:
         if not seeds:
             return LocalLineProjection((), (), {}, (), 0, 0, False, as_of=as_of)
 
-        up_dist, omitted_anc = _bfs_directional(graph.parents, seeds, max_hops=max(0, int(max_hops_back)))
-        dn_dist, omitted_desc = _bfs_directional(graph.children, seeds, max_hops=max(0, int(max_hops_forward)))
+        # Filter retracted non-seed nodes BEFORE BFS so traversal never bridges through retracted SBs
+        seed_set = set(seeds)
+        blocked_ret: set[str] = set()
+        if not include_retracted and self.epistemic_store is not None:
+            for nid in graph.visible_ids:
+                if nid not in seed_set and self.epistemic_store.is_retracted_by_correction(nid, as_of=as_of, store=self.store)[0]:
+                    blocked_ret.add(nid)
+        eff_parents = {k: tuple(p for p in v if p not in blocked_ret) for k, v in graph.parents.items() if k not in blocked_ret}
+        eff_children = {k: tuple(c for c in v if c not in blocked_ret) for k, v in graph.children.items() if k not in blocked_ret}
+        up_dist, omitted_anc = _bfs_directional(eff_parents, seeds, max_hops=max(0, int(max_hops_back)))
+        dn_dist, omitted_desc = _bfs_directional(eff_children, seeds, max_hops=max(0, int(max_hops_forward)))
 
         signed_dist: dict[str, int] = {s: 0 for s in seeds}
         for nid, d in up_dist.items():
@@ -736,19 +760,7 @@ class CallableLineProjector:
         for nid, d in dn_dist.items():
             if nid not in signed_dist or d < abs(signed_dist[nid]):
                 signed_dist[nid] = d
-
-        # Exclude CORRECTION_RETRACTION-retracted non-seed nodes when `include_retracted=False`
-        seed_set = set(seeds)
-        pool_ids: list[str] = []
-        for nid in signed_dist:
-            if (
-                not include_retracted
-                and nid not in seed_set
-                and self.epistemic_store is not None
-                and self.epistemic_store.is_retracted_by_correction(nid, as_of=as_of, store=self.store)[0]
-            ):
-                continue
-            pool_ids.append(nid)
+        pool_ids: list[str] = list(signed_dist.keys())
 
         truncated = (omitted_anc + omitted_desc) > 0
         if len(pool_ids) > cap:
@@ -864,24 +876,24 @@ def execute_service_project_line(service: Any, payload: Mapping[str, Any]) -> di
     as_of = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
 
     with service._state_lock:
-        _, _, allowed_sb_ids = service._resolve_tenant_scope_filter_locked(
-            explicit_user_id=explicit_uid, scope=req_scope
-        )
-        proj = CallableLineProjector(
-            service.runtime.store,
-            splice_store=service.get_line_splice_store(),
-            epistemic_store=service.get_epistemic_store(),
-            encode_fn=service.encode_fn if payload.get("use_vectors", False) else None,
-        )(
-            seeds,
-            query=str(payload.get("query") or ""),
-            max_hops_back=int(payload.get("max_hops_back", 2)),
-            max_hops_forward=int(payload.get("max_hops_forward", 2)),
-            max_nodes=int(payload.get("max_nodes", 12)),
-            as_of=as_of,
-            allowed_sb_ids=allowed_sb_ids,
-            include_retracted=bool(payload.get("include_retracted", False)),
-        )
+        _, _, allowed_sb_ids = service._resolve_tenant_scope_filter_locked(explicit_user_id=explicit_uid, scope=req_scope)
+        from .epistemic_classifier import ensure_store_epistemic_backfilled
+        from .service_guards import snapshot_truespan_store
+
+        ep_store, sp_store = service.get_epistemic_store(), service.get_line_splice_store()
+        ensure_store_epistemic_backfilled(service.runtime.store, ep_store)
+        store_snap = snapshot_truespan_store(service.runtime.store)
+    proj = CallableLineProjector(
+        store_snap, splice_store=sp_store, epistemic_store=ep_store,
+        encode_fn=service.encode_fn if payload.get("use_vectors", False) else None,
+    )(
+        seeds, query=str(payload.get("query") or ""),
+        max_hops_back=int(payload.get("max_hops_back", 2)),
+        max_hops_forward=int(payload.get("max_hops_forward", 2)),
+        max_nodes=int(payload.get("max_nodes", 12)),
+        as_of=as_of, allowed_sb_ids=allowed_sb_ids,
+        include_retracted=bool(payload.get("include_retracted", False)),
+    )
     return {"ok": True, **proj.to_dict()}
 
 

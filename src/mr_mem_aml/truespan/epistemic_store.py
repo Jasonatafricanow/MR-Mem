@@ -201,6 +201,7 @@ class SettleRecord:
     settler_sb_id: str
     settled_at: str
     origin: str = "classifier"
+    outcome: str = "executed"  # "executed" | "cancelled_or_negated"
 
     def __post_init__(self) -> None:
         if not self.target_sb_id.strip() or not self.settler_sb_id.strip():
@@ -209,13 +210,13 @@ class SettleRecord:
             raise ValueError("SB cannot settle itself")
         if self.origin not in VALID_EPISTEMIC_ORIGINS:
             raise ValueError(f"Unsupported settle origin: {self.origin!r}")
+        if self.outcome not in ("executed", "cancelled_or_negated"):
+            raise ValueError(f"Unsupported settle outcome: {self.outcome!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "target_sb_id": self.target_sb_id,
-            "settler_sb_id": self.settler_sb_id,
-            "settled_at": self.settled_at,
-            "origin": self.origin,
+            "target_sb_id": self.target_sb_id, "settler_sb_id": self.settler_sb_id,
+            "settled_at": self.settled_at, "origin": self.origin, "outcome": self.outcome,
         }
 
 
@@ -433,6 +434,8 @@ class SQLiteEpistemicStore:
                           CHECK (origin IN (
                               'explicit','inline_proposal','compiler','classifier','backfill'
                           )),
+            outcome       TEXT NOT NULL DEFAULT 'executed'
+                          CHECK (outcome IN ('executed','cancelled_or_negated')),
             PRIMARY KEY (target_sb_id, settler_sb_id)
         );
         """,
@@ -477,6 +480,9 @@ class SQLiteEpistemicStore:
         with self._tx() as conn:
             for ddl in self.DDL_STATEMENTS:
                 conn.execute(ddl)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sb_terminator_settles);").fetchall()}
+            if "outcome" not in cols:
+                conn.execute("ALTER TABLE sb_terminator_settles ADD COLUMN outcome TEXT NOT NULL DEFAULT 'executed';")
 
     @staticmethod
     def _row_to_epistemic(row: sqlite3.Row) -> SBEpistemicRecord:
@@ -557,11 +563,11 @@ class SQLiteEpistemicStore:
         with self._tx() as conn:
             for rec in records:
                 cur = conn.execute(
-                    "INSERT INTO sb_terminator_settles(target_sb_id, settler_sb_id, settled_at, origin) "
-                    "VALUES (?, ?, ?, ?) "
+                    "INSERT INTO sb_terminator_settles(target_sb_id, settler_sb_id, settled_at, origin, outcome) "
+                    "VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(target_sb_id, settler_sb_id) DO UPDATE SET "
-                    "settled_at=excluded.settled_at, origin=excluded.origin;",
-                    (rec.target_sb_id, rec.settler_sb_id, rec.settled_at, rec.origin),
+                    "settled_at=excluded.settled_at, origin=excluded.origin, outcome=excluded.outcome;",
+                    (rec.target_sb_id, rec.settler_sb_id, rec.settled_at, rec.origin, rec.outcome),
                 )
                 written += int(cur.rowcount > 0)
         return written
@@ -633,45 +639,43 @@ class SQLiteEpistemicStore:
             out[rec.global_id] = rec
         return out
 
-    def settled_by(
-        self,
-        global_id: str,
-        *,
-        now: str | datetime | None = None,
-        store: TrueSpanStore | None = None,
-    ) -> tuple[str, ...]:
+    def _settled_entries(
+        self, global_id: str, *, now: str | datetime | None = None, store: TrueSpanStore | None = None
+    ) -> list[tuple[str, str]]:
         now_ep = _epoch_of(now)
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT settler_sb_id, settled_at FROM sb_terminator_settles "
+                "SELECT settler_sb_id, settled_at, outcome FROM sb_terminator_settles "
                 "WHERE target_sb_id = ? ORDER BY settled_at ASC, settler_sb_id ASC;",
                 (global_id,),
             ).fetchall()
         finally:
             conn.close()
-        settlers: list[str] = []
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
         for row in rows:
             sid = str(row["settler_sb_id"])
-            if not _sb_is_live_in_store(sid, store):
+            if sid in seen or not _sb_is_live_in_store(sid, store):
                 continue
             if now_ep is not None:
                 s_ep = _epoch_of(str(row["settled_at"] or ""))
                 if s_ep is not None and s_ep > now_ep + 1e-6:
                     continue
-            if sid not in settlers:
-                settlers.append(sid)
-        return tuple(settlers)
+            seen.add(sid)
+            out.append((sid, str(row["outcome"] or "executed")))
+        return out
+
+    def settled_by(
+        self, global_id: str, *, now: str | datetime | None = None, store: TrueSpanStore | None = None
+    ) -> tuple[str, ...]:
+        return tuple(sid for sid, _ in self._settled_entries(global_id, now=now, store=store))
 
     def terminator_side(
-        self,
-        global_id: str,
-        *,
-        now: str | datetime,
-        tz_minutes: int = 0,
-        store: TrueSpanStore | None = None,
+        self, global_id: str, *, now: str | datetime, tz_minutes: int = 0, store: TrueSpanStore | None = None
     ) -> TerminatorSide | None:
         """Compute bright (`DAY` = Thread) vs dark (`PAST` = Path A) dynamically at `now`."""
+        del tz_minutes  # Deadlines are normalized to canonical UTC on parse
         rec = self.get_epistemic(global_id)
         if rec is None:
             return None
@@ -680,26 +684,22 @@ class SQLiteEpistemicStore:
         now_ep = _epoch_of(now)
         if now_ep is not None and rec.stated_deadline_iso:
             dl_ep = _epoch_of(rec.stated_deadline_iso)
-            if dl_ep is not None and (dl_ep - float(tz_minutes) * 60.0) <= now_ep + 1e-6:
+            if dl_ep is not None and dl_ep <= now_ep + 1e-6:
                 return TerminatorSide.PAST
-        if self.settled_by(global_id, now=now, store=store):
+        if self._settled_entries(global_id, now=now, store=store):
             return TerminatorSide.PAST
         return TerminatorSide.DAY
 
     def is_confirmed_happened(
-        self,
-        global_id: str,
-        *,
-        now: str | datetime,
-        store: TrueSpanStore | None = None,
+        self, global_id: str, *, now: str | datetime, store: TrueSpanStore | None = None
     ) -> bool | None:
-        """True ONLY when said as happened or settled by `now`; expired deadline does NOT confirm."""
+        """True ONLY when said as happened or settled as executed; cancelled/expired != happened."""
         rec = self.get_epistemic(global_id)
         if rec is None:
             return None
         if rec.said_happened:
             return True
-        return bool(self.settled_by(global_id, now=now, store=store))
+        return any(out == "executed" for _, out in self._settled_entries(global_id, now=now, store=store))
 
     def evolution_edges_for(
         self,
@@ -791,20 +791,24 @@ class SQLiteEpistemicStore:
             rec_ep = _epoch_of(rec.known_at)
             if rec_ep is not None and rec_ep > as_of_ep + 1e-6:
                 return None
-        eff_now = as_of or now or utc_now_iso()
+        del tz_minutes  # Deadlines are normalized to canonical UTC on parse
+        eff_now = now if now is not None else (as_of or utc_now_iso())
+        settle_cutoff = as_of if as_of is not None else eff_now
         retracted, retractor_ids = self.is_retracted_by_correction(
             global_id, as_of=as_of, store=store
         )
-        settlers = self.settled_by(global_id, now=eff_now, store=store)
+        settle_entries = self._settled_entries(global_id, now=settle_cutoff, store=store)
+        settlers = tuple(sid for sid, _ in settle_entries)
+        executed_settled = any(out == "executed" for _, out in settle_entries)
         now_ep = _epoch_of(eff_now)
         deadline_passed = False
         if not rec.said_happened and now_ep is not None and rec.stated_deadline_iso:
             dl_ep = _epoch_of(rec.stated_deadline_iso)
-            if dl_ep is not None and (dl_ep - float(tz_minutes) * 60.0) <= now_ep + 1e-6:
+            if dl_ep is not None and dl_ep <= now_ep + 1e-6:
                 deadline_passed = True
 
-        confirmed = bool(rec.said_happened or settlers)
-        side = TerminatorSide.PAST if (confirmed or deadline_passed) else TerminatorSide.DAY
+        confirmed = bool(rec.said_happened or executed_settled)
+        side = TerminatorSide.PAST if (rec.said_happened or settlers or deadline_passed) else TerminatorSide.DAY
         eligible_fact = (
             not retracted
             and rec.epistemic_status is EpistemicStatus.ASSERTED

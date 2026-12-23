@@ -408,7 +408,7 @@ def discover_cognition_candidates(
     encode_fn: Callable[[list[str]], np.ndarray], *, forest: ProjectTreeForest | None = None,
     precomputed_sb_vecs: Mapping[str, np.ndarray] | None = None, as_of: str | None = None,
     allowed_sb_ids: AbstractSet[str] | None = None, force_scan: bool = False,
-    epistemic_store: Any | None = None,
+    epistemic_store: Any | None = None, metabolism_store: Any | None = None,
 ) -> list[CognitionCompileCandidate]:
     """Discover bounded `B1 + M4 -> B2` frontier candidates and new emergent lineage candidates."""
     as_of_ep = parse_epoch(as_of)
@@ -419,6 +419,9 @@ def discover_cognition_candidates(
     if epistemic_store is not None and eligible_sbs:
         from .epistemic_classifier import filter_cognition_eligible_sbs
         eligible_sbs = filter_cognition_eligible_sbs(eligible_sbs, store, epistemic_store, as_of=as_of)
+    if metabolism_store is not None and eligible_sbs:
+        from .memory_metabolism import filter_provisional_sbs_for_cognition
+        eligible_sbs = filter_provisional_sbs_for_cognition(eligible_sbs, metabolism_store, as_of=as_of)
     if not eligible_sbs:
         return []
     eligible_ids = {b.global_id for b in eligible_sbs}
@@ -686,7 +689,7 @@ def evaluate_and_commit_proposal(
     store: TrueSpanStore, cognition_store: SQLiteCognitionStore,
     known_at: str | None = None, model_trace: Mapping[str, object] | None = None,
     min_emergent_independent: int = 2, min_emergent_cycles: int = 2,
-    epistemic_store: Any | None = None,
+    epistemic_store: Any | None = None, metabolism_store: Any | None = None,
 ) -> dict[str, Any]:
     """Enforce rejection ledger -> stage `CognitionDraft` -> check promotion gate -> commit Baseline."""
     if proposal.status != "PROPOSED" or not proposal.content or not proposal.supporting_sb_ids:
@@ -699,9 +702,14 @@ def evaluate_and_commit_proposal(
             return {"outcome": "STALE_SUPPORT", "promoted": False, "reason": f"stale_sb:{gid}"}
     if epistemic_store is not None and cand.support_kind != "explicit_path_a":
         from .epistemic_classifier import check_cognition_support_epistemic
-        ep_ok, ep_why = check_cognition_support_epistemic(proposal.supporting_sb_ids, store, epistemic_store, now=known_at)
+        ep_ok, ep_why = check_cognition_support_epistemic(proposal.supporting_sb_ids, store, epistemic_store, now=known_at, as_of=known_at)
         if not ep_ok:
             return {"outcome": "EPISTEMIC_INELIGIBLE", "promoted": False, "reason": ep_why}
+    if metabolism_store is not None and cand.support_kind != "explicit_path_a":
+        from .memory_metabolism import check_cognition_support_provenance
+        pv_ok, pv_why = check_cognition_support_provenance(proposal.supporting_sb_ids, metabolism_store, as_of=known_at)
+        if not pv_ok:
+            return {"outcome": "PROVISIONAL_UNVERIFIED", "promoted": False, "reason": pv_why}
 
     # Negative-constraint hard gate (blocks exact/conclusion-claim regeneration)
     if cognition_store.is_rejected(
@@ -864,11 +872,11 @@ def run_sleep_cognition_compilation(
             "skipped_no_llm": True, "baseline_ids": [],
         }
 
-    ep_store = service.get_epistemic_store()
+    ep_store, meta_store = service.get_epistemic_store(), service.get_metabolism_store()
     cands = discover_cognition_candidates(
         store_snap, cog_store, service.encode_fn,
         forest=forest, precomputed_sb_vecs=pre_vecs, as_of=as_of,
-        allowed_sb_ids=allowed_sb_ids, force_scan=force_scan, epistemic_store=ep_store,
+        allowed_sb_ids=allowed_sb_ids, force_scan=force_scan, epistemic_store=ep_store, metabolism_store=meta_store,
     )
     explicit_known = str(as_of or now or "").strip() or None
     wm_now = explicit_known or utc_now_iso()
@@ -893,7 +901,7 @@ def run_sleep_cognition_compilation(
         for cand, prop, trace in proposals:
             res = evaluate_and_commit_proposal(
                 cand=cand, proposal=prop, store=live_store, cognition_store=cog_store,
-                known_at=explicit_known, model_trace=trace, epistemic_store=ep_store,
+                known_at=explicit_known, model_trace=trace, epistemic_store=ep_store, metabolism_store=meta_store,
             )
             if res.get("promoted"):
                 promoted += 1
@@ -918,27 +926,20 @@ def run_sleep_cognition_compilation(
 
 
 def maybe_build_cognition_prepare_packet(
-    service: Any,
-    *,
-    as_of_clean: str | None,
-    now_iso: str,
-    max_tasks: int,
-    phase1_body: dict[str, Any] | None,
-    explicit_user_id: str | None,
-    req_scope: str | None,
-    owner_meta: Mapping[str, Any] | None,
-    store_job_fn: Callable[[Any, dict[str, Any]], str],
+    service: Any, *, as_of_clean: str | None, now_iso: str, max_tasks: int,
+    phase1_body: dict[str, Any] | None, explicit_user_id: str | None, req_scope: str | None,
+    owner_meta: Mapping[str, Any] | None, store_job_fn: Callable[[Any, dict[str, Any]], str],
     force_scan: bool = False,
 ) -> dict[str, Any] | None:
     """Agent-driven pull stage (`cognition_baselines`) for `POST /v1/memory/sleep/prepare`."""
     store_snap, forest, pre_vecs, allowed_sb_ids, active_ids = _snapshot_for_cognition(
         service, explicit_user_id=explicit_user_id, scope=req_scope, as_of=as_of_clean
     )
-    cog_store, ep_store = service.get_cognition_store(), service.get_epistemic_store()
+    cog_store, ep_store, meta_store = service.get_cognition_store(), service.get_epistemic_store(), service.get_metabolism_store()
     cands = discover_cognition_candidates(
         store_snap, cog_store, service.encode_fn,
         forest=forest, precomputed_sb_vecs=pre_vecs, as_of=as_of_clean,
-        allowed_sb_ids=allowed_sb_ids, force_scan=force_scan, epistemic_store=ep_store,
+        allowed_sb_ids=allowed_sb_ids, force_scan=force_scan, epistemic_store=ep_store, metabolism_store=meta_store,
     )
     if not cands:
         if allowed_sb_ids is None and as_of_clean is None and active_ids:
@@ -999,7 +1000,7 @@ def commit_cognition_sleep_batch(
     cand_by_tid: Mapping[str, CognitionCompileCandidate] = job["cand_by_tid"]
     explicit_known = str(job.get("as_of_clean") or "").strip() or None
     wm_now = explicit_known or str(job.get("now_iso") or "").strip() or utc_now_iso()
-    cog_store, ep_store = service.get_cognition_store(), service.get_epistemic_store()
+    cog_store, ep_store, meta_store = service.get_cognition_store(), service.get_epistemic_store(), service.get_metabolism_store()
     promoted, staged, suppressed, unknown_cnt, omitted = 0, 0, 0, 0, 0
     baseline_ids: list[str] = []
     processed_arriving: set[str] = set()
@@ -1014,7 +1015,7 @@ def commit_cognition_sleep_batch(
             prop = parse_cognition_compile_response(result_map[tid], cand)
             res = evaluate_and_commit_proposal(
                 cand=cand, proposal=prop, store=live_store, cognition_store=cog_store,
-                known_at=explicit_known, model_trace={"provider": "sleep_agent"}, epistemic_store=ep_store,
+                known_at=explicit_known, model_trace={"provider": "sleep_agent"}, epistemic_store=ep_store, metabolism_store=meta_store,
             )
             if res.get("promoted"):
                 promoted += 1

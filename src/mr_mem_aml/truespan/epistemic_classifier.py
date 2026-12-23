@@ -54,9 +54,9 @@ EXPLICIT_ADD_EPISTEMIC_KEYS: tuple[str, ...] = (
 
 _NESTED_SPEECH_TIME_RE = re.compile(
     r"(?:(?:[一二两三四五六七八九十\d]+\s*(?:年前|个月前|周前|天前|小时前))\s*[^。；;\n]{0,16}"
-    r"(?:说过|提到过|讲过|写过|说)\s*[^。；;\n]{0,20}(?:年前|个月前|周前|天前)"
+    r"(?:说过|提到过|讲过|写过|说)\s*[^。；;\n]{0,20}(?:年前|个月前|周前|天前|明[天早晚]|后天|下周|下个月|月底)"
     r"|\b\d+\s+(?:years?|months?|weeks?|days?)\s+ago\b[^.;\n]{0,30}\b(?:said|mentioned|told)\b"
-    r"[^.;\n]{0,30}\b(?:years?|months?|weeks?|days?)\s+(?:ago|earlier|before)\b)",
+    r"[^.;\n]{0,30}\b(?:\d+\s+(?:years?|months?|weeks?|days?)\s+(?:ago|earlier|before)|tomorrow|next\s+(?:week|month))\b)",
     re.IGNORECASE,
 )
 
@@ -154,6 +154,12 @@ _SETTLE_OUTCOME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SETTLE_CANCELLED_RE = re.compile(
+    r"(?:没赶上|取消了|不买了|放弃了|不去了|改签了|推迟了|作废了|误报|假警报|"
+    r"\b(?:missed\s+(?:the\s+)?flight|cancelled|canceled|decided\s+not\s+to|abandoned|false\s+alarm)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_EPISTEMIC_FIELD_KEYS = ("epistemic_status", "temporal_scope", "happened", "stated_deadline_iso")
 _ISO_DEADLINE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?\b")
 _ZH_FULL_DATE_RE = re.compile(
     r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号](?:\s*(\d{1,2})[:：](\d{2}))?"
@@ -265,37 +271,25 @@ def _extract_relative_future_deadline(text: str, anchor_dt: datetime) -> datetim
 
 
 def extract_stated_deadline_iso(
-    text: str,
-    anchor_timestamp: str | None,
-    *,
-    is_future_plan: bool = True,
+    text: str, anchor_timestamp: str | None, *, is_future_plan: bool = True, tz_minutes: int = 0
 ) -> str | None:
-    """1-level content deadline parser (`LCE_FROZEN.md` §4).
-
-    - Anchors strictly to message `occurred_at` (`anchor_timestamp`); never invents a 3rd time axis.
-    - Never computes nested embedded relative times ("三年前我说十年前去过冰岛" -> None).
-    - Only returns a deadline for future/open plans (`is_future_plan=True`).
-    """
-    if not is_future_plan or not (text or "").strip():
+    """1-level content deadline parser (`LCE_FROZEN.md` §4), storing canonical UTC `Z`."""
+    if not is_future_plan or not (text or "").strip() or _NESTED_SPEECH_TIME_RE.search(text):
         return None
-    if _NESTED_SPEECH_TIME_RE.search(text):
-        return None
-
-    anchor_dt = _parse_utc_dt(anchor_timestamp)
-    explicit_dates = _extract_explicit_date_candidates(text, anchor_dt)
+    tz_delta = timedelta(minutes=int(tz_minutes))
+    anchor_utc = _parse_utc_dt(anchor_timestamp)
+    anchor_local = (anchor_utc + tz_delta) if anchor_utc is not None else None
+    explicit_dates = _extract_explicit_date_candidates(text, anchor_local)
     if explicit_dates:
-        if anchor_dt is not None:
-            anchor_floor = anchor_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        if anchor_local is not None:
+            anchor_floor = anchor_local.replace(hour=0, minute=0, second=0, microsecond=0)
             future_dates = [d for d in explicit_dates if d >= anchor_floor]
-            if future_dates:
-                return _fmt_iso_utc(max(future_dates))
-            return None
-        return _fmt_iso_utc(max(explicit_dates))
-
-    if anchor_dt is None:
+            return _fmt_iso_utc(max(future_dates) - tz_delta) if future_dates else None
+        return _fmt_iso_utc(max(explicit_dates) - tz_delta)
+    if anchor_local is None:
         return None
-    rel_dt = _extract_relative_future_deadline(text, anchor_dt)
-    return _fmt_iso_utc(rel_dt) if rel_dt is not None else None
+    rel_dt = _extract_relative_future_deadline(text, anchor_local)
+    return _fmt_iso_utc(rel_dt - tz_delta) if rel_dt is not None else None
 
 
 def _collect_bound_spans(blk: StoredSB, store: TrueSpanStore) -> list[Span]:
@@ -495,54 +489,37 @@ def _extract_item_hints(
 
 
 def _extract_auto_settles_for_sb(
-    blk: StoredSB,
-    rec: SBEpistemicRecord,
-    store: TrueSpanStore,
-    epistemic_store: SQLiteEpistemicStore,
-    *,
-    explicit_settles: Sequence[str] = (),
-    src_spans: Sequence[Span] = (),
-    origin: str = "classifier",
+    blk: StoredSB, rec: SBEpistemicRecord, store: TrueSpanStore, epistemic_store: SQLiteEpistemicStore,
+    *, explicit_settles: Sequence[str] = (), src_spans: Sequence[Span] = (),
+    origin: str = "classifier", allowed_sb_ids: set[str] | frozenset[str] | None = None,
 ) -> list[SettleRecord]:
     out: list[SettleRecord] = []
     settled_at = str(blk.timestamp or utc_now_iso())
     seen: set[str] = set()
+    combined = " ".join(p for p in (blk.text, *(sp.full_text for sp in src_spans if sp.role == "user")) if p)
+    outcome = "cancelled_or_negated" if _SETTLE_CANCELLED_RE.search(combined) else "executed"
 
     for tid in explicit_settles:
         t_clean = str(tid or "").strip()
-        if t_clean and t_clean != blk.global_id and t_clean in store.block_by_id and t_clean not in seen:
+        if (
+            t_clean and t_clean != blk.global_id and t_clean in store.block_by_id
+            and t_clean not in seen and (allowed_sb_ids is None or t_clean in allowed_sb_ids)
+        ):
             seen.add(t_clean)
-            out.append(
-                SettleRecord(
-                    target_sb_id=t_clean,
-                    settler_sb_id=blk.global_id,
-                    settled_at=settled_at,
-                    origin="explicit" if origin != "inline_proposal" else "inline_proposal",
-                )
-            )
+            out.append(SettleRecord(t_clean, blk.global_id, settled_at, "explicit" if origin != "inline_proposal" else "inline_proposal", outcome))
 
-    if not (rec.said_happened and rec.epistemic_status is EpistemicStatus.ASSERTED):
-        return out
-    combined = " ".join(
-        p for p in (blk.text, *(sp.full_text for sp in src_spans if sp.role == "user")) if p
-    )
-    if not _SETTLE_OUTCOME_RE.search(combined):
+    if not (rec.said_happened and rec.epistemic_status is EpistemicStatus.ASSERTED) or not _SETTLE_OUTCOME_RE.search(combined):
         return out
 
     for target_id in (*blk.updates, *blk.after):
         if target_id in seen or target_id == blk.global_id or target_id not in store.block_by_id:
             continue
+        if allowed_sb_ids is not None and target_id not in allowed_sb_ids:
+            continue
         prior = epistemic_store.get_epistemic(target_id)
         if prior is not None and not prior.said_happened:
             seen.add(target_id)
-            out.append(
-                SettleRecord(
-                    target_sb_id=target_id,
-                    settler_sb_id=blk.global_id,
-                    settled_at=settled_at,
-                    origin="classifier",
-                )
-            )
+            out.append(SettleRecord(target_id, blk.global_id, settled_at, "classifier", outcome))
     return out
 
 
@@ -565,22 +542,17 @@ def add_epistemic_keys_to_window_canon(
 
 
 def record_window_epistemic_and_evolution(
-    store: TrueSpanStore,
-    epistemic_store: SQLiteEpistemicStore,
-    *,
-    touched_ids: Sequence[str],
-    compiled_sbs: Sequence[CompiledSB] = (),
-    payload: Mapping[str, Any] | None = None,
-    inline_proposal: Any = None,
+    store: TrueSpanStore, epistemic_store: SQLiteEpistemicStore, *,
+    touched_ids: Sequence[str], compiled_sbs: Sequence[CompiledSB] = (),
+    payload: Mapping[str, Any] | None = None, inline_proposal: Any = None,
+    allowed_sb_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, int]:
     """Persist epistemic states, settles, and dual-axis evolution edges for a committed window."""
     if not touched_ids:
         return {"epistemic_written": 0, "settles_written": 0, "evolution_written": 0}
     per_sb_hints, global_hint = _extract_item_hints(payload, inline_proposal, touched_ids, compiled_sbs)
-
-    ep_recs: list[SBEpistemicRecord] = []
-    settle_recs: list[SettleRecord] = []
-    evo_recs: list[EvolutionEdgeRecord] = []
+    scope_allowed = (set(allowed_sb_ids) | set(touched_ids)) if allowed_sb_ids is not None else None
+    ep_recs, settle_recs, evo_recs = [], [], []
 
     for gid in touched_ids:
         blk = store.block_by_id.get(gid)
@@ -588,20 +560,15 @@ def record_window_epistemic_and_evolution(
             continue
         spans = _collect_bound_spans(blk, store)
         hint = {**global_hint, **per_sb_hints.get(gid, {})}
-        has_inline = gid in per_sb_hints
-        origin = (
-            "inline_proposal"
-            if has_inline
-            else ("explicit" if global_hint else "classifier")
-        )
+        has_inline_ep = any(per_sb_hints.get(gid, {}).get(k) is not None for k in _EXPLICIT_EPISTEMIC_FIELD_KEYS)
+        has_global_ep = any(global_hint.get(k) is not None for k in _EXPLICIT_EPISTEMIC_FIELD_KEYS)
+        ep_origin = "inline_proposal" if has_inline_ep else ("explicit" if has_global_ep else "classifier")
+        origin = "inline_proposal" if gid in per_sb_hints else ("explicit" if global_hint else "classifier")
         rec = classify_sb_epistemic(
-            blk,
-            spans=spans,
-            explicit_status=hint.get("epistemic_status"),
+            blk, spans=spans, explicit_status=hint.get("epistemic_status"),
             explicit_temporal_scope=hint.get("temporal_scope"),
-            explicit_happened=hint.get("happened"),
-            explicit_deadline_iso=hint.get("stated_deadline_iso"),
-            source_origin=origin,
+            explicit_happened=hint.get("happened"), explicit_deadline_iso=hint.get("stated_deadline_iso"),
+            source_origin=ep_origin,
         )
         ep_recs.append(rec)
 
@@ -609,36 +576,18 @@ def record_window_epistemic_and_evolution(
         explicit_settles = [str(x).strip() for x in raw_settles if str(x).strip()] if isinstance(raw_settles, (list, tuple)) else []
         settle_recs.extend(
             _extract_auto_settles_for_sb(
-                blk,
-                rec,
-                store,
-                epistemic_store,
-                explicit_settles=explicit_settles,
-                src_spans=spans,
-                origin=origin,
+                blk, rec, store, epistemic_store, explicit_settles=explicit_settles,
+                src_spans=spans, origin=origin, allowed_sb_ids=scope_allowed,
             )
         )
 
         explicit_evo = hint.get("evolution_kind")
         for dst_id in blk.updates:
-            if dst_id == gid:
+            if dst_id == gid or (scope_allowed is not None and dst_id not in scope_allowed):
                 continue
             dst_blk = store.block_by_id.get(dst_id)
-            kind, rationale = classify_evolution_kind(
-                blk, dst_blk, src_spans=spans, explicit_kind=explicit_evo
-            )
-            evo_recs.append(
-                EvolutionEdgeRecord(
-                    src_id=gid,
-                    dst_id=dst_id,
-                    evolution_kind=kind,
-                    rationale=rationale,
-                    origin=(
-                        origin if explicit_evo is not None else "classifier"
-                    ),
-                    known_at=str(blk.timestamp or ""),
-                )
-            )
+            kind, rationale = classify_evolution_kind(blk, dst_blk, src_spans=spans, explicit_kind=explicit_evo)
+            evo_recs.append(EvolutionEdgeRecord(gid, dst_id, kind, rationale, origin if explicit_evo is not None else "classifier", str(blk.timestamp or "")))
 
     ep_n = epistemic_store.upsert_epistemic(ep_recs, preserve_explicit=True)
     st_n = epistemic_store.record_settles(settle_recs)
@@ -713,7 +662,7 @@ def evaluate_stretch_epistemic(
     as_of: str | None = None,
 ) -> StretchEpistemicVerdict:
     """Aggregate memory-side epistemic & terminator verdict for one process stretch."""
-    eff_now = as_of or now or utc_now_iso()
+    eff_now = now if now is not None else (as_of or utc_now_iso())
     members = [m for m in getattr(stretch, "member_sb_ids", ()) if m in store.block_by_id]
     if not members:
         return StretchEpistemicVerdict(
@@ -732,7 +681,7 @@ def evaluate_stretch_epistemic(
     verdicts_by_id: dict[str, Any] = {}
     for mid in members:
         v = epistemic_store.evaluate_sb(mid, now=eff_now, as_of=as_of, store=store)
-        if v is None:
+        if v is None and epistemic_store.get_epistemic(mid) is None:
             blk = store.block_by_id[mid]
             rec = classify_sb_epistemic(blk, spans=_collect_bound_spans(blk, store), source_origin="backfill")
             epistemic_store.upsert_epistemic([rec], preserve_explicit=True)
@@ -812,7 +761,7 @@ def check_candidate_epistemic_gate(
 
     Returns `(passed, failed_gate, reason)` compatible with `HardGateResult` (`H1` or `H2`).
     """
-    eff_now = as_of or now or utc_now_iso()
+    eff_now = now if now is not None else (as_of or utc_now_iso())
     ensure_store_epistemic_backfilled(store, epistemic_store)
 
     # 1. H1: Block candidates relying on a CORRECTION_RETRACTION-retracted SB (at as_of)
@@ -873,7 +822,7 @@ def filter_cognition_eligible_sbs(
     as_of: str | None = None,
 ) -> list[StoredSB]:
     """Filter cognition candidate SBs: drop `CORRECTION_RETRACTION`-retracted & non-factual SBs."""
-    eff_now = as_of or now or utc_now_iso()
+    eff_now = now if now is not None else (as_of or utc_now_iso())
     ensure_store_epistemic_backfilled(store, epistemic_store)
     kept: list[StoredSB] = []
     for blk in eligible_sbs:
@@ -892,7 +841,7 @@ def check_cognition_support_epistemic(
     as_of: str | None = None,
 ) -> tuple[bool, str]:
     """Verify compiled cognition support contains zero retracted SBs and >=1 confirmed asserted fact."""
-    eff_now = as_of or now or utc_now_iso()
+    eff_now = now if now is not None else (as_of or utc_now_iso())
     ensure_store_epistemic_backfilled(store, epistemic_store)
     confirmed_facts = 0
     for gid in sb_ids:

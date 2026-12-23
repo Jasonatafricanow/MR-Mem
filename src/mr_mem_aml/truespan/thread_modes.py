@@ -352,7 +352,7 @@ def project_active_threads(
     allowed_sb_ids: AbstractSet[str] | None = None,
 ) -> ThreadProjectionReport:
     """Dynamically project bright-side (`DAY`) unfinished `WorkingThread`s without moving SBs."""
-    eff_now = as_of or (now.isoformat() if isinstance(now, datetime) else str(now or utc_now_iso()))
+    eff_now = (now.isoformat() if isinstance(now, datetime) else str(now)) if now is not None else (as_of or utc_now_iso())
     now_ep = _epoch_any(eff_now)
     ensure_store_epistemic_backfilled(store, epistemic_store)
 
@@ -551,26 +551,34 @@ class SQLiteIntrospectionStore:
             return cur.rowcount > 0
 
 
+def _is_superseded_or_retracted(
+    gid: str, store: TrueSpanStore, graph: Any, epistemic_store: SQLiteEpistemicStore, *, as_of: str | None
+) -> bool:
+    blk = store.block_by_id[gid]
+    return any(u in graph.visible_ids for u in blk.updated_by) or epistemic_store.is_retracted_by_correction(
+        gid, as_of=as_of, store=store
+    )[0]
+
+
 def _collect_introspective_candidates(
-    store: TrueSpanStore,
-    epistemic_store: SQLiteEpistemicStore,
-    thread_report: ThreadProjectionReport,
-    *,
-    as_of: str | None,
+    store: TrueSpanStore, epistemic_store: SQLiteEpistemicStore, thread_report: ThreadProjectionReport,
+    *, splice_store: SQLiteLineSpliceStore | None = None, as_of: str | None,
     allowed_sb_ids: AbstractSet[str] | None,
 ) -> list[tuple[str, tuple[str, ...], str, str]]:
     """Collect `(kind, support_sb_ids, thread_id, draft_text)` reflection candidates (0 LLM)."""
     candidates: list[tuple[str, tuple[str, ...], str, str]] = []
     graph = build_effective_causal_graph(
-        store, None, epistemic_store, as_of=as_of, allowed_sb_ids=allowed_sb_ids
+        store, splice_store, epistemic_store, as_of=as_of, allowed_sb_ids=allowed_sb_ids
     )
 
-    # 1. Dual-live unresolved contradictions
+    # 1. Dual-live unresolved contradictions (skip superseded or retracted sides)
     seen_conf: set[tuple[str, str]] = set()
     for gid in sorted(graph.visible_ids, key=sb_num_sort_key):
+        if _is_superseded_or_retracted(gid, store, graph, epistemic_store, as_of=as_of):
+            continue
         blk = store.block_by_id[gid]
         for other in blk.contradicts:
-            if other not in graph.visible_ids or other == gid:
+            if other not in graph.visible_ids or other == gid or _is_superseded_or_retracted(other, store, graph, epistemic_store, as_of=as_of):
                 continue
             pair = (min(gid, other), max(gid, other))
             if pair in seen_conf:
@@ -589,28 +597,20 @@ def _collect_introspective_candidates(
 
     # 2. Stalled dormant bright-side Threads
     for thr in thread_report.dormant_threads:
-        candidates.append(
-            (
-                "STALLED_BRIGHT_THREAD",
-                thr.open_sb_ids,
-                thr.thread_id,
-                f"有一条敞口事项已静置超过 {int(thr.age_days)} 天尚未收口（「{thr.summary[:72]}」），可自检是否仍需推进或关闭。",
-            )
-        )
+        candidates.append((
+            "STALLED_BRIGHT_THREAD", thr.open_sb_ids, thr.thread_id,
+            f"有一条敞口事项已静置超过 {int(thr.age_days)} 天尚未收口（「{thr.summary[:72]}」），可自检是否仍需推进或关闭。",
+        ))
 
     # 3. Plans whose stated deadline passed without any confirmation / outcome
     for gid in thread_report.expired_unconfirmed_sb_ids:
         blk = store.block_by_id.get(gid)
         if blk is None:
             continue
-        candidates.append(
-            (
-                "DEADLINE_EXPIRED_UNCONFIRMED",
-                (gid,),
-                "",
-                f"有一项带时限的计划已过约定时间但尚未记录实际结果（「{_strip_sb_header(blk.text, limit=72)}」），仅可记为曾有意向、不可当作已执行事实。",
-            )
-        )
+        candidates.append((
+            "DEADLINE_EXPIRED_UNCONFIRMED", (gid,), "",
+            f"有一项带时限的计划已过约定时间但尚未记录实际结果（「{_strip_sb_header(blk.text, limit=72)}」），仅可记为曾有意向、不可当作已执行事实。",
+        ))
 
     # 4. Recurring UNCERTAIN / HYPOTHETICAL cluster across >= 2 distinct sessions
     unc_sbs: list[str] = []
@@ -677,20 +677,17 @@ def run_introspective_reflection(
     allowed_sb_ids: AbstractSet[str] | None = None,
 ) -> dict[str, Any]:
     """Run strictly non-factual `INTROSPECTIVE` self-audit (0 canonical/baseline/inspiration writes)."""
-    eff_now = as_of or (now.isoformat() if isinstance(now, datetime) else str(now or utc_now_iso()))
+    eff_now = (now.isoformat() if isinstance(now, datetime) else str(now)) if now is not None else (as_of or utc_now_iso())
     cap = max(0, min(int(max_reflections), MAX_INTROSPECTIVE_PER_PASS))
+    should_persist = as_of is None
     thread_report = project_active_threads(
-        store,
-        epistemic_store,
-        splice_store=splice_store,
-        now=eff_now,
-        as_of=as_of,
-        dormant_after_days=dormant_after_days,
-        allowed_sb_ids=allowed_sb_ids,
+        store, epistemic_store, splice_store=splice_store, now=eff_now, as_of=as_of,
+        dormant_after_days=dormant_after_days, allowed_sb_ids=allowed_sb_ids,
     )
     raw_cands = _interleave_by_kind(
         _collect_introspective_candidates(
-            store, epistemic_store, thread_report, as_of=as_of, allowed_sb_ids=allowed_sb_ids,
+            store, epistemic_store, thread_report, splice_store=splice_store,
+            as_of=as_of, allowed_sb_ids=allowed_sb_ids,
         )
     )
 
@@ -702,8 +699,9 @@ def run_introspective_reflection(
         fp = "rfp_" + hashlib.sha256(f"{kind}|{','.join(norm_sup)}".encode()).hexdigest()[:24]
         body_txt = draft_txt
         if llm_fn is not None:
-            prompt, _ = scrub_egress_text(
-                f"将以下记忆内省观察改写为一句话克制的非事实自我反思（禁止输出内部编号）：\n{draft_txt}"
+            prompt = scrub_egress_text(
+                f"将以下记忆内省观察改写为一句话克制的非事实自我反思（禁止输出内部编号）：\n{draft_txt}",
+                trust_zone="cloud", redact_credentials=True, redact_pii=True,
             )
             try:
                 out = str(llm_fn(prompt) or "").strip()
@@ -721,11 +719,13 @@ def run_introspective_reflection(
             created_at=eff_now,
             status="OPEN",
         )
-        if introspection_store.insert_if_new(item):
+        if not should_persist or introspection_store.insert_if_new(item):
             created.append(item)
 
-    open_total = len(
-        introspection_store.list_reflections(statuses=("OPEN",), allowed_sb_ids=allowed_sb_ids)
+    open_total = (
+        len(introspection_store.list_reflections(statuses=("OPEN",), allowed_sb_ids=allowed_sb_ids))
+        if should_persist
+        else len(created)
     )
     return {
         "mode": CognitiveMode.INTROSPECTIVE.value,
@@ -796,10 +796,13 @@ def execute_service_introspection(
         )
         from .service_guards import snapshot_truespan_store
 
+        ep_store, splice_store = service.get_epistemic_store(), service.get_line_splice_store()
+        ensure_store_epistemic_backfilled(service.runtime.store, ep_store)
         store_snap = snapshot_truespan_store(service.runtime.store)
-        ep_store = service.get_epistemic_store()
-        splice_store = service.get_line_splice_store()
-        intro_store = SQLiteIntrospectionStore(service.sqlite_path)
+        intro_store = getattr(service, "_introspection_store", None)
+        if intro_store is None:
+            intro_store = SQLiteIntrospectionStore(service.sqlite_path)
+            service._introspection_store = intro_store
     return run_introspective_reflection(
         store_snap,
         ep_store,

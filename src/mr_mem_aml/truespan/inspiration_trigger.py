@@ -399,6 +399,7 @@ def check_inspiration_hard_gates(
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     _graph_cache: tuple[dict[str, set[str]], dict[str, int]] | None = None,
     epistemic_store: Any | None = None,
+    metabolism_store: Any | None = None,
     now: str | datetime | None = None,
 ) -> HardGateResult:
     """Apply all four zero-LLM deterministic hard admission gates (H1-H4) in strict order."""
@@ -453,6 +454,12 @@ def check_inspiration_hard_gates(
         if blk.session_id and blk.session_id not in sessions_seen:
             sessions_seen.append(blk.session_id)
 
+    if metabolism_store is not None:
+        blocked_prov = metabolism_store.load_unverified_provisional_ids(as_of=as_of)
+        bad_prov = next((g for g in candidate.support_sb_ids if g in blocked_prov), "")
+        if bad_prov:
+            return HardGateResult(passed=False, failed_gate="H1", reason=f"provisional_subagent_support:{bad_prov}", pair_sig=pair_sig, root_anchors=root_anchors)
+
     distinct_sessions = tuple(sessions_seen)
 
     # ---- H2: Non-Trivial Tension Gate ----
@@ -492,9 +499,7 @@ def check_inspiration_hard_gates(
 
     if epistemic_store is not None:
         from .epistemic_classifier import check_candidate_epistemic_gate
-        ep_ok, ep_gate, ep_reason = check_candidate_epistemic_gate(
-            candidate, store, epistemic_store, now=now, as_of=as_of
-        )
+        ep_ok, ep_gate, ep_reason = check_candidate_epistemic_gate(candidate, store, epistemic_store, now=now, as_of=as_of)
         if not ep_ok:
             return HardGateResult(passed=False, failed_gate=ep_gate, reason=ep_reason, pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
 
@@ -502,15 +507,8 @@ def check_inspiration_hard_gates(
     min_sessions = 3 if candidate.trigger_kind == TRIGGER_SURFACE3_RECURRENCE else 2
     if len(distinct_sessions) < min_sessions:
         return HardGateResult(passed=False, failed_gate="H3", reason=f"insufficient_sessions:{len(distinct_sessions)}<{min_sessions}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
-    if (
-        candidate.trigger_kind in (TRIGGER_PREFIX_HAZARD, TRIGGER_CROSS_DOMAIN)
-        and len(candidate.stretches) >= 2
-    ):
-        sess_a = {
-            store.block_by_id[m].session_id
-            for m in candidate.stretches[0].member_sb_ids
-            if m in store.block_by_id and store.block_by_id[m].session_id
-        }
+    if candidate.trigger_kind in (TRIGGER_PREFIX_HAZARD, TRIGGER_CROSS_DOMAIN) and len(candidate.stretches) >= 2:
+        sess_a = {store.block_by_id[m].session_id for m in candidate.stretches[0].member_sb_ids if m in store.block_by_id and store.block_by_id[m].session_id}
         sess_b = {
             store.block_by_id[m].session_id
             for m in candidate.stretches[1].member_sb_ids
@@ -518,6 +516,10 @@ def check_inspiration_hard_gates(
         }
         if not sess_a or not sess_b or not sess_a.isdisjoint(sess_b):
             return HardGateResult(passed=False, failed_gate="H3", reason="overlapping_pair_sessions", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+    from .memory_metabolism import check_pathb_metabolism_and_closure_gates
+    cl_ok, cl_gate, cl_reason = check_pathb_metabolism_and_closure_gates(candidate, store, metabolism_store=None, as_of=as_of)
+    if not cl_ok:
+        return HardGateResult(passed=False, failed_gate=cl_gate, reason=cl_reason, pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
 
     # ---- H4: Drift-Resistant Root-Signature Blocklist & Idempotent Dedup ----
     if not pair_sig:
@@ -1305,6 +1307,7 @@ def discover_sleep_inspirations(
     skip_initial_revalidation: bool = False,
     allow_deterministic_offline_accept: bool = False,
     epistemic_store: Any | None = None,
+    metabolism_store: Any | None = None,
 ) -> dict[str, Any]:
     """Slow-path sleep/idle inspiration discovery pipeline (0 LLM on query path, 0 writes to spans/sbs).
 
@@ -1433,7 +1436,7 @@ def discover_sleep_inspirations(
         res_h13 = check_inspiration_hard_gates(
             cand, store, as_of=as_of, rejected_sigs=None, rejected_stretch_pair_shas=None,
             existing_pool_sigs=None, span_timestamps=span_timestamps, _graph_cache=graph_cache,
-            epistemic_store=epistemic_store, now=now_iso,
+            epistemic_store=epistemic_store, metabolism_store=metabolism_store, now=now_iso,
         )
         if not res_h13.passed:
             assert res_h13.failed_gate is not None
@@ -1463,7 +1466,7 @@ def discover_sleep_inspirations(
             cand, store, as_of=as_of, rejected_sigs=rejected_sigs,
             rejected_stretch_pair_shas=rejected_stretch_shas, existing_pool_sigs=existing_pool_sigs,
             span_timestamps=span_timestamps, _graph_cache=graph_cache,
-            epistemic_store=epistemic_store, now=now_iso,
+            epistemic_store=epistemic_store, metabolism_store=metabolism_store, now=now_iso,
         )
         if not res_full.passed:
             assert res_full.failed_gate is not None
@@ -1598,15 +1601,20 @@ def discover_sleep_inspirations(
 
                 # Optimistic live H1 support revalidation before persisting any material
                 stale_why = ""
+                live_blocked_prov = metabolism_store.load_unverified_provisional_ids(as_of=as_of) if metabolism_store is not None else set()
                 if not cand.support_sb_ids:
                     stale_why = "empty_support_sb_ids"
                 else:
                     for sb_id in cand.support_sb_ids:
-                        ok_sb, why_sb = _is_sb_live_canonical(
-                            sb_id, commit_store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
-                        )
+                        ok_sb, why_sb = _is_sb_live_canonical(sb_id, commit_store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
                         if not ok_sb:
                             stale_why = why_sb or f"stale_support:{sb_id}"
+                            break
+                        if sb_id in live_blocked_prov:
+                            stale_why = f"provisional_subagent_support:{sb_id}"
+                            break
+                        if epistemic_store is not None and epistemic_store.is_retracted_by_correction(sb_id, as_of=as_of, store=commit_store)[0]:
+                            stale_why = f"retracted_by_correction:{sb_id}"
                             break
                 if stale_why:
                     stale_support_dropped += 1

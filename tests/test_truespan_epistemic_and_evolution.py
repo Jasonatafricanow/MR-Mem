@@ -8,6 +8,7 @@ bitemporal `as_of` anti-hindsight, legacy backfill, and zero-residual cascade pu
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -233,7 +234,8 @@ def test_terminator_dynamic_day_to_past_deadline_and_settlement(tmp_path: Path) 
         assert v_post is not None
         assert v_post.side is TerminatorSide.PAST
         assert v_post.settled_by_ids == (n_settle,)
-        assert v_post.confirmed_happened is True
+        # Cancelled settlement freezes into PAST without pretending the plan executed
+        assert v_post.confirmed_happened is False
         assert all(v == 0 for v in svc.repo.verify_integrity().values())
     finally:
         svc.close()
@@ -264,12 +266,17 @@ def test_lce_frozen_section41_zero_terminator_leak_into_qa_readout(tmp_path: Pat
                 "overview_mode": "always",
             }
         )
+        assert len(res.get("summaries") or []) >= 1
+        assert len(res.get("spans") or []) >= 1
         surfaces = [
-            str(res.get("formatted_context") or ""),
-            str((res.get("macro_overview") or {}).get("text") or ""),
-            *(str(item.get("text") or "") for item in (res.get("results") or ())),
+            json.dumps(res.get("summaries") or [], ensure_ascii=False),
+            json.dumps(res.get("spans") or [], ensure_ascii=False),
+            json.dumps(res.get("standing_blocks") or [], ensure_ascii=False),
+            json.dumps(res.get("data") or [], ensure_ascii=False),
+            str((res.get("macro_overview") or {}).get("rendered_text") or ""),
         ]
         blob = "\n".join(surfaces).lower()
+        assert "葡萄牙" in blob
         for forbidden in (
             "[confirmed",
             "[likely",
