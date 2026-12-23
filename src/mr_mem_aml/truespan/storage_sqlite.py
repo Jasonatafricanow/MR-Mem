@@ -1144,6 +1144,7 @@ class SQLiteTrueSpanRepository:
         max_cumulative_spans: int | None = 16,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         span_assets: Mapping[str, Sequence[SpanAssetRef | Mapping[str, Any]]] | None = None,
+        origin_tenant: str | None = None,
     ) -> dict[str, Any]:
         """
         Crash-idempotent atomic window ingestion + SQLite WAL commit:
@@ -1236,12 +1237,27 @@ class SQLiteTrueSpanRepository:
                     encode_fn=encode_fn,
                     preserve_stage_d_siblings=True,
                 )
-            return {
+            newly_archived_forgets = {
+                dst
+                for b in store.blocks
+                for dst in b.forgets
+                if dst in store.block_by_id
+                and store.block_by_id[dst].lifecycle == "archived"
+                and (dst not in prev_sb_snapshots or prev_sb_snapshots[dst][0] != "archived")
+            }
+            forgets_hook = getattr(self, "_pre_commit_forgets_hook", None)
+            if newly_archived_forgets and callable(forgets_hook):
+                forgets_hook(conn, newly_archived_forgets, origin_tenant)
+            result = {
                 "idempotent_hit": False,
                 "window_id": eff_wid,
                 "window_sha256": win_sha,
                 "touched_ids": touched_ids,
             }
+        drain_hook = getattr(self, "_post_commit_forgets_drain", None)
+        if newly_archived_forgets and callable(drain_hook):
+            drain_hook()
+        return result
 
     def save_store(
         self,

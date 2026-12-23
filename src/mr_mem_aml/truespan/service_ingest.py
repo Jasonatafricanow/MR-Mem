@@ -586,7 +586,7 @@ def _commit_add_window_locked(
         noop_span_ids=list(plan.noop_sids), window_sha256=req.win_sha, mode="dynamic",
         compile_profile=req.engine_profile, raw_compiler_response=safe_raw_out,
         max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
-        span_assets=span_assets_by_sid or None,
+        span_assets=span_assets_by_sid or None, origin_tenant=req.user_id,
     )
     record_window_epistemic_and_evolution(
         service.runtime.store, service.get_epistemic_store(), touched_ids=commit_res["touched_ids"],

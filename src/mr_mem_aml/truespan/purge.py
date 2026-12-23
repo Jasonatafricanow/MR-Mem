@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from ._utils import utc_now_iso as _utc_now_iso
@@ -401,6 +401,7 @@ def purge_truespan_store(
     span_ids: Sequence[str] | None = None,
     strict_retract_contaminated_sb: bool = True,
     tenant_isolation: str = "shared",
+    pre_commit_hook: Callable[[set[str], set[str], bool], None] | None = None,
 ) -> dict[str, Any]:
     """Execute physical cascading deletion with Support-Delta & Contamination Guard.
 
@@ -559,6 +560,8 @@ def purge_truespan_store(
         if not target_span_ids and not purged_sb_ids:
             remaining_spans = len(span_rows)
             remaining_sbs = len(sb_rows)
+            if is_whole_tenant and pre_commit_hook is not None:
+                pre_commit_hook(set(), set(), True)
         else:
             # 1. Identify all affected windows
             affected_window_ids: set[str] = set()
@@ -829,6 +832,8 @@ def purge_truespan_store(
             purged_spans_count, purged_sbs_count, trimmed_sbs_count = (
                 len(target_span_ids), len(purged_sb_ids), len(trimmed_sb_surviving),
             )
+            if pre_commit_hook is not None and (purged_sb_ids or trimmed_set or is_whole_tenant):
+                pre_commit_hook(set(purged_sb_ids), set(trimmed_set), bool(is_whole_tenant))
 
     # 10. Binary zeroing & WAL truncation (+ VACUUM on whole-tenant / whole-session purge)
     if purged_spans_count > 0 or purged_sbs_count > 0:

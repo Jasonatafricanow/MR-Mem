@@ -41,6 +41,26 @@ VALID_CAPABILITIES = frozenset(
         "memory.sleep",
         "memory.purge",
         "admin",
+        "consensus.read",
+        "consensus.observe",
+        "consensus.resolve",
+        "consensus.admin",
+    }
+)
+CONSENSUS_CAPABILITIES = frozenset(
+    {
+        "consensus.read",
+        "consensus.observe",
+        "consensus.resolve",
+        "consensus.admin",
+    }
+)
+VALID_CONSENSUS_CHANNELS = frozenset(
+    {
+        "owner_explicit",
+        "tool_verified",
+        "sleep_curated",
+        "agent_observed",
     }
 )
 VALID_READ_TIERS = frozenset({"full", "abstract_only"})
@@ -526,9 +546,11 @@ class Principal:
     allowed_scopes: tuple[str, ...]
     capabilities: frozenset[str]
     read_tier: str = "full"  # "full" | "abstract_only"
+    allowed_consensus_pools: tuple[str, ...] = ()
+    consensus_channel: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "principal_id": self.principal_id,
             "kind": self.kind,
             "user_ids": list(self.user_ids),
@@ -536,6 +558,11 @@ class Principal:
             "capabilities": self.capabilities,
             "read_tier": self.read_tier,
         }
+        if self.allowed_consensus_pools:
+            out["allowed_consensus_pools"] = list(self.allowed_consensus_pools)
+        if self.consensus_channel:
+            out["consensus_channel"] = self.consensus_channel
+        return out
 
 
 class AuthorizationResult(tuple):
@@ -655,6 +682,80 @@ def block_matches_tenant_and_scope(
     )
 
 
+def _parse_single_scoped_token(meta: Any) -> dict[str, Any]:
+    if not isinstance(meta, dict):
+        raise ValueError("scoped token entry must be an object")
+    principal_id = meta.get("principal_id")
+    if not isinstance(principal_id, str) or not principal_id.strip():
+        raise ValueError("scoped token entry requires nonempty string principal_id")
+
+    raw_cp = meta.get("allowed_consensus_pools")
+    if raw_cp is None:
+        allowed_consensus_pools: list[str] = []
+    elif isinstance(raw_cp, list) and all(isinstance(p, str) and p.strip() for p in raw_cp):
+        allowed_consensus_pools = [p.strip() for p in raw_cp]
+    else:
+        raise ValueError(
+            "scoped token entry allowed_consensus_pools must be a list of nonempty strings"
+        )
+
+    raw_ch = meta.get("consensus_channel")
+    if raw_ch is None:
+        consensus_channel: str | None = None
+    elif isinstance(raw_ch, str) and raw_ch.strip() in VALID_CONSENSUS_CHANNELS:
+        consensus_channel = raw_ch.strip()
+    else:
+        raise ValueError(
+            f"scoped token entry consensus_channel must be one of {sorted(VALID_CONSENSUS_CHANNELS)}"
+        )
+
+    caps = meta.get("capabilities")
+    if not isinstance(caps, list) or not caps or not all(
+        isinstance(c, str) and c in VALID_CAPABILITIES for c in caps
+    ):
+        raise ValueError(
+            f"scoped token entry requires nonempty capabilities subset of {sorted(VALID_CAPABILITIES)}"
+        )
+    caps_set = frozenset(caps)
+
+    user_ids = meta.get("user_ids")
+    is_c_only = bool(allowed_consensus_pools) and caps_set.issubset(CONSENSUS_CAPABILITIES)
+    if (user_ids is None or user_ids == []) and is_c_only:
+        clean_user_ids: list[str] = []
+    elif isinstance(user_ids, list) and user_ids and all(
+        isinstance(u, str) and u.strip() for u in user_ids
+    ):
+        clean_user_ids = [u.strip() for u in user_ids]
+    else:
+        raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
+
+    raw_scopes = meta.get("allowed_scopes")
+    if raw_scopes is None:
+        allowed_scopes = ["*"]
+    elif isinstance(raw_scopes, list) and raw_scopes and all(
+        isinstance(s, str) and s.strip() for s in raw_scopes
+    ):
+        allowed_scopes = [s.strip() for s in raw_scopes]
+    else:
+        raise ValueError(
+            "scoped token entry allowed_scopes must be a nonempty list of nonempty strings"
+        )
+
+    read_tier = meta.get("read_tier", "full")
+    if not isinstance(read_tier, str) or read_tier.strip() not in VALID_READ_TIERS:
+        raise ValueError(f"scoped token entry read_tier must be one of {sorted(VALID_READ_TIERS)}")
+
+    return {
+        "principal_id": principal_id.strip(),
+        "user_ids": clean_user_ids,
+        "allowed_scopes": allowed_scopes,
+        "capabilities": caps_set,
+        "read_tier": read_tier.strip(),
+        "allowed_consensus_pools": allowed_consensus_pools,
+        "consensus_channel": consensus_channel,
+    }
+
+
 def parse_scoped_tokens(raw: str) -> dict[str, dict[str, Any]]:
     """Parse and strictly validate ``MR_MEM_SCOPED_TOKENS_JSON``."""
     try:
@@ -667,57 +768,7 @@ def parse_scoped_tokens(raw: str) -> dict[str, dict[str, Any]]:
     for tok_key, meta in data.items():
         if not isinstance(tok_key, str) or not tok_key.strip():
             raise ValueError("scoped token keys must be nonempty strings")
-        if not isinstance(meta, dict):
-            raise ValueError("scoped token entry must be an object")
-        principal_id = meta.get("principal_id")
-        if not isinstance(principal_id, str) or not principal_id.strip():
-            raise ValueError("scoped token entry requires nonempty string principal_id")
-        user_ids = meta.get("user_ids")
-        if (
-            not isinstance(user_ids, list)
-            or not user_ids
-            or not all(isinstance(u, str) and u.strip() for u in user_ids)
-        ):
-            raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
-
-        raw_scopes = meta.get("allowed_scopes")
-        if raw_scopes is None:
-            allowed_scopes = ["*"]
-        else:
-            if (
-                not isinstance(raw_scopes, list)
-                or not raw_scopes
-                or not all(isinstance(s, str) and s.strip() for s in raw_scopes)
-            ):
-                raise ValueError(
-                    "scoped token entry allowed_scopes must be a nonempty list of nonempty strings"
-                )
-            allowed_scopes = [s.strip() for s in raw_scopes]
-
-        caps = meta.get("capabilities")
-        if (
-            not isinstance(caps, list)
-            or not caps
-            or not all(isinstance(c, str) and c in VALID_CAPABILITIES for c in caps)
-        ):
-            raise ValueError(
-                f"scoped token entry requires nonempty capabilities subset of "
-                f"{sorted(VALID_CAPABILITIES)}"
-            )
-
-        read_tier = meta.get("read_tier", "full")
-        if not isinstance(read_tier, str) or read_tier.strip() not in VALID_READ_TIERS:
-            raise ValueError(
-                f"scoped token entry read_tier must be one of {sorted(VALID_READ_TIERS)}"
-            )
-
-        parsed[tok_key.strip()] = {
-            "principal_id": principal_id.strip(),
-            "user_ids": [u.strip() for u in user_ids],
-            "allowed_scopes": allowed_scopes,
-            "capabilities": frozenset(caps),
-            "read_tier": read_tier.strip(),
-        }
+        parsed[tok_key.strip()] = _parse_single_scoped_token(meta)
     return parsed
 
 
@@ -770,6 +821,16 @@ class PrincipalAuthPolicy:
                     ),
                     "capabilities": frozenset(entry["capabilities"]),
                     "read_tier": str(entry.get("read_tier", "full")).strip(),
+                    "allowed_consensus_pools": tuple(
+                        str(p).strip()
+                        for p in entry.get("allowed_consensus_pools", ())
+                        if str(p).strip()
+                    ),
+                    "consensus_channel": (
+                        str(entry["consensus_channel"]).strip()
+                        if entry.get("consensus_channel")
+                        else None
+                    ),
                 }
         self.auth_enabled = (
             self.auth_token is not None
@@ -838,6 +899,8 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=VALID_CAPABILITIES,
                 read_tier="full",
+                allowed_consensus_pools=("*",),
+                consensus_channel="owner_explicit",
             )
         if not presented or not presented.strip():
             return None
@@ -850,12 +913,23 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=VALID_CAPABILITIES,
                 read_tier="full",
+                allowed_consensus_pools=("*",),
+                consensus_channel="owner_explicit",
             )
         if self.auth_token is not None and hmac.compare_digest(cand, self.auth_token):
             caps = (
-                frozenset({"memory.read", "memory.write", "memory.sleep"})
+                frozenset(
+                    {
+                        "memory.read",
+                        "memory.write",
+                        "memory.sleep",
+                        "consensus.read",
+                        "consensus.observe",
+                        "consensus.resolve",
+                    }
+                )
                 if self.admin_token is not None
-                else VALID_CAPABILITIES
+                else (VALID_CAPABILITIES - frozenset({"consensus.admin"}))
             )
             return Principal(
                 principal_id="global",
@@ -864,6 +938,8 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=caps,
                 read_tier="full",
+                allowed_consensus_pools=("*",),
+                consensus_channel="agent_observed",
             )
         if self.scoped_tokens:
             matched: dict[str, Any] | None = None
@@ -878,6 +954,8 @@ class PrincipalAuthPolicy:
                     allowed_scopes=matched["allowed_scopes"],
                     capabilities=matched["capabilities"],
                     read_tier=matched["read_tier"],
+                    allowed_consensus_pools=matched["allowed_consensus_pools"],
+                    consensus_channel=matched["consensus_channel"],
                 )
         return None
 
@@ -888,6 +966,8 @@ class PrincipalAuthPolicy:
         route: str,
         target_user_id: str | None = None,
         target_scope: str | None = None,
+        target_pool_id: str | None = None,
+        target_pool_ids: Sequence[str] | None = None,
     ) -> AuthorizationResult:
         """Verify capability x user_id x scope for a route and return effective_scope."""
         # Resolve effective scope: explicit scope wins; if omitted and user_id uses
@@ -1017,9 +1097,65 @@ class PrincipalAuthPolicy:
                 return AuthorizationResult(
                     False, "forbidden: scope or capability denied", effective_scope=eff_scope
                 )
+            if route == "/v1/memory/search" and target_pool_ids and principal.kind == "scoped":
+                is_c_adm = "consensus.admin" in principal.capabilities
+                if not (is_c_adm or "consensus.read" in principal.capabilities):
+                    return AuthorizationResult(
+                        False, "forbidden: consensus.read capability denied", effective_scope=eff_scope
+                    )
+                for pid in target_pool_ids:
+                    if isinstance(pid, str) and pid.strip():
+                        if not match_scope(pid.strip(), principal.allowed_consensus_pools):
+                            return AuthorizationResult(
+                                False, "forbidden: consensus pool denied", effective_scope=eff_scope
+                            )
             return AuthorizationResult(True, None, effective_scope=eff_scope)
 
-        return AuthorizationResult(True, None, effective_scope=eff_scope)
+        if route in (
+            "/v1/consensus/observe",
+            "/v1/consensus/resolve",
+            "/v1/consensus/alias",
+            "/v1/consensus/view",
+        ):
+            is_c_admin = principal.kind in ("none", "admin") or (
+                "consensus.admin" in principal.capabilities
+            )
+            if route == "/v1/consensus/view":
+                cap_ok = is_c_admin or ("consensus.read" in principal.capabilities)
+            elif route == "/v1/consensus/observe":
+                cap_ok = is_c_admin or ("consensus.observe" in principal.capabilities)
+            elif route == "/v1/consensus/resolve":
+                cap_ok = is_c_admin or ("consensus.resolve" in principal.capabilities)
+            else:
+                cap_ok = is_c_admin
+            if not cap_ok:
+                return AuthorizationResult(
+                    False, "forbidden: consensus capability denied", effective_scope=eff_scope
+                )
+            if principal.kind != "scoped":
+                return AuthorizationResult(True, None, effective_scope=eff_scope)
+
+            pools_to_check: list[str] = []
+            if isinstance(target_pool_id, str) and target_pool_id.strip():
+                pools_to_check.append(target_pool_id.strip())
+            if target_pool_ids:
+                for p in target_pool_ids:
+                    if isinstance(p, str) and p.strip() and p.strip() not in pools_to_check:
+                        pools_to_check.append(p.strip())
+            if not pools_to_check:
+                return AuthorizationResult(
+                    False, "forbidden: consensus pool_id required", effective_scope=eff_scope
+                )
+            for pid in pools_to_check:
+                if not match_scope(pid, principal.allowed_consensus_pools):
+                    return AuthorizationResult(
+                        False, "forbidden: consensus pool denied", effective_scope=eff_scope
+                    )
+            return AuthorizationResult(True, None, effective_scope=eff_scope)
+
+        return AuthorizationResult(
+            False, "forbidden: unauthorized route", effective_scope=eff_scope
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1189,6 +1325,23 @@ def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:
             seen.add(key)
             out.append({"sha256": sha, "mime_type": mime})
     return out
+
+
+def _scrub_consensus_view_for_abstract_only(raw_cv: Mapping[str, Any]) -> dict[str, Any]:
+    clean_cv = dict(raw_cv)
+    for key in ("steady", "active_bounded"):
+        clean_items: list[dict[str, Any]] = []
+        for item in raw_cv.get(key) or ():
+            if not isinstance(item, Mapping):
+                continue
+            cc = dict(item)
+            for tk in ("summary", "subject_label", "scope_constraint"):
+                if isinstance(cc.get(tk), str):
+                    cc[tk] = scrub_abstract_only_text(cc[tk])
+            cc.pop("traces", None)
+            clean_items.append(cc)
+        clean_cv[key] = clean_items
+    return clean_cv
 
 
 def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1377,6 +1530,8 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
         "inspiration_materials",
     ):
         out.pop(_ctx_key, None)
+    if "consensus_view" in result and isinstance(result.get("consensus_view"), Mapping):
+        out["consensus_view"] = _scrub_consensus_view_for_abstract_only(result["consensus_view"])
     return out
 
 
@@ -1405,6 +1560,7 @@ VALID_EVENT_TYPES = frozenset(
         "inspiration_consume",
         "inspiration_release",
         "inspiration_dismiss", "inspiration_reopen", "derivation_retract", "derivation_reopen", "cognition_history", "cognition_commit",
+        "consensus_observe", "consensus_resolve", "consensus_alias", "consensus_view",
     }
 )
 GENESIS_HASH = "0" * 64

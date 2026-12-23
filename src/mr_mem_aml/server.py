@@ -46,6 +46,7 @@ from mr_mem_aml.runtime import (
     MemoryRuntime,
     RetryableError,
 )
+from mr_mem_aml.truespan.consensus_store import ConsensusConflictError
 from mr_mem_aml.truespan.security import (
     VALID_CAPABILITIES as VALID_CAPABILITIES,
 )
@@ -947,14 +948,30 @@ def _material_id_field(res: Mapping[str, object]) -> str:
 
 @dataclass(frozen=True)
 class _TrueSpanRouteSpec:
-    dispatch: Callable[[Any, Any, str], dict[str, Any]]
+    dispatch: Callable[..., dict[str, Any]]
     audit_event: str
     forbid_abstract_only: bool = False
     forbid_disallow_raw_spans: bool = False
     fallback_audit_user_from_res: bool = False
+    pass_principal: bool = False
+    audit_target_pool: bool = False
     audit_meta_fn: Callable[[object, Mapping[str, object], str, int], dict[str, object]] = (
         lambda _p, _r, _rt, ms: {"ms": ms}
     )
+
+
+def _consensus_pool_field(p: object, res: Mapping[str, object]) -> str:
+    raw_p = p.get("pool_id") if isinstance(p, dict) else ""
+    return str(res.get("pool_id") or raw_p or "")
+
+
+def _dispatch_truespan_search(svc: Any, p: Any, rt: str, pr: Principal) -> dict[str, Any]:
+    sig = inspect.signature(svc.search)
+    if "principal" in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    ):
+        return svc.search(p, enforced_read_tier=rt, principal=pr)
+    return svc.search(p, enforced_read_tier=rt)
 
 
 _TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
@@ -973,13 +990,19 @@ _TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
         },
     ),
     "/v1/memory/search": _TrueSpanRouteSpec(
-        dispatch=lambda svc, p, rt: svc.search(p, enforced_read_tier=rt),
+        dispatch=_dispatch_truespan_search,
         audit_event="search",
+        pass_principal=True,
         audit_meta_fn=lambda p, res, rt, ms: {
             "summary_count": _len_field(res, "summaries"),
             "span_count": _len_field(res, "spans"),
             "query_sha256_16": _query_sha16(p),
             "read_tier": str(res.get("read_tier") or rt),
+            **(
+                {"consensus_pools": list((res.get("consensus_view") or {}).get("pools") or ())}
+                if isinstance(res.get("consensus_view"), Mapping)
+                else {}
+            ),
             "ms": ms,
         },
     ),
@@ -1156,7 +1179,76 @@ _TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
             "ms": ms,
         },
     ),
+    "/v1/consensus/observe": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt, pr: svc.consensus_observe(p, principal=pr),
+        audit_event="consensus_observe",
+        pass_principal=True,
+        audit_target_pool=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "pool_id": _consensus_pool_field(p, res),
+            "subject_key": str(res.get("canonical_subject_key") or ""),
+            "lane": str(res.get("lane") or ""),
+            "idempotent_hit": bool(res.get("idempotent_hit", False)),
+            "coalesced": bool(res.get("coalesced", False)),
+            "ms": ms,
+        },
+    ),
+    "/v1/consensus/resolve": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt, pr: svc.consensus_resolve(p, principal=pr),
+        audit_event="consensus_resolve",
+        pass_principal=True,
+        audit_target_pool=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "pool_id": _consensus_pool_field(p, res),
+            "subject_key": str(res.get("canonical_subject_key") or ""),
+            "lane": str(res.get("lane") or ""),
+            "ms": ms,
+        },
+    ),
+    "/v1/consensus/alias": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, _rt, pr: svc.consensus_alias(p, principal=pr),
+        audit_event="consensus_alias",
+        pass_principal=True,
+        audit_target_pool=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "pool_id": _consensus_pool_field(p, res),
+            "alias_key": str(res.get("alias_key") or ""),
+            "canonical_subject_key": str(res.get("canonical_subject_key") or ""),
+            "ms": ms,
+        },
+    ),
+    "/v1/consensus/view": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt, pr: svc.consensus_view(p, principal=pr, enforced_read_tier=rt),
+        audit_event="consensus_view",
+        pass_principal=True,
+        audit_target_pool=True,
+        audit_meta_fn=lambda p, res, rt, ms: {
+            "pools": list((res.get("consensus_view") or {}).get("pools") or ()),
+            "steady_count": len((res.get("consensus_view") or {}).get("steady") or ()),
+            "bounded_count": len((res.get("consensus_view") or {}).get("active_bounded") or ()),
+            "read_tier": rt,
+            "ms": ms,
+        },
+    ),
 }
+
+_LEGACY_POST_ROUTES: frozenset[str] = frozenset(
+    {
+        "/add",
+        "/search",
+        "/discover",
+        "/consolidate_sleep",
+        "/admin/consolidate_sleep",
+        "/admin/flush",
+        "/admin/purge",
+        "/v1/export/memories",
+        "/v1/export/segments",
+        "/v1/export/evidence",
+    }
+)
+_ALL_KNOWN_POST_ROUTES: frozenset[str] = (
+    frozenset(_TRUESPAN_POST_ROUTES.keys()) | _LEGACY_POST_ROUTES
+)
 
 if not ({spec.audit_event for spec in _TRUESPAN_POST_ROUTES.values()} <= _VALID_AUDIT_EVENTS):
     raise AssertionError("Unregistered AuditLedger event in _TRUESPAN_POST_ROUTES")
@@ -1282,12 +1374,31 @@ def make_handler(
             user_str = uid_s or tid_s
             raw_scope = payload.get("scope") if isinstance(payload, dict) else None
             scope_str = raw_scope.strip() if isinstance(raw_scope, str) else ""
+            raw_pool = payload.get("pool_id") if isinstance(payload, dict) else None
+            pool_str = raw_pool.strip() if isinstance(raw_pool, str) else ""
+            pool_ids_list: list[str] | None = None
+            if isinstance(payload, dict):
+                merged_pools: list[str] = []
+                for _pk in ("consensus_pools", "pool_ids"):
+                    _rv = payload.get(_pk)
+                    if isinstance(_rv, list):
+                        for _p in _rv:
+                            _ps = _p.strip() if isinstance(_p, str) else ""
+                            if _ps and _ps not in merged_pools:
+                                merged_pools.append(_ps)
+                if merged_pools:
+                    pool_ids_list = merged_pools
+
+            if route not in _ALL_KNOWN_POST_ROUTES:
+                return self._send(404, {"error": "not found"})
 
             auth_res = policy.authorize(
                 principal,
                 route=route,
                 target_user_id=user_str or None,
                 target_scope=scope_str or None,
+                target_pool_id=pool_str or None,
+                target_pool_ids=pool_ids_list,
             )
             allowed, deny_reason = auth_res
             eff_scope = getattr(auth_res, "effective_scope", None)
@@ -1302,10 +1413,17 @@ def make_handler(
                 deny_meta: dict[str, object] = {"route": route}
                 if scope_str or eff_scope:
                     deny_meta["scope"] = scope_str or str(eff_scope)
+                if pool_str or pool_ids_list:
+                    deny_meta["pools"] = [pool_str] if pool_str else list(pool_ids_list or ())
+                deny_target = (
+                    pool_str or (pool_ids_list[0] if pool_ids_list else "")
+                    if route.startswith("/v1/consensus/")
+                    else user_str
+                )
                 self._audit(
                     "auth_denied",
                     principal.principal_id,
-                    user_str,
+                    deny_target,
                     403,
                     deny_meta,
                 )
@@ -1448,13 +1566,28 @@ def make_handler(
                         )
                         res = truespan_service.add(payload, defer_compile=req_defer)
                     else:
-                        res = ts_spec.dispatch(truespan_service, payload, principal.read_tier)
+                        if ts_spec.audit_target_pool and not hasattr(
+                            truespan_service, "consensus_observe"
+                        ):
+                            return self._send(
+                                404,
+                                {"error": "consensus pool endpoints require TenantTrueSpanPool"},
+                            )
+                        if ts_spec.pass_principal:
+                            res = ts_spec.dispatch(
+                                truespan_service, payload, principal.read_tier, principal
+                            )
+                        else:
+                            res = ts_spec.dispatch(truespan_service, payload, principal.read_tier)
                     elapsed_ms = int((time.monotonic() - started) * 1000)
-                    audit_uid = (
-                        user_str or str(res.get("user_id") or "")
-                        if ts_spec.fallback_audit_user_from_res
-                        else user_str
-                    )
+                    if ts_spec.audit_target_pool:
+                        audit_uid = pool_str or (pool_ids_list[0] if pool_ids_list else "")
+                    else:
+                        audit_uid = (
+                            user_str or str(res.get("user_id") or "")
+                            if ts_spec.fallback_audit_user_from_res
+                            else user_str
+                        )
                     self._audit(
                         ts_spec.audit_event,
                         principal.principal_id,
@@ -1577,14 +1710,21 @@ def make_handler(
                     return self._send(200, res)
                 return self._send(404, {"error": "not found"})
             except ForbiddenRequest as exc:
+                deny_target = (
+                    pool_str or (pool_ids_list[0] if pool_ids_list else "")
+                    if route.startswith("/v1/consensus/")
+                    else user_str
+                )
                 self._audit(
                     "auth_denied",
                     principal.principal_id,
-                    user_str,
+                    deny_target,
                     403,
                     {"route": route, "read_tier": principal.read_tier},
                 )
                 return self._send(403, {"error": sanitize_log_text(exc, limit=300)})
+            except ConsensusConflictError as exc:
+                return self._send(409, {"error": sanitize_log_text(exc, limit=300)})
             except ConflictingReplay as exc:
                 # 409 is retried by AML; a payload conflict is permanent.
                 return self._send(422, {"error": sanitize_log_text(exc, limit=300)})

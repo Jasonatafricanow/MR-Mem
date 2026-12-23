@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .body_proposal import build_inline_proposal_telemetry
+from .consensus_pool import ConsensusPoolManager
 from .decision_filter import GeminiDecisionFilter
 from .options import (
     _UNSET,
@@ -42,6 +43,7 @@ from .security import (
     AuditLedger,
     ForbiddenRequest,
     InvalidRequest,
+    Principal,
     PrivacyPolicy,
     parse_env_bool,
     project_search_abstract_only,
@@ -155,6 +157,7 @@ class TenantTrueSpanPool:
         audit_ledger: AuditLedger | None = None,
         enable_audit: bool = True,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
+        consensus_bindings: Mapping[str, Sequence[str]] | str | None = None,
     ) -> None:
         from .service import TrueSpanV41Service
 
@@ -291,6 +294,11 @@ class TenantTrueSpanPool:
             "fallback_reasons": {},
         }
 
+        self.consensus = ConsensusPoolManager.from_env(
+            data_dir=self.data_dir,
+            bindings=consensus_bindings,
+        )
+
         self._shared_service: TrueSpanV41Service | None = None
         if self.tenant_isolation == "shared":
             shared_db = (
@@ -311,6 +319,7 @@ class TenantTrueSpanPool:
                 privacy=self.privacy, audit_ledger=self.audit, tenant_isolation="shared",
                 decision_filter=self.decision_filter,
             )
+            self._attach_privacy_cascade_hooks(self._shared_service, tenant_id=None)
         else:
             self.sqlite_path = None
             tenants_root = self.data_dir / "tenants"
@@ -340,6 +349,7 @@ class TenantTrueSpanPool:
         audit_ledger: AuditLedger | None = None,
         enable_audit: bool = True,
         decision_filter: GeminiDecisionFilter | None = _UNSET_DECISION_FILTER,
+        consensus_bindings: Mapping[str, Sequence[str]] | str | None = None,
     ) -> TenantTrueSpanPool:
         src = os.environ if env is None else env
         opts = TrueSpanRuntimeOptions.from_env(
@@ -376,7 +386,69 @@ class TenantTrueSpanPool:
             compile_concurrency=compile_conc,
             audit_ledger=audit_ledger,
             enable_audit=enable_audit,
+            consensus_bindings=(
+                consensus_bindings
+                if consensus_bindings is not None
+                else src.get("MR_MEM_CONSENSUS_BINDINGS_JSON")
+            ),
             **opts.common_kwargs(),
+        )
+
+    def _attach_privacy_cascade_hooks(
+        self, svc: TrueSpanV41Service, *, tenant_id: str | None
+    ) -> None:
+        def _pre_purge(
+            uid: str, purged_sb_ids: set[str], trimmed_sb_ids: set[str], is_whole: bool
+        ) -> None:
+            eff_uid = tenant_id or uid
+            affected = purged_sb_ids | trimmed_sb_ids
+            self.consensus.enqueue_privacy_purge(
+                origin_tenant=eff_uid,
+                origin_sb_ids=sorted(affected),
+                is_whole_tenant=is_whole,
+            )
+
+        def _pre_forgets(conn: Any, archived_ids: set[str], origin_tenant: str | None) -> None:
+            if not archived_ids:
+                return
+            if tenant_id is not None:
+                self.consensus.enqueue_privacy_purge(
+                    origin_tenant=tenant_id,
+                    origin_sb_ids=sorted(archived_ids),
+                    is_whole_tenant=False,
+                )
+            else:
+                # Shared mode: read scope index directly on the active write `conn` (ZERO nested tx / ZERO deadlock!)
+                s_idx = svc.repo.read_scope_index(conn)
+                by_tenant: dict[str, set[str]] = {}
+                fallback_owner = (origin_tenant or "").strip() or "default"
+                for gid in archived_ids:
+                    sb = svc.runtime.store.block_by_id.get(gid)
+                    owners: set[str] = set()
+                    if sb is not None:
+                        for sid in sb.spans:
+                            meta = s_idx.get(sid)
+                            if isinstance(meta, Mapping) and str(meta.get("u") or "").strip():
+                                owners.add(str(meta["u"]).strip())
+                    if not owners:
+                        owners.add(fallback_owner)
+                    for ow in owners:
+                        by_tenant.setdefault(ow, set()).add(gid)
+                for ow, gids in by_tenant.items():
+                    self.consensus.enqueue_privacy_purge(
+                        origin_tenant=ow,
+                        origin_sb_ids=sorted(gids),
+                        is_whole_tenant=False,
+                    )
+
+        def _drain() -> None:
+            self.consensus.drain_purge_outbox()
+
+        svc.set_privacy_cascade_hooks(
+            pre_commit_purge_hook=_pre_purge,
+            post_commit_purge_drain=_drain,
+            pre_commit_forgets_hook=_pre_forgets,
+            post_commit_forgets_drain=_drain,
         )
 
     def _create_tenant_service(self, user_id: str, db_path: Path) -> TrueSpanV41Service:
@@ -387,7 +459,7 @@ class TenantTrueSpanPool:
         tdir.mkdir(parents=True, exist_ok=True)
         if not existed:
             set_secure_permissions(tdir, is_dir=True)
-        return TrueSpanV41Service(
+        svc = TrueSpanV41Service(
             sqlite_path=db_path,
             compile_profile=self.default_compile_profile, scope_compile_profiles=self.scope_compile_profiles,
             encode_fn=self.encode_fn, encoder_id=self.encoder_id, vector_dim=self.vector_dim,
@@ -399,6 +471,8 @@ class TenantTrueSpanPool:
             privacy=self.privacy, audit_ledger=None, tenant_isolation="per_user",
             decision_filter=self.decision_filter,
         )
+        self._attach_privacy_cascade_hooks(svc, tenant_id=user_id)
+        return svc
 
     def _collect_evictions_locked(self) -> list[tuple[_TenantSlot, threading.Event]]:
         """Collect LRU idle slots (`active_leases == 0`) exceeding ``max_loaded_tenants``.
@@ -607,19 +681,100 @@ class TenantTrueSpanPool:
         with self.lease(uid) as svc:
             return svc.add(scrubbed, defer_compile=defer_compile, _already_scrubbed=True)
 
+    def _is_source_sb_live(
+        self,
+        origin_tenant: str,
+        origin_sb_id: str,
+        allowed_scopes: Sequence[str] | None = None,
+    ) -> bool:
+        if self.tenant_isolation == "shared":
+            assert self._shared_service is not None
+            return self._shared_service.is_sb_live(
+                origin_sb_id,
+                expected_user_id=origin_tenant,
+                allowed_scopes=allowed_scopes,
+            )
+        if not self._tenant_exists(origin_tenant):
+            return False
+        with self.lease(origin_tenant) as svc:
+            return svc.is_sb_live(
+                origin_sb_id,
+                expected_user_id=origin_tenant,
+                allowed_scopes=allowed_scopes,
+            )
+
+    def consensus_observe(
+        self, payload: Mapping[str, Any], *, principal: Principal | None = None
+    ) -> dict[str, Any]:
+        return self.consensus.observe(
+            payload,
+            principal=principal,
+            source_liveness_checker=self._is_source_sb_live,
+        )
+
+    def consensus_resolve(
+        self, payload: Mapping[str, Any], *, principal: Principal | None = None
+    ) -> dict[str, Any]:
+        return self.consensus.resolve(payload, principal=principal)
+
+    def consensus_alias(
+        self, payload: Mapping[str, Any], *, principal: Principal | None = None
+    ) -> dict[str, Any]:
+        return self.consensus.alias(payload, principal=principal)
+
+    def consensus_view(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        principal: Principal | None = None,
+        enforced_read_tier: str | None = None,
+    ) -> dict[str, Any]:
+        return self.consensus.view(
+            payload, principal=principal, enforced_read_tier=enforced_read_tier
+        )
+
+    def _attach_consensus_overlay(
+        self,
+        res: dict[str, Any],
+        payload: Mapping[str, Any],
+        *,
+        target_user_id: str | None,
+        principal: Principal | None,
+        enforced_read_tier: str | None,
+    ) -> dict[str, Any]:
+        overlay = self.consensus.build_search_overlay(
+            payload,
+            target_user_id=target_user_id,
+            principal=principal,
+            enforced_read_tier=enforced_read_tier,
+        )
+        if overlay is not None:
+            res = dict(res)
+            res["consensus_view"] = overlay
+        return res
+
     def search(
         self,
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
         options: Sequence[str] | None = None,
+        principal: Principal | None = None,
     ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None
-            return self._shared_service.search(
+            uid = extract_tenant_id(payload, tenant_isolation="shared")
+            res = self._shared_service.search(
                 payload, enforced_read_tier=enforced_read_tier, options=options
+            )
+            return self._attach_consensus_overlay(
+                res,
+                payload,
+                target_user_id=uid,
+                principal=principal,
+                enforced_read_tier=enforced_read_tier,
             )
 
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
@@ -648,7 +803,14 @@ class TenantTrueSpanPool:
                 payload.get("disallow_raw_spans", False)
             )
             if is_abstract_only:
-                return project_search_abstract_only(empty)
+                empty = project_search_abstract_only(empty)
+                return self._attach_consensus_overlay(
+                    empty,
+                    payload,
+                    target_user_id=uid,
+                    principal=principal,
+                    enforced_read_tier="abstract_only",
+                )
             if payload.get("include_proposal_context") or payload.get("include_frontier"):
                 from .body_proposal import (
                     build_body_piggyback_instruction,
@@ -680,10 +842,23 @@ class TenantTrueSpanPool:
                         "body_piggyback_dynamic_tail": dynamic_tail,
                     }
                 )
-            return empty
+            return self._attach_consensus_overlay(
+                empty,
+                payload,
+                target_user_id=uid,
+                principal=principal,
+                enforced_read_tier=enforced_read_tier,
+            )
 
         with self.lease(uid) as svc:
-            return svc.search(payload, enforced_read_tier=enforced_read_tier, options=options)
+            res = svc.search(payload, enforced_read_tier=enforced_read_tier, options=options)
+        return self._attach_consensus_overlay(
+            res,
+            payload,
+            target_user_id=uid,
+            principal=principal,
+            enforced_read_tier=enforced_read_tier,
+        )
 
     def _dispatch_tenant_call(
         self,
@@ -919,7 +1094,16 @@ class TenantTrueSpanPool:
             return self._shared_service.purge(payload)
 
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        is_whole_tenant = (
+            payload.get("scope") is None
+            and payload.get("session_id") is None
+            and payload.get("msg_ids") is None
+            and payload.get("span_ids") is None
+        )
         if not self._tenant_exists(uid):
+            if is_whole_tenant:
+                self.consensus.enqueue_privacy_purge(origin_tenant=uid, is_whole_tenant=True)
+                self.consensus.drain_purge_outbox()
             return {
                 "status": "ok",
                 "user_id": uid,
@@ -928,12 +1112,6 @@ class TenantTrueSpanPool:
                 "trimmed_sbs": 0,
             }
 
-        is_whole_tenant = (
-            payload.get("scope") is None
-            and payload.get("session_id") is None
-            and payload.get("msg_ids") is None
-            and payload.get("span_ids") is None
-        )
         with self.lease(uid) as svc:
             res = svc.purge({**dict(payload), "user_id": uid})
             is_empty = len(svc.runtime.store.spans) == 0 and len(svc.runtime.store.blocks) == 0
@@ -961,6 +1139,7 @@ class TenantTrueSpanPool:
             body["tenant_isolation"] = "shared"
             if self.audit is not None:
                 body["audit"] = self.audit.health_summary()
+            body["consensus"] = self.consensus.health_summary()
             return body
 
         with self._guard:
@@ -994,12 +1173,14 @@ class TenantTrueSpanPool:
         }
         if self.audit is not None:
             body["audit"] = self.audit.health_summary()
+        body["consensus"] = self.consensus.health_summary()
         return body
 
     def close(self) -> None:
         if self.tenant_isolation == "shared":
             if self._shared_service is not None:
                 self._shared_service.close()
+            self.consensus.close()
             if self._owns_audit and self.audit is not None:
                 self.audit.close()
             return
@@ -1010,6 +1191,7 @@ class TenantTrueSpanPool:
             self._slots.clear()
         for slot in slots:
             slot.service.close()
+        self.consensus.close()
         if self._owns_audit and self.audit is not None:
             self.audit.close()
 

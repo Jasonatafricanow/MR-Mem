@@ -428,6 +428,10 @@ class _TrueSpanV41BackendBase:
         overview_mode: str | None = None,
         include_standing: bool = True,
         standing_max_chars: int | None = None,
+        include_consensus: bool | None = None,
+        consensus_pools: list[str] | None = None,
+        consensus_subject_prefixes: list[str] | None = None,
+        consensus_max_chars: int | None = None,
     ) -> dict[str, Any]:
         payload = _omit_none(
             {
@@ -444,6 +448,10 @@ class _TrueSpanV41BackendBase:
             filter_session_id=filter_session_id,
             overview_mode=overview_mode,
             standing_max_chars=standing_max_chars,
+            include_consensus=include_consensus,
+            consensus_pools=consensus_pools,
+            consensus_subject_prefixes=consensus_subject_prefixes,
+            consensus_max_chars=consensus_max_chars,
         )
         return self._dispatch("search", payload)
 
@@ -498,6 +506,7 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
         compile_profile: str | None = None,
         scope_compile_profiles: dict[str, str] | None = None,
     ) -> None:
+        from mr_mem_aml.truespan.consensus_pool import ConsensusPoolManager
         from mr_mem_aml.truespan.service import TrueSpanV41Service
 
         self.compiler_configured = False
@@ -507,12 +516,49 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
                 compile_profile=compile_profile or "legacy",
                 scope_compile_profiles=scope_compile_profiles,
             )
+            consensus_root = Path(sqlite_path).expanduser().resolve().parent
         else:
             self.service = TrueSpanV41Service.from_env(
                 data_dir=data_dir,
                 compile_profile=compile_profile,
                 scope_compile_profiles=scope_compile_profiles,
             )
+            consensus_root = (
+                Path(data_dir).expanduser().resolve()
+                if data_dir
+                else self.service.repo.db_path.parent
+            )
+        self.consensus = ConsensusPoolManager.from_env(data_dir=consensus_root)
+
+        def _mcp_pre_purge(uid: str, p_ids: set[str], t_ids: set[str], whole: bool) -> None:
+            self.consensus.enqueue_privacy_purge(
+                origin_tenant=uid, origin_sb_ids=sorted(p_ids | t_ids), is_whole_tenant=whole
+            )
+
+        def _mcp_pre_forgets(conn: Any, archived_ids: set[str], origin_tenant: str | None) -> None:
+            if not archived_ids:
+                return
+            s_idx = self.service.repo.read_scope_index(conn)
+            by_t: dict[str, set[str]] = {}
+            fb = (origin_tenant or "").strip() or "default"
+            for gid in archived_ids:
+                sb = self.service.runtime.store.block_by_id.get(gid)
+                owners = {
+                    str(s_idx[sid]["u"]).strip()
+                    for sid in (sb.spans if sb else ())
+                    if isinstance(s_idx.get(sid), dict) and str(s_idx[sid].get("u") or "").strip()
+                } or {fb}
+                for ow in owners:
+                    by_t.setdefault(ow, set()).add(gid)
+            for ow, gids in by_t.items():
+                self.consensus.enqueue_privacy_purge(origin_tenant=ow, origin_sb_ids=sorted(gids))
+
+        self.service.set_privacy_cascade_hooks(
+            pre_commit_purge_hook=_mcp_pre_purge,
+            post_commit_purge_drain=self.consensus.drain_purge_outbox,
+            pre_commit_forgets_hook=_mcp_pre_forgets,
+            post_commit_forgets_drain=self.consensus.drain_purge_outbox,
+        )
 
     def _dispatch(
         self, op: str, payload: dict[str, Any], *, defer_compile: bool = False
@@ -520,7 +566,15 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
         if op == "add":
             return self.service.add(payload, defer_compile=defer_compile)
         if op == "search":
-            return self.service.search(payload)
+            res = self.service.search(payload)
+            overlay = self.consensus.build_search_overlay(
+                payload,
+                target_user_id=str(payload.get("user_id") or ""),
+            )
+            if overlay is not None:
+                res = dict(res)
+                res["consensus_view"] = overlay
+            return res
         if op == "sleep":
             return self.service.sleep(payload)
         if op == "session_search":
@@ -533,6 +587,7 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
         return self.service.health()
 
     def close(self) -> None:
+        self.consensus.close()
         self.service.close()
 
 
@@ -827,6 +882,34 @@ class MrMemMcpServer:
                                     "minimum": 0,
                                     "description": (
                                         "Optional character cap for the standing preferences slot."
+                                    ),
+                                },
+                                "include_consensus": {
+                                    "type": "boolean",
+                                    "default": True,
+                                    "description": (
+                                        "Include authorized consensus_view overlay "
+                                        "slot when bound or requested."
+                                    ),
+                                },
+                                "consensus_pools": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Explicit consensus pool IDs to overlay.",
+                                },
+                                "consensus_subject_prefixes": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "Deterministic subject prefixes for "
+                                        "100%-recall boundary/incident lookup."
+                                    ),
+                                },
+                                "consensus_max_chars": {
+                                    "type": "integer",
+                                    "minimum": 200,
+                                    "description": (
+                                        "Optional character budget cap for consensus_view."
                                     ),
                                 },
                             }
@@ -1334,6 +1417,26 @@ class MrMemMcpServer:
                     standing_max_chars=(
                         int(arguments["standing_max_chars"])
                         if arguments.get("standing_max_chars") is not None
+                        else None
+                    ),
+                    include_consensus=(
+                        bool(arguments["include_consensus"])
+                        if arguments.get("include_consensus") is not None
+                        else None
+                    ),
+                    consensus_pools=(
+                        [str(p) for p in arguments["consensus_pools"]]
+                        if isinstance(arguments.get("consensus_pools"), list)
+                        else None
+                    ),
+                    consensus_subject_prefixes=(
+                        [str(p) for p in arguments["consensus_subject_prefixes"]]
+                        if isinstance(arguments.get("consensus_subject_prefixes"), list)
+                        else None
+                    ),
+                    consensus_max_chars=(
+                        int(arguments["consensus_max_chars"])
+                        if arguments.get("consensus_max_chars") is not None
                         else None
                     ),
                 )
