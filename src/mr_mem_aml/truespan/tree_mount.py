@@ -13,7 +13,8 @@ entity redaction, and renders 4 strictly volatility-monotonic segments:
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,7 @@ from ._utils import (
     extract_scope_repo_slug,
     normalize_branch_run_key,
     parse_branch_state,
+    parse_epoch,
     sb_num_sort_key,
 )
 from .colocated_redaction import build_forgets_text_redactor
@@ -62,6 +64,13 @@ def _parse_bool_flag(payload: Mapping[str, Any], key: str, *, default: bool) -> 
     return raw
 
 
+def _opt_str(payload: Mapping[str, Any], key: str, msg: str) -> str | None:
+    raw = payload.get(key)
+    if raw is not None and not isinstance(raw, str):
+        raise InvalidRequest(msg)
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
 @dataclass(frozen=True)
 class TreeMountRequest:
     """Validated request envelope for `POST /v1/memory/tree`."""
@@ -94,11 +103,7 @@ class TreeMountRequest:
         explicit_user_id = extract_explicit_user_id(payload)
         user_id = explicit_user_id or "default"
 
-        raw_scope = payload.get("scope")
-        if raw_scope is not None and not isinstance(raw_scope, str):
-            raise InvalidRequest("scope must be a string")
-        scope = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
-
+        scope = _opt_str(payload, "scope", "scope must be a string")
         raw_prof = payload.get("profile_mode", "auto")
         if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in (
             "auto",
@@ -107,11 +112,7 @@ class TreeMountRequest:
         ):
             raise InvalidRequest("profile_mode must be 'auto', 'work', or 'companion'")
         profile_mode = raw_prof.strip().lower()
-
-        raw_sk = payload.get("stable_key")
-        if raw_sk is not None and not isinstance(raw_sk, str):
-            raise InvalidRequest("stable_key must be a string or null")
-        stable_key = raw_sk.strip() if isinstance(raw_sk, str) and raw_sk.strip() else None
+        stable_key = _opt_str(payload, "stable_key", "stable_key must be a string or null")
 
         raw_hints = payload.get("module_hints")
         hints: list[str] = []
@@ -125,21 +126,13 @@ class TreeMountRequest:
                 if hs and hs not in hints:
                     hints.append(hs)
 
-        raw_q = payload.get("query", "")
-        if raw_q is None:
-            raw_q = ""
+        raw_q = payload.get("query", "") or ""
         if not isinstance(raw_q, str):
             raise InvalidRequest("query must be a string")
-
-        raw_tent = payload.get("include_tentative_run_id")
-        if raw_tent is not None and not isinstance(raw_tent, str):
-            raise InvalidRequest("include_tentative_run_id must be a string or null")
-        tent_run = raw_tent.strip() if isinstance(raw_tent, str) and raw_tent.strip() else None
-
-        raw_as_of = payload.get("as_of")
-        if raw_as_of is not None and not isinstance(raw_as_of, str):
-            raise InvalidRequest("as_of must be an ISO-8601 string or null")
-        as_of = raw_as_of.strip() if isinstance(raw_as_of, str) and raw_as_of.strip() else None
+        tent_run = _opt_str(
+            payload, "include_tentative_run_id", "include_tentative_run_id must be a string or null"
+        )
+        as_of = _opt_str(payload, "as_of", "as_of must be an ISO-8601 string or null")
 
         disallow_raw = _parse_bool_flag(payload, "disallow_raw_spans", default=False) or (
             enforced_read_tier == "abstract_only"
@@ -215,150 +208,85 @@ def _render_cache_aligned_blocks(
     ]
 
 
-def _scrub_abstract_only_text(text: str) -> str:
-    return scrub_abstract_only_text(str(text or ""))
-
-
 def project_tree_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
     """Fail-closed abstract-only projection for `/v1/memory/tree` (zero raw spans, URIs, or PII)."""
+    scrub = lambda t: scrub_abstract_only_text(str(t or ""))  # noqa: E731
+
+    def _clean_sops(items: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "sop_id": s["sop_id"], "module_glob": s.get("module_glob", "*"),
+                "trigger_condition": scrub(s.get("trigger_condition", "")),
+                "anti_pattern": scrub(s.get("anti_pattern", "")),
+                "required_guard": scrub(s.get("required_guard", "")),
+                "ratchet_candidate": bool(s.get("ratchet_candidate")),
+                "recurrence_count": int(s.get("recurrence_count", 1)),
+            }
+            for s in (items or ()) if isinstance(s, Mapping)
+        ]
+
+    def _clean_id_text(items: Any) -> list[dict[str, Any]]:
+        return [
+            {"global_id": x["global_id"], "text": scrub(x.get("text", ""))}
+            for x in (items or ()) if isinstance(x, Mapping)
+        ]
+
     out = dict(result)
     out["read_tier"] = "abstract_only"
-    out["root_signature"] = _scrub_abstract_only_text(str(out.get("root_signature") or ""))
-
+    out["root_signature"] = scrub(out.get("root_signature"))
     clean_contracts = [
-        {
-            "global_id": c["global_id"],
-            "standing": bool(c.get("standing")),
-            "text": _scrub_abstract_only_text(c.get("text", "")),
-        }
-        for c in (out.get("trunk_contracts") or ())
-        if isinstance(c, Mapping)
+        {"global_id": c["global_id"], "standing": bool(c.get("standing")), "text": scrub(c.get("text"))}
+        for c in (out.get("trunk_contracts") or ()) if isinstance(c, Mapping)
     ]
     rga = out.get("repo_guardrails_and_analogies") or {}
-    clean_repo_sops = [
-        {
-            "sop_id": s["sop_id"],
-            "module_glob": s.get("module_glob", "*"),
-            "trigger_condition": _scrub_abstract_only_text(s.get("trigger_condition", "")),
-            "anti_pattern": _scrub_abstract_only_text(s.get("anti_pattern", "")),
-            "required_guard": _scrub_abstract_only_text(s.get("required_guard", "")),
-            "ratchet_candidate": bool(s.get("ratchet_candidate")),
-            "recurrence_count": int(s.get("recurrence_count", 1)),
-        }
-        for s in (rga.get("repo_sops") or ())
-        if isinstance(s, Mapping)
-    ]
+    clean_repo_sops = _clean_sops(rga.get("repo_sops"))
     clean_analogies = [
-        {
-            "link_id": a["link_id"],
-            "confidence": a.get("confidence", 0.0),
-            "rationale": _scrub_abstract_only_text(a.get("rationale", "")),
-        }
-        for a in (rga.get("cross_tree_analogies") or ())
-        if isinstance(a, Mapping)
+        {"link_id": a["link_id"], "confidence": a.get("confidence", 0.0), "rationale": scrub(a.get("rationale"))}
+        for a in (rga.get("cross_tree_analogies") or ()) if isinstance(a, Mapping)
     ]
-
     mg = out.get("module_guardrails") or {}
-    clean_mod_sops = [
-        {
-            "sop_id": s["sop_id"],
-            "module_glob": s.get("module_glob", "*"),
-            "trigger_condition": _scrub_abstract_only_text(s.get("trigger_condition", "")),
-            "anti_pattern": _scrub_abstract_only_text(s.get("anti_pattern", "")),
-            "required_guard": _scrub_abstract_only_text(s.get("required_guard", "")),
-            "ratchet_candidate": bool(s.get("ratchet_candidate")),
-            "recurrence_count": int(s.get("recurrence_count", 1)),
-        }
-        for s in (mg.get("sops") or ())
-        if isinstance(s, Mapping)
-    ]
+    clean_mod_sops = _clean_sops(mg.get("sops"))
     clean_scars = [
         {
-            "scar_id": s["scar_id"],
-            "kind": s.get("kind", "contradiction"),
-            "falsified_sb_id": s.get("falsified_sb_id"),
-            "refuting_sb_ids": list(s.get("refuting_sb_ids") or ()),
-            "module_ids": [],
-            "rupture_summary": _scrub_abstract_only_text(s.get("rupture_summary", "")),
-            "guard_summary": _scrub_abstract_only_text(s.get("guard_summary", "")),
+            "scar_id": s["scar_id"], "kind": s.get("kind", "contradiction"),
+            "falsified_sb_id": s.get("falsified_sb_id"), "refuting_sb_ids": list(s.get("refuting_sb_ids") or ()),
+            "module_ids": [], "rupture_summary": scrub(s.get("rupture_summary")),
+            "guard_summary": scrub(s.get("guard_summary")),
         }
-        for s in (mg.get("scars") or ())
-        if isinstance(s, Mapping)
+        for s in (mg.get("scars") or ()) if isinstance(s, Mapping)
     ]
-
-    clean_frontier = [
-        {
-            "global_id": f["global_id"],
-            "text": _scrub_abstract_only_text(f.get("text", "")),
-        }
-        for f in (out.get("active_frontier") or ())
-        if isinstance(f, Mapping)
-    ]
-    clean_tentative = [
-        {
-            "global_id": t["global_id"],
-            "text": _scrub_abstract_only_text(t.get("text", "")),
-        }
-        for t in (out.get("tentative_drafts") or ())
-        if isinstance(t, Mapping)
-    ]
+    clean_frontier = _clean_id_text(out.get("active_frontier"))
+    clean_tentative = _clean_id_text(out.get("tentative_drafts"))
 
     out["trunk_contracts"] = clean_contracts
     out["repo_guardrails_and_analogies"] = {
-        "repo_sops": clean_repo_sops,
-        "cross_tree_analogies": clean_analogies,
+        "repo_sops": clean_repo_sops, "cross_tree_analogies": clean_analogies,
     }
-    out["module_guardrails"] = {
-        "sops": clean_mod_sops,
-        "scars": clean_scars,
-    }
-    out["active_frontier"] = clean_frontier
-    out["tentative_drafts"] = clean_tentative
+    out["module_guardrails"] = {"sops": clean_mod_sops, "scars": clean_scars}
+    out["active_frontier"], out["tentative_drafts"] = clean_frontier, clean_tentative
     out["cache_aligned_blocks"] = _render_cache_aligned_blocks(
-        stable_key=str(out.get("stable_key") or ""),
-        trunk_contracts=clean_contracts,
-        repo_sops=clean_repo_sops,
-        cross_tree_analogies=clean_analogies,
-        module_sops=clean_mod_sops,
-        module_scars=clean_scars,
-        active_frontier=clean_frontier,
-        tentative_drafts=clean_tentative,
+        stable_key=str(out.get("stable_key") or ""), trunk_contracts=clean_contracts,
+        repo_sops=clean_repo_sops, cross_tree_analogies=clean_analogies,
+        module_sops=clean_mod_sops, module_scars=clean_scars,
+        active_frontier=clean_frontier, tentative_drafts=clean_tentative,
     )
     return out
 
 
 def empty_tree_mount_response(req: TreeMountRequest) -> dict[str, Any]:
+    sk = req.stable_key or ""
     res: dict[str, Any] = {
-        "engine_mode": "truespan_v41",
-        "user_id": req.user_id,
-        "scope": req.scope,
+        "engine_mode": "truespan_v41", "user_id": req.user_id, "scope": req.scope,
         "profile_mode": "work" if req.profile_mode == "work" else "companion",
         "read_tier": "abstract_only" if req.disallow_raw_spans else "full",
-        "matched": False,
-        "tree_id": "",
-        "stable_key": req.stable_key or "",
-        "root_signature": "",
-        "children": [],
-        "trunk_contracts": [],
-        "repo_guardrails_and_analogies": {
-            "repo_sops": [],
-            "cross_tree_analogies": [],
-        },
-        "module_guardrails": {
-            "sops": [],
-            "scars": [],
-        },
-        "active_frontier": [],
-        "tentative_drafts": [],
+        "matched": False, "tree_id": "", "stable_key": sk, "root_signature": "",
+        "children": [], "trunk_contracts": [],
+        "repo_guardrails_and_analogies": {"repo_sops": [], "cross_tree_analogies": []},
+        "module_guardrails": {"sops": [], "scars": []},
+        "active_frontier": [], "tentative_drafts": [],
         "cache_aligned_blocks": _render_cache_aligned_blocks(
-            stable_key=req.stable_key or "",
-            trunk_contracts=[],
-            repo_sops=[],
-            cross_tree_analogies=[],
-            module_sops=[],
-            module_scars=[],
-            active_frontier=[],
-            tentative_drafts=[],
+            stable_key=sk, trunk_contracts=[], repo_sops=[], cross_tree_analogies=[],
+            module_sops=[], module_scars=[], active_frontier=[], tentative_drafts=[],
         ),
     }
     return project_tree_abstract_only(res) if req.disallow_raw_spans else res
@@ -675,8 +603,90 @@ def execute_tree_mount(
     return project_tree_abstract_only(result) if req.disallow_raw_spans else result
 
 
+def collect_search_guardrails_locked(
+    svc: Any, summaries: Sequence[Mapping[str, Any]], *, as_of_raw: str | None,
+    visible_sb_ids: AbstractSet[str], compiled_cognition: Sequence[Mapping[str, Any]] = (),
+    max_sops: int = 4, max_scars: int = 3,
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Strictly read-only SOP/Scar guardrail lookup for search (deduped vs compiled_cognition)."""
+    sb_ids = [str(s["global_id"]) for s in summaries if s.get("global_id")]
+    if not sb_ids or not svc.sqlite_path.exists():
+        return None
+    from .cognition_readout import filter_rejected_sops
+    from .tree_store import fetch_guardrail_rows_readonly
+
+    raw_sops, raw_scars = fetch_guardrail_rows_readonly(svc.sqlite_path, sb_ids)
+    if not raw_sops and not raw_scars:
+        return None
+    store, sb_set, as_of_ep = svc.runtime.store, set(sb_ids), parse_epoch(as_of_raw)
+
+    def _live(gid: str) -> bool:
+        b = store.block_by_id.get(gid)
+        return b is not None and b.lifecycle == "active" and not b.forgets and gid in visible_sb_ids
+
+    hit_mods = {
+        m
+        for g in sb_ids
+        if (b := store.block_by_id.get(g))
+        for m in _extract_module_identifiers(b.text)
+    }
+    cog_sbs = {
+        frozenset(c.get("supporting_sb_ids") or ())
+        for c in compiled_cognition
+        if c.get("supporting_sb_ids")
+    }
+    cog_txts = [str(c.get("content") or "") for c in compiled_cognition]
+    cand_sops: list[tuple[int, int, int, str, ModuleSOP]] = []
+    seen_s: set[str] = set()
+    for sop in raw_sops:
+        if sop.sop_id in seen_s or not sop.support_sb_ids:
+            continue
+        if not all(_live(g) for g in sop.support_sb_ids):
+            continue
+        if as_of_ep is not None and sop.known_at:
+            if (parse_epoch(sop.known_at) or 0.0) > as_of_ep + 1e-6:
+                continue
+        if any(sop.sop_id in t for t in cog_txts) or (
+            frozenset(sop.support_sb_ids) in cog_sbs
+            and any(sop.required_guard and sop.required_guard in t for t in cog_txts)
+        ):
+            continue
+        seen_s.add(sop.sop_id)
+        mg = sop.module_glob.lower()
+        m_hit = sop.module_glob != "*" and any(mg in m or m in mg for m in hit_mods)
+        direct = 1 if (set(sop.support_sb_ids) & sb_set) or m_hit else 0
+        key_tup = (-direct, -int(sop.ratchet_candidate), -int(sop.recurrence_count), sop.sop_id)
+        cand_sops.append((*key_tup, sop))
+    cand_sops.sort(key=lambda x: x[:4])
+    kept_sops = filter_rejected_sops(svc, [x[4] for x in cand_sops[:max_sops]], as_of=as_of_raw)
+    redact = build_forgets_text_redactor(store)
+    sops_out = [
+        {**_serialize_sop(s, redact), "stable_key": s.stable_key, "known_at": s.known_at}
+        for s in kept_sops
+    ]
+    scars_out: list[dict[str, Any]] = []
+    seen_sc: set[str] = set()
+    for raw in raw_scars:
+        sid, f_id = str(raw.get("scar_id") or ""), str(raw.get("falsified_sb_id") or "")
+        refs = [str(x) for x in (raw.get("refuting_sb_ids") or ()) if str(x)]
+        if not sid or sid in seen_sc or not f_id or not refs:
+            continue
+        if not _live(f_id) or not all(_live(g) for g in refs) or not ({f_id, *refs} & sb_set):
+            continue
+        seen_sc.add(sid)
+        scars_out.append({
+            "scar_id": sid, "kind": str(raw.get("kind") or ""), "falsified_sb_id": f_id,
+            "refuting_sb_ids": refs, "rupture_summary": redact(str(raw.get("rupture_summary") or "")),
+            "guard_summary": redact(str(raw.get("guard_summary") or "")),
+        })
+        if len(scars_out) >= max_scars:
+            break
+    return {"sops": sops_out, "scars": scars_out} if (sops_out or scars_out) else None
+
+
 __all__ = [
     "TreeMountRequest",
+    "collect_search_guardrails_locked",
     "empty_tree_mount_response",
     "execute_tree_mount",
     "project_tree_abstract_only",

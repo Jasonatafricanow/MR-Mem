@@ -16,7 +16,9 @@ from __future__ import annotations
 import calendar
 import re
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from mr_mem.memory.semantic_contracts import EpistemicStatus, TemporalScope
@@ -125,10 +127,12 @@ _ONGOING_UNRESOLVED_RE = re.compile(
 )
 
 _CORRECTION_STRONG_RE = re.compile(
-    r"(?:正式订正|订正|更正|纠正|勘误|记错了|说错了|写错了|搞错了|弄错了|误报|"
+    r"(?:正式订正|订正|更正|纠正|勘误|记错了|说错了|写错了|搞错了|弄错了|"
+    r"路径错了|路径有误|目录错了|目录有误|找错目录|找错路径|走错路径|地址错了|"
     r"之前说错|之前记错|原记录有误|原文有误|先前说法有误|其实不是|并非真实|撤回原说法|"
     r"从来没|压根没|证伪原|推翻原结论|假阳性记录|数据造假|"
     r"\b(?:correction|corrected|retract(?:ed|ion)?|misstated|misrecorded|misreported|"
+    r"wrong\s+(?:path|dir|directory|file)|incorrect\s+(?:path|dir|directory)|"
     r"mistakenly\s+(?:said|recorded|stated|logged)|wrongly\s+(?:said|recorded|stated)|"
     r"erroneous(?:ly)?|typo\s+in\s+prior|actually\s+(?:it\s+was|never|not)|"
     r"falsified\s+prior\s+claim|debunked)\b)",
@@ -473,18 +477,15 @@ def _extract_item_hints(
             and str(it.get("action") or "new").strip().lower() not in ("noop", "skip")
         ]
         for idx, gid in enumerate(touched_ids):
-            if idx < len(active_items):
-                it = active_items[idx]
-                h: dict[str, Any] = {}
-                for k in EXPLICIT_ADD_EPISTEMIC_KEYS:
-                    if it.get(k) is not None:
-                        h[k] = it.get(k)
-                if "evolution_kind" not in h and "update_kind" in h:
-                    h["evolution_kind"] = h["update_kind"]
-                if h:
-                    per_sb[gid] = h
-    # Keep `compiled_sbs` referenced cleanly for future compiler-emitted field forwarding
-    _ = compiled_sbs
+            if idx >= len(active_items):
+                break
+            it = active_items[idx]
+            h = {k: it[k] for k in EXPLICIT_ADD_EPISTEMIC_KEYS if it.get(k) is not None}
+            if "evolution_kind" not in h and "update_kind" in h:
+                h["evolution_kind"] = h["update_kind"]
+            if h:
+                per_sb[gid] = h
+    del compiled_sbs
     return per_sb, global_hint
 
 
@@ -618,7 +619,7 @@ def ensure_store_epistemic_backfilled(
     all_ep = epistemic_store.load_all_epistemic() if new_ep else existing_ep
     for blk in store.blocks:
         spans = _collect_bound_spans(blk, store)
-        rec = all_ep.get(blk.global_id)
+        ep_rec = all_ep.get(blk.global_id)
         for dst_id in blk.updates:
             if dst_id == blk.global_id or (blk.global_id, dst_id) in existing_evo:
                 continue
@@ -627,18 +628,13 @@ def ensure_store_epistemic_backfilled(
             )
             new_evo.append(
                 EvolutionEdgeRecord(
-                    src_id=blk.global_id,
-                    dst_id=dst_id,
-                    evolution_kind=kind,
-                    rationale=rationale,
-                    origin="backfill",
-                    known_at=str(blk.timestamp or ""),
+                    blk.global_id, dst_id, kind, rationale, "backfill", str(blk.timestamp or "")
                 )
             )
-        if rec is not None and (blk.updates or blk.after):
+        if ep_rec is not None and (blk.updates or blk.after):
             new_settles.extend(
                 _extract_auto_settles_for_sb(
-                    blk, rec, store, epistemic_store, src_spans=spans, origin="backfill"
+                    blk, ep_rec, store, epistemic_store, src_spans=spans, origin="backfill"
                 )
             )
     if new_evo:
@@ -672,12 +668,8 @@ def evaluate_stretch_epistemic(
             eligible_as_open_target=False, retracted_member_ids=(), reason="empty_stretch",
         )
 
-    confirmed_cnt = 0
-    open_day_cnt = 0
+    confirmed_cnt = open_day_cnt = non_factual_cnt = reported_or_cf_cnt = 0
     retracted_ids: list[str] = []
-    non_factual_cnt = 0
-    reported_or_cf_cnt = 0
-
     verdicts_by_id: dict[str, Any] = {}
     for mid in members:
         v = epistemic_store.evaluate_sb(mid, now=eff_now, as_of=as_of, store=store)
@@ -763,34 +755,24 @@ def check_candidate_epistemic_gate(
     """
     eff_now = now if now is not None else (as_of or utc_now_iso())
     ensure_store_epistemic_backfilled(store, epistemic_store)
-
-    # 1. H1: Block candidates relying on a CORRECTION_RETRACTION-retracted SB (at as_of)
     for sb_id in getattr(candidate, "support_sb_ids", ()):
         retracted, by_ids = epistemic_store.is_retracted_by_correction(
             sb_id, as_of=as_of, store=store
         )
         if retracted:
             return False, "H1", f"retracted_by_correction:{sb_id}:{','.join(by_ids)}"
-
     stretches = getattr(candidate, "stretches", ())
     if not stretches:
         return True, None, ""
-
     trigger_kind = str(getattr(candidate, "trigger_kind", "")).upper()
     if trigger_kind == "PREFIX_HAZARD_CHECK" and len(stretches) >= 2:
-        v_cur = evaluate_stretch_epistemic(
-            stretches[0], store, epistemic_store, now=eff_now, as_of=as_of
-        )
-        v_hist = evaluate_stretch_epistemic(
-            stretches[1], store, epistemic_store, now=eff_now, as_of=as_of
-        )
+        v_cur = evaluate_stretch_epistemic(stretches[0], store, epistemic_store, now=eff_now, as_of=as_of)
+        v_hist = evaluate_stretch_epistemic(stretches[1], store, epistemic_store, now=eff_now, as_of=as_of)
         if not v_hist.eligible_as_executed_precedent:
             return False, "H2", f"epistemic_unconfirmed_history:{v_hist.stretch_id}:{v_hist.reason}"
         if not v_cur.eligible_as_open_target:
             return False, "H2", f"epistemic_closed_or_non_target:{v_cur.stretch_id}:{v_cur.reason}"
         return True, None, ""
-
-    # CROSS_DOMAIN_BRIDGE (SURFACE2_ANALOGY) & SURFACE3_RECURRENCE_UPGRADE require executed precedents
     for st in stretches:
         v = evaluate_stretch_epistemic(st, store, epistemic_store, now=eff_now, as_of=as_of)
         if not v.eligible_as_executed_precedent:
@@ -863,21 +845,16 @@ def build_epistemic_snapshot(
 ) -> dict[str, Any]:
     """Memory-side audit snapshot of SB epistemic stances, terminator sides & dual-axis evolution."""
     req = payload if isinstance(payload, Mapping) else {}
-    as_of_raw = req.get("as_of")
+    as_of_raw, now_raw, raw_scope = req.get("as_of"), req.get("now"), req.get("scope")
     as_of = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
-    now_raw = req.get("now")
     eff_now = (
-        str(now_raw).strip()
-        if isinstance(now_raw, str) and now_raw.strip()
-        else (as_of or utc_now_iso())
+        str(now_raw).strip() if isinstance(now_raw, str) and now_raw.strip() else (as_of or utc_now_iso())
     )
     tz_minutes = int(req.get("tz_minutes", 0) or 0)
-    raw_scope = req.get("scope")
     req_scope = str(raw_scope).strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
     from .security import extract_explicit_user_id
 
-    explicit_uid = extract_explicit_user_id(req)
-    as_of_ep = parse_epoch(as_of)
+    explicit_uid, as_of_ep = extract_explicit_user_id(req), parse_epoch(as_of)
 
     with service._state_lock:
         store = service.runtime.store
@@ -910,42 +887,114 @@ def build_epistemic_snapshot(
                 counts["confirmed_fact"] += 1
             if verdict.retracted_by_correction:
                 counts["retracted"] += 1
-            blocks_out.append(
-                {
-                    **rec.to_dict(),
-                    "verdict": verdict.to_dict(),
-                }
-            )
+            blocks_out.append({**rec.to_dict(), "verdict": verdict.to_dict()})
         evo_edges = [
             e.to_dict()
             for e in ep_store.load_all_evolution_edges(as_of=as_of)
             if e.src_id in vis_ids and e.dst_id in vis_ids
         ]
     return {
-        "ok": True,
-        "as_of": as_of,
-        "now": eff_now,
-        "tz_minutes": tz_minutes,
-        "counts": counts,
-        "blocks": blocks_out,
-        "evolution_edges": evo_edges,
+        "ok": True, "as_of": as_of, "now": eff_now, "tz_minutes": tz_minutes,
+        "counts": counts, "blocks": blocks_out, "evolution_edges": evo_edges,
     }
 
 
+_EXPLICIT_EVO_ORIGINS = frozenset({"explicit", "inline_proposal", "compiler"})
+
+
+def _load_evolution_edges_ro(
+    db_path: str | Path, dst_ids: Sequence[str], *, as_of: str | None = None
+) -> dict[str, dict[str, tuple[EvolutionKind, str]]]:
+    """Strictly read-only lookup of persisted `sb_evolution_edges` (0 DDL on read-only mounts)."""
+    from .metabolism_store import open_readonly_sqlite
+
+    conn = open_readonly_sqlite(db_path) if dst_ids else None
+    if conn is None:
+        return {}
+    try:
+        q_tbl = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_evolution_edges';"
+        if conn.execute(q_tbl).fetchone() is None:
+            return {}
+        qm = ",".join("?" for _ in dst_ids)
+        rows = conn.execute(
+            "SELECT src_id, dst_id, evolution_kind, origin, known_at "
+            f"FROM sb_evolution_edges WHERE dst_id IN ({qm});",
+            list(dst_ids),
+        ).fetchall()
+    finally:
+        conn.close()
+    cutoff = parse_epoch(as_of)
+    out: dict[str, dict[str, tuple[EvolutionKind, str]]] = {}
+    for r in rows:
+        if cutoff is not None and r["known_at"]:
+            if (parse_epoch(str(r["known_at"])) or 0.0) > cutoff + 1e-6:
+                continue
+        kind = parse_evolution_kind(str(r["evolution_kind"] or "")) or EvolutionKind.UNSPECIFIED
+        out.setdefault(str(r["dst_id"]), {})[str(r["src_id"])] = (kind, str(r["origin"] or ""))
+    return out
+
+
+def resolve_readout_supersession_and_retractions(
+    svc: Any, ro: Any, eff_sb_mask: Any,
+    summaries: list[dict[str, Any]], spans_out: list[dict[str, Any]],
+    *, as_of: str | None = None, blocked_prov: AbstractSet[str] = frozenset(),
+    suppress_explicit: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, list[str]], set[str]]:
+    """Filter `updated_by` by `as_of` & `blocked_prov` and inspect persisted retractions."""
+    vis_u_map: dict[str, list[str]] = {}
+    for s in summaries:
+        vis_u = [
+            uid for uid in (s.get("updated_by") or ())
+            if uid not in blocked_prov
+            and (ubi := ro.sb_id_to_idx.get(uid)) is not None
+            and float(eff_sb_mask[ubi]) > 0.0
+        ]
+        s["updated_by"] = vis_u
+        if vis_u:
+            vis_u_map[str(s["global_id"])] = vis_u
+    if not vis_u_map:
+        return summaries, spans_out, {}, set()
+
+    sum_ids = {str(s["global_id"]) for s in summaries}
+    evo_by_dst = _load_evolution_edges_ro(svc.sqlite_path, list(vis_u_map), as_of=as_of)
+    suppressed, demoted, superseded_map = set(), set(), {}
+    for gid, vis_u in vis_u_map.items():
+        edges = evo_by_dst.get(gid, {})
+        exp_ret = cls_ret = False
+        if suppress_explicit:
+            for uid in vis_u:
+                rec = edges.get(uid) if uid in sum_ids else None
+                if rec is not None and rec[0] is EvolutionKind.CORRECTION_RETRACTION:
+                    if rec[1] in _EXPLICIT_EVO_ORIGINS:
+                        exp_ret = True
+                        break
+                    cls_ret = True
+        if exp_ret:
+            suppressed.add(gid)
+        else:
+            superseded_map[gid] = vis_u
+            if cls_ret:
+                demoted.add(gid)
+    if suppressed:
+        raw_sp = {str(s["global_id"]): set(s.get("spans") or ()) for s in summaries}
+        summaries = [s for s in summaries if str(s["global_id"]) not in suppressed]
+        if spans_out:
+            keep_sp = {sid for s in summaries for sid in (s.get("spans") or ())}
+            drop_sp = {sid for g in suppressed for sid in raw_sp.get(g, ())} - keep_sp
+            spans_out = [
+                sp for sp in spans_out
+                if sp.get("raw_fallback") or sp["span_id"] not in drop_sp
+            ]
+    return summaries, spans_out, superseded_map, demoted
+
+
 __all__ = [
-    "EXPLICIT_ADD_EPISTEMIC_KEYS",
-    "add_epistemic_keys_to_window_canon",
-    "build_epistemic_snapshot",
-    "check_candidate_epistemic_gate",
-    "check_cognition_support_epistemic",
-    "classify_evolution_kind",
-    "classify_sb_epistemic",
-    "ensure_store_epistemic_backfilled",
-    "evaluate_stretch_epistemic",
-    "extract_stated_deadline_iso",
-    "filter_cognition_eligible_sbs",
-    "has_explicit_epistemic_payload",
-    "is_stretch_bright_open_target",
-    "record_window_epistemic_and_evolution",
-    "refine_h1_retraction_reason",
+    "EXPLICIT_ADD_EPISTEMIC_KEYS", "add_epistemic_keys_to_window_canon",
+    "build_epistemic_snapshot", "check_candidate_epistemic_gate",
+    "check_cognition_support_epistemic", "classify_evolution_kind", "classify_sb_epistemic",
+    "ensure_store_epistemic_backfilled", "evaluate_stretch_epistemic",
+    "extract_stated_deadline_iso", "filter_cognition_eligible_sbs",
+    "has_explicit_epistemic_payload", "is_stretch_bright_open_target",
+    "record_window_epistemic_and_evolution", "refine_h1_retraction_reason",
+    "resolve_readout_supersession_and_retractions",
 ]

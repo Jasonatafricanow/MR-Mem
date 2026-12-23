@@ -578,10 +578,10 @@ class BitemporalA4RRuntime:
                 if len(pars) > bridge_cap:
                     pars = sorted(pars, key=lambda p: -float(aff_mat[p, c]))[:bridge_cap]
                 c_sid = folded[c].session_id
-                for a in pars:
-                    for b in pars:
-                        if a != b and bool(precedes[a, b]) and (a, b) not in dir_mutual:
-                            a_sid, b_sid = folded[a].session_id, folded[b].session_id
+                for pa in pars:
+                    for pb in pars:
+                        if pa != pb and bool(precedes[pa, pb]) and (pa, pb) not in dir_mutual:
+                            a_sid, b_sid = folded[pa].session_id, folded[pb].session_id
                             if a_sid and b_sid and c_sid and (a_sid == b_sid == c_sid):
                                 continue
                             min_bridge_aff = (
@@ -590,12 +590,12 @@ class BitemporalA4RRuntime:
                                 else self.config.min_affinity * 1.15
                             )
                             if (
-                                float(aff_mat[a, c]) >= min_bridge_aff
-                                and float(aff_mat[b, c]) >= min_bridge_aff
-                                and float(aff_mat[a, b]) > 0.0
+                                float(aff_mat[pa, c]) >= min_bridge_aff
+                                and float(aff_mat[pb, c]) >= min_bridge_aff
+                                and float(aff_mat[pa, pb]) > 0.0
                             ):
-                                dir_mutual.add((a, b))
-                                bridges.append((a, b, c))
+                                dir_mutual.add((pa, pb))
+                                bridges.append((pa, pb, c))
 
         return dir_mutual, undir_mutual, bridges
 

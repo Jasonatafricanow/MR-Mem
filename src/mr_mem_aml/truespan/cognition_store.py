@@ -372,13 +372,21 @@ class SQLiteCognitionStore:
         "CREATE TABLE IF NOT EXISTS cognition_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL, updated_at TEXT NOT NULL);",
     )
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, readonly: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._readonly = readonly
         self._write_lock = threading.RLock()
-        self.init_schema()
+        if not readonly:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self._readonly:
+            from .metabolism_store import open_readonly_sqlite
+            conn = open_readonly_sqlite(self.db_path)
+            if conn is None:
+                raise sqlite3.OperationalError(f"cannot open readonly: {self.db_path}")
+            return conn
         return open_wal_sqlite(self.db_path, secure_delete=True)
 
     @contextmanager
@@ -628,7 +636,8 @@ class SQLiteCognitionStore:
                 refs_by_bid[str(rr["baseline_id"])].append(str(rr["sb_global_id"]))
             rejs_by_lid: dict[str, list[DerivedRejection]] = defaultdict(list)
             for rj in conn.execute(
-                "SELECT * FROM derived_cognition_rejections WHERE artifact_kind = 'cognition_baseline' "
+                "SELECT * FROM derived_cognition_rejections "
+                "WHERE artifact_kind = 'cognition_baseline' "
                 "ORDER BY rejected_at ASC, rejection_id ASC;"
             ).fetchall():
                 rec = self._row_to_rejection(rj)
@@ -643,7 +652,8 @@ class SQLiteCognitionStore:
         out: dict[str, CognitionBaseline] = {}
         for lid, hist in hist_by_lid.items():
             eff = self._pick_effective_revision(
-                hist, rejs_by_lid.get(lid, ()), as_of_ep=as_of_ep, forbidden_sb_ids=forbidden_sb_ids
+                hist, rejs_by_lid.get(lid, ()),
+                as_of_ep=as_of_ep, forbidden_sb_ids=forbidden_sb_ids,
             )
             if eff is not None:
                 out[lid] = eff
@@ -1214,20 +1224,11 @@ def purge_cognition_tables_in_tx(
 
 
 __all__ = [
-    "VALID_DERIVED_ARTIFACT_KINDS",
-    "VALID_DRAFT_STATUSES",
-    "VALID_REJECTION_SCOPES",
-    "VALID_SUPPORT_KINDS",
-    "CognitionBaseline",
-    "CognitionDraft",
-    "DerivedRejection",
-    "SQLiteCognitionStore",
-    "compute_cognition_content_hash",
-    "compute_sb_support_signature",
-    "is_cognition_content_equivalent",
-    "is_cognition_support_equivalent",
-    "normalize_cognition_text",
-    "normalize_sb_ids",
-    "purge_cognition_tables_in_tx",
-    "validate_model_trace",
+    "VALID_DERIVED_ARTIFACT_KINDS", "VALID_DRAFT_STATUSES",
+    "VALID_REJECTION_SCOPES", "VALID_SUPPORT_KINDS",
+    "CognitionBaseline", "CognitionDraft", "DerivedRejection", "SQLiteCognitionStore",
+    "compute_cognition_content_hash", "compute_sb_support_signature",
+    "is_cognition_content_equivalent", "is_cognition_support_equivalent",
+    "normalize_cognition_text", "normalize_sb_ids",
+    "purge_cognition_tables_in_tx", "validate_model_trace",
 ]

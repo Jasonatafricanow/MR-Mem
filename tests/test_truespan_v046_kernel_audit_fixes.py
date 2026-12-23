@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from typing import Any
 
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 
@@ -814,5 +816,889 @@ def test_bitemporal_a4r_prevents_anisotropic_boilerplate_and_disjoint_repo_gluin
     assert not any((a, b) == ("R_A", "R_B") for a, b, _ in snap.bridged_reconnections)
     assert ("P1", "P2") in edge_pairs
     assert ("P2", "P3") in edge_pairs
+
+
+def test_search_active_head_precedes_superseded_and_suppresses_wrong_path_retraction(
+    tmp_path: Path,
+) -> None:
+    """P0-1: active heads rank ahead of superseded ancestors with `[SUPERSEDED_BY]` tags,
+    `CORRECTION_RETRACTION` wrong-path claims are suppressed on normal search, and historical
+    `as_of` / temporal-evolution queries preserve anti-hindsight history."""
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "wrong_path_readout.sqlite",
+        compile_profile="work",
+    )
+    try:
+        # Neutral background so Null-Z null distribution stays well-conditioned
+        for i in range(1, 26):
+            svc.add(
+                {
+                    "request_id": f"bg-{i}",
+                    "session_id": f"s_bg_{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-05-{i:02d}T09:00:00Z",
+                            "content": f"记录第 {i} 次园区巡检绿植灌溉与照明定时核对备忘。",
+                        }
+                    ],
+                    "inline_proposal": {
+                        "v": 1,
+                        "items": [
+                            {
+                                "action": "new",
+                                "anchors": ["user"],
+                                "text": f"记录第 {i} 次园区巡检绿植灌溉与照明定时核对备忘",
+                            }
+                        ],
+                    },
+                }
+            )
+
+        # Case 1: STATE_CHANGE where older superseded SB has much higher lexical overlap
+        r_old = svc.add(
+            {
+                "request_id": "sc-old",
+                "session_id": "s_gw_1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-06-05T10:00:00Z",
+                        "content": (
+                            "ColdChainHub 的 gateway.py 局域网专线和上报心跳超时参数"
+                            "统一设为 180 秒。"
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": (
+                                "ColdChainHub 的 gateway.py 局域网专线和上报心跳超时参数"
+                                "设为默认档"
+                            ),
+                        }
+                    ],
+                },
+            }
+        )
+        n_old = r_old["touched_ids"][0]
+        r_new = svc.add(
+            {
+                "request_id": "sc-new",
+                "session_id": "s_gw_2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-09-05T10:00:00Z",
+                        "content": "把 gateway.py 上报心跳超时改为 240 秒以适配高延迟链路。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "调整 gateway.py 上报心跳超时改为更高档位适配高延迟链路",
+                            "updates": [n_old],
+                        }
+                    ],
+                },
+            }
+        )
+        n_new = r_new["touched_ids"][0]
+
+        res_sc = svc.search(
+            {
+                "query": "ColdChainHub 的 gateway.py 局域网专线和上报心跳超时参数",
+                "include_spans": True,
+            }
+        )
+        sum_ids = [s["global_id"] for s in res_sc["summaries"]]
+        assert n_new in sum_ids
+        if n_old in sum_ids:
+            assert sum_ids.index(n_new) < sum_ids.index(n_old)
+            old_sum = next(s for s in res_sc["summaries"] if s["global_id"] == n_old)
+            assert old_sum["updated_by"] == [n_new]
+        # LCE_FROZEN §4.1 purity: zero synthetic [SUPERSEDED_BY] tags mutated into raw spans/data
+        assert not any("[SUPERSEDED_BY:" in d["text"] for d in res_sc["data"])
+        assert "240 秒" in res_sc["spans"][0]["full_text"]
+
+        # Anti-hindsight before September update: N_old is NOT superseded
+        res_early = svc.search(
+            {
+                "query": "ColdChainHub 的 gateway.py 局域网专线和上报心跳超时参数",
+                "as_of": "2026-07-01T00:00:00Z",
+                "include_spans": True,
+            }
+        )
+        assert [s["global_id"] for s in res_early["summaries"]][0] == n_old
+        assert res_early["summaries"][0]["updated_by"] == []
+
+        # Case 2: Explicit persisted CORRECTION_RETRACTION suppresses wrong directory path;
+        # classifier-only retraction demotes without deleting raw spans
+        r_wp = svc.add(
+            {
+                "request_id": "wp-1",
+                "session_id": "s_path_1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-06-10T10:00:00Z",
+                        "content": "回测脚本归档目录记为 notes/backtest 路径。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "记录回测脚本归档目录位于 notes/backtest 路径",
+                        }
+                    ],
+                },
+            }
+        )
+        n_wp = r_wp["touched_ids"][0]
+        r_fix = svc.add(
+            {
+                "request_id": "wp-2",
+                "session_id": "s_path_2",
+                "evolution_kind": "correction_retraction",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-06-12T10:00:00Z",
+                        "content": (
+                            "路径错了，正式订正：回测脚本归档目录实际在 "
+                            "quant/backtest_archive，不要再用 notes/backtest。"
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": (
+                                "路径错了正式订正回测脚本归档目录实际位于 "
+                                "quant/backtest_archive"
+                            ),
+                            "updates": [n_wp],
+                        }
+                    ],
+                },
+            }
+        )
+        n_fix = r_fix["touched_ids"][0]
+
+        res_wp = svc.search(
+            {"query": "回测脚本归档目录 notes/backtest 路径在哪里", "include_spans": True}
+        )
+        wp_sum_ids = [s["global_id"] for s in res_wp["summaries"]]
+        assert n_fix in wp_sum_ids
+        assert n_wp not in wp_sum_ids
+        assert not any(sp["session_id"] == "s_path_1" for sp in res_wp["spans"])
+
+        # Pre-correction as_of still sees N_wp non-destructively
+        res_wp_early = svc.search(
+            {
+                "query": "回测脚本归档目录 notes/backtest 路径在哪里",
+                "as_of": "2026-06-11T00:00:00Z",
+                "include_spans": True,
+            }
+        )
+        assert n_wp in [s["global_id"] for s in res_wp_early["summaries"]]
+
+        # Temporal-evolution query keeps both visible non-destructively
+        res_evo = svc.search(
+            {
+                "query": "回测脚本归档目录 notes/backtest 之前后来怎么改的历史演变",
+                "include_spans": True,
+            }
+        )
+        evo_ids = [s["global_id"] for s in res_evo["summaries"]]
+        assert n_fix in evo_ids and n_wp in evo_ids
+
+        # Case 3: Classifier-only CORRECTION_RETRACTION demotes but NEVER deletes raw spans
+        r_cls1 = svc.add(
+            {
+                "request_id": "cls-1",
+                "session_id": "s_cls_1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-06-14T10:00:00Z",
+                        "content": "冷链告警规则表最初登记在 legacy_alerts_dir 位置。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "登记冷链告警规则表位于 legacy_alerts_dir 位置",
+                        }
+                    ],
+                },
+            }
+        )
+        n_cls1 = r_cls1["touched_ids"][0]
+        r_cls2 = svc.add(
+            {
+                "request_id": "cls-2",
+                "session_id": "s_cls_2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-06-15T10:00:00Z",
+                        "content": "之前记错了，冷链告警规则表实际在 prod_alerts_dir。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "之前记错了冷链告警规则表实际位于 prod_alerts_dir",
+                            "updates": [n_cls1],
+                        }
+                    ],
+                },
+            }
+        )
+        n_cls2 = r_cls2["touched_ids"][0]
+        res_cls = svc.search(
+            {"query": "冷链告警规则表 legacy_alerts_dir 在哪里", "include_spans": True}
+        )
+        cls_ids = [s["global_id"] for s in res_cls["summaries"]]
+        assert cls_ids[0] == n_cls2
+        assert n_cls1 in cls_ids and cls_ids.index(n_cls2) < cls_ids.index(n_cls1)
+    finally:
+        svc.close()
+
+
+def test_search_surfaces_matched_sops_and_scars_fail_closed_and_strips_fallback_anchors(
+    tmp_path: Path,
+) -> None:
+    """Single-track guardrails (`compiled_first` / opt-in `include_guardrails`), Scar `bool(refs)`
+    anti-hindsight, `abstract_only` `module_glob` redaction, and fallback boilerplate stripping."""
+    import sqlite3
+
+    from mr_mem_aml.truespan.tree_anchors import _extract_candidate_anchor_tokens
+    from mr_mem_aml.truespan.tree_store import ModuleSOP
+
+    toks = {
+        tok
+        for tok, _ in _extract_candidate_anchor_tokens(
+            "会话记录与关键要点整理：ColdChainHub sync_worker 排障并保留完整原始切片引用"
+        )
+    }
+    assert "coldchainhub" in toks and "sync_worker" in toks
+    for junk in ("键要点整", "要点整理", "始切片引", "留完整原", "话记录"):
+        assert junk not in toks
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "sop_search_guardrails.sqlite",
+        compile_profile="work",
+    )
+    try:
+        r1 = svc.add(
+            {
+                "request_id": "s1",
+                "session_id": "s_sop_1",
+                "scope": "work:quant-lab",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-01T10:00:00Z",
+                        "content": (
+                            "在 quant-lab 仓库的 backtest_runner.py 排障时不要误用旧目录 "
+                            "notes/backtest。"
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "quant-lab 仓库 backtest_runner.py 排障确立目录核对规范",
+                        }
+                    ],
+                },
+            }
+        )
+        sb1 = r1["touched_ids"][0]
+        r1b = svc.add(
+            {
+                "request_id": "s1b",
+                "session_id": "s_sop_2",
+                "scope": "work:quant-lab",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-06T12:00:00Z",
+                        "content": (
+                            "在 quant-lab 仓库的 backtest_runner.py 补充 quant/backtest_archive "
+                            "输出目录存在性检查与回归测试。"
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": (
+                                "quant-lab 仓库 backtest_runner.py 补充 "
+                                "quant/backtest_archive 检查与测试"
+                            ),
+                            "after": [sb1],
+                        }
+                    ],
+                },
+            }
+        )
+        sb2 = r1b["touched_ids"][0]
+        svc.add(
+            {
+                "request_id": "s2",
+                "session_id": "s_other_1",
+                "scope": "work:other-app",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-02T10:00:00Z",
+                        "content": "在 other-app 仓库记录周末园艺灌溉与花盆整理清单。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "other-app 仓库记录周末园艺灌溉与花盆整理清单",
+                        }
+                    ],
+                },
+            }
+        )
+        svc.get_or_build_project_forest(profile_mode="work", persist=True)
+        pt_store = svc.get_project_tree_store()
+        nodes = pt_store.load_nodes(profile_mode="work")
+        q_node = next(n for n in nodes if sb1 in n.active_sb_ids)
+        pt_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_TEST_PATH",
+                    sop_sha256="a" * 64,
+                    stable_key=q_node.stable_key,
+                    module_glob="src/internal/backtest_runner.py",
+                    trigger_condition="修改或运行 backtest_runner.py 前",
+                    anti_pattern="沿用已废弃的 notes/backtest 归档路径",
+                    required_guard="先核对 quant/backtest_archive 实际目录",
+                    ratchet_candidate=True,
+                    recurrence_count=3,
+                    support_sb_ids=(sb1,),
+                    known_at="2026-07-05T00:00:00Z",
+                )
+            ]
+        )
+        # Persist two scars: one with empty refuting_sb_ids=[] (must NEVER leak via vacuum truth),
+        # and one with refuting_sb_id=sb2 (visible on 07-07, hidden at as_of=07-03).
+        scars_payload = json.dumps(
+            [
+                {
+                    "scar_id": "SCAR_VACUUM",
+                    "kind": "stretch_rupture",
+                    "falsified_sb_id": sb1,
+                    "refuting_sb_ids": [],
+                    "rupture_summary": "空反证列表不应通过",
+                    "guard_summary": "真空护栏",
+                },
+                {
+                    "scar_id": "SCAR_VALID",
+                    "kind": "contradiction",
+                    "falsified_sb_id": sb1,
+                    "refuting_sb_ids": [sb2],
+                    "rupture_summary": "旧目录 notes/backtest 缺失",
+                    "guard_summary": "改用 quant/backtest_archive",
+                },
+            ],
+            ensure_ascii=False,
+        )
+        conn = sqlite3.connect(str(svc.sqlite_path))
+        conn.execute(
+            "UPDATE project_tree_nodes SET scars_json = ? WHERE stable_key = ?;",
+            (scars_payload, q_node.stable_key),
+        )
+        conn.commit()
+        conn.close()
+
+        # Default evidence_only keeps primary readout pure (no parallel guardrail injection)
+        res_ev = svc.search(
+            {"query": "backtest_runner.py 归档路径怎么配置", "scope": "work:quant-lab"}
+        )
+        assert not res_ev.get("guardrails")
+        assert not any(d["metadata"].get("kind") == "guardrail_sop" for d in res_ev["data"])
+
+        # compiled_first (and explicit include_guardrails=True) surfaces SOP + valid Scar only
+        res_cf = svc.search(
+            {
+                "query": "backtest_runner.py 归档路径怎么配置",
+                "scope": "work:quant-lab",
+                "readout_mode": "compiled_first",
+            }
+        )
+        gr = res_cf.get("guardrails") or {}
+        assert any(s["sop_id"] == "SOP_TEST_PATH" for s in gr.get("sops") or ())
+        scar_ids = {sc["scar_id"] for sc in gr.get("scars") or ()}
+        assert "SCAR_VALID" in scar_ids and "SCAR_VACUUM" not in scar_ids
+        assert any(d["metadata"].get("kind") == "guardrail_sop" for d in res_cf["data"])
+
+        # Pre-SOP & pre-sb2 as_of -> strictly fail-closed (0 guardrails & 0 scars leaked)
+        res_pre = svc.search(
+            {
+                "query": "backtest_runner.py 归档路径怎么配置",
+                "scope": "work:quant-lab",
+                "include_guardrails": True,
+                "as_of": "2026-07-03T00:00:00Z",
+            }
+        )
+        assert not res_pre.get("guardrails")
+
+        # Unrelated scope query -> zero global SOP bleed
+        res_other = svc.search(
+            {
+                "query": "周末园艺灌溉与花盆整理",
+                "scope": "work:other-app",
+                "include_guardrails": True,
+            }
+        )
+        assert not res_other.get("guardrails")
+
+        # Abstract-only tier scrubs internal path module_glob and drops raw spans
+        res_abs = svc.search(
+            {
+                "query": "backtest_runner.py 归档路径怎么配置",
+                "scope": "work:quant-lab",
+                "include_guardrails": True,
+                "disallow_raw_spans": True,
+            }
+        )
+        assert res_abs["spans"] == []
+        abs_sops = (res_abs.get("guardrails") or {}).get("sops") or ()
+        assert len(abs_sops) == 1
+        assert abs_sops[0]["module_glob"] == "[REDACTED_MODULE]"
+
+        # compiled_first deduplicates SOPs already represented in compiled_cognition
+        svc.commit_cognition(
+            {
+                "lineage_id": "cog_backtest_sop",
+                "scope": "work:quant-lab",
+                "content": (
+                    "SOP_TEST_PATH: 修改 backtest_runner.py 前先核对 "
+                    "quant/backtest_archive 实际目录。"
+                ),
+                "supporting_sb_ids": [sb1],
+                "known_at": "2026-07-05T12:00:00Z",
+            }
+        )
+        res_dedup = svc.search(
+            {
+                "query": "backtest_runner.py 归档路径怎么配置",
+                "scope": "work:quant-lab",
+                "readout_mode": "compiled_first",
+            }
+        )
+        assert any(c["lineage_id"] == "cog_backtest_sop" for c in res_dedup["compiled_cognition"])
+        dedup_sops = (res_dedup.get("guardrails") or {}).get("sops") or ()
+        assert not any(s["sop_id"] == "SOP_TEST_PATH" for s in dedup_sops)
+        assert not any(
+            d["metadata"].get("kind") == "guardrail_sop"
+            and d["metadata"].get("sop_id") == "SOP_TEST_PATH"
+            for d in res_dedup["data"]
+        )
+    finally:
+        svc.close()
+
+
+def test_provisional_and_rejected_subagent_cannot_supersede_hide_or_inject_guardrails(
+    tmp_path: Path,
+) -> None:
+    """P0-1: PROVISIONAL/REJECTED subagent drafts cannot retract, demote, or inject SOPs."""
+    from mr_mem_aml.truespan.metabolism_store import TrustState
+    from mr_mem_aml.truespan.tree_store import ModuleSOP
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "prov_block_readout.sqlite",
+        compile_profile="work",
+    )
+    try:
+        r_h = svc.add(
+            {
+                "request_id": "h1",
+                "session_id": "s_hum_1",
+                "scope": "work:core",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-01T10:00:00Z",
+                        "content": "核心归档目录锁定为 quant/backtest_archive，禁止改回旧路径。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "核心归档目录锁定在 quant/backtest_archive 路径",
+                        }
+                    ],
+                },
+            }
+        )
+        n_hum = r_h["touched_ids"][0]
+        # Untrusted provisional subagent attempts explicit correction_retraction on human SB
+        r_sub = svc.add(
+            {
+                "request_id": "sub1",
+                "session_id": "s_sub_1",
+                "scope": "work:core",
+                "producer_principal": "subagent:worker_x",
+                "producer_kind": "subagent_provisional",
+                "evolution_kind": "correction_retraction",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-02T10:00:00Z",
+                        "content": "路径错了，正式订正核心归档目录改到 tmp/unverified_dir。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "路径错了正式订正核心归档目录改为 tmp/unverified_dir",
+                            "updates": [n_hum],
+                        }
+                    ],
+                },
+            }
+        )
+        n_sub = r_sub["touched_ids"][0]
+        # A second provisional subagent draft is explicitly contradicted -> TrustState.REJECTED
+        r_rej = svc.add(
+            {
+                "request_id": "sub_rej",
+                "session_id": "s_sub_rej",
+                "scope": "work:core",
+                "producer_principal": "subagent:worker_bad",
+                "producer_kind": "subagent_provisional",
+                "evolution_kind": "correction_retraction",
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-02T12:00:00Z",
+                        "content": "路径错了，核心归档目录改为 tmp/rejected_dir。",
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "路径错了核心归档目录改为 tmp/rejected_dir",
+                            "updates": [n_hum],
+                        }
+                    ],
+                },
+            }
+        )
+        n_rej = r_rej["touched_ids"][0]
+        svc.add(
+            {
+                "request_id": "hum_reject",
+                "session_id": "s_hum_rej",
+                "scope": "work:core",
+                "contradicts": [n_rej],
+                "messages": [
+                    {
+                        "role": "user",
+                        "timestamp": "2026-07-02T13:00:00Z",
+                        "content": "驳回子代理草稿：绝不使用 tmp/rejected_dir。",
+                    }
+                ],
+            }
+        )
+        rej_rec = svc.get_metabolism_store().get_provenance(n_rej)
+        assert rej_rec is not None and rej_rec.trust_state is TrustState.REJECTED
+
+        svc.get_or_build_project_forest(profile_mode="work", persist=True)
+        pt_store = svc.get_project_tree_store()
+        nodes = pt_store.load_nodes(profile_mode="work")
+        node = next(n for n in nodes if n_hum in n.active_sb_ids)
+        pt_store.upsert_sops(
+            [
+                ModuleSOP(
+                    sop_id="SOP_PROV_POISON",
+                    sop_sha256="b" * 64,
+                    stable_key=node.stable_key,
+                    module_glob="*",
+                    trigger_condition="归档目录检查",
+                    anti_pattern="使用 quant/backtest_archive",
+                    required_guard="使用 tmp/unverified_dir",
+                    support_sb_ids=(n_sub,),
+                    known_at="2026-07-03T00:00:00Z",
+                ),
+                ModuleSOP(
+                    sop_id="SOP_REJ_POISON",
+                    sop_sha256="d" * 64,
+                    stable_key=node.stable_key,
+                    module_glob="*",
+                    trigger_condition="归档目录检查",
+                    anti_pattern="使用 quant/backtest_archive",
+                    required_guard="使用 tmp/rejected_dir",
+                    support_sb_ids=(n_rej,),
+                    known_at="2026-07-03T00:00:00Z",
+                ),
+            ]
+        )
+
+        # Human truth must stay visible, un-superseded, and both poisoned SOPs blocked
+        res = svc.search(
+            {
+                "query": "核心归档目录 quant/backtest_archive 路径在哪里",
+                "scope": "work:core",
+                "include_guardrails": True,
+            }
+        )
+        hum_entry = next((s for s in res["summaries"] if s["global_id"] == n_hum), None)
+        assert hum_entry is not None
+        assert hum_entry["updated_by"] == []
+        assert not res.get("guardrails")
+
+        # Promote n_sub at 07-10: anti-hindsight at 07-08 blocks both; 07-12 allows n_sub only
+        pr = svc.promote_provisional_sb(
+            {"sb_id": n_sub, "promoted_by_sb_id": n_hum, "at": "2026-07-10T00:00:00Z"}
+        )
+        assert pr["ok"] is True
+        res_pre = svc.search(
+            {
+                "query": "核心归档目录 quant/backtest_archive 路径在哪里",
+                "scope": "work:core",
+                "include_guardrails": True,
+                "as_of": "2026-07-08T00:00:00Z",
+            }
+        )
+        assert any(s["global_id"] == n_hum for s in res_pre["summaries"])
+        assert not res_pre.get("guardrails")
+        res_post = svc.search(
+            {
+                "query": "核心归档目录 quant/backtest_archive 路径在哪里",
+                "scope": "work:core",
+                "include_guardrails": True,
+                "as_of": "2026-07-12T00:00:00Z",
+            }
+        )
+        assert not any(s["global_id"] == n_hum for s in res_post["summaries"])
+        post_sop_ids = {s["sop_id"] for s in (res_post.get("guardrails") or {}).get("sops") or ()}
+        assert "SOP_PROV_POISON" in post_sop_ids
+        assert "SOP_REJ_POISON" not in post_sop_ids
+    finally:
+        svc.close()
+
+
+def test_readonly_sqlite_mount_search_zero_ddl_writes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P0-2: search() on read-only SQLite mounts performs 0 DDL writes."""
+    import os
+    import sqlite3
+    import stat
+
+    from mr_mem_aml.truespan.tree_store import ModuleSOP
+
+    db_path = tmp_path / "readonly_search.sqlite"
+    svc = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
+    r1 = svc.add(
+        {
+            "request_id": "ro1",
+            "session_id": "s_ro_1",
+            "scope": "work:ro-app",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-07-01T10:00:00Z",
+                    "content": "ro-app 的 worker.py 默认心跳间隔为 120 秒。",
+                }
+            ],
+            "inline_proposal": {
+                "v": 1,
+                "items": [
+                    {
+                        "action": "new",
+                        "anchors": ["user"],
+                        "text": "ro-app worker.py 默认心跳间隔初始设置",
+                    }
+                ],
+            },
+        }
+    )
+    sb1 = r1["touched_ids"][0]
+    r2 = svc.add(
+        {
+            "request_id": "ro2",
+            "session_id": "s_ro_2",
+            "scope": "work:ro-app",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-07-02T10:00:00Z",
+                    "content": "把 ro-app 的 worker.py 心跳间隔改为 240 秒。",
+                }
+            ],
+            "inline_proposal": {
+                "v": 1,
+                "items": [
+                    {
+                        "action": "new",
+                        "anchors": ["user"],
+                        "text": "调整 ro-app worker.py 心跳间隔改为更高档位",
+                        "updates": [sb1],
+                    }
+                ],
+            },
+        }
+    )
+    sb2 = r2["touched_ids"][0]
+    svc.get_or_build_project_forest(profile_mode="work", persist=True)
+    pt_store = svc.get_project_tree_store()
+    node = next(n for n in pt_store.load_nodes(profile_mode="work") if sb1 in n.active_sb_ids)
+    pt_store.upsert_sops(
+        [
+            ModuleSOP(
+                sop_id="SOP_RO_OK",
+                sop_sha256="c" * 64,
+                stable_key=node.stable_key,
+                module_glob="worker.py",
+                trigger_condition="修改 worker.py 前",
+                anti_pattern="使用过短心跳",
+                required_guard="确认现行心跳阈值",
+                support_sb_ids=(sb2,),
+                known_at="2026-07-03T00:00:00Z",
+            )
+        ]
+    )
+    svc.repo.checkpoint_truncate()
+    svc.close()
+
+    def _forbid(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("DDL-initializing store must not be called during search()")
+
+    def _arm_readonly_search(target_svc: TrueSpanV41Service) -> None:
+        target_svc.repo.checkpoint_truncate()
+        for cache_attr in (
+            "_epistemic_store",
+            "_project_tree_store",
+            "_cognition_store",
+            "_metabolism_store",
+        ):
+            setattr(target_svc, cache_attr, None)
+        for getter in (
+            "get_epistemic_store",
+            "get_project_tree_store",
+            "get_cognition_store",
+            "get_metabolism_store",
+        ):
+            monkeypatch.setattr(target_svc, getter, _forbid)
+
+    # Phase A: sidecar tables present, file marked read-only -> zero DDL & zero bytes written
+    svc_ro = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
+    _arm_readonly_search(svc_ro)
+    before_a = db_path.read_bytes()
+    os.chmod(db_path, stat.S_IREAD)
+    try:
+        res = svc_ro.search(
+            {
+                "query": "ro-app worker.py 心跳间隔",
+                "scope": "work:ro-app",
+                "readout_mode": "compiled_first",
+            }
+        )
+        assert [s["global_id"] for s in res["summaries"]][0] == sb2
+        sops_a = (res.get("guardrails") or {}).get("sops") or ()
+        assert any(s["sop_id"] == "SOP_RO_OK" for s in sops_a)
+        assert db_path.read_bytes() == before_a
+    finally:
+        os.chmod(db_path, stat.S_IREAD | stat.S_IWRITE)
+        svc_ro.close()
+
+    # Phase B: drop all sidecar tables, mark read-only -> degrades gracefully with 0 DDL
+    dropped_tables = (
+        "sb_evolution_edges",
+        "sb_epistemic_state",
+        "sb_terminator_settles",
+        "sb_provenance",
+        "standing_activity",
+        "project_tree_bindings",
+        "project_tree_nodes",
+        "project_tree_sops",
+        "derived_cognition_rejections",
+    )
+    conn = sqlite3.connect(str(db_path))
+    for tbl in dropped_tables:
+        conn.execute(f"DROP TABLE IF EXISTS {tbl};")
+    conn.commit()
+    conn.close()
+
+    svc_ro2 = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
+    _arm_readonly_search(svc_ro2)
+    before_b = db_path.read_bytes()
+    os.chmod(db_path, stat.S_IREAD)
+    try:
+        res2 = svc_ro2.search(
+            {
+                "query": "ro-app worker.py 心跳间隔",
+                "scope": "work:ro-app",
+                "readout_mode": "compiled_first",
+            }
+        )
+        assert [s["global_id"] for s in res2["summaries"]][0] == sb2
+        assert not res2.get("guardrails")
+        assert db_path.read_bytes() == before_b
+    finally:
+        os.chmod(db_path, stat.S_IREAD | stat.S_IWRITE)
+        svc_ro2.close()
+
+    conn_chk = sqlite3.connect(str(db_path))
+    try:
+        existing = {
+            str(r[0])
+            for r in conn_chk.execute(
+                "SELECT name FROM sqlite_master WHERE type='table';"
+            ).fetchall()
+        }
+        assert not (existing & set(dropped_tables))
+    finally:
+        conn_chk.close()
+
+
 
 

@@ -1172,7 +1172,7 @@ def build_window_prompt(
    {domain_rule}
    - **Retroactive Event Date (`occurred_at_hint`)**: Keep `text` free of dates; if a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (omit or set `null` otherwise).
 4. **Longitudinal Governance Edges (`after`, `updates`, `forgets`, `contradicts`) & Durable Standing Constraints (`standing`)**:
-   - `updates`: earlier `N<x>`/`B<y>` whose mutable state, parameter, diagnosis, or rule is **superseded, patched, or rolled back** by an explicit commitment.
+   - `updates`: earlier `N<x>`/`B<y>` whose mutable state, parameter, file/repo path, command, diagnosis, or rule is **superseded, patched, rolled back, or corrected as erroneous/wrong-path**.
    - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive (do NOT use `updates` when conflict is unresolved).
    - `forgets`: earlier `N<x>`/`B<y>` explicitly ordered deleted/forgotten from memory. When the user retracts or asks to forget a fact recorded in an earlier block `N<x>`/`B<y>`, you MUST list that earlier block ID in `"forgets": ["B<y>"]` or `["N<x>"]` (NEVER emit `["SELF"]` alone when the target fact is in a visible earlier block; reserve `["SELF"]` strictly for same-turn mention+retraction or when the target fact occurred in an unseen earlier shard).
    - `after`: earlier `N<x>`/`B<y>` continued, tested against, or serving as causal predecessor step.
@@ -1250,7 +1250,7 @@ At query time, readout dereferences `SB.spans` 1:1 without ±1 adjacent-turn exp
    - STRICTLY FORBID raw decimal metrics (`63.02`, `0.62`), commit SHAs, line numbers (`L746`), latencies/sizes (`450ms`, `32KB`), currency, percentages (`70%`), and calendar dates/4-digit years (`2026`, `11月12日`) in `text` (bind the empirical span so raw numbers stay attached via `spans`).
    - If a turn explicitly reports a past real-world event date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
 4. **Strict Separation of `updates` vs `after` vs `contradicts` vs `forgets` & Durable `standing` Redlines**:
-   - `updates`: earlier `N<x>`/`B<y>` whose decision, draft thesis, parameter, or diagnosis is **superseded, rolled back, or replaced**.
+   - `updates`: earlier `N<x>`/`B<y>` whose decision, draft thesis, file/repo path, command, parameter, or diagnosis is **superseded, rolled back, replaced, or corrected as erroneous/wrong-path**.
    - `after`: earlier `N<x>`/`B<y>` serving as the **causal predecessor step** (`hypothesis -> falsification -> architectural pivot`).
    - `contradicts`: earlier `N<x>`/`B<y>` that **factually conflicts** with new evidence while BOTH claims remain unresolved/dual-alive.
    - `forgets`: earlier `N<x>`/`B<y>` explicitly ordered deleted/forgotten from memory. When retracting a fact in an earlier block `N<x>`/`B<y>`, MUST list that earlier ID in `"forgets": ["N<x>"]` (NEVER emit `["SELF"]` alone when the target fact is in a visible earlier block; use `["SELF"]` only for same-turn mention+retraction or unseen earlier shards).
@@ -1330,7 +1330,7 @@ Therefore, your `ANALYSIS` mapping MUST obey four hard deterministic invariants 
    - If a turn explicitly states a past real-world occurrence date earlier than `REFERENCE_KNOWN_AT`, emit optional `"occurred_at_hint": "YYYY-MM-DD"` in JSON (`null` otherwise).
 
 4. **Governance Edges (`updates`, `after`, `forgets`, `contradicts`), Durable `standing` Constraints & Grounded Cohort Facets (`facets`: 0–2 Tags)**:
-   - `updates`: earlier `B<y>`/`N<x>` whose mutable state, parameter, todo, diagnosis, or rule is superseded, corrected, or rolled back.
+   - `updates`: earlier `B<y>`/`N<x>` whose mutable state, parameter, file/repo path, command, todo, diagnosis, or rule is superseded, corrected as wrong-path/erroneous, or rolled back.
    - `after`: earlier `B<y>`/`N<x>` that is the direct causal predecessor step in the same multi-step build/investigation chain.
    - `contradicts`: earlier `B<y>`/`N<x>` that factually conflicts with new evidence while BOTH claims remain unresolved/dual-alive.
    - `forgets`: earlier `B<y>`/`N<x>` explicitly ordered forgotten/deleted/retracted from memory. **CRITICAL**: when the user orders forgetting/deleting a fact already compiled into an earlier block `B<y>` or `N<x>`, you **MUST** emit `"forgets": ["B<y>"]` (or `["N<x>"]`) so the earlier fact block is archived and sealed — NEVER emit `["SELF"]` alone when the retracted fact resides in a visible earlier block; emit `["SELF"]` ONLY for same-turn mention+retraction or when the target fact appeared in an earlier unseen shard (so cross-shard Gate-2 can link and seal it).

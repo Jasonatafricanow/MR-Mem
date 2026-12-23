@@ -370,6 +370,31 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
      - **溪月库 `:8883`**：真实非日常结构卡 `37 → 390`（`10.5×`）、`ROUTINE_LINEAR` `1,499 → 1,959`、活跃假卡 `1,009 → 0`；跨领域 `SURFACE2_ANALOGY` **`1 → 16`（`16.0×`**，挖出如“编码代理暗改验收标准 ↔ 伴侣助手记忆缺失迎合编造”“睡眠主观评分偏差 ↔ 量化理想移动止损滞后偏差”等深度跨域同构）、`CROSS_SESSION_BRIDGE` `14 → 32`（`2.3×`）、`PENDING` 灵感 `14 → 29`（`+15`）。
    - **高缓存 Agent 编排实测基准（可复用范式）**：5 名清洗子代理（`gemini-4-neon-xhigh`，共 `249` 次调用）API 实报仅消耗 **`2,057,891` 未缓存新增输入 + `979,090` 输出 Token**，前缀缓存命中 **`45,366,295` Token（缓存命中率 `95.7%`）**；DeepSeek API 现金花费 **`$0.00`**（0 次调用，NAS `model-gateway` 核验）。核心编排三要素：① 固定系统前缀与工具 Schema、用 `commit-next` 合并提交与拉新批并纯追加会话；② 按中等轮次（6–15 轮）切片换手，吃满前缀缓存红利且在触发上下文压缩改写历史前主动收口，避免缓存归零失血；③ 鉴权/SSH/拆包/校验全下沉本地与 NAS 确定性脚本，模型上下文零噪音字节。
 
+### 12-23 – 12-24 编译认知读出、Path B 六大拼图（Slices 1–3）、A4R v2 防黏连与只读读出加固
+
+连续完成三条主线并零冲突合入 `main`（`0572cea` → `61b279a` → `c579e53`），全程严守 **`docs/LCE_FROZEN.md` 与 `storage_sqlite.py`（v4.1.1 规范 9 表）零改动**，全部新增记忆侧状态严格落盘独立 WAL Sidecar 表并在 `purge()` 同一 SQLite 事务中原子零残留清理：
+
+1. **编译认知基线、`compiled_first` 读出与 SLQ v3.1 内核修复（`0572cea`）**：
+   - 新增 `cognition_store.py`、`cognition_compiler.py`、`cognition_readout.py`，落地可演化编译认知基线（`CompiledCognitionBaseline`）、睡眠工作树草稿（`WorktreeDraft`）、通用派生拒绝/重开（`retract_derivation` / `reopen_derivation`）与 `readout_mode="compiled_first"` 认知优先读出；
+   - 加固睡眠灵感触发器（`CROSS_SESSION_BRIDGE` 默认检索态、反事实 `DREAM` 守卫、稀疏编码器预筛色散校准、因果睡眠波），并一并修复 SLQ-Suite v3.0/v3.1 盲测暴露的 5 处内核缺陷（含 `tree_mount.py` 类型错误、`colocated_redaction.py` 数值误抹、跨会话自遗忘与时间线 peer 水合）。
+2. **Path B 三切片落地 + `a4r_v2` 双时间轴防黏连（`61b279a`：`1ecbd12` → `df4012c` → `6d0522d` → `d612d55`）**：
+   - **Slice 1（`1ecbd12`｜认识论状态、时间晨昏线与双轴演化）**：新增 `epistemic_store.py`、`epistemic_classifier.py`，实现记忆侧认识论立场、时间晨昏线（`when` / `status` / `settles`，严格遵守 `LCE_FROZEN.md §4.1` 永不泄漏进问答正文）及双轴演化边（`STATE_CHANGE` vs `CORRECTION_RETRACTION`）；
+   - **Slice 2（`df4012c`｜迟到边拼接、k-hop 线投影、亮面线程与 3 模式认知）**：新增 `line_projection.py`、`thread_modes.py`，支持延迟到达证据的无损边拼接（`splice_late_arrival`）、局部 k-hop Line 投影（`project_local_line`）、亮面活跃线程（`active_threads`）及 `EXECUTION` / `DAYDREAM` / `DREAM` 三模式认知切换；
+   - **Slice 3（`6d0522d`｜拼图六记忆代谢与证据闭合 + Part B 真结构化语义帧实证）**：新增 `metabolism_store.py`、`memory_metabolism.py`、`semantic_frame.py`：
+     - **6.1 全局原始证据闭合门禁**：跨会话连边/灵感须追溯至活跃未封存、非废弃底层 `Span`/`SB`；
+     - **6.2 `standing` 90 天静默冷却**：仅退工作记忆常驻注意力（`cold_standing`），不删事实、检索即回温、支持 `as_of` 回放；
+     - **6.3 历史 `NOOP` 静默重扫**：睡眠慢路径非破坏捕捞微弱偏好漂移至 `noop_rescan_candidates`；
+     - **6.4 子代理 `producer_principal` 临时态隔离与单调晋升**：`subagent:*` 默认 `PROVISIONAL`（不污染默认检索与 `span_dedup`），仅高权限有效证据满足 `as_of` 约束时单调晋升为 `PROMOTED`，`REJECTED` 永不反悔且保留审计溯源；
+     - **Part B 结构化语义帧原型与 `$0.00` 受控对照（`SLQ-Synthesis`，`n=54` 非例行四槽经历段，本地 `BAAI/bge-small-zh-v1.5`）**：对比纯四槽 NL（`A`：主题泄漏 `0.2898`、认识论污染 `1.13%`、`Recall@5=0.25`）、NL+认识论门禁（`A2`：`0.1432` / `0.0%` / `0.25`）、纯 58 维离散规则帧（`B`：`0.0584` ↓ `5.0×` / `0.0%` / `0.0`，诚实暴露粗颗粒规则帧丢失细粒度召回）、以及混合路线（`C`：`0.0982` ↓ `3.0×` / `0.0%` / `0.25`）；红队未执行计划项 `S807` 与已执行历史段 `epistemic_compatible = false` 彻底拦截。经独立对抗 `autoreviewer` 三轮审计（`FAIL [5 P0, 7 P1] → PASS_WITH_FIXES [0 P0, 1 P1] → PASS [0 P0, 0 P1, 0 P2]`）收口；
+   - **`a4r_v2` 双时间轴防黏连（`d612d55`｜`bitemporal_a4r.py`）**：上游数学去锥化与标识符隔离，跨项目混合 Stretch `8 → 0`、探针跨项目误连边 `43 → 0`（存活 `4/4` 全真）、高置信 Stage-D 连边 `4 → 8`。
+3. **读出层现行优先、零 DDL 只读搜索与单轨护栏收口（`c579e53`：`6a7bb64`）**：
+   - 经跨会话红队复核纠偏，彻底撤回往原文 `span`/SB 正文拼 `[SUPERSEDED_BY:]` 的试探性注记（守住 `LCE_FROZEN.md §4.1` 原文纯净度），改为基于 `updates` 有向链的**链内传递置顶排序**（`order_readout_by_active_heads`）+ 结构化 `metadata["updated_by"]`，且**仅显式持久化来源**（`explicit` / `inline_proposal` / `compiler`）的 `CORRECTION_RETRACTION` 触发隐藏、正则启发式只降权不删原文；
+   - 统一扣除 `blocked_prov` 阻断未转正/已拒子代理越权压制人类真值或污染护栏；在 `metabolism_store.py` 抽离 `open_readonly_sqlite()` / `has_readonly_tables()` 并为 `SQLiteMetabolismStore` / `SQLiteCognitionStore` 提供 `readonly=True`，实现 `search()` 全链路只读挂载零 DDL 写盘；
+   - 将 SOP/Scar 护栏收敛为单轨开关 `include_guardrails`（默认仅 `compiled_first` 开启、与 `compiled_cognition` 去重、`Scar` 强校验 `bool(refs)` 防 `as_of` 穿越、`abstract_only` 将含路径分隔符的 `stable_key`/`module_glob` 脱敏为 `[REDACTED_MODULE]`）；同步在 `tree_anchors.py` 剥离 `deterministic` 回退模板头消除垃圾树根，并在 `contract.py` 强化错误路径纠偏发射 `updates`。
+4. **合口门禁与诚实边界**：
+   - 全仓验证（`main @ c579e53`）：`ruff=0`、`check_ruff_baseline=134/136`、`check_mypy_baseline=0/53`、47/47 模块 LOC 棘轮全过、`smoke_offline` OK、全仓 `pytest` **`760 passed, 1 skipped`**；`docs/LCE_FROZEN.md` 与 `storage_sqlite.py` 严格 0 行改动。
+   - 诚实边界：前序 SLQ-Suite v3.1 Run-5 盲测分（`91.44` vs 老基线 `90.76`，满分 `43/54`）采集于撤回 `[SUPERSEDED_BY:]` 文本注记与单轨收口之前；在 `c579e53` 终版上尚未重跑 `evidence_only` 与 `compiled_first` 两轨端到端盲测。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。
@@ -452,6 +477,9 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
 | `fix/v43-privacy-gitleaks-hygiene`（`@ 378b829`） + `exp/v43-inspiration-trigger-and-piggyback` | `gitleaks` 测试夹具清零、主动灵感四道硬筛 + 原子租约 + 窄契约端点 | 已合入 `dev` / `main` 并发布 `v0.4.0`（`73f0372`）与 `v0.4.0-truespan-v43` |
 | `feat/truespan-gemini-decisions-abstain`（`@ a8cf00d`） | `Gemini Decisions 1` `noul` 零输出拒答旁路、Gate 0 本地短路、28+8 近期候选与全图 5 类边 BFS 闭包 | 已 `--no-ff` 合入 `main` / `dev`（`64df77e`）并发布正式 Release `v0.4.1` | 
 | `feat/truespan-v042-small-corpus-standing-timewindow` | `v0.4.2` 全托管检索补完（`< 150` 小库连续 `ln(N)/ln(150)` 与禁 Gate 0 盲拒、`STANDING` 与宏观综述统一进 `decision_filter`、时间窗 `include_noop`、`reembed_truespan_sqlite.py` 与 3 级零重编译归因，`SLQ 60` 60/60 比特级一致、`Companion-18` F1 `0.957`） | 已 `--no-ff` 合入 `main` / `dev` 并发布正式 Release `v0.4.2` | 
+| `exp/compiled-cognition-worktree`（`@ a71561b`） | 编译认知基线、`compiled_first` 读出、通用派生拒绝/重开、睡眠灵感加固与 SLQ v3.1 5 项内核缺陷修复 | 已 `--no-ff` 合入 `main`（`0572cea`） | 
+| `exp/pathb-epistemic-evolution` + `exp/pathb-slice3`（`@ d612d55`） | Path B 三切片（认识论与晨昏线 / 迟到边拼接、线投影与 3 模式认知 / 拼图六记忆代谢与 Part B 结构化语义帧原型 + 3 轮 `autoreviewer` `PASS`）及 `a4r_v2` 防黏连 | 已 `--no-ff` 合入 `main`（`61b279a`），临时 worktree 与分支已清理 | 
+| `feat/readout-supersession-guardrails`（`@ 6a7bb64`） | `updates` 链内传递置顶排序、零 DDL 只读搜索、`blocked_prov` 读出拦截、单轨 `include_guardrails`、撤回正文元标签与模板头剥离（`760 passed`） | 已 `--no-ff` 合入 `main`（`c579e53`） | 
 
 ## 关于提交署名
 
