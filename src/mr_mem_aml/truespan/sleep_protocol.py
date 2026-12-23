@@ -1042,6 +1042,7 @@ def _commit_deferred_compile(
                     window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
                     compile_profile=pjob.engine_profile, raw_compiler_response=safe_raw_out,
                     max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
+                    origin_tenant=pjob.user_id,
                 )
                 from .epistemic_classifier import record_window_epistemic_and_evolution
                 from .memory_metabolism import record_window_provenance_and_standing

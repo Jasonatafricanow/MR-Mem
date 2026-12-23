@@ -855,12 +855,71 @@ class TrueSpanV41Service:
     def _build_macro_overview_locked(self, **kwargs: Any) -> dict[str, Any] | None:
         return build_macro_overview_locked(self, **kwargs)
 
+    def set_privacy_cascade_hooks(
+        self,
+        *,
+        pre_commit_purge_hook: Callable[[str, set[str], set[str], bool], None] | None = None,
+        post_commit_purge_drain: Callable[[], None] | None = None,
+        pre_commit_forgets_hook: Callable[[Any, set[str], str | None], None] | None = None,
+        post_commit_forgets_drain: Callable[[], None] | None = None,
+    ) -> None:
+        self._pre_commit_purge_hook = pre_commit_purge_hook
+        self._post_commit_purge_drain = post_commit_purge_drain
+        self.repo._pre_commit_forgets_hook = pre_commit_forgets_hook  # type: ignore[attr-defined]
+        self.repo._post_commit_forgets_drain = post_commit_forgets_drain  # type: ignore[attr-defined]
+
+    def is_sb_live(
+        self,
+        sb_id: str,
+        *,
+        expected_user_id: str | None = None,
+        allowed_scopes: Sequence[str] | None = None,
+    ) -> bool:
+        """Check under `_state_lock` whether `sb_id` is active, unsealed, and owned by `expected_user_id`."""
+        from .security import block_matches_tenant_and_scope, match_scope
+
+        gid = str(sb_id or "").strip()
+        if not gid:
+            return False
+        with self._state_lock:
+            sb = self.runtime.store.block_by_id.get(gid)
+            if sb is None or sb.lifecycle != "active":
+                return False
+            if sb.spans and all(s in self.runtime.store.sealed_span_ids for s in sb.spans):
+                return False
+            need_user_check = self.tenant_isolation == "shared" and bool(expected_user_id)
+            eff_scopes = (
+                allowed_scopes
+                if (allowed_scopes is not None and "*" not in allowed_scopes)
+                else None
+            )
+            if need_user_check or eff_scopes is not None:
+                conn = self.repo._connect()
+                try:
+                    s_idx = self.repo.read_scope_index(conn)
+                finally:
+                    conn.close()
+                if need_user_check and not block_matches_tenant_and_scope(
+                    sb, s_idx, user_id=expected_user_id, enforce_user=True
+                ):
+                    return False
+                if eff_scopes is not None:
+                    if not sb.spans:
+                        return False
+                    for sid in sb.spans:
+                        meta = s_idx.get(sid)
+                        rec_sc = str(meta.get("sc") or "").strip() if isinstance(meta, Mapping) else ""
+                        if not match_scope(rec_sc, eff_scopes):
+                            return False
+            return True
+
     def search(
         self,
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
         options: Sequence[str] | None = None,
+        principal: Any = None,
     ) -> dict[str, Any]:
         """POST /v1/memory/search & MCP memory_search: whitened Null-Z, time-window, standing & macro overview."""
         return execute_service_search(
@@ -875,6 +934,12 @@ class TrueSpanV41Service:
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
+        pre_hook = getattr(self, "_pre_commit_purge_hook", None)
+        bound_pre_hook = (
+            (lambda p_ids, t_ids, whole: pre_hook(uid, p_ids, t_ids, whole))
+            if callable(pre_hook)
+            else None
+        )
         with self._sleep_lock, self._compile_lock, self._state_lock:
             res = purge_truespan_store(
                 self.repo, self.runtime, user_id=uid, scope=payload.get("scope"),
@@ -882,6 +947,7 @@ class TrueSpanV41Service:
                 span_ids=payload.get("span_ids"),
                 strict_retract_contaminated_sb=bool(payload.get("strict_retract_contaminated_sb", True)),
                 tenant_isolation=self.tenant_isolation,
+                pre_commit_hook=bound_pre_hook,
             )
             self._invalidate_span_dedup_index_locked()
             self.bump_tree_gen(force_full_invalidate=True)
@@ -904,7 +970,10 @@ class TrueSpanV41Service:
                         "purged_derived_rejections": int(res.get("purged_derived_rejections", 0)),
                     })
                 res["invalidation_receipt"] = rec
-            return res
+        post_drain = getattr(self, "_post_commit_purge_drain", None)
+        if callable(post_drain):
+            post_drain()
+        return res
 
     @staticmethod
     def _enforce_inspiration_access(
