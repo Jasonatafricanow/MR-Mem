@@ -1348,6 +1348,7 @@ def build_stretch_extraction_prompt(
         "   - `slot_operator`：最终落地的结构性修补算子或边界重算规约。",
         "   - **绝对脱域禁词铁律**：四个槽位中只允许使用抽象角色变量（如“主链路、表层探针、真实状态、守卫门禁、下游消费端、独立回执、外部对照、刚性约束、使能前提、跨层外推、异构备份、目标组件、业务对象”），**严禁出现任何具体业务名词、领域实体、文件名/代码标识符、数字或日期**，尤其严禁出现每段列出的 `forbidden_terms`！",
         "   - **反套话铁律**：严禁对不同经历段复用相同的固定模板句式（如反复套用同一开头或结尾），每段的四槽位必须精准刻画该段独有的因果失真与修补机制。",
+        "   - **事实保真与禁止脑补铁律**：`slot_diagnosis` 与 `slot_operator` 必须严格忠实于输入步骤中**已实际发生、已验证或已落地执行**的排查与修补，严禁把未证实的请求、半途中断的测试或理想化口号脑补成“已落地门禁/已收口”；若全段尚无明确闭环或仅停留在待验证提问，必须标为 `ROUTINE_LINEAR`，或在 `slot_operator` 如实写明“尚未闭环、停留在待验证阶段”。",
         "",
         '仅输出严格 JSON 数组：`[{"stretch_id":"S1","stretch_summary":"...","arc_type":"...","operator_tags":["..."],"slot_expectation":"...","slot_rupture":"...","slot_diagnosis":"...","slot_operator":"..."}]`',
         "",
@@ -1897,6 +1898,7 @@ def prescreen_stretch_pairs(
     max_bridge_pairs: int = 18,
     max_total_pairs: int = 50,
     max_per_stretch: int = 5,
+    min_bridge_gap_hours: float = 48.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """v4.3.1 Dual-Lane Vector-First Pre-Screening (0 LLM calls, strictly `<= 50` pairs budget).
 
@@ -2180,6 +2182,12 @@ def prescreen_stretch_pairs(
                 and not is_fallback[i]
                 and not is_fallback[j]
             ):
+                if (
+                    n_elig >= 8
+                    and min_bridge_gap_hours > 0.0
+                    and time_gap_sec < min_bridge_gap_hours * 3600.0
+                ):
+                    continue
                 if ti <= tj:
                     early_idx, late_idx = i, j
                 else:
@@ -2282,10 +2290,10 @@ def build_pairwise_verification_prompt(batch_pairs: Sequence[dict[str, Any]]) ->
         "## 裁决标准（宁缺毋滥）",
         "1. 当 `candidate_kind = SURFACE2_ANALOGY`（跨域结构同构）：",
         "   - 仅当 A 与 B 属于**不同具体事项/领域**，且两者在“预期与表层探针如何掩盖真相（Expectation + Rupture）”以及“如何核验并落地结构修补（Diagnosis + Operator）”上存在**清晰、非平庸的因果关系同构**时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，必须判 `REJECT`。",
+        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，或某侧槽位疑为脑补未落地口号而与摘要事实不符，必须判 `REJECT`。",
         "2. 当 `candidate_kind = CROSS_SESSION_BRIDGE`（同域跨场断链桥接）：",
-        "   - 仅当 A 与 B 跨越不同会话且确实在**连续推进、排查、回滚或演化同一个底层系统/问题/标的**（属于同一条长期演进脉络却缺失显式连边）时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是同属一个大技术栈或泛行业话题、但并非同一具体问题的因果延续，必须判 `REJECT`。",
+        "   - 仅当 A 与 B 跨越不同会话且存在明确的多日延迟根因合龙、同类缺陷复发回溯或跨阶段架构演化因果链（而非隔日顺延推进常规工单）时，判 `ACCEPT`（confidence >= 0.72）。",
+        "   - 若只是同属一个技术栈、常规隔日续做或并非同一具体根因链的延续，必须判 `REJECT`。",
         "",
         '仅输出严格 JSON 数组：`[{"pair_id":"P1","verdict":"ACCEPT"|"REJECT","confidence":0.88,"slot_alignment":{"expectation":"...","rupture":"...","diagnosis":"...","operator":"..."},"rationale":"1句简明依据"}]`',
         "",

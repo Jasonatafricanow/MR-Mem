@@ -2011,6 +2011,52 @@ def test_stage4_bugfixes_lineage_percolation_fallback_bridge_coarse_salad_and_pr
     )
     clipped_p, _ = _build_interpreter_prompt([("C1", cand_clip)], store=store)
     assert len(clipped_p) < 2200
+    assert "严禁把未证实落地的改动" in clipped_p
+
+    # Closeout: _discover_cross_domain_bridge_candidates blocks <48h CROSS_SESSION_BRIDGE when n>=8
+    from mr_mem_aml.truespan.inspiration_trigger import _discover_cross_domain_bridge_candidates
+
+    pad = [
+        _make_stretch(
+            sid=f"SP{k}", sb_ids=[n_hub], sessions=[f"SP_{k}"], summary=f"填充{k}",
+            arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+            slot_p="预期", slot_r="表层代理信号背离真实状态", slot_d="核对",
+            slot_o="改为独立回执审计核验", occ=f"2026-07-{10+k:02d}T10:00:00Z",
+        )
+        for k in range(6)
+    ]
+    s_ov1 = _make_stretch(
+        sid="SOV1", sb_ids=[n_a1], sessions=["S1"], summary="隔夜段一",
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="预期", slot_r="表层代理信号背离真实状态", slot_d="核对",
+        slot_o="改为独立回执审计核验", occ="2026-09-04T18:00:00Z",
+    )
+    s_ov2 = _make_stretch(
+        sid="SOV2", sb_ids=[n_b1], sessions=["S2"], summary="隔夜段二",
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="预期", slot_r="表层代理信号背离真实状态", slot_d="核对",
+        slot_o="改为独立回执审计核验", occ="2026-09-05T10:00:00Z",  # 16h later
+    )
+    s_md = _make_stretch(
+        sid="SMD", sb_ids=[n_c1], sessions=["S3"], summary="跨日段三",
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="预期", slot_r="表层代理信号背离真实状态", slot_d="核对",
+        slot_o="改为独立回执审计核验", occ="2026-09-08T10:00:00Z",  # 88h later
+    )
+    lk_overnight = StretchLink(
+        link_id="SL_OV16", stretch_a_id="SOV1", stretch_b_id="SOV2",
+        link_kind="CROSS_SESSION_BRIDGE", confidence=0.88, rationale="隔夜续做",
+        derived_known_at="2026-09-05T10:00:00Z",
+    )
+    lk_multiday = StretchLink(
+        link_id="SL_MD88", stretch_a_id="SOV1", stretch_b_id="SMD",
+        link_kind="CROSS_SESSION_BRIDGE", confidence=0.88, rationale="多日复发合龙",
+        derived_known_at="2026-09-08T10:00:00Z",
+    )
+    bridge_cands = _discover_cross_domain_bridge_candidates(
+        [*pad, s_ov1, s_ov2, s_md], [lk_overnight, lk_multiday], project_forest=None
+    )
+    assert [c.metadata["link_id"] for c in bridge_cands] == ["SL_MD88"]
 
 
 

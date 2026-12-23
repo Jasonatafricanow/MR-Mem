@@ -59,6 +59,7 @@ from mr_mem_aml.truespan.stretch import (
     SQLiteStretchStore,
     Stretch,
     StretchLink,
+    _adaptive_disp_scale,
     compute_pair_sha256,
     has_degenerate_structure_card,
     is_degenerate_structure_slot,
@@ -852,10 +853,13 @@ def _discover_prefix_hazard_candidates(
     pos_of = {idx: pos for pos, idx in enumerate(all_idx)}
     rup_texts = [_stretch_effective_rupture_text(stretches[i], store) for i in all_idx]
 
+    rup_scale = 1.0
     if encode_fn is not None and rup_texts:
         alpha = min(1.0, max(0.0, (len(all_idx) - 8) / 16.0))
         v_rup = _normalize_center_rows(encode_fn(rup_texts), shrink_alpha=alpha)
         rup_sim = (v_rup @ v_rup.T).astype(np.float32)
+        if alpha >= 0.5:
+            rup_scale = _adaptive_disp_scale(rup_sim, list(range(len(all_idx))))
     else:
         # Lexical fallback when encode_fn is omitted
         toks = [set(tokenize_mixed(t)) for t in rup_texts]
@@ -890,7 +894,7 @@ def _discover_prefix_hazard_candidates(
                 continue
             rc = float(rup_sim[pos_of[ci], pos_of[hi]])
             tag_ov = len(sc_tags & set(sh.operator_tags))
-            eff_min = (min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos
+            eff_min = ((min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos) * rup_scale
             if rc < eff_min:
                 continue
             open_bonus = 0.20 if not sc.is_closed else 0.0
@@ -942,9 +946,11 @@ def _discover_cross_domain_bridge_candidates(
     project_forest: ProjectTreeForest | None,
     min_analogy_conf: float = 0.72,
     min_bridge_conf: float = 0.75,
+    min_bridge_gap_hours: float = 48.0,
 ) -> list[InspirationCandidate]:
     """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (verified ``SURFACE2_ANALOGY`` or delayed root-cause bridge)."""
     st_by_id = {s.stretch_id: s for s in stretches}
+    enforce_gap = len(stretches) >= 8 and min_bridge_gap_hours > 0.0
     candidates: list[InspirationCandidate] = []
     for lk in stretch_links:
         sa, sb = st_by_id.get(lk.stretch_a_id), st_by_id.get(lk.stretch_b_id)
@@ -963,6 +969,11 @@ def _discover_cross_domain_bridge_candidates(
         elif lk.link_kind == "CROSS_SESSION_BRIDGE":
             if lk.confidence < min_bridge_conf:
                 continue
+            if enforce_gap:
+                ea = _parse_epoch(sa.occurred_end or sa.known_at) or 0.0
+                eb = _parse_epoch(sb.occurred_end or sb.known_at) or 0.0
+                if ea > 0.0 and eb > 0.0 and abs(ea - eb) < min_bridge_gap_hours * 3600.0:
+                    continue
         else:
             continue
         support_ids = tuple(dict.fromkeys([*sa.member_sb_ids, *sb.member_sb_ids]))
@@ -1018,9 +1029,11 @@ def _pick_coherent_cohort(
     centered: bool,
     ref_ep: float,
     recency_floor: float,
+    disp_scale: float = 1.0,
 ) -> tuple[list[Stretch], float, int] | None:
     """Select a semantically coherent >=3-session sub-cohort instead of coarse global mega-buckets."""
-    min_sim = (0.20 if centered else 0.30) if is_tree_group else (0.38 if centered else 0.45)
+    base_min = (0.20 if centered else 0.30) if is_tree_group else (0.38 if centered else 0.45)
+    min_sim = base_min * (disp_scale if centered else 1.0)
     seeds = [s for s in reversed(ordered) if ref_ep <= 0.0 or st_epochs[s.stretch_id] <= 0.0 or st_epochs[s.stretch_id] >= recency_floor]
     best: tuple[float, list[Stretch], int] | None = None
     for seed in seeds[:6]:
@@ -1076,6 +1089,7 @@ def _discover_recurrence_upgrade_candidates(
     ref_ep = as_of_ep if as_of_ep is not None else max(st_epochs.values(), default=0.0)
     recency_floor = ref_ep - recency_window_days * 86400.0 if ref_ep > 0.0 else 0.0
     sim_mat, centered = _compute_slot_sim_matrix(non_routine, encode_fn)
+    disp_scale = _adaptive_disp_scale(sim_mat, list(range(len(non_routine)))) if centered else 1.0
     idx_of = {st.stretch_id: i for i, st in enumerate(non_routine)}
     tree_ids = {t.tree_id for t in project_forest.trees} if project_forest is not None else set()
 
@@ -1093,7 +1107,7 @@ def _discover_recurrence_upgrade_candidates(
         is_tree_group = group_key in tree_ids
         picked_res = _pick_coherent_cohort(
             ordered, st_epochs, idx_of, sim_mat, is_tree_group=is_tree_group,
-            centered=centered, ref_ep=ref_ep, recency_floor=recency_floor,
+            centered=centered, ref_ep=ref_ep, recency_floor=recency_floor, disp_scale=disp_scale,
         )
         if picked_res is None:
             continue
@@ -1140,7 +1154,7 @@ def _build_interpreter_prompt(
         "你是慢路径主动灵感解释器。请基于以下通过四道硬门禁的结构候选，为每条候选判断是否有足够信息量生成可证伪、非空洞的主动探讨提示。",
         "",
         "## 严格输出规范（宁缺毋滥）",
-        "1. 若候选仅为泛泛的常规流程或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）。",
+        "1. 若候选仅为泛泛的常规流程、隔日同项目顺延续做或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）；严禁把未证实落地的改动或草稿写成既成事实。",
         "2. `PREFIX_HAZARD_CHECK`：基于历史段 `O_hist / T_hist` 针对当前前沿 `P_cur -> R_cur` 写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
         "3. `CROSS_DOMAIN_BRIDGE`：简明点出跨项目结构同构或延迟根因合龙点，给出 1 句探讨性对照核查。",
         "4. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",

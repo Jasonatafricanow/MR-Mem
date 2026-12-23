@@ -1231,6 +1231,103 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertGreaterEqual(sc, 0.25)
         self.assertLess(sc, 0.55)
 
+    def test_closeout_bridge_48h_gap_and_anti_hallucination_prompts(self) -> None:
+        """Closeout guards: <48h overnight bridges blocked when n>=8; prompts guard fidelity."""
+        from mr_mem_aml.truespan.stretch import (
+            Stretch,
+            build_pairwise_verification_prompt,
+            build_stretch_extraction_prompt,
+        )
+
+        p_ext = build_stretch_extraction_prompt(
+            [
+                {
+                    "stretch_id": "S1",
+                    "needs_summary": False,
+                    "member_texts": ["测试"],
+                    "forbidden_terms": [],
+                }
+            ]
+        )
+        self.assertIn("事实保真", p_ext)
+        self.assertIn("尚未闭环", p_ext)
+
+        store = TrueSpanStore()
+        dates = [
+            "2026-08-01T10:00:00Z",
+            "2026-08-02T04:00:00Z",  # 18h after #0 (overnight -> blocked!)
+            "2026-08-05T10:00:00Z",  # 96h after #0 (4 days -> allowed!)
+            "2026-08-10T10:00:00Z",
+            "2026-08-15T10:00:00Z",
+            "2026-08-20T10:00:00Z",
+            "2026-08-25T10:00:00Z",
+            "2026-08-30T10:00:00Z",
+        ]
+        spans = [
+            _mk_span(i + 1, f"事件{i}", session_id=f"sg_{i}", ts=d)
+            for i, d in enumerate(dates)
+        ]
+        c_sbs = [
+            _mk_sb(f"B{i + 1}", [f"M{i + 1}.1"], f"系统事件{i}", session_id=f"sg_{i}")
+            for i in range(8)
+        ]
+        store.ingest_window(spans, c_sbs)
+
+        stretches: list[Stretch] = []
+        vmap: dict[str, np.ndarray] = {}
+        # S1, S2, S3 share same domain (mc ~ 0.72, below 0.94 verbatim-recap cap); S4..S8 orthogonal
+        dom_vecs = [
+            np.array([0.85, 0.5268, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+            np.array([0.85, 0, 0.5268, 0, 0, 0, 0, 0], dtype=np.float32),
+            np.array([0.85, 0, 0, 0.5268, 0, 0, 0, 0], dtype=np.float32),
+        ]
+        for i, blk in enumerate(store.blocks):
+            st = Stretch(
+                stretch_id=f"S{i + 1}",
+                stretch_sha256=f"sha_gap_{i}",
+                head_sb_id=blk.global_id,
+                tail_sb_id=blk.global_id,
+                member_sb_ids=[blk.global_id],
+                session_ids=[blk.session_id],
+                occurred_start=blk.timestamp,
+                occurred_end=blk.timestamp,
+                known_at=blk.timestamp,
+                is_closed=True,
+                is_process_bearing=True,
+                stretch_summary=f"GAP_SUM_{i}",
+                arc_type="SILENT_BLINDSPOT",
+                operator_tags=["STATE_STALENESS"],
+                slot_expectation=f"E_{i}",
+                slot_rupture=f"R_{i}",
+                slot_diagnosis=f"D_{i}",
+                slot_operator=f"O_{i}",
+            )
+            stretches.append(st)
+            if i < 3:
+                vec = dom_vecs[i]
+            else:
+                vec = np.zeros(8, dtype=np.float32)
+                vec[i] = 1.0
+            vmap[st.stretch_summary] = vec
+            for prefix in ("E_", "R_", "D_", "O_"):
+                vmap[f"{prefix}{i}"] = vec
+
+        cands, _ = prescreen_stretch_pairs(
+            store,
+            stretches,
+            lambda ts: np.stack([vmap[t] for t in ts], axis=0),
+            corpus_matter_mean=None,
+        )
+        bridge_pairs = {
+            (c["stretch_a"].stretch_id, c["stretch_b"].stretch_id)
+            for c in cands
+            if c["link_kind"] == "CROSS_SESSION_BRIDGE"
+        }
+        self.assertNotIn(("S1", "S2"), bridge_pairs)  # 18h overnight blocked
+        self.assertIn(("S1", "S3"), bridge_pairs)  # 96h multi-day allowed
+        p_ver = build_pairwise_verification_prompt(cands[:1])
+        self.assertIn("隔日顺延", p_ver)
+
 
 if __name__ == "__main__":
     unittest.main()
