@@ -1305,10 +1305,7 @@ def _commit_inspirations(
             "next_action": "retry_commit",
         }
 
-    accepted = 0
-    rejected = 0
-    omitted = 0
-    stale_dropped = 0
+    accepted, rejected, unknown, omitted, stale_dropped = 0, 0, 0, 0, 0
     with service._state_lock:
         insp_store = service.get_inspiration_store()
         commit_store = service.runtime.store
@@ -1317,18 +1314,18 @@ def _commit_inspirations(
         for cid, cand in batch_items:
             gate = gate_by_cid[cid]
             if cid not in parsed_by_cid:
-                # Partial output / omitted cand_id: skip without poisoning rejected_inspirations
                 omitted += 1
                 continue
             verdict_info = parsed_by_cid[cid]
+            if verdict_info["verdict"] == "UNKNOWN":
+                unknown += 1
+                continue
             if verdict_info["verdict"] != "ACCEPT" or not verdict_info["content"]:
                 rejected += 1
                 insp_store.record_rejection(
                     RejectedInspiration(
-                        pair_sig=gate.pair_sig,
-                        trigger_kind=cand.trigger_kind,
-                        root_anchors=gate.root_anchors,
-                        dismissed_material_id="",
+                        pair_sig=gate.pair_sig, trigger_kind=cand.trigger_kind,
+                        root_anchors=gate.root_anchors, dismissed_material_id="",
                         reason=f"specialist_rejected:{verdict_info.get('reason', '')}",
                         rejected_at=now_iso,
                     )
@@ -1343,20 +1340,17 @@ def _commit_inspirations(
             if gate.pair_sig in live_rejected or gate.pair_sig in live_pool:
                 continue
             clean_content = sanitize_inspiration_content(verdict_info["content"])
+            if insp_store.is_derivation_rejected(cand.trigger_kind, clean_content, cand.support_sb_ids):
+                continue
             mat_id = "insp_" + hashlib.sha256(f"{gate.pair_sig}:{now_iso}".encode()).hexdigest()[:12]
-            rec = InspirationRecord(
-                material_id=mat_id,
-                pair_sig=gate.pair_sig,
-                trigger_kind=cand.trigger_kind,
-                content=clean_content,
-                anchor_tree_ids=cand.anchor_tree_ids,
-                support_sb_ids=cand.support_sb_ids,
-                created_at=now_iso,
-                expires_at=expires_iso,
-                status="PENDING",
-                priority_score=cand.priority_score,
+            insp_store.insert_material(
+                InspirationRecord(
+                    material_id=mat_id, pair_sig=gate.pair_sig, trigger_kind=cand.trigger_kind,
+                    content=clean_content, anchor_tree_ids=cand.anchor_tree_ids,
+                    support_sb_ids=cand.support_sb_ids, created_at=now_iso, expires_at=expires_iso,
+                    status="PENDING", priority_score=cand.priority_score,
+                )
             )
-            insp_store.insert_material(rec)
             live_pool.add(gate.pair_sig)
             accepted += 1
 
@@ -1387,6 +1381,7 @@ def _commit_inspirations(
         "ok": True,
         "stage": "inspirations",
         "discovered_materials": accepted,
+        "unknown_candidates": unknown,
         "rejected_candidates": rejected,
         "omitted_candidates": omitted,
         "stale_support_dropped": stale_dropped,
@@ -1455,8 +1450,11 @@ def _maybe_build_tree_sop_prepare_packet(
         if allowed_sb_ids is None and as_of_clean is None:
             tree_store.prune_stale_sops(service._live_sop_sb_ids_locked())
         existing_by_sha = {s.sop_sha256: s for s in tree_store.load_sops()}
+        live_store_snap = service.runtime.store
 
-    clusters = discover_scar_sop_clusters(forest, existing_by_sha=existing_by_sha, known_at=now_iso)
+    clusters = discover_scar_sop_clusters(
+        forest, existing_by_sha=existing_by_sha, known_at=now_iso, store=live_store_snap
+    )
     if not clusters:
         return None
 
@@ -1494,10 +1492,9 @@ def _maybe_build_tree_sop_prepare_packet(
                 "stable_key": draft_sop.stable_key,
                 "module_glob": draft_sop.module_glob,
                 "recurrence_count": draft_sop.recurrence_count,
-                "ratchet_candidate": draft_sop.ratchet_candidate,
-                "support_sb_ids": list(draft_sop.support_sb_ids),
+                "ratchet_candidate": draft_sop.ratchet_candidate, "support_sb_ids": list(draft_sop.support_sb_ids),
                 "draft_sop": scrubbed_draft,
-                "prompt": build_tree_scar_sop_prompt(draft_sop, scars),
+                "prompt": build_tree_scar_sop_prompt(draft_sop, scars, previous_sop=existing_by_sha.get(draft_sop.sop_sha256)),
             }
         )
 
@@ -1530,8 +1527,7 @@ def _commit_tree_scar_sops(
     draft_by_tid: dict[str, ModuleSOP] = job["draft_by_tid"]
     as_of_ep: float | None = job.get("as_of_ep")
     committed: list[ModuleSOP] = []
-    stale_dropped = 0
-    omitted = 0
+    stale_dropped, omitted, unknown_sops = 0, 0, 0
 
     with service._state_lock:
         live_store = service.runtime.store
@@ -1539,7 +1535,6 @@ def _commit_tree_scar_sops(
             if tid not in result_map:
                 omitted += 1
                 continue
-            # Fail-closed H1 support check: every support SB must exist, be active, and unsealed
             support_ok = bool(draft_sop.support_sb_ids)
             for sb_id in draft_sop.support_sb_ids:
                 is_live, _ = _is_sb_live_canonical(sb_id, live_store, as_of_ep=as_of_ep)
@@ -1554,6 +1549,9 @@ def _commit_tree_scar_sops(
                 stale_dropped += 1
                 continue
             refined = parse_tree_scar_sop_response(result_map[tid], draft_sop)
+            if refined is None:
+                unknown_sops += 1
+                continue
             committed.append(refined)
 
         if committed:
@@ -1561,12 +1559,9 @@ def _commit_tree_scar_sops(
             service.bump_tree_gen(force_full_invalidate=True)
 
     return {
-        "ok": True,
-        "stage": "tree_scar_sop",
-        "committed_sops": len(committed),
-        "sop_ids": [s.sop_id for s in committed],
+        "ok": True, "stage": "tree_scar_sop", "committed_sops": len(committed),
+        "unknown_sops": unknown_sops, "sop_ids": [s.sop_id for s in committed],
         "ratchet_candidates": sum(1 for s in committed if s.ratchet_candidate),
-        "stale_support_dropped": stale_dropped,
-        "omitted_tasks": omitted,
+        "stale_support_dropped": stale_dropped, "omitted_tasks": omitted,
         "next_action": "call_sleep_prepare",
     }

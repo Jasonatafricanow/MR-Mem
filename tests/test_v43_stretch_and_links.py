@@ -1079,6 +1079,60 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertTrue(opts_optin.offline_structural_sleep)
         self.assertTrue(opts_optin.common_kwargs()["offline_structural_sleep"])
 
+    def test_p05_lce_temporal_unknown_and_bitemporal_contradiction_pressure(self) -> None:
+        """P0.5: LCE F11 Temporal UNKNOWN boundary + real contradiction_pressure in A4R."""
+        from mr_mem_aml.truespan.bitemporal_a4r import (
+            BitemporalA4RRuntime,
+            BitemporalBlock,
+        )
+
+        # 1. Temporal UNKNOWN: undated standalone block with no causal edges -> not process-bearing
+        store = TrueSpanStore()
+        rich_txt = "排查量化行情静默丢包根因并改为独立回执对账机制完成彻底修复"
+        spans = [
+            _mk_span(1, rich_txt, session_id="s_u1", ts=""),
+            _mk_span(2, rich_txt, session_id="s_u2", ts="2026-08-01T10:00:00Z"),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], rich_txt, session_id="s_u1"),
+            _mk_sb("B2", ["M2.1"], rich_txt, session_id="s_u2"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        by_sess = {st.session_ids[0]: st for st in build_stretches_from_store(store)}
+        self.assertFalse(by_sess["s_u1"].is_process_bearing)
+        self.assertTrue(by_sess["s_u2"].is_process_bearing)
+
+        # 2. BitemporalA4R real contradiction_pressure blocks max_contradiction=0 floor
+        rt = BitemporalA4RRuntime(
+            encode_matter_fn=lambda ts: np.ones((len(ts), 4), dtype=np.float32) / 2.0
+        )
+        rt.add_blocks(
+            [
+                BitemporalBlock(
+                    block_id="b1",
+                    session_id="s1",
+                    domain="work",
+                    text="采用方案甲作为默认重试策略",
+                    occurred_start="2026-08-01T10:00:00Z",
+                    known_at="2026-08-01T10:00:00Z",
+                ),
+                BitemporalBlock(
+                    block_id="b2",
+                    session_id="s2",
+                    domain="work",
+                    text="推翻方案甲并改用退避队列",
+                    occurred_start="2026-08-02T10:00:00Z",
+                    known_at="2026-08-02T10:00:00Z",
+                    explicit_after=("b1",),
+                    contradicts=("b1",),
+                ),
+            ]
+        )
+        snap = rt.snapshot_at("2026-08-05T00:00:00Z")
+        self.assertEqual(len(snap.all_chains), 1)
+        self.assertGreaterEqual(snap.all_chains[0].authority.contradiction_pressure, 1)
+        self.assertFalse(snap.all_chains[0].authority.meets_floors(max_contradiction=0))
+
 
 if __name__ == "__main__":
     unittest.main()

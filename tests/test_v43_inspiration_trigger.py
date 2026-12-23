@@ -1598,3 +1598,125 @@ def test_truespan_inspiration_http_endpoints_multitenant_security_and_sleep_wate
         server.shutdown()
         server.server_close()
         pool.close()
+
+
+def test_p05_lce_narrow_derivation_rejection_and_semantic_unknown(tmp_path: Path) -> None:
+    """P0.5: narrow REJECTED_DERIVATION auto-reopens on new evidence + audit reopen;
+    Semantic UNKNOWN skips without poisoning rejected_inspirations."""
+    store = TrueSpanStore()
+    n1 = _add_sb(
+        store,
+        bid="B1",
+        msg_idx=1,
+        session_id="S_A",
+        text="量化行情接口静默丢包后增设独立回执审计",
+        ts="2026-08-01T10:00:00Z",
+    )
+    n2 = _add_sb(
+        store,
+        bid="B2",
+        msg_idx=2,
+        session_id="S_B",
+        text="健康记账接口过严过滤后引入独立回执审计",
+        ts="2026-08-05T10:00:00Z",
+    )
+    n3 = _add_sb(
+        store,
+        bid="B3",
+        msg_idx=3,
+        session_id="S_C",
+        text="新增第三场独立回执审计证据",
+        ts="2026-08-09T10:00:00Z",
+    )
+    insp_store = SQLiteInspirationStore(tmp_path / "p05_narrow_unknown.sqlite")
+    sig = compute_pairwise_root_signature(TRIGGER_CROSS_DOMAIN, n1, n2)
+    content = sanitize_inspiration_content(
+        "量化行情静默丢包与健康记账过严过滤均依赖独立回执审计，建议核查？"
+    )
+    insp_store.insert_material(
+        InspirationRecord(
+            material_id="insp_narrow_1",
+            pair_sig=sig,
+            trigger_kind=TRIGGER_CROSS_DOMAIN,
+            content=content,
+            support_sb_ids=(n1, n2),
+            created_at="2026-08-06T00:00:00Z",
+            expires_at="2099-08-20T00:00:00Z",
+            status="PENDING",
+            priority_score=0.90,
+        )
+    )
+
+    # 1. REJECTED_DERIVATION records ONLY narrow rejection (does NOT blacklist pair_sig)
+    settled = settle_inspiration_feedback(
+        insp_store,
+        "insp_narrow_1",
+        "REJECTED_DERIVATION",
+        reason="wording premature on 2 supports",
+        store=store,
+        now="2026-08-06T01:00:00Z",
+    )
+    assert settled["status"] == "DISMISSED"
+    assert settled["rejected_recorded"] is False
+    assert insp_store.load_rejected_sigs() == set()
+    rid = settled["derivation_rejection_id"]
+    assert isinstance(rid, str) and rid.startswith("dpr_")
+    assert insp_store.is_derivation_rejected(TRIGGER_CROSS_DOMAIN, content, (n1, n2)) is True
+    # Auto-reopens automatically when new support evidence n3 joins!
+    assert insp_store.is_derivation_rejected(TRIGGER_CROSS_DOMAIN, content, (n1, n2, n3)) is False
+    # Audit-preserving explicit reopen lifts suppression while keeping row on disk
+    assert insp_store.reopen_derivation_rejection(rid, authority_ref="user:ok") is True
+    assert insp_store.is_derivation_rejected(TRIGGER_CROSS_DOMAIN, content, (n1, n2)) is False
+
+    # 2. Semantic UNKNOWN verdict in discover_sleep_inspirations does NOT blacklist pair_sig
+    s_a = _make_stretch(
+        sid="S1",
+        sb_ids=[n1],
+        sessions=["S_A"],
+        summary="量化静默丢包引入独立回执",
+        arc_type="SILENT_BLINDSPOT",
+        tags=["SILENT_DROP", "INDEPENDENT_RECEIPT_AUDIT"],
+        slot_p="预期完整到达",
+        slot_r="静默丢包无报错",
+        slot_d="通道吞包",
+        slot_o="增加独立回执对账",
+        occ="2026-08-01T10:00:00Z",
+    )
+    s_b = _make_stretch(
+        sid="S2",
+        sb_ids=[n2],
+        sessions=["S_B"],
+        summary="健康记账过严过滤引入独立回执",
+        arc_type="OVER_STRICT_GUARD",
+        tags=["ASYMMETRIC_GUARD", "INDEPENDENT_RECEIPT_AUDIT"],
+        slot_p="预期完整记账",
+        slot_r="过严拦截漏记",
+        slot_d="校验边界过紧",
+        slot_o="增加独立回执对账",
+        occ="2026-08-05T10:00:00Z",
+    )
+    link = StretchLink(
+        link_id="SL_UNK_1",
+        stretch_a_id="S1",
+        stretch_b_id="S2",
+        link_kind="SURFACE2_ANALOGY",
+        confidence=0.92,
+        rationale="独立回执同构",
+        derived_known_at="2026-08-05T10:00:00Z",
+    )
+    res_unk = discover_sleep_inspirations(
+        store,
+        [s_a, s_b],
+        inspiration_store=insp_store,
+        stretch_links=[link],
+        encode_fn=lambda ts: local_ngram_encode(ts, dim=256),
+        llm_fn=lambda _p: json.dumps(
+            [{"cand_id": "C1", "verdict": "UNKNOWN", "content": "", "reason": "need more proof"}]
+        ),
+        mode="DREAM",
+        now="2026-08-06T02:00:00Z",
+    )
+    assert res_unk["funnel"]["llm_unknown"] == 1
+    assert res_unk["materials"] == []
+    assert insp_store.load_rejected_sigs() == set()
+

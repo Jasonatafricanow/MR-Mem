@@ -730,6 +730,8 @@ class TrueSpanV41Service:
                 clean_user if enforce_user else "*",
                 bool(stretches or stretch_links),
             )
+            if not is_filtered and self.sqlite_path.exists() and self.get_project_tree_store().is_rebuild_in_progress():
+                self._tree_full_rebuild_needed = True
             cached = self._tree_forest_cache.get(cache_key)
             if cached is not None and not self._tree_full_rebuild_needed:
                 cached_gen, cached_forest = cached
@@ -2010,20 +2012,22 @@ class TrueSpanV41Service:
         uid = extract_tenant_id(payload, tenant_isolation="per_user")
         with self._compile_lock, self._state_lock:
             res = purge_truespan_store(
-                self.repo,
-                self.runtime,
-                user_id=uid,
-                scope=payload.get("scope"),
-                session_id=payload.get("session_id"),
-                msg_ids=payload.get("msg_ids"),
+                self.repo, self.runtime, user_id=uid, scope=payload.get("scope"),
+                session_id=payload.get("session_id"), msg_ids=payload.get("msg_ids"),
                 span_ids=payload.get("span_ids"),
-                strict_retract_contaminated_sb=bool(
-                    payload.get("strict_retract_contaminated_sb", True)
-                ),
+                strict_retract_contaminated_sb=bool(payload.get("strict_retract_contaminated_sb", True)),
                 tenant_isolation=self.tenant_isolation,
             )
             self._invalidate_span_dedup_index_locked()
             self.bump_tree_gen(force_full_invalidate=True)
+            if payload.get("include_invalidation_receipt") or any(
+                int(res.get(k, 0)) for k in ("purged_tree_bindings", "purged_tree_nodes", "dirtied_tree_nodes", "purged_tree_sops", "purged_inspirations")
+            ):
+                res["invalidation_receipt"] = {
+                    "purged_sbs": int(res.get("purged_sbs", 0)), "trimmed_sbs": int(res.get("trimmed_sbs", 0)),
+                    "dirtied_tree_nodes": int(res.get("dirtied_tree_nodes", 0)), "purged_tree_sops": int(res.get("purged_tree_sops", 0)),
+                    "invalidated_inspirations": int(res.get("purged_inspirations", 0)),
+                }
             return res
 
     @staticmethod
@@ -2590,6 +2594,7 @@ class TrueSpanV41Service:
                     self.get_project_tree_store(),
                     known_at=eff_as_of or _utc_now_iso(),
                     live_sb_ids=live_sop_sb_ids,
+                    store=self.runtime.store,
                 )
 
             # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit

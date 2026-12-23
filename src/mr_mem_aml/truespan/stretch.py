@@ -685,8 +685,19 @@ def build_stretches_from_store(
             summary = ""
         else:
             blk0 = vis_by_id[ch[0]]
-            is_process = _is_unit_stretch_process_bearing(
-                blk0, revises_all, visible_ids=vis_ids
+            # LCE F11 Temporal UNKNOWN boundary: blocks with no timestamp and no explicit causal
+            # ordering remain ordinary reference units (never longitudinal trajectory claims).
+            temporal_unknown = (
+                not any(occ_starts)
+                and not any(knowns)
+                and not blk0.after
+                and not blk0.updates
+                and not revises_all
+            )
+            is_process = (
+                False
+                if temporal_unknown
+                else _is_unit_stretch_process_bearing(blk0, revises_all, visible_ids=vis_ids)
             )
             summary = blk0.text
 

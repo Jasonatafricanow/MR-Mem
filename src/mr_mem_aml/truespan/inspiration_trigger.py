@@ -1,26 +1,9 @@
-"""Proactive Inspiration Trigger Contract, Lineage-Root Negative Ledger & Pre-Turn Piggyback (`exp/v43`).
+"""Proactive Inspiration Trigger Contract, Derivation-Level Negative Ledger & Pre-Turn Piggyback.
 
-Implements:
-1. Narrow downstream contract ``InspirationMaterial(material_id, content)`` compatible with
-   ``Mind-Runtime lce_inspiration.py``.
-2. Four zero-LLM deterministic hard admission gates (``check_inspiration_hard_gates``):
-   - H1: Live Canonical Support (``lifecycle == 'active'``, unsealed, not superseded, ``known_at <= as_of``)
-   - H2: Non-Trivial Tension Gate (blocks ``NONE`` / ``ROUTINE_LINEAR`` unless dual-live ``contradicts``)
-   - H3: Cross-Session Independence (``>= 2`` distinct sessions for pairwise, ``>= 3`` for recurrence)
-   - H4: Drift-Resistant Lineage-Root Blocklist & Idempotent Dedup (``rejected_inspirations``,
-     ``rejected_stretch_pairs``, existing ``PENDING / RESERVED / CONSUMED`` pool)
-3. Drift-resistant lineage root extraction (``canonical_lineage_root``) tracing ``after`` and
-   ``updates``/``revises`` predecessors back to the earliest stable root ``sb_id``, ensuring
-   tail appends never cause dismissed pairs to resurface.
-4. Derived SQLite WAL persistence (``SQLiteInspirationStore``: ``inspiration_materials`` and
-   ``rejected_inspirations``), 3-way feedback settlement (``settle_inspiration_feedback``),
-   and automatic support-invalidation sweep (``revalidate_pending_inspirations``).
-5. Slow-path sleep discovery (``discover_sleep_inspirations``) with hard mode caps
-   (``DAYDREAM <= 3``, ``DREAM <= 10``), mandatory ``security.scrub_egress_text``, epistemic
-   downgrade prefix ``[待核实推演 | 非既定事实]``, and zero internal ID/score leakage.
-6. Relevance-gated pre-turn piggyback selection (``select_preturn_inspiration_piggyback``):
-   zero writes to canonical ``spans`` / ``semantic_blocks``, at most 1 candidate when the user
-   turn hits a matching ``ProjectTree`` or achieves whitened ``max_z >= 2.5`` on support SBs.
+1. Narrow downstream contract `InspirationMaterial(material_id, content)`.
+2. Four zero-LLM hard admission gates (`H1` live support, `H2` tension, `H3` cross-session, `H4` dedup/rejection).
+3. Narrow LCE derivation rejection `(scope, content_hash, support_signature)` auto-reopening on new evidence.
+4. Honest `Semantic UNKNOWN` interpreter stopping boundary without poisoning negative ledgers.
 """
 
 from __future__ import annotations
@@ -51,6 +34,7 @@ from mr_mem_aml.truespan.engine import (
     tokenize_mixed,
 )
 from mr_mem_aml.truespan.inspiration_store import (  # noqa: F401
+    DerivedProposalRejection,
     InspirationMaterial,
     InspirationRecord,
     RejectedInspiration,
@@ -59,6 +43,8 @@ from mr_mem_aml.truespan.inspiration_store import (  # noqa: F401
     _iso_utc,
     _sb_numeric_key,
     _utc_now,
+    compute_proposal_content_hash,
+    compute_support_signature,
 )
 from mr_mem_aml.truespan.project_tree import ProjectTreeForest
 from mr_mem_aml.truespan.security import (
@@ -650,10 +636,12 @@ def settle_inspiration_feedback(
         "DISMISSED": "DISMISSED",
         "REJECTED": "DISMISSED",
         "REJECTED_RELATION": "DISMISSED",
+        "REJECTED_DERIVATION": "DISMISSED",
         "INVALIDATED": "INVALIDATED_BY_SUPPORT",
         "INVALIDATED_BY_SUPPORT": "INVALIDATED_BY_SUPPORT",
         "FACT_NEGATED": "INVALIDATED_BY_SUPPORT",
     }
+    narrow_only = norm == "REJECTED_DERIVATION"
     target_status = alias_map.get(norm)
     if target_status is None:
         raise ValueError(f"Unsupported inspiration settlement outcome: {outcome!r}")
@@ -691,33 +679,35 @@ def settle_inspiration_feedback(
 
     inspiration_store.update_status(material_id, target_status, now=now)
     rejected_recorded = False
+    derivation_rejection_id: str | None = None
     if target_status == "DISMISSED":
-        anchors: tuple[str, ...]
-        if root_anchors is not None:
-            anchors = tuple(sorted({str(a).strip() for a in root_anchors if str(a).strip()}))
-        elif store is not None and rec.support_sb_ids:
-            g_cache = _build_predecessor_graph(store)
-            anchors = tuple(
-                sorted(
-                    {
-                        canonical_lineage_root(sid, store, _graph_cache=g_cache)
-                        for sid in rec.support_sb_ids
-                    }
+        derivation_rejection_id = inspiration_store.record_derivation_rejection(
+            rec.trigger_kind,
+            rec.content,
+            rec.support_sb_ids,
+            reason=reason.strip() or ("narrow_derivation_rejected" if narrow_only else "user_dismissed_relation"),
+            now=now,
+        )
+        if not narrow_only:
+            anchors: tuple[str, ...]
+            if root_anchors is not None:
+                anchors = tuple(sorted({str(a).strip() for a in root_anchors if str(a).strip()}))
+            elif store is not None and rec.support_sb_ids:
+                g_cache = _build_predecessor_graph(store)
+                anchors = tuple(
+                    sorted({canonical_lineage_root(sid, store, _graph_cache=g_cache) for sid in rec.support_sb_ids})
+                )
+            else:
+                anchors = rec.support_sb_ids
+            inspiration_store.record_rejection(
+                RejectedInspiration(
+                    pair_sig=rec.pair_sig, trigger_kind=rec.trigger_kind,
+                    root_anchors=anchors, dismissed_material_id=rec.material_id,
+                    reason=reason.strip() or "user_dismissed_relation",
+                    rejected_at=_iso_utc(_utc_now(now)),
                 )
             )
-        else:
-            anchors = rec.support_sb_ids
-        inspiration_store.record_rejection(
-            RejectedInspiration(
-                pair_sig=rec.pair_sig,
-                trigger_kind=rec.trigger_kind,
-                root_anchors=anchors,
-                dismissed_material_id=rec.material_id,
-                reason=reason.strip() or "user_dismissed_relation",
-                rejected_at=_iso_utc(_utc_now(now)),
-            )
-        )
-        rejected_recorded = True
+            rejected_recorded = True
 
     return {
         "found": True,
@@ -726,6 +716,7 @@ def settle_inspiration_feedback(
         "status": target_status,
         "dismissed": target_status == "DISMISSED",
         "rejected_recorded": rejected_recorded,
+        "derivation_rejection_id": derivation_rejection_id,
     }
 
 
@@ -1171,13 +1162,13 @@ def _build_interpreter_prompt(
         "你是慢路径主动灵感解释器。请基于以下通过四道硬门禁的结构候选，为每条候选判断是否有足够信息量生成可证伪、非空洞的主动探讨提示。",
         "",
         "## 严格输出规范（宁缺毋滥）",
-        "1. 若候选仅为泛泛的常规流程或缺乏具体可核查抓手，必须判 `REJECT`。",
+        "1. 若候选仅为泛泛的常规流程或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）。",
         "2. `PREFIX_HAZARD_CHECK`：基于历史段 `O_hist / T_hist` 针对当前前沿 `P_cur -> R_cur` 写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
         "3. `CROSS_DOMAIN_BRIDGE`：简明点出跨项目结构同构或延迟根因合龙点，给出 1 句探讨性对照核查。",
         "4. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
         "5. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
         "",
-        '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"REJECT","content":"...","reason":"1句依据"}]`',
+        '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"UNKNOWN"|"REJECT","content":"...","reason":"1句依据"}]`',
         "",
         "## 候选包",
     ]
@@ -1516,6 +1507,7 @@ def discover_sleep_inspirations(
     llm_calls = 0
     llm_accepted = 0
     llm_rejected = 0
+    llm_unknown = 0
     egress_scrub_leaks = 0
     tombstone_refs = 0
     stale_support_dropped = 0
@@ -1566,7 +1558,7 @@ def discover_sleep_inspirations(
             batch_items = []
 
         def _commit_interpreted_batch() -> None:
-            nonlocal llm_accepted, llm_rejected, tombstone_refs, stale_support_dropped
+            nonlocal llm_accepted, llm_rejected, llm_unknown, tombstone_refs, stale_support_dropped
             nonlocal omitted_candidates
             commit_store = live_store_fn() if live_store_fn is not None else store
             live_rejected_sigs = (
@@ -1586,6 +1578,10 @@ def discover_sleep_inspirations(
                 verdict_info = parsed_by_cid[cid]
                 verdict = verdict_info["verdict"]
                 raw_content = verdict_info["content"]
+                if verdict == "UNKNOWN":
+                    # LCE F12 Semantic UNKNOWN: pattern observed, insufficient certainty -> skip without blacklisting
+                    llm_unknown += 1
+                    continue
                 if verdict != "ACCEPT" or not raw_content:
                     llm_rejected += 1
                     inspiration_store.record_rejection(
@@ -1639,9 +1635,12 @@ def discover_sleep_inspirations(
                     continue
 
                 clean_content = sanitize_inspiration_content(raw_content)
-                mat_id = "insp_" + hashlib.sha256(
-                    f"{gate.pair_sig}:{now_iso}".encode()
-                ).hexdigest()[:12]
+                if inspiration_store.is_derivation_rejected(
+                    cand.trigger_kind, clean_content, cand.support_sb_ids
+                ):
+                    blocked_counts["H4"] += 1
+                    continue
+                mat_id = "insp_" + hashlib.sha256(f"{gate.pair_sig}:{now_iso}".encode()).hexdigest()[:12]
                 rec = InspirationRecord(
                     material_id=mat_id,
                     pair_sig=gate.pair_sig,
@@ -1696,6 +1695,7 @@ def discover_sleep_inspirations(
             "skipped_no_llm": skipped_no_llm,
             "llm_calls": llm_calls,
             "llm_accepted": llm_accepted,
+            "llm_unknown": llm_unknown,
             "llm_rejected": llm_rejected,
             "omitted_candidates": omitted_candidates,
             "stale_support_dropped": stale_support_dropped,
