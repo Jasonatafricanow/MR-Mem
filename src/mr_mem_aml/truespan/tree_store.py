@@ -582,9 +582,7 @@ class SQLiteProjectTreeStore:
     def prune_stale_sops(self, live_sb_ids: AbstractSet[str]) -> int:
         """Remove persisted `project_tree_sops` rows whose support SBs are no longer live/active."""
         with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT sop_id, support_sb_ids_json FROM project_tree_sops;"
-            ).fetchall()
+            rows = conn.execute("SELECT sop_id, support_sb_ids_json FROM project_tree_sops;").fetchall()
             stale_ids = [
                 str(r["sop_id"])
                 for r in rows
@@ -593,92 +591,129 @@ class SQLiteProjectTreeStore:
             ]
             if not stale_ids:
                 return 0
-            conn.executemany(
-                "DELETE FROM project_tree_sops WHERE sop_id = ?;",
-                [(sid,) for sid in stale_ids],
-            )
+            conn.executemany("DELETE FROM project_tree_sops WHERE sop_id = ?;", [(s,) for s in stale_ids])
             return len(stale_ids)
 
     def load_sops(
         self, *, stable_key: str | None = None, as_of: str | None = None
     ) -> list[ModuleSOP]:
+        if stable_key is not None:
+            sql = "SELECT * FROM project_tree_sops WHERE stable_key = ? ORDER BY sop_id ASC;"
+            args: tuple[str, ...] = (stable_key,)
+        else:
+            sql, args = "SELECT * FROM project_tree_sops ORDER BY sop_id ASC;", ()
         conn = self._connect()
         try:
-            if stable_key is not None:
-                rows = conn.execute(
-                    "SELECT * FROM project_tree_sops WHERE stable_key = ? ORDER BY sop_id ASC;",
-                    (stable_key,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM project_tree_sops ORDER BY sop_id ASC;").fetchall()
-            out = [ModuleSOP.from_row(r) for r in rows]
+            out = [ModuleSOP.from_row(r) for r in conn.execute(sql, args).fetchall()]
         finally:
             conn.close()
         as_of_ep = parse_epoch(as_of)
         if as_of_ep is None:
             return out
-        return [s for s in out if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6]
+        return [
+            s for s in out
+            if not s.known_at or (parse_epoch(s.known_at) or 0.0) <= as_of_ep + 1e-6
+        ]
+
+
+def fetch_guardrail_rows_readonly(
+    db_path: str | Path, sb_ids: Sequence[str]
+) -> tuple[list[ModuleSOP], list[dict[str, Any]]]:
+    """Strictly read-only SQLite fetch of SOPs and raw scars bound to `sb_ids` (0 DDL)."""
+    clean_ids = [str(g) for g in sb_ids if str(g)]
+    from .metabolism_store import open_readonly_sqlite
+
+    conn = open_readonly_sqlite(db_path) if clean_ids else None
+    if conn is None:
+        return [], []
+    try:
+        q_tbl = (
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('project_tree_bindings','project_tree_nodes','project_tree_sops');"
+        )
+        tbls = {str(r["name"]) for r in conn.execute(q_tbl).fetchall()}
+        if "project_tree_bindings" not in tbls:
+            return [], []
+        qm = ",".join("?" for _ in clean_ids)
+        b_sql = (
+            "SELECT DISTINCT stable_key, parent_key FROM project_tree_bindings "
+            f"WHERE sb_global_id IN ({qm});"
+        )
+        b_rows = conn.execute(b_sql, clean_ids).fetchall()
+        keys = sorted(
+            {k for r in b_rows for k in (str(r["stable_key"] or ""), str(r["parent_key"] or "")) if k}
+        )
+        if not keys:
+            return [], []
+        km = ",".join("?" for _ in keys)
+        s_sql = (
+            f"SELECT * FROM project_tree_sops WHERE stable_key IN ({km}) "
+            "ORDER BY ratchet_candidate DESC, recurrence_count DESC, sop_id ASC;"
+        )
+        s_rows = conn.execute(s_sql, keys).fetchall() if "project_tree_sops" in tbls else []
+        sops = [ModuleSOP.from_row(r) for r in s_rows]
+        n_sql = (
+            f"SELECT scars_json FROM project_tree_nodes "
+            f"WHERE stable_key IN ({km}) ORDER BY stable_key ASC;"
+        )
+        n_rows = conn.execute(n_sql, keys).fetchall() if "project_tree_nodes" in tbls else []
+        scars = [
+            dict(x)
+            for r in n_rows
+            for x in _jloads_list(r["scars_json"])
+            if isinstance(x, Mapping)
+        ]
+        return sops, scars
+    finally:
+        conn.close()
 
 
 def purge_project_tree_tables_in_tx(
-    conn: sqlite3.Connection,
-    *,
-    purged_sb_ids: AbstractSet[str],
-    trimmed_sb_ids: AbstractSet[str],
-    clear_all: bool = False,
+    conn: sqlite3.Connection, *, purged_sb_ids: AbstractSet[str],
+    trimmed_sb_ids: AbstractSet[str], clear_all: bool = False,
 ) -> dict[str, int]:
-    """Cascade-purge ProjectTree derived tables inside `purge_truespan_store()`'s write transaction
-    BEFORE `checkpoint_truncate()` so fine-grained non-VACUUM purges leave zero binary residuals.
-    """
-    existing_tables = {
-        str(r["name"])
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name IN ('project_tree_bindings', 'project_tree_nodes', 'project_tree_sops');"
-        ).fetchall()
-    }
+    """Cascade-purge ProjectTree derived tables inside `purge_truespan_store()` TX."""
+    q_tbl = (
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('project_tree_bindings', 'project_tree_nodes', 'project_tree_sops');"
+    )
+    existing_tables = {str(r["name"]) for r in conn.execute(q_tbl).fetchall()}
     stats = {
-        "purged_tree_bindings": 0,
-        "purged_tree_nodes": 0,
-        "dirtied_tree_nodes": 0,
-        "purged_tree_sops": 0,
+        "purged_tree_bindings": 0, "purged_tree_nodes": 0,
+        "dirtied_tree_nodes": 0, "purged_tree_sops": 0,
     }
     if not existing_tables:
         return stats
 
     if clear_all:
-        if "project_tree_bindings" in existing_tables:
-            stats["purged_tree_bindings"] = conn.execute(
-                "DELETE FROM project_tree_bindings;"
-            ).rowcount
-        if "project_tree_nodes" in existing_tables:
-            stats["purged_tree_nodes"] = conn.execute("DELETE FROM project_tree_nodes;").rowcount
-        if "project_tree_sops" in existing_tables:
-            stats["purged_tree_sops"] = conn.execute("DELETE FROM project_tree_sops;").rowcount
+        for tbl, key in (
+            ("project_tree_bindings", "purged_tree_bindings"),
+            ("project_tree_nodes", "purged_tree_nodes"),
+            ("project_tree_sops", "purged_tree_sops"),
+        ):
+            if tbl in existing_tables:
+                stats[key] = conn.execute(f"DELETE FROM {tbl};").rowcount
         return stats
-
     touched_ids = set(purged_sb_ids) | set(trimmed_sb_ids)
     if not touched_ids:
         return stats
-
     affected_keys: set[str] = set()
     if "project_tree_bindings" in existing_tables:
         t_list = sorted(touched_ids)
         qm = ",".join("?" for _ in t_list)
-        for r in conn.execute(
-            f"SELECT stable_key, parent_key FROM project_tree_bindings WHERE sb_global_id IN ({qm});",
-            t_list,
-        ).fetchall():
+        q_bind = (
+            f"SELECT stable_key, parent_key FROM project_tree_bindings "
+            f"WHERE sb_global_id IN ({qm});"
+        )
+        for r in conn.execute(q_bind, t_list).fetchall():
             affected_keys.add(str(r["stable_key"]))
             if r["parent_key"]:
                 affected_keys.add(str(r["parent_key"]))
         if purged_sb_ids:
             p_list = sorted(purged_sb_ids)
             pqm = ",".join("?" for _ in p_list)
-            stats["purged_tree_bindings"] = conn.execute(
-                f"DELETE FROM project_tree_bindings WHERE sb_global_id IN ({pqm});",
-                p_list,
-            ).rowcount
+            d_bind = f"DELETE FROM project_tree_bindings WHERE sb_global_id IN ({pqm});"
+            stats["purged_tree_bindings"] = conn.execute(d_bind, p_list).rowcount
 
     if "project_tree_nodes" in existing_tables:
         now = utc_now_iso()

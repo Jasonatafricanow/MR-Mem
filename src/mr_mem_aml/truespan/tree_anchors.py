@@ -331,47 +331,39 @@ def extract_event_frame(text: str) -> dict[str, Any]:
     }
 
 
+_FALLBACK_BOILERPLATE_RE = re.compile(
+    r"(?:研发工作推进与实证记录|会话记录与关键要点整理)[：:]?|已归档当前轮次内容摘要|并保留完整原始切片引用"
+    r"|记录当前工作会话关键决策、排查步骤与对应实证片段引用|记录当前日常会话核心事项、偏好变更与对应原文片段引用"
+)
+
+
 def _extract_candidate_anchor_tokens(text: str) -> list[tuple[str, bool]]:
     """Extract `(token, is_structured_symbol)` candidates for high-IDF domain entity anchors."""
+    text = _FALLBACK_BOILERPLATE_RE.sub(" ", text or "").strip()
     if not text:
         return []
-    out: dict[str, bool] = {}
-
-    for sym in _extract_module_identifiers(text):
-        out[sym] = True
-
+    out: dict[str, bool] = {sym: True for sym in _extract_module_identifiers(text)}
     for m in _ASCII_WORD_RE.finditer(text):
         w = m.group(0).strip(".-_").lower()
-        if (
-            len(w) >= 2
-            and w not in _GENERIC_STOPWORDS
-            and w not in _BARE_EXTENSIONS
-            and not w.isdigit()
-        ):
-            is_struct = any(c in w for c in (".", "_", "-", "/")) or (
-                any(c.isalpha() for c in w) and any(c.isdigit() for c in w)
-            )
-            out[w] = out.get(w, False) or is_struct
-
-    # CJK 2-grams, 3-grams, and 4-grams filtered for grammatical/glue boundary characters
+        if len(w) < 2 or w in _GENERIC_STOPWORDS or w in _BARE_EXTENSIONS or w.isdigit():
+            continue
+        has_sep = any(c in w for c in (".", "_", "-", "/"))
+        is_alnum = any(c.isalpha() for c in w) and any(c.isdigit() for c in w)
+        out[w] = out.get(w, False) or has_sep or is_alnum
     for m in _CJK_RUN_RE.finditer(text):
         run = m.group(0)
-        rlen = len(run)
         for span_len in (2, 3, 4):
-            if rlen < span_len:
-                continue
-            for i in range(rlen - span_len + 1):
+            for i in range(max(0, len(run) - span_len + 1)):
                 ng = run[i : i + span_len]
-                if (
-                    ng not in _GENERIC_STOPWORDS
-                    and ng[0] not in _CJK_BOUNDARY_PARTICLES
-                    and ng[-1] not in _CJK_BOUNDARY_PARTICLES
+                if ng in _GENERIC_STOPWORDS or ng[0] in _CJK_BOUNDARY_PARTICLES:
+                    continue
+                if ng[-1] in _CJK_BOUNDARY_PARTICLES:
+                    continue
+                if span_len >= 3 and (
+                    ng[0] in _CJK_EDGE_GLUE_CHARS or ng[-1] in _CJK_EDGE_GLUE_CHARS
                 ):
-                    if span_len >= 3 and (
-                        ng[0] in _CJK_EDGE_GLUE_CHARS or ng[-1] in _CJK_EDGE_GLUE_CHARS
-                    ):
-                        continue
-                    out.setdefault(ng, False)
+                    continue
+                out.setdefault(ng, False)
     return list(out.items())
 
 
