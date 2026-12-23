@@ -284,9 +284,15 @@ def _collect_active_frontier_items(
     as_of: str | None,
 ) -> dict[str, tuple[CognitionBaseline | None, CognitionDraft | None, str, tuple[str, ...]]]:
     items: dict[str, tuple[CognitionBaseline | None, CognitionDraft | None, str, tuple[str, ...]]] = {}
+    eff_by_lid = cognition_store.load_all_effective_baselines(
+        as_of=as_of, forbidden_sb_ids=sealed_or_forgotten
+    )
+    open_drafts: dict[str, CognitionDraft] = {}
+    for dr in cognition_store.list_drafts(status="OPEN"):
+        open_drafts.setdefault(dr.lineage_id, dr)
     for lid in cognition_store.list_lineages():
-        eff = cognition_store.get_effective_baseline(lid, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten)
-        draft = cognition_store.find_open_draft(lid)
+        eff = eff_by_lid.get(lid)
+        draft = open_drafts.get(lid)
         fallback = cognition_store.get_head(lid) if (eff is None and draft is None) else None
         if fallback is not None and any(g in sealed_or_forgotten for g in fallback.supporting_sb_ids):
             fallback = None
@@ -311,12 +317,12 @@ def _collect_active_frontier_items(
             or (fallback.stable_key if fallback else "")
         )
         items[lid] = (eff, draft, sk, sup)
-    for dr in cognition_store.list_drafts(status="OPEN"):
-        if dr.lineage_id in items:
+    for lid, dr in open_drafts.items():
+        if lid in items:
             continue
         sup = tuple(g for g in dr.supporting_sb_ids if g in eligible_ids)
         if sup:
-            items[dr.lineage_id] = (None, dr, dr.stable_key, sup)
+            items[lid] = (None, dr, dr.stable_key, sup)
     return items
 
 
@@ -662,6 +668,20 @@ def build_deterministic_cognition_proposal(
 # ---------------------------------------------------------------------------
 
 
+def _max_support_known_at(sb_ids: Sequence[str], store: TrueSpanStore, fallback: str) -> str:
+    """Bitemporal invariant (matching stretch.py): derived cognition is known at max support timestamp."""
+    best_ts = ""
+    best_ep = -1.0
+    for gid in sb_ids:
+        blk = store.block_by_id.get(gid)
+        if blk is None or not blk.timestamp:
+            continue
+        ep = parse_epoch(blk.timestamp)
+        if ep is not None and ep > best_ep:
+            best_ep, best_ts = ep, blk.timestamp
+    return best_ts or fallback
+
+
 def evaluate_and_commit_proposal(
     *,
     cand: CognitionCompileCandidate,
@@ -697,7 +717,9 @@ def evaluate_and_commit_proposal(
     ):
         return {"outcome": "SUPPRESSED_BY_REJECTION", "promoted": False, "reason": "active_rejection"}
 
-    eff_known = str(known_at or "").strip() or utc_now_iso()
+    eff_known = str(known_at or "").strip() or _max_support_known_at(
+        proposal.supporting_sb_ids, store, utc_now_iso()
+    )
     q_sup_id = compute_qualifying_support_identity(
         cand.lineage_id, cand.support_kind, proposal.supporting_sb_ids, store
     )
@@ -847,7 +869,8 @@ def run_sleep_cognition_compilation(
         forest=forest, precomputed_sb_vecs=pre_vecs, as_of=as_of,
         allowed_sb_ids=allowed_sb_ids, force_scan=force_scan,
     )
-    eff_known = str(as_of or now or "").strip() or utc_now_iso()
+    explicit_known = str(as_of or now or "").strip() or None
+    wm_now = explicit_known or utc_now_iso()
     proposals: list[tuple[CognitionCompileCandidate, ParsedCognitionProposal, dict[str, object]]] = []
     for cand in cands:
         if eff_llm is not None:
@@ -869,7 +892,7 @@ def run_sleep_cognition_compilation(
         for cand, prop, trace in proposals:
             res = evaluate_and_commit_proposal(
                 cand=cand, proposal=prop, store=live_store, cognition_store=cog_store,
-                known_at=eff_known, model_trace=trace,
+                known_at=explicit_known, model_trace=trace,
             )
             if res.get("promoted"):
                 promoted += 1
@@ -881,7 +904,7 @@ def run_sleep_cognition_compilation(
             elif res.get("outcome") in ("UNKNOWN", "NO_CHANGE"):
                 unknown_cnt += 1
         if allowed_sb_ids is None and as_of is None:
-            cog_store.set_cognition_watermark_sb_ids(active_ids, now=eff_known)
+            cog_store.set_cognition_watermark_sb_ids(active_ids, now=wm_now)
 
     return {
         "candidates": len(cands),
@@ -973,7 +996,8 @@ def commit_cognition_sleep_batch(
 ) -> dict[str, Any]:
     """Commit agent-curated `cognition_baselines` batch inside `POST /v1/memory/sleep/commit`."""
     cand_by_tid: Mapping[str, CognitionCompileCandidate] = job["cand_by_tid"]
-    eff_known = str(job.get("as_of_clean") or job.get("now_iso") or "").strip() or utc_now_iso()
+    explicit_known = str(job.get("as_of_clean") or "").strip() or None
+    wm_now = explicit_known or str(job.get("now_iso") or "").strip() or utc_now_iso()
     cog_store = service.get_cognition_store()
     promoted, staged, suppressed, unknown_cnt, omitted = 0, 0, 0, 0, 0
     baseline_ids: list[str] = []
@@ -987,7 +1011,7 @@ def commit_cognition_sleep_batch(
             prop = parse_cognition_compile_response(result_map[tid], cand)
             res = evaluate_and_commit_proposal(
                 cand=cand, proposal=prop, store=live_store, cognition_store=cog_store,
-                known_at=eff_known, model_trace={"provider": "sleep_agent"},
+                known_at=explicit_known, model_trace={"provider": "sleep_agent"},
             )
             if res.get("promoted"):
                 promoted += 1
@@ -999,7 +1023,7 @@ def commit_cognition_sleep_batch(
             else:
                 unknown_cnt += 1
         if job.get("all_exhausted") and not job.get("is_filtered") and not job.get("as_of_clean"):
-            cog_store.set_cognition_watermark_sb_ids(job.get("active_ids") or (), now=eff_known)
+            cog_store.set_cognition_watermark_sb_ids(job.get("active_ids") or (), now=wm_now)
 
     return {
         "ok": True,

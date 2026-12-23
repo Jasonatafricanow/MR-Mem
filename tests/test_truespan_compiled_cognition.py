@@ -799,6 +799,17 @@ def test_tree_mount_fusion_and_universal_sop_stretch_link_retraction(tmp_path: P
                 occurred_end="2026-10-03T10:00:00Z",
                 known_at="2026-10-03T10:00:00Z",
             ),
+            Stretch(
+                stretch_id="S3",
+                stretch_sha256="sha_s3",
+                session_ids=("W2",),
+                head_sb_id=n2,
+                tail_sb_id=n2,
+                member_sb_ids=(n2,),
+                occurred_start="2026-10-02T10:00:00Z",
+                occurred_end="2026-10-02T10:00:00Z",
+                known_at="2026-10-02T10:00:00Z",
+            ),
         ]
     )
     st_repo.upsert_stretch_links(
@@ -811,7 +822,16 @@ def test_tree_mount_fusion_and_universal_sop_stretch_link_retraction(tmp_path: P
                 confidence=0.9,
                 rationale="Shared validation bypass pattern",
                 derived_known_at="2026-10-04T10:00:00Z",
-            )
+            ),
+            StretchLink(
+                link_id="SL_auth_2",
+                stretch_a_id="S2",
+                stretch_b_id="S3",
+                link_kind="SURFACE2_ANALOGY",
+                confidence=0.85,
+                rationale="Secondary token invariant bridge",
+                derived_known_at="2026-10-04T10:00:00Z",
+            ),
         ]
     )
 
@@ -828,7 +848,7 @@ def test_tree_mount_fusion_and_universal_sop_stretch_link_retraction(tmp_path: P
         for a in mount1["repo_guardrails_and_analogies"]["cross_tree_analogies"]
     )
 
-    # Retract ModuleSOP & StretchLink -> suppressed in tree_mount, underlying SBs & scars intact
+    # Retract ModuleSOP & 1 of 2 StretchLinks -> must invalidate cached forest immediately
     ret_sop = svc.retract_derivation(
         {
             "artifact_kind": "module_sop",
@@ -843,6 +863,10 @@ def test_tree_mount_fusion_and_universal_sop_stretch_link_retraction(tmp_path: P
     assert not any(s["sop_id"] == "SOP_auth_exp" for s in mount2["module_guardrails"]["sops"])
     assert not any(
         a["link_id"] == "SL_auth_1"
+        for a in mount2["repo_guardrails_and_analogies"]["cross_tree_analogies"]
+    )
+    assert any(
+        a["link_id"] == "SL_auth_2"
         for a in mount2["repo_guardrails_and_analogies"]["cross_tree_analogies"]
     )
     assert len(mount2["module_guardrails"]["scars"]) >= 1
@@ -1042,3 +1066,86 @@ def test_purge_zero_disk_residual_and_http_cognition_endpoints(tmp_path: Path) -
         server.server_close()
         pool.close()
         audit.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Batch Effective Baseline Parity & Historical `known_at` Bitemporal Safety
+# ---------------------------------------------------------------------------
+
+
+def test_batch_effective_baselines_and_historical_known_at_bitemporal_isolation(
+    tmp_path: Path,
+) -> None:
+    svc = _make_service(tmp_path, compile_profile="work")
+    try:
+        r1 = _add_msg(
+            svc,
+            session_id="H1",
+            scope="work:hist_repo",
+            text="In hist_repo/pipeline.py we pinned ingestion batch size to 64.",
+            timestamp="2026-06-10T10:00:00Z",
+        )
+        r2 = _add_msg(
+            svc,
+            session_id="H2",
+            scope="work:hist_repo",
+            text="Second audit of hist_repo/pipeline.py confirmed batch size 64 prevents OOM.",
+            timestamp="2026-06-15T10:00:00Z",
+        )
+        n1, n2 = r1["touched_ids"][0], r2["touched_ids"][0]
+        s1 = svc.sleep(
+            {
+                "discover_inspirations": False,
+                "compile_cognition": True,
+                "offline_cognition_deterministic": True,
+            }
+        )
+        assert s1["cognition_report"]["promoted"] >= 1
+        cog_store = svc.get_cognition_store()
+        all_eff = cog_store.load_all_effective_baselines()
+        assert len(all_eff) >= 1
+        lid = next(iter(all_eff))
+        b1 = all_eff[lid]
+        # Offline sleep over historical corpus anchors known_at to max support timestamp
+        assert b1.known_at == "2026-06-15T10:00:00Z"
+
+        # Historical as_of replay sees B1 on 2026-06-20, but hides it before 2026-06-15
+        hist_hit = cog_store.load_all_effective_baselines(as_of="2026-06-20T00:00:00Z")
+        hist_pre = cog_store.load_all_effective_baselines(as_of="2026-06-12T00:00:00Z")
+        assert lid in hist_hit and hist_hit[lid].baseline_id == b1.baseline_id
+        assert lid not in hist_pre
+
+        # Add a later revision B2 and verify parity between batch load & single-lineage rollback
+        b2 = svc.commit_cognition(
+            {
+                "lineage_id": lid,
+                "content": "Pipeline batch size bumped to 128 after GPU upgrade.",
+                "supporting_sb_ids": [n1, n2],
+                "known_at": "2026-07-05T10:00:00Z",
+            }
+        )
+        assert b2["promoted"] is True and b2["revision_number"] == 2
+        assert (
+            cog_store.load_all_effective_baselines(as_of="2026-06-20T00:00:00Z")[lid].baseline_id
+            == b1.baseline_id
+        )
+        assert (
+            cog_store.load_all_effective_baselines(as_of="2026-07-10T00:00:00Z")[lid].baseline_id
+            == b2["baseline_id"]
+        )
+        assert cog_store.load_all_effective_baselines(forbidden_sb_ids={n2}) == {}
+
+        # Retract B2 -> batch loader rolls back to B1 identically to get_effective_baseline()
+        svc.retract_derivation(
+            {
+                "artifact_kind": "cognition_baseline",
+                "artifact_id": b2["baseline_id"],
+                "reason": "test batch rollback parity",
+            }
+        )
+        eff_batch = cog_store.load_all_effective_baselines()
+        eff_single = cog_store.get_effective_baseline(lid)
+        assert eff_single is not None
+        assert eff_batch[lid].baseline_id == eff_single.baseline_id == b1.baseline_id
+    finally:
+        svc.close()

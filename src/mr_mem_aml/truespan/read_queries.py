@@ -494,7 +494,10 @@ def build_macro_overview_locked(
                 "bridge_link_ids": list(node.bridge_link_ids),
                 "contract_count": len(node.contracts), "scar_count": len(node.scars),
             })
-        cross_analogies_out = [dict(a) for a in forest.cross_tree_analogies[:8]]
+        kept_lk_ids = {lk.link_id for lk in stored_links}
+        cross_analogies_out = [
+            dict(a) for a in forest.cross_tree_analogies if str(a.get("link_id") or "") in kept_lk_ids
+        ][:8]
         if svc.sqlite_path.exists():
             from mr_mem_aml.truespan.cognition_readout import filter_rejected_sops
 

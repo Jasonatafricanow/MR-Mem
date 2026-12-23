@@ -33,6 +33,7 @@ from .cognition_store import (
     VALID_REJECTION_SCOPES,
     CognitionBaseline,
     SQLiteCognitionStore,
+    compute_cognition_content_hash,
     compute_sb_support_signature,
     normalize_sb_ids,
 )
@@ -68,26 +69,34 @@ def resolve_readout_mode(payload: Mapping[str, Any]) -> str:
     return mode
 
 
-def _get_cached_baseline_vec(
-    svc: Any, baseline: CognitionBaseline
-) -> np.ndarray | None:
+def _get_cached_baseline_vecs(
+    svc: Any, baselines: Sequence[CognitionBaseline]
+) -> dict[str, np.ndarray]:
     cache: dict[tuple[str, str], np.ndarray] | None = getattr(svc, "_cognition_vec_cache", None)
     if cache is None:
         cache = {}
         svc._cognition_vec_cache = cache
-    key = (baseline.baseline_id, baseline.content_hash)
-    vec = cache.get(key)
-    if vec is None:
-        arr = svc.encode_fn([baseline.content])
-        if len(arr) == 0:
-            return None
-        v = np.asarray(arr[0], dtype=np.float32)
-        norm = float(np.linalg.norm(v))
-        vec = (v / norm) if norm > 1e-8 else v
-        if len(cache) >= 512:
+    out: dict[str, np.ndarray] = {}
+    missing: list[CognitionBaseline] = []
+    for b in baselines:
+        vec = cache.get((b.baseline_id, b.content_hash))
+        if vec is not None:
+            out[b.baseline_id] = vec
+        else:
+            missing.append(b)
+    if missing:
+        arr = svc.encode_fn([b.content for b in missing])
+        if len(cache) + len(missing) > 4096:
             cache.clear()
-        cache[key] = vec
-    return vec
+        for idx, b in enumerate(missing):
+            if idx >= len(arr):
+                break
+            v = np.asarray(arr[idx], dtype=np.float32)
+            norm = float(np.linalg.norm(v))
+            vec = (v / norm) if norm > 1e-8 else v
+            cache[(b.baseline_id, b.content_hash)] = vec
+            out[b.baseline_id] = vec
+    return out
 
 
 def _sealed_or_forgotten_sb_ids(store: Any) -> set[str]:
@@ -182,13 +191,11 @@ def _earlier_revisions_for_lineage(
 
 def _score_compiled_candidates(
     svc: Any,
-    cog_store: SQLiteCognitionStore,
-    lineages: Sequence[str],
+    effective_baselines: Sequence[CognitionBaseline],
     *,
     query: str,
     rank_of_sb: Mapping[str, int],
     z_of_sb: Mapping[str, float],
-    as_of_raw: str | None,
     scope_index: Mapping[str, Mapping[str, Any]] | None,
     req_scope: str | None,
     explicit_user_id: str | None,
@@ -196,32 +203,36 @@ def _score_compiled_candidates(
     sealed_or_forgotten: AbstractSet[str],
 ) -> list[tuple[int, int, float, float, CognitionBaseline, bool, list[str], str]]:
     store = svc.runtime.store
+    visible: list[tuple[CognitionBaseline, bool, list[str]]] = []
+    for eff in effective_baselines:
+        vis, ev_complete, stale_sbs = _baseline_passes_scope_and_forget(
+            eff, store=store, scope_index=scope_index, req_scope=req_scope,
+            explicit_user_id=explicit_user_id, enforce_user=enforce_user,
+            sealed_or_forgotten=sealed_or_forgotten,
+        )
+        if vis:
+            visible.append((eff, ev_complete, stale_sbs))
+    if not visible:
+        return []
+
     q_vec: np.ndarray | None = None
+    b_vecs: dict[str, np.ndarray] = {}
     if query.strip():
         q_arr = svc.encode_fn([query.strip()])
         if len(q_arr) > 0:
             qv = np.asarray(q_arr[0], dtype=np.float32)
             qn = float(np.linalg.norm(qv))
             q_vec = (qv / qn) if qn > 1e-8 else qv
+            b_vecs = _get_cached_baseline_vecs(svc, [eff for eff, _, _ in visible])
 
     scored: list[tuple[int, int, float, float, CognitionBaseline, bool, list[str], str]] = []
-    for lid in lineages:
-        eff = cog_store.get_effective_baseline(lid, as_of=as_of_raw, forbidden_sb_ids=sealed_or_forgotten)
-        if eff is None:
-            continue
-        vis, ev_complete, stale_sbs = _baseline_passes_scope_and_forget(
-            eff, store=store, scope_index=scope_index, req_scope=req_scope,
-            explicit_user_id=explicit_user_id, enforce_user=enforce_user,
-            sealed_or_forgotten=sealed_or_forgotten,
-        )
-        if not vis:
-            continue
+    for eff, ev_complete, stale_sbs in visible:
         best_rank = min((rank_of_sb[g] for g in eff.supporting_sb_ids if g in rank_of_sb), default=10**9)
         best_z = max((z_of_sb[g] for g in eff.supporting_sb_ids if g in z_of_sb), default=0.0)
         by_support = best_rank <= _SUPPORT_RANK_WINDOW
         sem_cos = 0.0
         if q_vec is not None:
-            b_vec = _get_cached_baseline_vec(svc, eff)
+            b_vec = b_vecs.get(eff.baseline_id)
             if b_vec is not None and b_vec.shape == q_vec.shape:
                 sem_cos = float(np.dot(q_vec, b_vec))
         by_semantic = q_vec is not None and sem_cos >= _MIN_SEMANTIC_COS
@@ -272,14 +283,16 @@ def select_compiled_cognition_locked(
     """Dual-route Compiled-First Readout selection + covered-SB span compression."""
     if compiled_limit <= 0 or not svc.sqlite_path.exists():
         return [], spans_out
-    cog_store = svc.get_cognition_store()
-    lineages = cog_store.list_lineages()
-    if not lineages:
-        return [], spans_out
-
     store = svc.runtime.store
     as_of_ep = parse_epoch(as_of_raw)
     sealed_or_forgotten = _sealed_or_forgotten_sb_ids(store)
+    cog_store = svc.get_cognition_store()
+    eff_by_lid = cog_store.load_all_effective_baselines(
+        as_of=as_of_raw, forbidden_sb_ids=sealed_or_forgotten
+    )
+    if not eff_by_lid:
+        return [], spans_out
+
     redact_base = build_forgets_text_redactor(store)
     redact = (lambda t: scrub_abstract_only_text(redact_base(t))) if is_abstract_only else redact_base
 
@@ -287,8 +300,8 @@ def select_compiled_cognition_locked(
     rank_of_sb = {str(s["global_id"]): pos for pos, (_, s) in enumerate(ranked, start=1)}
     z_of_sb = {str(s["global_id"]): float(s.get("z_score") or 0.0) for _, s in ranked}
     scored = _score_compiled_candidates(
-        svc, cog_store, lineages, query=query, rank_of_sb=rank_of_sb, z_of_sb=z_of_sb,
-        as_of_raw=as_of_raw, scope_index=scope_index, req_scope=req_scope,
+        svc, list(eff_by_lid.values()), query=query, rank_of_sb=rank_of_sb, z_of_sb=z_of_sb,
+        scope_index=scope_index, req_scope=req_scope,
         explicit_user_id=explicit_user_id, enforce_user=enforce_user,
         sealed_or_forgotten=sealed_or_forgotten,
     )
@@ -395,15 +408,21 @@ def filter_rejected_sops(
     if not sops or not svc.sqlite_path.exists():
         return list(sops)
     cog_store = svc.get_cognition_store()
+    rejs = cog_store.list_rejections(artifact_kind="module_sop")
+    if not rejs:
+        return list(sops)
+    rejs_by_key: dict[str, list[Any]] = {}
+    for r in rejs:
+        rejs_by_key.setdefault(r.lineage_key, []).append(r)
+    as_of_ep = parse_epoch(as_of)
     out: list[Any] = []
     for sop in sops:
-        content = f"{sop.anti_pattern} -> {sop.required_guard}"
-        if cog_store.is_rejected(
-            artifact_kind="module_sop",
-            lineage_key=sop.sop_sha256,
-            content=content,
-            source_sb_ids=sop.support_sb_ids,
-            as_of=as_of,
+        key_rejs = rejs_by_key.get(sop.sop_sha256)
+        if key_rejs and cog_store._matches_any_rejection(
+            key_rejs,
+            content_hash=compute_cognition_content_hash(f"{sop.anti_pattern} -> {sop.required_guard}"),
+            support_sig=compute_sb_support_signature(sop.support_sb_ids),
+            as_of_ep=as_of_ep,
         ):
             continue
         out.append(sop)
@@ -421,21 +440,29 @@ def filter_rejected_stretch_links(
     if not links or not svc.sqlite_path.exists():
         return list(links)
     cog_store = svc.get_cognition_store()
+    rejs = cog_store.list_rejections(artifact_kind="stretch_link")
+    if not rejs:
+        return list(links)
+    rejs_by_key: dict[str, list[Any]] = {}
+    for r in rejs:
+        rejs_by_key.setdefault(r.lineage_key, []).append(r)
+    as_of_ep = parse_epoch(as_of)
     out: list[Any] = []
     for lk in links:
-        sa = stretches_by_id.get(lk.stretch_a_id)
-        sb = stretches_by_id.get(lk.stretch_b_id)
-        sup = normalize_sb_ids(
-            (*(sa.member_sb_ids if sa is not None else ()), *(sb.member_sb_ids if sb is not None else ()))
-        )
-        if cog_store.is_rejected(
-            artifact_kind="stretch_link",
-            lineage_key=lk.link_id,
-            content=lk.rationale or lk.link_id,
-            source_sb_ids=sup or (lk.link_id,),
-            as_of=as_of,
-        ):
-            continue
+        key_rejs = rejs_by_key.get(lk.link_id)
+        if key_rejs:
+            sa = stretches_by_id.get(lk.stretch_a_id)
+            sb = stretches_by_id.get(lk.stretch_b_id)
+            sup = normalize_sb_ids(
+                (*(sa.member_sb_ids if sa is not None else ()), *(sb.member_sb_ids if sb is not None else ()))
+            )
+            if cog_store._matches_any_rejection(
+                key_rejs,
+                content_hash=compute_cognition_content_hash(lk.rationale or lk.link_id),
+                support_sig=compute_sb_support_signature(sup or (lk.link_id,)),
+                as_of_ep=as_of_ep,
+            ):
+                continue
         out.append(lk)
     return out
 
@@ -460,10 +487,9 @@ def enrich_tree_mount_with_cognition(
     redact = (lambda t: scrub_abstract_only_text(redact_base(t))) if disallow_raw_spans else redact_base
 
     compiled_items: list[dict[str, Any]] = []
-    for lid in cog_store.list_lineages():
-        eff = cog_store.get_effective_baseline(lid, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten)
-        if eff is None:
-            continue
+    for eff in cog_store.load_all_effective_baselines(
+        as_of=as_of, forbidden_sb_ids=sealed_or_forgotten
+    ).values():
         matches_node = (
             (target_stable_key and eff.stable_key == target_stable_key)
             or (bool(visible_sb_ids) and set(eff.supporting_sb_ids) <= visible_sb_ids)
@@ -633,6 +659,8 @@ def execute_retract_derivation(
                 lineage_key, forbidden_sb_ids=_sealed_or_forgotten_sb_ids(svc.runtime.store)
             )
             rolled_back = eff_after.to_dict() if eff_after is not None else None
+        elif kind == "stretch_link" and isinstance(getattr(svc, "_tree_forest_cache", None), dict):
+            svc._tree_forest_cache.clear()
         return {"ok": True, "retracted": True, "rejection": rej.to_dict(), "effective_baseline_after": rolled_back}
 
 
@@ -660,6 +688,8 @@ def execute_reopen_derivation(
                 rej.lineage_key, forbidden_sb_ids=_sealed_or_forgotten_sb_ids(svc.runtime.store)
             )
             restored = eff.to_dict() if eff is not None else None
+        elif rej.artifact_kind == "stretch_link" and isinstance(getattr(svc, "_tree_forest_cache", None), dict):
+            svc._tree_forest_cache.clear()
         return {
             "ok": True,
             "reopened": True,
@@ -695,39 +725,45 @@ def execute_cognition_history(
         redact_base = build_forgets_text_redactor(store)
         redact = (lambda t: scrub_abstract_only_text(redact_base(t))) if is_abstract else redact_base
 
-        target_lineages = [lineage_id] if lineage_id else cog_store.list_lineages()
+        eff_map = (
+            {
+                lineage_id: eff_one
+            }
+            if lineage_id
+            and (eff_one := cog_store.get_effective_baseline(lineage_id, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten))
+            is not None
+            else ({} if lineage_id else cog_store.load_all_effective_baselines(as_of=as_of, forbidden_sb_ids=sealed_or_forgotten))
+        )
         effective_out: list[dict[str, Any]] = []
         histories_out: dict[str, list[dict[str, Any]]] = {}
-        for lid in target_lineages:
-            eff = cog_store.get_effective_baseline(lid, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten)
-            if eff is not None:
-                vis, ev_ok, stale_sbs = _baseline_passes_scope_and_forget(
-                    eff, store=store, scope_index=s_idx, req_scope=req_scope,
+        for eff in eff_map.values():
+            vis, ev_ok, stale_sbs = _baseline_passes_scope_and_forget(
+                eff, store=store, scope_index=s_idx, req_scope=req_scope,
+                explicit_user_id=explicit_uid, enforce_user=enforce_user,
+                sealed_or_forgotten=sealed_or_forgotten,
+            )
+            if vis:
+                d = eff.to_dict()
+                d["content"] = redact(d["content"])
+                d["applicability"] = redact(d["applicability"]) if d["applicability"] else ""
+                d["unresolved"] = redact(d["unresolved"]) if d["unresolved"] else ""
+                d["evidence_complete"] = ev_ok
+                if stale_sbs:
+                    d["stale_support_sb_ids"] = stale_sbs
+                effective_out.append(d)
+        if lineage_id:
+            hist_items: list[dict[str, Any]] = []
+            for rev in cog_store.get_history(lineage_id):
+                vis_r, _, _ = _baseline_passes_scope_and_forget(
+                    rev, store=store, scope_index=s_idx, req_scope=req_scope,
                     explicit_user_id=explicit_uid, enforce_user=enforce_user,
                     sealed_or_forgotten=sealed_or_forgotten,
                 )
-                if vis:
-                    d = eff.to_dict()
-                    d["content"] = redact(d["content"])
-                    d["applicability"] = redact(d["applicability"]) if d["applicability"] else ""
-                    d["unresolved"] = redact(d["unresolved"]) if d["unresolved"] else ""
-                    d["evidence_complete"] = ev_ok
-                    if stale_sbs:
-                        d["stale_support_sb_ids"] = stale_sbs
-                    effective_out.append(d)
-            if lineage_id:
-                hist_items: list[dict[str, Any]] = []
-                for rev in cog_store.get_history(lid):
-                    vis_r, _, _ = _baseline_passes_scope_and_forget(
-                        rev, store=store, scope_index=s_idx, req_scope=req_scope,
-                        explicit_user_id=explicit_uid, enforce_user=enforce_user,
-                        sealed_or_forgotten=sealed_or_forgotten,
-                    )
-                    if vis_r:
-                        rd = rev.to_dict()
-                        rd["content"] = redact(rd["content"])
-                        hist_items.append(rd)
-                histories_out[lid] = hist_items
+                if vis_r:
+                    rd = rev.to_dict()
+                    rd["content"] = redact(rd["content"])
+                    hist_items.append(rd)
+            histories_out[lineage_id] = hist_items
 
         drafts_out: list[dict[str, Any]] = []
         for dr in cog_store.list_drafts(lineage_id=lineage_id):

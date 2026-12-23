@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import unicodedata
 import uuid
+from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
@@ -395,20 +396,15 @@ class SQLiteCognitionStore:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _load_baseline_with_refs(conn: sqlite3.Connection, row: sqlite3.Row) -> CognitionBaseline:
-        bid = str(row["baseline_id"])
-        ref_rows = conn.execute(
-            "SELECT sb_global_id FROM cognition_baseline_refs WHERE baseline_id = ? ORDER BY ref_ord ASC;",
-            (bid,),
-        ).fetchall()
+    def _row_to_baseline(row: sqlite3.Row, refs: Sequence[str]) -> CognitionBaseline:
         return CognitionBaseline(
-            baseline_id=bid,
+            baseline_id=str(row["baseline_id"]),
             lineage_id=str(row["lineage_id"]),
             revision_number=int(row["revision_number"]),
             previous_baseline_id=(str(row["previous_baseline_id"]) if row["previous_baseline_id"] else None),
             content=str(row["content"]),
             content_hash=str(row["content_hash"]),
-            supporting_sb_ids=tuple(str(r["sb_global_id"]) for r in ref_rows),
+            supporting_sb_ids=tuple(refs),
             stable_key=str(row["stable_key"] or ""),
             applicability=str(row["applicability"] or ""),
             unresolved=str(row["unresolved"] or ""),
@@ -416,6 +412,14 @@ class SQLiteCognitionStore:
             created_at=str(row["created_at"]),
             model_trace=_jloads_dict(row["model_trace_json"]),
         )
+
+    @classmethod
+    def _load_baseline_with_refs(cls, conn: sqlite3.Connection, row: sqlite3.Row) -> CognitionBaseline:
+        ref_rows = conn.execute(
+            "SELECT sb_global_id FROM cognition_baseline_refs WHERE baseline_id = ? ORDER BY ref_ord ASC;",
+            (str(row["baseline_id"]),),
+        ).fetchall()
+        return cls._row_to_baseline(row, [str(r["sb_global_id"]) for r in ref_rows])
 
     def _get_head_in_tx(self, conn: sqlite3.Connection, lineage_id: str) -> CognitionBaseline | None:
         row = conn.execute(
@@ -559,6 +563,32 @@ class SQLiteCognitionStore:
             )
             return new_b, True, reason
 
+    @classmethod
+    def _pick_effective_revision(
+        cls,
+        history: Sequence[CognitionBaseline],
+        rejs: Sequence[DerivedRejection],
+        *,
+        as_of_ep: float | None,
+        forbidden_sb_ids: AbstractSet[str] | None,
+    ) -> CognitionBaseline | None:
+        for rev in history:
+            if as_of_ep is not None:
+                rev_ep = parse_epoch(rev.known_at)
+                if rev_ep is not None and rev_ep > as_of_ep + 1e-6:
+                    continue
+            if forbidden_sb_ids and any(gid in forbidden_sb_ids for gid in rev.supporting_sb_ids):
+                continue
+            if cls._matches_any_rejection(
+                rejs,
+                content_hash=rev.content_hash,
+                support_sig=compute_sb_support_signature(rev.supporting_sb_ids),
+                as_of_ep=as_of_ep,
+            ):
+                continue
+            return rev
+        return None
+
     def get_effective_baseline(
         self,
         lineage_id: str,
@@ -567,26 +597,57 @@ class SQLiteCognitionStore:
         forbidden_sb_ids: AbstractSet[str] | None = None,
     ) -> CognitionBaseline | None:
         """Resolve highest revision visible at `as_of` that is NOT actively rejected (auto-rollback)."""
-        as_of_ep = parse_epoch(as_of)
         history = self.get_history(lineage_id)
         if not history:
             return None
         rejs = self.list_rejections(artifact_kind="cognition_baseline", lineage_key=lineage_id)
-        for rev in history:
-            if as_of_ep is not None:
-                rev_ep = parse_epoch(rev.known_at)
-                if rev_ep is not None and rev_ep > as_of_ep + 1e-6:
-                    continue
-            if forbidden_sb_ids and any(gid in forbidden_sb_ids for gid in rev.supporting_sb_ids):
-                continue
-            if self._matches_any_rejection(
-                rejs, content_hash=rev.content_hash,
-                support_sig=compute_sb_support_signature(rev.supporting_sb_ids),
-                as_of_ep=as_of_ep,
-            ):
-                continue
-            return rev
-        return None
+        return self._pick_effective_revision(
+            history, rejs, as_of_ep=parse_epoch(as_of), forbidden_sb_ids=forbidden_sb_ids
+        )
+
+    def load_all_effective_baselines(
+        self,
+        *,
+        as_of: str | None = None,
+        forbidden_sb_ids: AbstractSet[str] | None = None,
+    ) -> dict[str, CognitionBaseline]:
+        """Batch-resolve effective Baselines across all lineages in ONE SQLite connection."""
+        as_of_ep = parse_epoch(as_of)
+        conn = self._connect()
+        try:
+            b_rows = conn.execute(
+                "SELECT * FROM cognition_baselines ORDER BY lineage_id ASC, revision_number DESC;"
+            ).fetchall()
+            if not b_rows:
+                return {}
+            refs_by_bid: dict[str, list[str]] = defaultdict(list)
+            for rr in conn.execute(
+                "SELECT baseline_id, sb_global_id FROM cognition_baseline_refs "
+                "ORDER BY baseline_id ASC, ref_ord ASC;"
+            ).fetchall():
+                refs_by_bid[str(rr["baseline_id"])].append(str(rr["sb_global_id"]))
+            rejs_by_lid: dict[str, list[DerivedRejection]] = defaultdict(list)
+            for rj in conn.execute(
+                "SELECT * FROM derived_cognition_rejections WHERE artifact_kind = 'cognition_baseline' "
+                "ORDER BY rejected_at ASC, rejection_id ASC;"
+            ).fetchall():
+                rec = self._row_to_rejection(rj)
+                rejs_by_lid[rec.lineage_key].append(rec)
+        finally:
+            conn.close()
+
+        hist_by_lid: dict[str, list[CognitionBaseline]] = defaultdict(list)
+        for r in b_rows:
+            b = self._row_to_baseline(r, refs_by_bid.get(str(r["baseline_id"]), ()))
+            hist_by_lid[b.lineage_id].append(b)
+        out: dict[str, CognitionBaseline] = {}
+        for lid, hist in hist_by_lid.items():
+            eff = self._pick_effective_revision(
+                hist, rejs_by_lid.get(lid, ()), as_of_ep=as_of_ep, forbidden_sb_ids=forbidden_sb_ids
+            )
+            if eff is not None:
+                out[lid] = eff
+        return out
 
     # ------------------------------------------------------------------
     # Worktree Draft Staging & Deduplicated Qualifying Support Cycles

@@ -582,9 +582,12 @@ def execute_tree_mount(
             for s in sorted(all_sops, key=lambda x: x.sop_id)
             if s.module_glob == "*"
         ]
+        kept_link_ids = {lk.link_id for lk in links}
         analogies_out: list[dict[str, Any]] = []
         if req.include_analogies:
             for an in sorted(forest.cross_tree_analogies, key=lambda x: str(x.get("link_id") or "")):
+                if str(an.get("link_id") or "") not in kept_link_ids:
+                    continue
                 if target.tree_id in (an.get("tree_a_ids") or ()) or target.tree_id in (
                     an.get("tree_b_ids") or ()
                 ):
