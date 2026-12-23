@@ -1,12 +1,13 @@
 # MR-Mem
 
-[中文说明](README.zh-CN.md)
+[中文说明](README.zh-CN.md) · [LLM Guide](llms.txt)
 
 [![PyPI](https://img.shields.io/pypi/v/mr-mem?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
 [![Glama](https://img.shields.io/badge/Glama-Claimed%20%C2%B7%20License%20A-2563EB?style=flat-square)](https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem)
-[![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
+[![M8ven](https://img.shields.io/badge/M8ven-Directory-4F46E5?style=flat-square)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
 [![quality](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/MR-Mem/quality.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
+[![Tests](https://img.shields.io/badge/tests-761%20pytest%20%2B%205%20JS%20SDK-059669?style=flat-square)](tests/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
 <!-- mcp-name: io.github.Jasonatafricanow/mr-mem -->
@@ -77,17 +78,36 @@ D2       readout opens with "[Note from the memory search: … the person's own 
 
 ---
 
+## Gen-1 Frozen AML Snapshot vs. Gen-2 Production `main` (`TrueSpan v0.4.6+`)
+
+> [!NOTE]
+> **Do not confuse the frozen AML 2026 score with current `main`.** The official **59.78** leaderboard entry (#26 overall, **D1 `77.6` & D2 `76.4` both tied #4**) comes from the **frozen Gen-1 competition snapshot** ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)), submitted under **6 documented competition constraints & implementation gaps** ([`docs/TECHNICAL_REPORT.md` §5.2–6](docs/TECHNICAL_REPORT.md)). Production `main` (`TrueSpan v0.4.6+`) is **299 commits and +132k LOC ahead** of that snapshot:
+
+| Capability | Gen-1 Frozen AML Snapshot (`feat/aml-20261013`) | Gen-2 Production `main` (`TrueSpan v0.4.6+`, `+299 commits / +132k LOC`) |
+| --- | --- | --- |
+| **Storage & Runtime Engine** | Legacy AML runtime (Qdrant + split stores); `0.4.6` competition code frozen | **TrueSpan SQLite WAL engine** (`src/mr_mem_aml/truespan/`, 47 modules, zero-DDL read-only search, 5 SQL integrity invariants) |
+| **Verbatim Source Recovery** | Missing span pointers; Line & stretch SBs returned without raw spans (`~44%` verbatim) | **Bidirectional span pointers & anchor precision**: BEAM 100K gold raw delivery `51.8% →` **`89.4%`**; PersonaMem-v2 32K `65.9% →` **`98.2%`** |
+| **Forgetting & Zero-Leak Privacy** | Keyword-split forget turns only (**D3 = `20.0`**) | **Physical `forgets` sealing (`is_sealed=1`) + co-located `[REDACTED]`**: **`18/18` (`100%`)** adversarial & **`PM2 14/14` (`100%`)** zero raw leaks + byte-zeroing `/v1/memory/purge` |
+| **Bitemporal Time Axis** | Month-day timestamps without years + session-start date bleed | **Full ISO-8601 bitemporal dates** (`as_of` cutoff & `time_from..to` episodic replay), zero session-start bleed |
+| **Latency, Concurrency & Cost** | Forced tail flush on every Search (`compile_before_search=true`), causing streaming timeouts | **`< 50 ms` `defer_compile`** fast WAL write + zero-LLM **`memory_session_search`** + **`17.8×`** concurrent search P50 speedup under `sleep()` + **Mode A host-inline fast path (`-93.75%` compile calls on Wave-7, `96.3%` fast-path hit rate)** |
+| **Abstention Gate** | Absence gate turned off for AML rules; preview cloud bypass | **Optional `gemini-decision-1` abstention gate** (default `off`): **`Abstain F1 = 0.957`** (`Companion-18`), **`-32.3%`** readout tokens (`SLQ-60`) at **`$0.00038`/query** |
+| **Trajectory Graph Purity** | Fixed-k mutual-kNN prone to cross-project gluing | **`a4r_v2` anti-gluing** bitemporal de-coning & identifier isolation (cross-project mixed stretches `8 → 0`, false cross-project edges `43 → 0`) |
+| **Compiled Cognition & Structure** | Path A only (no Path B, no `ProjectTree`, no `V_logic` discovery) | **Path B compiled cognition (`compiled_first`)**, epistemic/terminator sidecars, dual-axis evolution (`STATE_CHANGE` / `CORRECTION_RETRACTION`), **`V_logic`** cross-domain recall, & **`ProjectTree v2`** (`memory_tree`, `>110×` vectorized speedup) |
+
+---
+
 ## Measured Results (Summary)
 
 Full tables, methodology, ablations, billing math, and honest open boundaries are archived in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. For trade-offs vs. Mem0, Zep, and plain local RAG, see **[docs/COMPARISON.md](docs/COMPARISON.md)**.
 
-| Benchmark / Audit | Key Measured Result |
-| --- | --- |
-| **Official AML 2026 Cycle 2 (Full Track)** | **59.78** overall inside the tight first-tier pack — **only 1.44 pts behind Open-Source #1** (`Resurface 61.22`), **2.50 pts behind #5 / Commercial #3** (`Gedo Memory 62.28`), and **4.54 pts behind overall #2** (`AIDBS-Groundata 64.32`; only #1 `MemoraX 69.26` pulled away); memory governance **D1 `77.6` & D2 `76.4` both tied #4**; **¥135** total spend (~¥0.45/1M) across **~300M raw input corpus tokens** (32 sources, 6,000+ instances) on one free 7.8 GB VM ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)) |
-| **Verbatim Source Recovery (Post-AML)** | BEAM 100K gold raw delivery `51.8% →` **`89.4%`**; PersonaMem-v2 32K `65.9% →` **`98.2%`** |
-| **Double-Blind QA (`SLQ-60`, `n=60`)** | **`82.76%`** vs `P1+ 69.64%` (`+13.12 ± 4.19 pp`), `0/60` stale-claim errors |
-| **Zero-Leak Forgetting & Concurrency (`v0.4.4–v0.4.6`)** | **`18/18` (`100%`)** co-located `[REDACTED]` zero-leak probes; **`17.8×`** concurrent search P50 speedup under `sleep()` load; **`93.36%`** context compression on `Real-30` |
-| **Optional Abstention Gate (`gemini-decision-1`, default `off`)** | **`Abstain F1 = 0.957`** on `Companion-18`; **`-32.3%`** downstream readout tokens on `SLQ-60` at **`$0.00038`/query** |
+| Benchmark / Audit | Scope / Branch | Key Measured Result |
+| --- | --- | --- |
+| **Official AML 2026 Cycle 2 (Full Track)** | Frozen Gen-1 ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)) | **59.78** overall (#26, **1.44 pts** off Open-Source #1 `Resurface 61.22`, **2.50 pts** off #5 `Gedo Memory 62.28`, **4.54 pts** off #2 `AIDBS-Groundata 64.32`); **D1 `77.6` & D2 `76.4` both tied #4**; **¥135** total (~¥0.45/1M raw input tokens across **~300M** corpus tokens, 32 sources, 6,000+ instances) on one free 7.8 GB VM under the 6 competition handicaps above |
+| **Verbatim Source Recovery** | Post-AML → `main` | BEAM 100K gold raw delivery `51.8% →` **`89.4%`**; PersonaMem-v2 32K `65.9% →` **`98.2%`** |
+| **Double-Blind QA (`SLQ-60`, `n=60`)** | Gen-2 `TrueSpan` | **`82.76%`** vs `P1+ 69.64%` (`+13.12 ± 4.19 pp`), `0/60` stale-claim errors |
+| **Zero-Leak Forgetting & Concurrency** | Gen-2 `v0.4.4–v0.4.6+` | **`18/18` (`100%`)** co-located `[REDACTED]` & **`PM2 14/14` (`100%`)** zero raw leaks; **`17.8×`** concurrent search P50 speedup under `sleep()`; **`93.36%`** context compression on `Real-30` |
+| **Optional Abstention Gate (`gemini-decision-1`)** | Gen-2 (default `off`) | **`Abstain F1 = 0.957`** on `Companion-18`; **`-32.3%`** downstream readout tokens on `SLQ-60` at **`$0.00038`/query** |
+| **Offline Verification Suite (`main`)** | Local CI (zero LLM calls) | **`761 passed, 1 skipped`** Python pytest ([`tests/`](tests/)) + **`5 passed`** JS SDK tests (`sdk/js/test/client.test.mjs`) + offline smoke + monotonic Ruff & Mypy gates |
 
 > **Honest boundaries**: Default local embeddings (`BAAI/bge-small-zh-v1.5`) are tuned for Chinese and mixed ZH/EN corpora — pure-English stores should re-embed with `BAAI/bge-m3`. Path B proactive inspiration remains in silent observation. See [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-path-a--path-b-maturity--unverified-open-boundaries).
 
@@ -95,15 +115,29 @@ Full tables, methodology, ablations, billing math, and honest open boundaries ar
 
 ## MCP Tools, SDKs & Sidecar Server
 
-`mr-mem-mcp` exposes a compact stdio MCP surface (works embedded with local SQLite or proxied to a remote `mr-mem-aml` HTTP sidecar):
+`mr-mem-mcp` (`src/mr_mem/mcp_server.py`) exposes a mode-scoped stdio MCP surface (embedded local SQLite or remote `mr-mem-aml` HTTP proxy). Across both engine modes and opt-in admin flags, `mcp_server.py` defines **9 distinct MCP tools** (12 conditional definitions across branches, so static scanners report ~11–12 tools while a running server only registers the active mode's 4–6 tools):
+
+### Gen-2 TrueSpan Mode (`MR_MEM_ENGINE_MODE=truespan_v41`, 6 tools)
 
 | Tool | Role |
 | --- | --- |
-| `memory_add` | Persist conversation turns or notes (supports `< 50ms` zero-LLM `defer_compile` fast WAL write) |
-| `memory_search` | Retrieve compiled blocks + exact verbatim source spans, with bitemporal `as_of` & time-window replay |
-| `memory_session_search` | Zero-LLM verbatim / keyword / regex / time-window search over unsealed raw session history with surrounding turns |
-| `memory_sleep` | Run zero-LLM consolidation, SQLite WAL persistence, and 5 SQL integrity invariants |
-| `memory_status` | Inspect active mode, tenant scope, and SQLite health |
+| `memory_add` | Persist conversation turns or notes (`< 50 ms` zero-LLM `defer_compile` fast WAL write, `source_kind`, `window_sha256` dedup) |
+| `memory_search` | Retrieve compiled blocks + exact verbatim source spans, with bitemporal `as_of`, `time_from`/`time_to` replay & standing preferences |
+| `memory_session_search` | Zero-LLM literal / hybrid / regex / time-window search over unsealed raw session history with surrounding turns |
+| `memory_sleep` | Run zero-LLM consolidation, SQLite WAL persistence, optional Phase-2/ProjectTree SOPs, and 5 SQL integrity invariants |
+| `memory_tree` | Read-only zero-LLM `ProjectTree v2` mount (`trunk_contracts`, `repo_guardrails_and_analogies`, module SOPs/scars, `active_frontier`) |
+| `memory_status` | Inspect active mode, tenant scope, SQLite WAL health, and compiler/decision telemetry |
+
+### Default Legacy Mode (`MR_MEM_ENGINE_MODE=legacy`, 4 default + 2 opt-in tools)
+
+| Tool | Exposure | Role |
+| --- | --- | --- |
+| `memory_search` | Default | Elastic Path A long-term memory retrieval with optional `as_of` cutoff |
+| `memory_add` | Default | Store conversation messages or a single note (Unix ms or ISO-8601 timestamps) |
+| `memory_discover` | Default | Orthogonal `V_logic` retrieval for troubleshooting, architecture, and causal mechanism recall |
+| `memory_status` | Default | Inspect connection mode, tenant scope, and runtime health |
+| `memory_consolidate_sleep` | Opt-in (`--enable-sleep-consolidation` / `MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1`) | Zero-LLM Stage D trajectory consolidation (`BitemporalA4RRuntime`) |
+| `memory_purge` | Opt-in (`--enable-purge` / `MR_MEM_MCP_ENABLE_PURGE=1`, destructive) | Irreversible six-layer physical cascade purge by `session_id`, `record_ids`, or entire user (`confirm_entire_user=true`) |
 
 ### Python & JavaScript SDKs + Docker Sidecar
 
@@ -141,12 +175,13 @@ docker run -d --name mrmem-truespan \
 
 Full HTTP routes (`/v1/memory/{add,search,session_search,sleep,purge,export_timeline}`), JS SDK examples, and environment variable reference live in [docs/CONFIG_GUIDE_V41.md](docs/CONFIG_GUIDE_V41.md) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-Offline development smoke check (zero model calls, zero charges):
+Offline development smoke check (`761 passed, 1 skipped` pytest + `5` JS SDK tests, zero model calls, zero charges):
 
 ```bash
 git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
 pip install -e ".[dev,aml,lce]"
-ruff check src tests && python -m pytest && python scripts/smoke_offline.py
+ruff check src tests && python scripts/check_ruff_baseline.py && python scripts/check_mypy_baseline.py
+python -m pytest && python scripts/smoke_offline.py && node --test sdk/js/test/client.test.mjs
 ```
 
 </details>

@@ -1,49 +1,70 @@
 # MR-Mem
 
-> Local-first, source-backed long-term semantic memory engine and MCP server for AI agents. Every message is stored as immutable raw evidence in SQLite WAL; compiled semantic blocks (SBs) stay traceable projections with bidirectional pointers back to exact original spans.
+> Local-first, source-backed long-term semantic memory engine and MCP server (`v0.4.6`) for AI agents. Raw human messages remain the immutable authority in SQLite WAL; compiled Semantic Blocks (SBs) act strictly as traceable projections with bidirectional pointers back to exact original spans.
 
-MR-Mem is designed for developers building AI assistants, personal companions, or multi-agent workflows that need auditable, low-cost, cloud-optional memory with explicit contradiction surfacing and physical forget/redaction guarantees.
+In the `Jasonatafricanow` 5-layer local-first personal AI stack (`L0`–`L4`), MR-Mem is the **L2 Long-Term Semantic Authority Kernel** alongside short-lived current state (`Statebar-mcp`). It runs fully standalone (`uvx --from mr-mem mr-mem-mcp`, zero cloud dependencies for raw persistence and verbatim search) or composes via Docker Compose in [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) with `Mind-Runtime`, `facetide-mcp`, and `miband-mcp`.
+**Non-Goals**: Not a hosted multi-tenant SaaS, not a replacement for a host's native session database when one exists, not an ungrounded summary-rewriting RAG store, and not out-of-the-box pure-English semantic retrieval without switching from `BAAI/bge-small-zh-v1.5` to `BAAI/bge-m3`.
 
-## Key Capabilities
+## Core Capabilities & Contract Surface
 
-- **Zero-cloud baseline**: Core package and stdio MCP server (`mr-mem-mcp` / `python -m mr_mem`) run 100% locally on Python 3.12+ with zero external runtime dependencies and SQLite WAL isolation (`per_user`).
-- **Source-backed traceability**: Raw human messages stay the authority. Compiled semantic blocks (`SB`) map bidirectionally to exact source spans (`own`, `pasted`, `standing`), while assistant verbosity is down-weighted before retrieval truncation.
-- **Explicit governance (`updates` / `contradicts` / `forgets`)**: Newer statements supersede stale ones without overwriting history; genuine self-contradictions surface both original quotes instead of silently picking a winner; forgotten entities are physically sealed (`is_sealed = 1`) and redacted (`[REDACTED]`) even inside co-located spans.
-- **Dual integration modes**:
-  - **Mode A (Host-Inline)**: Host LLM emits `<mr_mem_proposal>` alongside its turn reply for deterministic admission with zero extra compiler LLM calls on the fast path.
-  - **Mode B (Full-Managed Sidecar / MCP)**: Standalone HTTP (`mr-mem-aml` on `:8765`) or stdio MCP (`mr-mem-mcp`) executing the full TrueSpan v0.4.6 pipeline.
-- **Public benchmark baseline**: AML 2026 Round 2 Full track official leaderboard score **59.78** (rank 26, D1 & D2 memory governance tied 4th) at **¥135** total track spend (`feat/aml-20261013` frozen baseline).
+- **Zero-dependency core & strict boundary**: `mr_mem` (`pyproject.toml`) has zero mandatory runtime dependencies (including zero-dep embedded `mr-mem-mcp` boot without optional `numpy`/`qdrant-client`) and must never import `mr_mem_aml` (except lazy embedded CLI dispatch in `src/mr_mem/mcp_server.py`). Per-user SQLite WAL isolation (`per_user`).
+- **Gen-1 frozen AML snapshot vs Gen-2 production `main`**: The official AML 2026 Cycle 2 score (`59.78`, #26, D1 `77.6` & D2 `76.4` both tied #4, ¥135 total across ~300M raw input corpus tokens) belongs strictly to frozen Gen-1 branch `feat/aml-20261013` under 6 documented competition constraints (`docs/TECHNICAL_REPORT.md` §5.2–6). Production `main` (`TrueSpan v0.4.6+`, **+299 commits / +132k LOC** post-AML) upgrades every layer: SQLite WAL TrueSpan engine, verbatim source recovery (`51.8%→89.4%` BEAM / `65.9%→98.2%` PM2), physical `forgets` sealing & `[REDACTED]` (`D3=20.0 → 18/18 & PM2 14/14` zero raw leak), full bitemporal ISO-8601 dates (`as_of` / `time_from..to`), `<50 ms` `defer_compile` + zero-LLM `memory_session_search` + `17.8×` concurrent search P50 under `sleep()` + Mode A `-93.75%` compile calls (`96.3%` fast-path hit rate), optional `gemini-decision-1` abstention gate (`Abstain F1=0.957`), `a4r_v2` anti-gluing (`8→0` cross-project mixed stretches), and Path B compiled cognition / `V_logic` / `ProjectTree v2`.
+- **Source authority & bitemporal governance**: Numbers, dates, and code stay verbatim in raw spans (`own` / `pasted` / `standing`); assistant verbosity is down-weighted before truncation; `updates` (D1) supersedes without deleting history; `contradicts` (D2) surfaces both original quotes; `forgets` physically seals (`is_sealed=1`) and redacts co-located spans (`[REDACTED]`, `18/18` zero-leak probes) with fail-closed `purge()`.
+- **Dual integration modes**: Mode A (Host-Inline `<mr_mem_proposal>`, zero extra compile LLM call on fast path) and Mode B (Full-Managed sidecar `mr-mem-aml` HTTP `:8765` or stdio MCP `mr-mem-mcp`).
+- **MCP tools (`src/mr_mem/mcp_server.py`, 9 distinct tools across 2 modes / 12 conditional definitions)**:
+  - Gen-2 TrueSpan mode (`MR_MEM_ENGINE_MODE=truespan_v41`, 6 tools): `memory_add` (`<50 ms` zero-LLM `defer_compile`), `memory_search` (whitened Null-Z, bitemporal `as_of`, `time_from`/`time_to`, `include_spans`), `memory_session_search` (zero-LLM literal/hybrid/regex over unsealed raw turns), `memory_sleep`, `memory_tree` (read-only `ProjectTree v2` contracts/scars/frontier), `memory_status`.
+  - Default legacy mode (`MR_MEM_ENGINE_MODE=legacy`, 4 default + 2 opt-in tools): `memory_search`, `memory_add`, `memory_discover` (`V_logic` causal recall), `memory_status`, plus opt-in `memory_consolidate_sleep` (`--enable-sleep-consolidation` / `MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1`) and destructive `memory_purge` (`--enable-purge` / `MR_MEM_MCP_ENABLE_PURGE=1`).
+- **HTTP & SDK surface**: Sidecar routes `/health`, `/v1/memory/{add,search,sleep,purge,session_search,export_timeline}` (`400`/`401`/`403`/`422` conflicting replay—never `409`—`503` + `Retry-After: 10`, 64 MiB cap); zero-dep Python (`src/mr_mem/client.py`) and JS (`sdk/js/index.mjs`) SDKs.
+- **Registry & Trust**: PyPI [`mr-mem`](https://pypi.org/project/mr-mem/) · Official MCP Registry `io.github.Jasonatafricanow/mr-mem` (`ghcr.io/jasonatafricanow/mr-mem:0.4.6`) · [M8ven](https://m8ven.ai/mcp/jasonatafricanow/mr-mem) · [Glama](https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem).
 
-## Quick Install & MCP Setup
+## Reading Guide (Start Here by Question)
 
-- Install core package + stdio MCP server + Python SDK: `pip install git+https://github.com/Jasonatafricanow/MR-Mem.git`
-- Run stdio MCP server (embedded SQLite, zero API keys required for raw search): `mr-mem-mcp` or `python -m mr_mem`
-- Official MCP Registry ID: `io.github.Jasonatafricanow/mr-mem` (`ghcr.io/jasonatafricanow/mr-mem:0.4.6`)
-- M8ven Trust Index: https://m8ven.ai/mcp/jasonatafricanow/mr-mem
-- Glama Listing: https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem
+- **Authority Order**: `src/mr_mem/` & `src/mr_mem_aml/` source code → `tests/` & `pyproject.toml` → `ARCHITECTURE.md` & `docs/ADR-0001-SIDECAR-MEMORY-BOUNDARY.md` → current `docs/*` → historical reports & `docs/DEVLOG.md`.
+- Want the 1-page module dependency map, HTTP contracts, and past pitfalls? → Read [ARCHITECTURE.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/ARCHITECTURE.md).
+- Want contributor invariants, freeze rules, and anti-entropy ratchets? → Read [AGENTS.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/AGENTS.md).
+- Want to wire `mr-mem-mcp`, Docker sidecar, or Gen-2 TrueSpan env vars? → Read [docs/CONFIG_GUIDE_V41.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/CONFIG_GUIDE_V41.md) and [docs/DEPLOYMENT.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/DEPLOYMENT.md).
+- Want SQLite WAL tables, shadow migration, and 5 SQL integrity invariants? → Read [docs/STORAGE_SCHEMA_AND_MIGRATION_V41.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/STORAGE_SCHEMA_AND_MIGRATION_V41.md).
+- Want AML 2026 scores (`59.78`, ¥135), `SLQ-60` (`82.76%`), abstention gate (`F1=0.957`), or trade-offs vs Mem0/Zep/RAG? → Read [docs/BENCHMARKS.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/BENCHMARKS.md) and [docs/COMPARISON.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/COMPARISON.md).
+- Want the frozen LCE theoretical invariants (`V_matter`/`V_logic`, raw authority, bitemporal lines)? → Read [docs/LCE_FROZEN.md](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/LCE_FROZEN.md).
+- **Do-Not-Confuse / Trap Warnings**:
+  - **Frozen Gen-1 vs active Gen-2**: Gen-1 AML runtime (`src/mr_mem_aml/{runtime,line_read,moves,pathb,compiler,source_store}.py`) and branch `feat/aml-20261013` are **frozen**; active development is Gen-2 TrueSpan (`src/mr_mem_aml/truespan/`).
+  - **AML 59.78 attribution**: The source-attachment fix landed on `main` *after* the AML submission; do not cite it as the cause of `59.78`.
+  - **Language & Path B boundaries**: Default `BAAI/bge-small-zh-v1.5` targets ZH and mixed ZH/EN corpora (use `BAAI/bge-m3` + `scripts/reembed_truespan_sqlite.py` for pure English). Path B proactive inspiration is hard-gated in silent observation.
 
-## MCP Tools (`src/mr_mem/mcp_server.py`)
+## Quickstart & Verification
 
-- `memory_add`: Store conversation messages or micro-windows into SQLite WAL with `source_kind` and compile-profile routing.
-- `memory_search`: Query memory using whitened Null-Z readout with optional bitemporal `as_of`, `time_from`, `time_to`, and `include_spans`.
-- `memory_sleep`: Run zero-LLM consolidation and SQLite integrity checks.
-- `memory_status`: Inspect engine mode, scope, and SQLite health.
-- `memory_session_search`: Native zero-LLM literal / hybrid / regex raw-span search and coordinate replay over unsealed turns (fail-closed on `is_sealed=1` and `abstract_only`).
-- `memory_discover`: Orthogonal structural retrieval (`V_logic`) for cross-domain troubleshooting and causal pattern recall.
-- `memory_consolidate_sleep` *(opt-in)*: Explicit consolidation pass.
-- `memory_purge` *(opt-in, destructive)*: Irreversible six-layer physical cascade purge by `session_id`.
-
-## Empirical Scope & Known Limits
-
-- Default local embeddings (`BAAI/bge-small-zh-v1.5`) and mixed CJK/ASCII BM25 are tuned for Chinese and mixed Chinese/English engineering and daily-dialogue corpora; pure-English deployments should switch to a multilingual encoder (e.g., `BAAI/bge-m3`) and run `scripts/reembed_truespan_sqlite.py`.
-- Path A (retrieval, bitemporal governance, forget redaction, abstention gate) is sealed and production-verified through `v0.4.6`; Path B (cross-session active inspiration) is hard-gated and under silent natural-traffic observation.
+- Zero-install MCP stdio: `uvx --from mr-mem mr-mem-mcp` (or `pip install mr-mem && mr-mem-mcp` / `python -m mr_mem`)
+- Standalone HTTP sidecar: `pip install "mr-mem[aml]"` then `mr-mem-aml` (or Docker `ghcr.io/jasonatafricanow/mr-mem:0.4.6`)
+- Offline dev verification (`761 passed, 1 skipped` pytest tests + `5` JS SDK tests + offline smoke, zero LLM charges):
+  ```bash
+  pip install -e ".[dev,aml,lce]"
+  ruff check src tests && python scripts/check_ruff_baseline.py && python scripts/check_mypy_baseline.py
+  python scripts/smoke_offline.py && pytest && node --test sdk/js/test/client.test.mjs
+  ```
 
 ## Documentation
 
 - [README (English)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/README.md)
 - [README (中文)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/README.zh-CN.md)
+- [Agent & Contributor Rules (AGENTS.md)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/AGENTS.md)
 - [One-Page Architecture Map](https://github.com/Jasonatafricanow/MR-Mem/blob/main/ARCHITECTURE.md)
-- [Architecture & Trust Boundaries](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/ARCHITECTURE.md)
-- [TrueSpan v0.4.x Configuration Guide](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/CONFIG_GUIDE_V41.md)
-- [Technical Report](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/TECHNICAL_REPORT.md)
-- [Research Log (What Was Built & Dropped)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/DEVLOG.md)
+- [Sidecar Architecture & Trust Boundaries](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/ARCHITECTURE.md)
+- [ADR-0001: Sidecar Memory Boundary](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/ADR-0001-SIDECAR-MEMORY-BOUNDARY.md)
+- [ADR-0002: Semantic Delta V1 Source Admission](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/ADR-0002-SEMANTIC-DELTA-V1-SOURCE-ADMISSION.md)
+- [Frozen LCE Core Definitions](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/LCE_FROZEN.md)
+- [Gen-2 TrueSpan Configuration Guide](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/CONFIG_GUIDE_V41.md)
+- [Gen-2 SQLite WAL Schema & Migration](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/STORAGE_SCHEMA_AND_MIGRATION_V41.md)
+- [Docker Deployment Guide](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/DEPLOYMENT.md)
+- [Benchmarks, Economics & Open Boundaries](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/BENCHMARKS.md)
+- [Comparison vs. Mem0 / Zep / Local RAG](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/COMPARISON.md)
+- [Full Documentation Index](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/README.md)
+- [Security & Privacy Policy](https://github.com/Jasonatafricanow/MR-Mem/blob/main/SECURITY.md)
+
+## Optional
+
+- [Research & Engineering DEVLOG (What Was Built & Dropped)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/DEVLOG.md)
+- [AML 2026 Technical Report (ZH)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/TECHNICAL_REPORT.md)
+- [TrueSpan v0.4.3 Concurrency & Mode A/B Equivalence Audit](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md)
+- [TrueSpan v0.4.1 Sealed Handover & Audit Report](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/TRUESPAN_V041_SEALED_HANDOVER_AND_AUDIT_REPORT_20261214.md)
+- [Product Quickstart (v0.2 SDK & Export API)](https://github.com/Jasonatafricanow/MR-Mem/blob/main/docs/PRODUCT_QUICKSTART.md)
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt)

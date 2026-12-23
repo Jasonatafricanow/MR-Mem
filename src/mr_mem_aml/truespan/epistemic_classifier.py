@@ -619,7 +619,7 @@ def ensure_store_epistemic_backfilled(
     all_ep = epistemic_store.load_all_epistemic() if new_ep else existing_ep
     for blk in store.blocks:
         spans = _collect_bound_spans(blk, store)
-        rec = all_ep.get(blk.global_id)
+        ep_rec = all_ep.get(blk.global_id)
         for dst_id in blk.updates:
             if dst_id == blk.global_id or (blk.global_id, dst_id) in existing_evo:
                 continue
@@ -631,10 +631,10 @@ def ensure_store_epistemic_backfilled(
                     blk.global_id, dst_id, kind, rationale, "backfill", str(blk.timestamp or "")
                 )
             )
-        if rec is not None and (blk.updates or blk.after):
+        if ep_rec is not None and (blk.updates or blk.after):
             new_settles.extend(
                 _extract_auto_settles_for_sb(
-                    blk, rec, store, epistemic_store, src_spans=spans, origin="backfill"
+                    blk, ep_rec, store, epistemic_store, src_spans=spans, origin="backfill"
                 )
             )
     if new_evo:

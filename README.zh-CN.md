@@ -1,12 +1,13 @@
 # MR-Mem
 
-[English](README.md)
+[English](README.md) · [LLM 阅读导览](llms.txt)
 
 [![PyPI](https://img.shields.io/pypi/v/mr-mem?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/mr-mem/)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmr-mem/versions/latest)
 [![Glama](https://img.shields.io/badge/Glama-Claimed%20%C2%B7%20License%20A-2563EB?style=flat-square)](https://glama.ai/mcp/servers/@Jasonatafricanow/MR-Mem)
-[![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/mr-mem)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
+[![M8ven](https://img.shields.io/badge/M8ven-Directory-4F46E5?style=flat-square)](https://m8ven.ai/mcp/jasonatafricanow/mr-mem?s=readme)
 [![quality](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/MR-Mem/quality.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/MR-Mem/actions/workflows/quality.yml)
+[![Tests](https://img.shields.io/badge/tests-761%20pytest%20%2B%205%20JS%20SDK-059669?style=flat-square)](tests/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
 **100% 本地私有的 AI Agent 记忆层——原话永远是唯一权威，不再让黑盒 RAG 或摘要重写悄悄污染你的记忆。**
@@ -75,17 +76,36 @@ D2     读出开头加一条：【记忆检索的说明：……人自己的说�
 
 ---
 
+## 一代冻结参赛快照 vs. 二代生产主线 `main`（`TrueSpan v0.4.6+`）
+
+> [!NOTE]
+> **请勿将冻结的 AML 2026 参赛分数等同于当前 `main` 主线能力。** 官方榜 **59.78** 分（第 26 名，**D1 `77.6`、D2 `76.4` 均并列第 4**）产出于**一代冻结参赛快照**（[`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)），且是在 **[`docs/TECHNICAL_REPORT.md` §5.2–6](docs/TECHNICAL_REPORT.md) 记录的 6 项赛期约束与实现落差** 下跑出的成绩。当前生产 `main`（`TrueSpan v0.4.6+`）已在其后演进了 **299 个提交、净增 +132k 行代码**：
+
+| 维度 | 一代冻结参赛快照（`feat/aml-20261013`） | 二代生产主线 `main`（`TrueSpan v0.4.6+`，`+299 提交 / +132k LOC`） |
+| --- | --- | --- |
+| **底层存储与引擎** | Gen-1 AML 运行时（Qdrant + 分离库）；参赛后冻结 | **TrueSpan SQLite WAL 引擎**（`src/mr_mem_aml/truespan/`，47 个模块，只读零 DDL 检索，5 项 SQL 完整性不变量） |
+| **原话精确召回** | 缺少精确块指针；沿 Line/段摘要命中的 SB 不附原话（原文送达 `~44%`） | **双向精确指针与锚点送达**：BEAM 100K 金标原文送达 `51.8% →` **`89.4%`**；PersonaMem-v2 32K `65.9% →` **`98.2%`** |
+| **遗忘与零泄露隐私** | 仅靠关键词拆分遗忘请求（**D3 = `20.0`**） | **物理 `forgets` 封存（`is_sealed=1`）+ 同段 `[REDACTED]` 脱敏**：**`18/18`（`100%`）** 对抗探针 & **`PM2 14/14`（`100%`）** 零原话泄露 + 字节清零 `/v1/memory/purge` |
+| **双时间轴** | 读出缺年份 + 无时间消息误贴“会话开始于”日期 | **完整 ISO-8601 双时态日期**（`as_of` 截止点与 `time_from..to` 情节回放），彻底消除会话日期污染 |
+| **延迟、并发与编译开销** | 每次 Search 强行收口（`compile_before_search=true`），流式题超时 | **`< 50 ms` `defer_compile`** 快落盘 + 零 LLM **`memory_session_search`** + `sleep()` 负载下搜索 P50 提速 **`17.8×`** + **Mode A 宿主内联快路径（Wave-7 编译调用 `-93.75%`，快路径命中 `96.3%`）** |
+| **拒答与冲突门控** | 赛期合规关闭“没说过”门控；依赖预览版旁路 | **可选 `gemini-decision-1` 拒答门**（默认 `off`）：`Companion-18` **`Abstain F1 = 0.957`**，`SLQ-60` 下游读出省 **`32.3%`** token，单次仅 **`$0.00038`** |
+| **轨迹图抗粘连** | 固定 k 互近邻易出现跨项目粘连 | **`a4r_v2` 双时态去锥化与标识符隔离**（跨项目混连 `8 → 0`，探针误连跨项目边 `43 → 0`） |
+| **编译认知与结构发现** | 仅启用 Path A（无 Path B、无 `ProjectTree`、无 `V_logic` 发现） | **Path B 编译认知基线（`compiled_first`）**、认识论/晨昏线侧车、双轴演化（`STATE_CHANGE` / `CORRECTION_RETRACTION`）、**`V_logic`** 跨领域发现、**`ProjectTree v2`**（`memory_tree`，向量化提速 `>110×`） |
+
+---
+
 ## 核心实测成绩摘要
 
 完整实验数据、消融归因、计费拐点与开放边界全部归档在 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**；与 Mem0 / Zep / 本地 RAG 的客观横向对比见 **[docs/COMPARISON.md](docs/COMPARISON.md)**。
 
-| 基准 / 审计项 | 核心实测结果 |
-| --- | --- |
-| **AML 2026 第二轮官方榜（Full 赛道）** | 综合 **59.78**，处于第一梯队密集区——**仅落后开源第 1（`Resurface 61.22`）`1.44` 分、落后闭源第 5 / 商业第 3（`Gedo Memory 62.28`）`2.50` 分、落后总榜第 2（`AIDBS-Groundata 64.32`）`4.54` 分**（全场仅榜首 `MemoraX 69.26` 明显拉开身位）；记忆治理 **D1 `77.6`、D2 `76.4` 均并列第 4**；单台免费 7.8 GB 机器仅耗 **¥135**（约 ¥0.45/百万原始输入）跑完 **~3 亿原始输入语料 token**（32 个数据源 / 6,000+ 实例，非缓存统计口径）（[`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)） |
-| **赛后原话召回修复** | BEAM 100K 金标原文送达率 `51.8% →` **`89.4%`**；PersonaMem-v2 32K `65.9% →` **`98.2%`** |
-| **双盲问答（`SLQ-60`，`n=60`）** | **`82.76%`** vs 原文基线 `P1+ 69.64%`（`+13.12 ± 4.19 pp`），`0/60` 过时污染错 |
-| **零泄露遗忘与并发（`v0.4.4–v0.4.6`）** | 同段 `[REDACTED]` 脱敏 **`18/18`（`100%`）零泄露**；`sleep()` 负载下搜索 P50 提速 **`17.8×`**；`Real-30` 上下文压缩 **`93.36%`** |
-| **可选拒答门（`gemini-decision-1`，默认关闭）** | `Companion-18` 达 **`Abstain F1 = 0.957`**；`SLQ-60` 下游读出省 **`32.3%`** token，单次仅 **`$0.00038`** |
+| 基准 / 审计项 | 对应版本 / 分支 | 核心实测结果 |
+| --- | --- | --- |
+| **AML 2026 第二轮官方榜（Full 赛道）** | 一代冻结（[`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)） | 综合 **59.78**（第 26 名，仅落后开源第 1 `Resurface 61.22` `1.44` 分、落后第 5 `Gedo Memory 62.28` `2.50` 分、落后总榜第 2 `AIDBS-Groundata 64.32` `4.54` 分）；**D1 `77.6`、D2 `76.4` 均并列第 4**；单台免费 7.8 GB 机器仅耗 **¥135**（约 ¥0.45/百万原始输入，覆盖 **~3 亿**原始输入语料 token / 32 数据源 / 6,000+ 实例），且在前述 6 项赛期限制下取得 |
+| **原话召回修复** | 赛后 → `main` | BEAM 100K 金标原文送达率 `51.8% →` **`89.4%`**；PersonaMem-v2 32K `65.9% →` **`98.2%`** |
+| **双盲问答（`SLQ-60`，`n=60`）** | 二代 `TrueSpan` | **`82.76%`** vs 原文基线 `P1+ 69.64%`（`+13.12 ± 4.19 pp`），`0/60` 过时污染错 |
+| **零泄露遗忘与并发** | 二代 `v0.4.4–v0.4.6+` | 同段 `[REDACTED]` **`18/18`（`100%`）** & **`PM2 14/14`（`100%`）** 零原话泄露；`sleep()` 负载下搜索 P50 提速 **`17.8×`**；`Real-30` 上下文压缩 **`93.36%`** |
+| **可选拒答门（`gemini-decision-1`）** | 二代（默认关闭） | `Companion-18` 达 **`Abstain F1 = 0.957`**；`SLQ-60` 下游读出省 **`32.3%`** token，单次仅 **`$0.00038`** |
+| **离线自动化测试套件（`main`）** | 本地 CI（零模型调用） | **`761 passed, 1 skipped`** Python pytest（[`tests/`](tests/)）+ **`5 passed`** JS SDK 测试（`sdk/js/test/client.test.mjs`）+ 离线 smoke + 单调 Ruff/Mypy 门禁 |
 
 > **坦诚边界**：默认本地向量器（`BAAI/bge-small-zh-v1.5`）面向中文及中英混排语料；纯英文库需切换 `BAAI/bge-m3` 离线重算。Path B 主动灵感目前处于静默观测期。详见 [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-path-a--path-b-maturity--unverified-open-boundaries)。
 
@@ -93,15 +113,29 @@ D2     读出开头加一条：【记忆检索的说明：……人自己的说�
 
 ## MCP 工具、SDK 与 Docker 侧车部署
 
-`mr-mem-mcp` 提供极简 stdio MCP 接口（支持本地嵌入式 SQLite 与远端 HTTP 侧车双模式）：
+`mr-mem-mcp`（`src/mr_mem/mcp_server.py`）按运行模式暴露精简的 stdio MCP 工具面（支持本地嵌入式 SQLite 与远端 HTTP 侧车代理）。跨两种引擎模式与可选管理开关，`mcp_server.py` 共注册了 **9 个去重工具名**（条件分支合计 12 处定义，因此静态扫描器可能计出 11–12 个工具，实际运行期仅暴露当前模式对应的 4–6 个工具）：
+
+### 二代 TrueSpan 模式（`MR_MEM_ENGINE_MODE=truespan_v41`，6 个工具）
 
 | 工具 | 用途 |
 | --- | --- |
-| `memory_add` | 写入对话或笔记（支持 `< 50ms` 零 LLM `defer_compile` 快落盘） |
-| `memory_search` | 检索编译语义块并拉回精确原话，支持双时态 `as_of` 与时间窗回放 |
-| `memory_session_search` | 零 LLM 逐字 / 关键词 / 正则 / 时间窗检索未封存原始会话并带出上下文 |
-| `memory_sleep` | 运行零 LLM 睡眠整合、SQLite WAL 落盘与 5 项 SQL 完整性自检 |
-| `memory_status` | 查看当前运行模式、租户范围与 SQLite 健康状态 |
+| `memory_add` | 写入对话或笔记（支持 `< 50 ms` 零 LLM `defer_compile` 快落盘、`source_kind` 与 `window_sha256` 幂等去重） |
+| `memory_search` | 检索编译语义块并拉回精确原话，支持双时态 `as_of`、`time_from`/`time_to` 时间窗回放与常驻偏好 |
+| `memory_session_search` | 零 LLM 逐字 / 混合 / 正则 / 时间窗检索未封存原始会话并带出相邻上下文 |
+| `memory_sleep` | 运行零 LLM 睡眠整合、SQLite WAL 落盘、可选 Phase-2/ProjectTree SOP 与 5 项 SQL 完整性自检 |
+| `memory_tree` | 只读零 LLM 挂载 `ProjectTree v2` 子树（`trunk_contracts`、护栏与类比、模块 SOP/伤疤、`active_frontier`） |
+| `memory_status` | 查看当前运行模式、租户范围、SQLite WAL 健康状态与编译/拒答门遥测 |
+
+### 默认 Legacy 模式（`MR_MEM_ENGINE_MODE=legacy`，4 个默认 + 2 个可选工具）
+
+| 工具 | 暴露条件 | 用途 |
+| --- | --- | --- |
+| `memory_search` | 默认 | 弹性 Path A 长期记忆检索，支持可选 `as_of` 双时态截止点 |
+| `memory_add` | 默认 | 写入对话或单条笔记（支持 Unix 毫秒或 ISO-8601 时间戳） |
+| `memory_discover` | 默认 | 正交 `V_logic` 机制检索，用于排障、架构决策与因果模式召回 |
+| `memory_status` | 默认 | 查看连接模式、租户隔离范围与运行时健康状态 |
+| `memory_consolidate_sleep` | 可选（`--enable-sleep-consolidation` / `MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1`） | 运行零 LLM Stage D 轨迹巩固（`BitemporalA4RRuntime`） |
+| `memory_purge` | 可选（`--enable-purge` / `MR_MEM_MCP_ENABLE_PURGE=1`，破坏性操作） | 按 `session_id`、`record_ids` 或整用户（需 `confirm_entire_user=true`）执行六层物理级联清除 |
 
 <details>
 <summary><strong>Docker 侧车、SDK 与本地开发冒烟测试（展开）</strong></summary>
@@ -127,12 +161,13 @@ docker run -d --name mrmem-truespan \
 
 零依赖官方客户端位于 `src/mr_mem/client.py`（Python）与 `sdk/js/index.mjs`（Node.js 20+）。完整配置与路由见 [docs/CONFIG_GUIDE_V41.md](docs/CONFIG_GUIDE_V41.md) 与 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-零模型费用的离线开发校验：
+零模型费用的离线开发校验（`761 passed, 1 skipped` pytest + `5` 项 JS SDK 测试）：
 
 ```bash
 git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
 pip install -e ".[dev,aml,lce]"
-ruff check src tests && python -m pytest && python scripts/smoke_offline.py
+ruff check src tests && python scripts/check_ruff_baseline.py && python scripts/check_mypy_baseline.py
+python -m pytest && python scripts/smoke_offline.py && node --test sdk/js/test/client.test.mjs
 ```
 
 </details>

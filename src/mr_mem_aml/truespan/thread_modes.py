@@ -604,12 +604,12 @@ def _collect_introspective_candidates(
 
     # 3. Plans whose stated deadline passed without any confirmation / outcome
     for gid in thread_report.expired_unconfirmed_sb_ids:
-        blk = store.block_by_id.get(gid)
-        if blk is None:
+        exp_blk = store.block_by_id.get(gid)
+        if exp_blk is None:
             continue
         candidates.append((
             "DEADLINE_EXPIRED_UNCONFIRMED", (gid,), "",
-            f"有一项带时限的计划已过约定时间但尚未记录实际结果（「{_strip_sb_header(blk.text, limit=72)}」），仅可记为曾有意向、不可当作已执行事实。",
+            f"有一项带时限的计划已过约定时间但尚未记录实际结果（「{_strip_sb_header(exp_blk.text, limit=72)}」），仅可记为曾有意向、不可当作已执行事实。",
         ))
 
     # 4. Recurring UNCERTAIN / HYPOTHETICAL cluster across >= 2 distinct sessions

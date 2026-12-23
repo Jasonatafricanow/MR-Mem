@@ -219,3 +219,53 @@ def test_mcp_remote_mode_end_to_end(tmp_path: Path) -> None:
         thread.join(timeout=5)
         http_server.server_close()
         host.close()
+
+
+def test_mcp_embedded_boots_without_optional_numpy_or_qdrant(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Zero-dep PyPI install (`uvx --from mr-mem mr-mem-mcp`) must boot without numpy/qdrant."""
+    import importlib
+    import sys
+
+    import mr_mem_aml.raw_arm as raw_arm_mod
+
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    monkeypatch.setitem(sys.modules, "qdrant_client", None)
+    try:
+        importlib.reload(raw_arm_mod)
+        assert raw_arm_mod.np is None
+        backend = _EmbeddedBackend(data_dir=str(tmp_path))
+        server = MrMemMcpServer(backend, user_id="zero-dep")
+        replies = _run_stdio(
+            server,
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_add",
+                        "arguments": {"content": "Zero-dep sandbox deploys on Fridays."},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "memory_search", "arguments": {"query": "Fridays"}},
+                },
+            ],
+        )
+        by_id = {r["id"]: r for r in replies}
+        assert by_id[1]["result"]["serverInfo"]["name"] == "mr-mem-mcp"
+        assert len(by_id[2]["result"]["tools"]) >= 4
+        assert by_id[3]["result"]["isError"] is False
+        assert by_id[4]["result"]["isError"] is False
+        search_data = json.loads(by_id[4]["result"]["content"][0]["text"])["data"]
+        assert any("Fridays" in str(item.get("content", "")) for item in search_data)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(raw_arm_mod)

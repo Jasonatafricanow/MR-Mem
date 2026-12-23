@@ -22,7 +22,10 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional in zero-dep BM25-only embedded MCP mode
+    np = None  # type: ignore[assignment]
 
 from mr_mem.memory.providers.bm25 import lexical_tokens
 from mr_mem.memory.providers.hybrid import HybridRRFProvider, RetrievalArm
@@ -244,6 +247,8 @@ class RawArm:
             return
         matrix = None
         if self.embedding is not None:
+            if np is None:
+                raise RuntimeError("Dense embeddings require numpy (install mr-mem[aml]).")
             texts = [u.text[:DENSE_MAX_CHARS] for u in fresh]
             if hasattr(self.embedding, "embed_many"):
                 matrix = np.asarray(self.embedding.embed_many(texts), dtype=np.float32)
@@ -273,6 +278,8 @@ class RawArm:
                     index.ids.append(unit.unit_id)
                     rows[unit.user_id].append(matrix[n])
             for user_id, got in rows.items():  # one copy per call, not one per row
+                if np is None:
+                    raise RuntimeError("Dense vectors require numpy (install mr-mem[aml]).")
                 index = self._users[user_id]
                 block = np.vstack(got)
                 index.vectors = (
@@ -387,6 +394,8 @@ class RawArm:
         index = self._users[user_id]
         if index.vectors is None or not index.ids:
             return []
+        if np is None:
+            raise RuntimeError("Dense search requires numpy (install mr-mem[aml]).")
         q = np.asarray(self.embedding.embed(text[:DENSE_MAX_CHARS]), dtype=np.float32)
         q /= max(float(np.linalg.norm(q)), 1e-12)
         scores = index.vectors @ q
