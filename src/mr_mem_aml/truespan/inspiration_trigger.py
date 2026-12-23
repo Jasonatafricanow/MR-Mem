@@ -398,6 +398,8 @@ def check_inspiration_hard_gates(
     existing_pool_sigs: set[str] | None = None,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     _graph_cache: tuple[dict[str, set[str]], dict[str, int]] | None = None,
+    epistemic_store: Any | None = None,
+    now: str | datetime | None = None,
 ) -> HardGateResult:
     """Apply all four zero-LLM deterministic hard admission gates (H1-H4) in strict order."""
     as_of_ep = _parse_epoch(as_of)
@@ -443,6 +445,9 @@ def check_inspiration_hard_gates(
     for sb_id in candidate.support_sb_ids:
         ok, why = _is_sb_live_canonical(sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
         if not ok:
+            if epistemic_store is not None:
+                from .epistemic_classifier import refine_h1_retraction_reason
+                why = refine_h1_retraction_reason(sb_id, why, store, epistemic_store, as_of=as_of)
             return HardGateResult(passed=False, failed_gate="H1", reason=why, pair_sig=pair_sig, root_anchors=root_anchors)
         blk = store.block_by_id[sb_id]
         if blk.session_id and blk.session_id not in sessions_seen:
@@ -458,6 +463,14 @@ def check_inspiration_hard_gates(
         for st in candidate.stretches:
             arch = (st.arc_type or "NONE").strip().upper()
             is_open_frontier = not st.is_closed
+            if (
+                not is_open_frontier
+                and epistemic_store is not None
+                and candidate.trigger_kind == TRIGGER_PREFIX_HAZARD
+                and st is candidate.stretches[0]
+            ):
+                from .epistemic_classifier import is_stretch_bright_open_target
+                is_open_frontier = is_stretch_bright_open_target(st, store, epistemic_store, now=now, as_of=as_of)
             if not is_open_frontier and not st.is_process_bearing:
                 return HardGateResult(passed=False, failed_gate="H2", reason=f"not_process_bearing:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
             if arch in _TRIVIAL_ARCHETYPES:
@@ -476,6 +489,14 @@ def check_inspiration_hard_gates(
             has_r_or_t = bool(st.slot_rupture.strip()) or bool(st.slot_operator.strip()) or bool(st.slot_diagnosis.strip()) or is_open_frontier
             if not has_r_or_t:
                 return HardGateResult(passed=False, failed_gate="H2", reason=f"missing_rupture_or_tension_slot:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+
+    if epistemic_store is not None:
+        from .epistemic_classifier import check_candidate_epistemic_gate
+        ep_ok, ep_gate, ep_reason = check_candidate_epistemic_gate(
+            candidate, store, epistemic_store, now=now, as_of=as_of
+        )
+        if not ep_ok:
+            return HardGateResult(passed=False, failed_gate=ep_gate, reason=ep_reason, pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
 
     # ---- H3: Cross-Session Independence ----
     min_sessions = 3 if candidate.trigger_kind == TRIGGER_SURFACE3_RECURRENCE else 2
@@ -496,25 +517,11 @@ def check_inspiration_hard_gates(
             if m in store.block_by_id and store.block_by_id[m].session_id
         }
         if not sess_a or not sess_b or not sess_a.isdisjoint(sess_b):
-            return HardGateResult(
-                passed=False,
-                failed_gate="H3",
-                reason="overlapping_pair_sessions",
-                pair_sig=pair_sig,
-                distinct_sessions=distinct_sessions,
-                root_anchors=root_anchors,
-            )
+            return HardGateResult(passed=False, failed_gate="H3", reason="overlapping_pair_sessions", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
 
     # ---- H4: Drift-Resistant Root-Signature Blocklist & Idempotent Dedup ----
     if not pair_sig:
-        return HardGateResult(
-            passed=False,
-            failed_gate="H4",
-            reason="empty_pair_sig",
-            pair_sig=pair_sig,
-            distinct_sessions=distinct_sessions,
-            root_anchors=root_anchors,
-        )
+        return HardGateResult(passed=False, failed_gate="H4", reason="empty_pair_sig", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
     if rejected_sigs and pair_sig in rejected_sigs:
         return HardGateResult(
             passed=False,
@@ -798,6 +805,9 @@ def _discover_prefix_hazard_candidates(
     as_of_ep: float | None,
     recency_window_days: float = 21.0,
     min_rupture_cos: float = 0.40,
+    epistemic_store: Any | None = None,
+    now: str | datetime | None = None,
+    as_of: str | None = None,
 ) -> list[InspirationCandidate]:
     """Trigger 1: ``PREFIX_HAZARD_CHECK`` (``P_cur -> R_cur => O_hist?``)."""
     if len(stretches) < 2:
@@ -816,11 +826,16 @@ def _discover_prefix_hazard_candidates(
     cur_indices: list[int] = []
     hist_indices: list[int] = []
 
+    if epistemic_store is not None:
+        from .epistemic_classifier import is_stretch_bright_open_target
     for idx, st in enumerate(stretches):
         arch = (st.arc_type or "NONE").strip().upper()
         if arch == "ROUTINE_LINEAR":
             continue
-        is_open = not st.is_closed
+        is_open = (not st.is_closed) or (
+            epistemic_store is not None
+            and is_stretch_bright_open_target(st, store, epistemic_store, now=now, as_of=as_of)
+        )
         has_tension_text = bool(
             _UNRESOLVED_TENSION_CUE_RE.search(st.slot_operator or "")
             or _UNRESOLVED_TENSION_CUE_RE.search(st.slot_rupture or "")
@@ -1289,6 +1304,7 @@ def discover_sleep_inspirations(
     live_store_fn: Callable[[], TrueSpanStore] | None = None,
     skip_initial_revalidation: bool = False,
     allow_deterministic_offline_accept: bool = False,
+    epistemic_store: Any | None = None,
 ) -> dict[str, Any]:
     """Slow-path sleep/idle inspiration discovery pipeline (0 LLM on query path, 0 writes to spans/sbs).
 
@@ -1374,13 +1390,10 @@ def discover_sleep_inspirations(
 
     # 3. Run the 3 deterministic structural triggers (0 LLM)
     cands_prefix = _discover_prefix_hazard_candidates(
-        store,
-        visible_stretches,
-        encode_fn,
-        project_forest=project_forest,
-        as_of_ep=as_of_ep,
-        recency_window_days=recency_window_days,
-        min_rupture_cos=min_rupture_cos,
+        store, visible_stretches, encode_fn,
+        project_forest=project_forest, as_of_ep=as_of_ep,
+        recency_window_days=recency_window_days, min_rupture_cos=min_rupture_cos,
+        epistemic_store=epistemic_store, now=now_iso, as_of=as_of,
     )
     cands_cross = _discover_cross_domain_bridge_candidates(
         visible_stretches,
@@ -1415,14 +1428,9 @@ def discover_sleep_inspirations(
     for cand in raw_candidates:
         # Check H1-H3 first (passing empty blocklists) so we get deterministic frontier before H4
         res_h13 = check_inspiration_hard_gates(
-            cand,
-            store,
-            as_of=as_of,
-            rejected_sigs=None,
-            rejected_stretch_pair_shas=None,
-            existing_pool_sigs=None,
-            span_timestamps=span_timestamps,
-            _graph_cache=graph_cache,
+            cand, store, as_of=as_of, rejected_sigs=None, rejected_stretch_pair_shas=None,
+            existing_pool_sigs=None, span_timestamps=span_timestamps, _graph_cache=graph_cache,
+            epistemic_store=epistemic_store, now=now_iso,
         )
         if not res_h13.passed:
             assert res_h13.failed_gate is not None
@@ -1449,14 +1457,10 @@ def discover_sleep_inspirations(
     to_submit: list[tuple[InspirationCandidate, HardGateResult]] = []
     for cand, _ in frontier:
         res_full = check_inspiration_hard_gates(
-            cand,
-            store,
-            as_of=as_of,
-            rejected_sigs=rejected_sigs,
-            rejected_stretch_pair_shas=rejected_stretch_shas,
-            existing_pool_sigs=existing_pool_sigs,
-            span_timestamps=span_timestamps,
-            _graph_cache=graph_cache,
+            cand, store, as_of=as_of, rejected_sigs=rejected_sigs,
+            rejected_stretch_pair_shas=rejected_stretch_shas, existing_pool_sigs=existing_pool_sigs,
+            span_timestamps=span_timestamps, _graph_cache=graph_cache,
+            epistemic_store=epistemic_store, now=now_iso,
         )
         if not res_full.passed:
             assert res_full.failed_gate is not None

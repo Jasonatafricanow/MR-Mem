@@ -28,6 +28,11 @@ from mr_mem_aml.truespan.defer_compile import (
     parse_defer_compile_flag,
 )
 from mr_mem_aml.truespan.engine import SpanAssetRef, normalize_span_asset
+from mr_mem_aml.truespan.epistemic_classifier import (
+    add_epistemic_keys_to_window_canon,
+    has_explicit_epistemic_payload,
+    record_window_epistemic_and_evolution,
+)
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
     extract_explicit_user_id,
@@ -113,6 +118,7 @@ def _compute_add_window_sha256(req: _AddRequest) -> str:
         canon_obj["inline_governance_ops"] = req.inline_gov_ops
     elif req.payload.get("request_id") is None and isinstance(req.inline_proposal, Mapping):
         canon_obj["inline_proposal"] = req.inline_proposal
+    add_epistemic_keys_to_window_canon(canon_obj, req.payload)
     canon = json.dumps(canon_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
@@ -266,7 +272,7 @@ def _dedup_batch_spans_locked(
     if deduped_span_count == 0:
         return spans, orig_rel_by_sid, 0, [], None
 
-    has_gov_mutation = bool(req.contradicts or req.facets or req.inline_gov_ops)
+    has_gov_mutation = bool(req.contradicts or req.facets or req.inline_gov_ops or has_explicit_epistemic_payload(req.payload))
     if not kept_raw and has_gov_mutation:
         # Do not swallow explicit conflict/facet/governance mutations via span dedup
         return spans, orig_rel_by_sid, 0, [], None
@@ -576,17 +582,16 @@ def _commit_add_window_locked(
         safe_raw_out = redact_pii_text(safe_raw_out)
 
     commit_res = service.repo.commit_window(
-        service.runtime.store,
-        plan.spans,
-        plan.compiled_sbs,
-        noop_span_ids=list(plan.noop_sids),
-        window_sha256=req.win_sha,
-        mode="dynamic",
-        compile_profile=req.engine_profile,
-        raw_compiler_response=safe_raw_out,
-        max_cumulative_spans=service.max_spans_per_sb,
-        encode_fn=service.encode_fn,
+        service.runtime.store, plan.spans, plan.compiled_sbs,
+        noop_span_ids=list(plan.noop_sids), window_sha256=req.win_sha, mode="dynamic",
+        compile_profile=req.engine_profile, raw_compiler_response=safe_raw_out,
+        max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
         span_assets=span_assets_by_sid or None,
+    )
+    record_window_epistemic_and_evolution(
+        service.runtime.store, service.get_epistemic_store(),
+        touched_ids=commit_res["touched_ids"], compiled_sbs=plan.compiled_sbs,
+        payload=req.payload, inline_proposal=req.inline_proposal,
     )
     s_idx_after: dict[str, dict[str, str]] | None = None
     if plan.spans:
@@ -642,23 +647,12 @@ def execute_service_add(
 
     if eff_defer_compile:
         return fast_persist_deferred_spans(
-            service,
-            user_id=req.user_id,
-            scope=req.scope,
-            session_id=req.session_id,
-            resolved=req.resolved,
-            engine_profile=req.engine_profile,
-            eff_domain=req.eff_domain,
-            doc_mode=req.doc_mode,
-            messages=req.messages,
-            explicit_sk=req.explicit_sk,
-            attachments_by_idx=req.attachments_by_idx,
-            win_sha=req.win_sha,
-            facets=req.facets,
-            contradicts=req.contradicts,
-            occurred_at_hint=req.occurred_at_hint,
-            inline_proposal=req.inline_proposal,
-            payload=req.payload,
+            service, user_id=req.user_id, scope=req.scope, session_id=req.session_id,
+            resolved=req.resolved, engine_profile=req.engine_profile, eff_domain=req.eff_domain,
+            doc_mode=req.doc_mode, messages=req.messages, explicit_sk=req.explicit_sk,
+            attachments_by_idx=req.attachments_by_idx, win_sha=req.win_sha, facets=req.facets,
+            contradicts=req.contradicts, occurred_at_hint=req.occurred_at_hint,
+            inline_proposal=req.inline_proposal, payload=req.payload,
         )
 
     # Serialize online compilation windows via _compile_lock while releasing _state_lock

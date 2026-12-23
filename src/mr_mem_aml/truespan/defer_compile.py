@@ -524,22 +524,20 @@ def compile_deferred_job(
 
             # Commit SBs against ALREADY-persisted spans (window_spans=[] -> 0 duplicate spans)
             commit_res = service.repo.commit_window(
-                service.runtime.store,
-                [],
-                compiled_sbs,
-                noop_span_ids=noop_sids,
-                window_id=compile_wid,
-                window_sha256=compile_sha,
-                mode="dynamic",
-                compile_profile=job.engine_profile,
-                raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=service.max_spans_per_sb,
-                encode_fn=service.encode_fn,
+                service.runtime.store, [], compiled_sbs, noop_span_ids=noop_sids,
+                window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
+                compile_profile=job.engine_profile, raw_compiler_response=safe_raw_out,
+                max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
+            )
+            from mr_mem_aml.truespan.epistemic_classifier import (
+                record_window_epistemic_and_evolution,
+            )
+            record_window_epistemic_and_evolution(
+                service.runtime.store, service.get_epistemic_store(),
+                touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs,
             )
             service.repo.save_runtime_state(
-                service.runtime,
-                sync_store=False,
-                touched_sessions=sessions_in_batch,
+                service.runtime, sync_store=False, touched_sessions=sessions_in_batch,
             )
             service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"])
             _remove_pending_job(service.repo, job.window_sha256)

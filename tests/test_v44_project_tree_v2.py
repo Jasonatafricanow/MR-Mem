@@ -2147,6 +2147,8 @@ def test_project_tree_v2_module_loc_ratchet() -> None:
         "decision_filter.py": 819,
         "defer_compile.py": 1005,
         "engine.py": 2200,
+        "epistemic_classifier.py": 1005,
+        "epistemic_store.py": 870,
         "inspiration_store.py": 980,
         "inspiration_trigger.py": 1986,
         "migration.py": 1191,

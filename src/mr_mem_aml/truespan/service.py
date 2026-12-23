@@ -285,6 +285,7 @@ class TrueSpanV41Service:
         self._inspiration_store: SQLiteInspirationStore | None = None
         self._project_tree_store: SQLiteProjectTreeStore | None = None
         self._cognition_store: Any | None = None
+        self._epistemic_store: Any | None = None
         self._store_gen: int = 0
         self._tree_forest_cache: dict[
             tuple[str, str, str | None, bool], tuple[int, ProjectTreeForest]
@@ -353,6 +354,18 @@ class TrueSpanV41Service:
             if self._cognition_store is None:
                 self._cognition_store = SQLiteCognitionStore(self.sqlite_path)
             return self._cognition_store
+
+    def get_epistemic_store(self) -> Any:
+        """Lazily initialize memory-side Epistemic, Terminator & Dual-Axis Evolution store."""
+        from mr_mem_aml.truespan.epistemic_store import SQLiteEpistemicStore
+        with self._state_lock:
+            if self._epistemic_store is None:
+                self._epistemic_store = SQLiteEpistemicStore(self.sqlite_path)
+            return self._epistemic_store
+
+    def epistemic_snapshot(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.epistemic_classifier import build_epistemic_snapshot
+        return build_epistemic_snapshot(self, payload)
 
     def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
         conn = self.repo._connect()
@@ -1279,20 +1292,12 @@ class TrueSpanV41Service:
             )
 
         disc = discover_sleep_inspirations(
-            store_snap,
-            effective_stretches,
-            inspiration_store=insp_store,
-            stretch_links=effective_links,
-            stretch_repo=stretch_repo,
-            project_forest=project_forest,
-            encode_fn=self.encode_fn,
-            llm_fn=self.sleep_llm_fn,
-            mode=mode.upper(),
-            as_of=as_of,
-            now=eff_now,
-            revalidation_lock=self._state_lock,
-            live_store_fn=lambda: self.runtime.store,
-            skip_initial_revalidation=True,
+            store_snap, effective_stretches, inspiration_store=insp_store,
+            stretch_links=effective_links, stretch_repo=stretch_repo, project_forest=project_forest,
+            encode_fn=self.encode_fn, llm_fn=self.sleep_llm_fn, mode=mode.upper(),
+            as_of=as_of, now=eff_now, revalidation_lock=self._state_lock,
+            live_store_fn=lambda: self.runtime.store, skip_initial_revalidation=True,
+            epistemic_store=self.get_epistemic_store(),
         )
 
         # Step 3: Optimistic H1 revalidation for fresh stretches + stretch links + pending sweep + watermarks
