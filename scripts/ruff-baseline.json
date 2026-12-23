@@ -30,7 +30,7 @@
     "src/mr_mem_aml/truespan/runtime_modes.py|C901": 6,
     "src/mr_mem_aml/truespan/security.py|C901": 1,
     "src/mr_mem_aml/truespan/segmenter.py|C901": 1,
-    "src/mr_mem_aml/truespan/service.py|C901": 5,
+    "src/mr_mem_aml/truespan/service.py|C901": 1,
     "src/mr_mem_aml/truespan/session_search.py|C901": 3,
     "src/mr_mem_aml/truespan/sleep_protocol.py|C901": 1,
     "src/mr_mem_aml/truespan/storage_sqlite.py|C901": 5,
