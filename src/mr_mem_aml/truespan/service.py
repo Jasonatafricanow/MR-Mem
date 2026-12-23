@@ -522,6 +522,11 @@ class TrueSpanV41Service:
         finally:
             conn.close()
 
+    def _default_tree_profile_mode(self, scope: str | None = None) -> str:
+        sc = (scope or "").strip().lower()
+        is_work = sc.startswith("work:") or self.runtime.compile_profile == "work" or self.default_compile_profile == "work"
+        return "work" if is_work else "companion"
+
     def _collect_open_frontier_ids_locked(self) -> set[str]:
         out: set[str] = set()
         sessions = {
@@ -1371,7 +1376,7 @@ class TrueSpanV41Service:
                     and (allowed_sb_ids is None or b.global_id in allowed_sb_ids)
                 }
                 forest = self.get_or_build_project_forest(
-                    profile_mode="companion",
+                    profile_mode=self._default_tree_profile_mode(scope),
                     scope=scope,
                     user_id=(eff_uid if enforce_user else None),
                     as_of=as_of,
@@ -2168,12 +2173,9 @@ class TrueSpanV41Service:
             }
 
     def dismiss_inspiration(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED and record root sig."""
+        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED (broad or narrow)."""
         if not isinstance(payload, Mapping):
             raise InvalidRequest("JSON object required")
         self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
@@ -2186,33 +2188,51 @@ class TrueSpanV41Service:
         if not isinstance(material_id, str) or not material_id.strip():
             raise InvalidRequest("material_id must be a nonempty string")
         raw_reason = payload.get("reason")
-        reason = (
-            raw_reason.strip()
-            if isinstance(raw_reason, str) and raw_reason.strip()
-            else "user_dismissed"
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else "user_dismissed"
+        raw_outcome = payload.get("outcome")
+        if raw_outcome is not None and not isinstance(raw_outcome, str):
+            raise InvalidRequest("outcome must be a string")
+        outcome = "REJECTED_DERIVATION" if bool(payload.get("narrow_only", False)) else (
+            raw_outcome.strip().upper() if isinstance(raw_outcome, str) and raw_outcome.strip() else "DISMISSED"
         )
-        now_val = payload.get("now")
         with self._state_lock:
             _, _, allowed_sb_ids = self._resolve_tenant_scope_filter_locked(
-                explicit_user_id=explicit_user_id,
-                scope=req_scope,
+                explicit_user_id=explicit_user_id, scope=req_scope
             )
-            insp_store = self.get_inspiration_store()
-            res = settle_inspiration_feedback(
-                insp_store,
-                material_id.strip(),
-                "DISMISSED",
-                reason=reason,
-                store=self.runtime.store,
-                now=now_val,
-                allowed_sb_ids=allowed_sb_ids,
-            )
+            try:
+                res = settle_inspiration_feedback(
+                    self.get_inspiration_store(), material_id.strip(), outcome,
+                    reason=reason, store=self.runtime.store, now=payload.get("now"),
+                    allowed_sb_ids=allowed_sb_ids,
+                )
+            except ValueError as exc:
+                raise InvalidRequest(str(exc)) from exc
             dismissed = bool(res.get("found") and res.get("dismissed"))
-            return {
-                "ok": True,
-                "dismissed": dismissed,
+            out: dict[str, Any] = {
+                "ok": True, "dismissed": dismissed,
                 "pair_sig": str(res["pair_sig"]) if dismissed and res.get("pair_sig") else None,
+                "rejected_recorded": bool(res.get("rejected_recorded", False)),
             }
+            if res.get("derivation_rejection_id"):
+                out["derivation_rejection_id"] = str(res["derivation_rejection_id"])
+            return out
+
+    def reopen_inspiration_rejection(
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+    ) -> dict[str, Any]:
+        """POST /v1/memory/inspirations/reopen: lift a narrow derivation rejection preserving audit."""
+        if not isinstance(payload, Mapping):
+            raise InvalidRequest("JSON object required")
+        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
+        rej_id = payload.get("rejection_id")
+        if not isinstance(rej_id, str) or not rej_id.strip():
+            raise InvalidRequest("rejection_id must be a nonempty string")
+        auth_ref = str(payload.get("authority_ref") or "user").strip() or "user"
+        with self._state_lock:
+            reopened = self.get_inspiration_store().reopen_derivation_rejection(
+                rej_id.strip(), authority_ref=auth_ref, now=payload.get("now")
+            )
+            return {"ok": True, "reopened": reopened, "rejection_id": rej_id.strip()}
 
     def _consolidate_phase1_unlocked(
         self,
@@ -2271,23 +2291,18 @@ class TrueSpanV41Service:
                 occ_ts = known_ts
             b_blocks.append(
                 BitemporalBlock(
-                    block_id=b.global_id,
-                    text=b.text,
-                    domain="work",
-                    session_id=b.session_id,
-                    raw_span_ids=tuple(b.spans),
-                    occurred_start=occ_ts,
-                    occurred_end=occ_ts,
-                    known_at=known_ts,
-                    explicit_after=tuple(b.after),
-                    updates=tuple(b.updates),
-                    forgets=tuple(b.forgets),
-                    facets=tuple(b.facets),
-                    standing=b.standing,
+                    block_id=b.global_id, text=b.text,
+                    domain=("companion" if (self.runtime.compile_profile == "companion" or self.default_compile_profile == "companion") else "work"),
+                    session_id=b.session_id, raw_span_ids=tuple(b.spans),
+                    occurred_start=occ_ts, occurred_end=occ_ts, known_at=known_ts,
+                    explicit_after=tuple(b.after), updates=tuple(b.updates),
+                    contradicts=tuple(b.contradicts), forgets=tuple(b.forgets),
+                    facets=tuple(b.facets), standing=b.standing,
                 )
             )
 
         mature_lines_ids: list[tuple[str, tuple[str, ...]]] = []
+        directed_edges_a4r: list[tuple[str, str]] = []
         if len(b_blocks) >= 2:
             def _cached_encode_matter(texts: list[str]) -> np.ndarray:
                 if not texts:
@@ -2302,9 +2317,8 @@ class TrueSpanV41Service:
             rt_a4r = BitemporalA4RRuntime(encode_matter_fn=_cached_encode_matter)
             rt_a4r.add_blocks(b_blocks)
             snap_a4r = rt_a4r.snapshot_at(as_of)
-            mature_lines_ids = [
-                (ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines
-            ]
+            directed_edges_a4r = [(u, v) for u, v, _ in snap_a4r.directed_edges]
+            mature_lines_ids = [(ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines]
 
         # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
         with self._state_lock:
@@ -2366,22 +2380,11 @@ class TrueSpanV41Service:
                     key = tuple(sorted((u_id, v_id)))
                     if key not in seen_pairs:
                         seen_pairs.add(key)
-                        uncovered_drift_pairs.append(
-                            {
-                                "earlier_id": u_id,
-                                "earlier_session": bu.session_id,
-                                "earlier_text": bu.text,
-                                "later_id": v_id,
-                                "later_session": bv.session_id,
-                                "later_text": bv.text,
-                                "line_id": line_id,
-                            }
-                        )
-                        if (
-                            auto_wire
-                            and u_id not in bv.after
-                            and u_id not in bv.updates
-                        ):
+                        uncovered_drift_pairs.append({
+                            "earlier_id": u_id, "earlier_session": bu.session_id, "earlier_text": bu.text,
+                            "later_id": v_id, "later_session": bv.session_id, "later_text": bv.text, "line_id": line_id,
+                        })
+                        if auto_wire and u_id not in bv.after and u_id not in bv.updates:
                             bv.after.append(u_id)
                             if v_id not in bu.continued_by:
                                 bu.continued_by.append(v_id)
@@ -2390,33 +2393,25 @@ class TrueSpanV41Service:
 
             prev_idx = self.runtime._last_consolidated_sb_idx
             if is_filtered_c:
-                merged_sibs = {
-                    k: set(v) for k, v in (self.runtime._cached_stage_d_siblings or {}).items()
-                }
+                merged_sibs = {k: set(v) for k, v in (self.runtime._cached_stage_d_siblings or {}).items()}
                 for k, v in sibs.items():
                     merged_sibs[k] = set(v)
                 self.runtime._cached_stage_d_siblings = merged_sibs
             else:
                 self.runtime._cached_stage_d_siblings = dict(sibs)
+                self.runtime._cached_stage_d_directed_edges = list(directed_edges_a4r)
                 self.runtime._last_consolidated_sb_idx = len(store.blocks)
             if self.runtime._readout_cache is not None and mutated_sb_ids:
-                self.runtime._last_sync_telemetry = (
-                    self.runtime._readout_cache.sync_incremental()
-                )
+                self.runtime._last_sync_telemetry = self.runtime._readout_cache.sync_incremental()
             consol = {
-                "consolidated_from_sb_idx": prev_idx,
-                "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
-                "facets_snapped": facets_snapped,
-                "off_diagonal_bitemporal_blocks": off_diagonal_count,
-                "mature_lines": len(mature_lines_ids),
-                "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
+                "consolidated_from_sb_idx": prev_idx, "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
+                "facets_snapped": facets_snapped, "off_diagonal_bitemporal_blocks": off_diagonal_count,
+                "mature_lines": len(mature_lines_ids), "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
             }
             self.repo.save_sleep_patch(
-                store,
-                window_id="W_SLEEP_CONSOLIDATE",
+                store, window_id="W_SLEEP_CONSOLIDATE",
                 compile_profile=self.runtime.compile_profile or "companion",
-                mutated_sb_ids=mutated_sb_ids,
-                encode_fn=self.encode_fn,
+                mutated_sb_ids=mutated_sb_ids, encode_fn=self.encode_fn,
                 stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
             )
             self.repo.save_runtime_state(
@@ -2601,14 +2596,9 @@ class TrueSpanV41Service:
             if discover_insp:
                 body["inspiration_report"] = self._run_incremental_inspiration_discovery_unlocked(
                     mode=insp_mode_raw,
-                    as_of=(
-                        str(explicit_as_of).strip()
-                        if isinstance(explicit_as_of, str) and explicit_as_of.strip()
-                        else None
-                    ),
-                    now=req.get("now"),
-                    explicit_user_id=explicit_user_id,
-                    scope=req_scope,
+                    as_of=(str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None),
+                    now=req.get("now"), explicit_user_id=explicit_user_id, scope=req_scope,
+                    offline_structural=(bool(req["offline_structural_sleep"]) if req.get("offline_structural_sleep") is not None else self.offline_structural_sleep),
                 )
             return body
 
@@ -2633,15 +2623,12 @@ class TrueSpanV41Service:
         return _sleep_commit(self, payload)
 
     def _run_incremental_inspiration_discovery_unlocked(
-        self,
-        *,
-        mode: str,
-        as_of: str | None = None,
-        now: Any = None,
-        explicit_user_id: str | None = None,
-        scope: str | None = None,
+        self, *, mode: str, as_of: str | None = None, now: Any = None,
+        explicit_user_id: str | None = None, scope: str | None = None,
+        offline_structural: bool | None = None,
     ) -> dict[str, Any]:
         """Watermark-gated sleep inspiration discovery with unlocked LLM I/O and optimistic H1 commit."""
+        eff_offline = self.offline_structural_sleep if offline_structural is None else bool(offline_structural)
         eff_now = now if now is not None else datetime.now(UTC)
         as_of_ep = _parse_iso_epoch(as_of)
 
@@ -2763,12 +2750,12 @@ class TrueSpanV41Service:
 
         built = [
             st
-            for st in build_stretches_from_store(store_snap, as_of=as_of)
-            if st.member_sb_ids
-            and all(
-                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
-                for mid in st.member_sb_ids
+            for st in build_stretches_from_store(
+                store_snap, as_of=as_of,
+                stage_d_directed_edges=getattr(self.runtime, "_cached_stage_d_directed_edges", None) or None,
             )
+            if st.member_sb_ids
+            and all(_is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0] for mid in st.member_sb_ids)
         ]
         fresh = [
             st
@@ -2785,15 +2772,15 @@ class TrueSpanV41Service:
                     extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)
                 except Exception as exc:  # noqa: BLE001 — fail-soft to deterministic cards
                     log.warning("sleep extract_stretch_cards LLM failed; falling back to deterministic: %s", sanitize_log_text(str(exc), limit=200))
-                    extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=self.offline_structural_sleep)
+                    extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=eff_offline)
             else:
-                extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=self.offline_structural_sleep)
+                extract_stretch_cards(store_snap, fresh, llm_fn=None, offline_structural=eff_offline)
         upgraded_fallback: list[Any] = []
-        if self.sleep_llm_fn is not None or self.offline_structural_sleep:
+        if self.sleep_llm_fn is not None or eff_offline:
             fb_candidates = [st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)][:36]
             if fb_candidates:
                 try:
-                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn, offline_structural=(self.sleep_llm_fn is None and self.offline_structural_sleep))
+                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn, offline_structural=(self.sleep_llm_fn is None and eff_offline))
                     upgraded_fallback = [st for st in fb_candidates if not is_deterministic_fallback_card(st)]
                 except Exception as exc:  # noqa: BLE001 — fail-soft on legacy card upgrade
                     log.warning("sleep fallback-card re-extraction failed (fail-soft): %s", sanitize_log_text(str(exc), limit=200))
@@ -2805,14 +2792,14 @@ class TrueSpanV41Service:
         stretch_llm_calls = 0
         stretch_consol_ok = False
         effective_links = list(stored_links)
-        if self.sleep_llm_fn is not None or self.offline_structural_sleep:
+        if self.sleep_llm_fn is not None or eff_offline:
             if len(effective_stretches) >= 2:
                 try:
                     consol_res = consolidate_sleep_stretches(
                         store_snap, effective_stretches, self.encode_fn,
                         llm_fn=self.sleep_llm_fn, stretch_repo=None,
                         existing_links=stored_links, rejected_pair_shas=stored_rejected_shas,
-                        allow_deterministic_offline=(self.sleep_llm_fn is None and self.offline_structural_sleep),
+                        allow_deterministic_offline=(self.sleep_llm_fn is None and eff_offline),
                     )
                     new_stretch_links = list(consol_res["new_links"])
                     new_rejected_pairs = list(consol_res["new_rejected"])
@@ -2827,13 +2814,14 @@ class TrueSpanV41Service:
 
         project_forest = None
         if store_snap.blocks:
+            pt_cfg = (
+                ProjectTreeConfig.for_work_profile()
+                if self._default_tree_profile_mode(scope) == "work"
+                else ProjectTreeConfig()
+            )
             project_forest = build_emergent_project_trees(
-                store_snap,
-                self.encode_fn,
-                precomputed_sb_vecs=pre_vecs,
-                stretches=effective_stretches,
-                stretch_links=effective_links,
-                as_of=as_of,
+                store_snap, self.encode_fn, config=pt_cfg, precomputed_sb_vecs=pre_vecs,
+                stretches=effective_stretches, stretch_links=effective_links, as_of=as_of,
             )
 
         disc = discover_sleep_inspirations(

@@ -447,8 +447,27 @@ class _TrueSpanV41BackendBase:
         )
         return self._dispatch("search", payload)
 
-    def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        return self._dispatch("sleep", _omit_none({"user_id": user_id}, as_of=as_of))
+    def sleep(
+        self,
+        *,
+        user_id: str,
+        as_of: str | None = None,
+        discover_inspirations: bool | None = None,
+        inspiration_mode: str | None = None,
+        discover_tree_sops: bool | None = None,
+        auto_wire_high_conf_after: bool | None = None,
+        offline_structural_sleep: bool | None = None,
+    ) -> dict[str, Any]:
+        payload = _omit_none(
+            {"user_id": user_id},
+            as_of=as_of,
+            discover_inspirations=discover_inspirations,
+            inspiration_mode=inspiration_mode,
+            discover_tree_sops=discover_tree_sops,
+            auto_wire_high_conf_after=auto_wire_high_conf_after,
+            offline_structural_sleep=offline_structural_sleep,
+        )
+        return self._dispatch("sleep", payload)
 
     def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
         return self.sleep(user_id=user_id, as_of=as_of)
@@ -837,7 +856,36 @@ class MrMemMcpServer:
                                     "description": (
                                         "Optional timezone-aware ISO-8601 consolidation timestamp."
                                     ),
-                                }
+                                },
+                                "discover_inspirations": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Run Phase-2 stretch consolidation & inspiration discovery."
+                                    ),
+                                },
+                                "inspiration_mode": {
+                                    "type": "string",
+                                    "enum": ["daydream", "dream"],
+                                    "description": "Inspiration discovery budget mode.",
+                                },
+                                "discover_tree_sops": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Induce & prune ProjectTree ModuleSOPs during sleep."
+                                    ),
+                                },
+                                "auto_wire_high_conf_after": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Auto-wire high-confidence cross-session after edges."
+                                    ),
+                                },
+                                "offline_structural_sleep": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Opt-in zero-LLM Stage-D offline structural linking."
+                                    ),
+                                },
                             }
                         ),
                         "additionalProperties": False,
@@ -1339,7 +1387,17 @@ class MrMemMcpServer:
             if as_of is not None and (not isinstance(as_of, str) or not as_of.strip()):
                 raise MrMemValidationError("as_of must be a nonempty ISO-8601 string")
             if hasattr(self.backend, "sleep"):
-                return self.backend.sleep(user_id=uid, as_of=as_of)
+                sl_kwargs: dict[str, Any] = {"user_id": uid, "as_of": as_of}
+                for key in (
+                    "discover_inspirations",
+                    "inspiration_mode",
+                    "discover_tree_sops",
+                    "auto_wire_high_conf_after",
+                    "offline_structural_sleep",
+                ):
+                    if key in arguments and arguments[key] is not None:
+                        sl_kwargs[key] = arguments[key]
+                return self.backend.sleep(**sl_kwargs)
             return self.backend.consolidate_sleep(user_id=uid, as_of=as_of)
 
         if name == "memory_discover":

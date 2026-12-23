@@ -60,7 +60,7 @@ from mr_mem_aml.truespan.inspiration_trigger import (
     revalidate_pending_inspirations,
     sanitize_inspiration_content,
 )
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
+from mr_mem_aml.truespan.project_tree import ProjectTreeConfig, build_emergent_project_trees
 from mr_mem_aml.truespan.security import (
     ForbiddenRequest,
     InvalidRequest,
@@ -484,12 +484,12 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         # Stage 2: Fresh stretch card extraction + optional legacy fallback-card re-extraction
         built = [
             st
-            for st in build_stretches_from_store(store_snap, as_of=as_of_clean)
-            if st.member_sb_ids
-            and all(
-                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
-                for mid in st.member_sb_ids
+            for st in build_stretches_from_store(
+                store_snap, as_of=as_of_clean,
+                stage_d_directed_edges=getattr(service.runtime, "_cached_stage_d_directed_edges", None) or None,
             )
+            if st.member_sb_ids
+            and all(_is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0] for mid in st.member_sb_ids)
         ]
         fresh = [
             st
@@ -715,14 +715,15 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 or not lk.derived_known_at
                 or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
             ]
+            pt_cfg = (
+                ProjectTreeConfig.for_work_profile()
+                if service._default_tree_profile_mode(req_scope) == "work"
+                else ProjectTreeConfig()
+            )
             project_forest = (
                 build_emergent_project_trees(
-                    store_snap,
-                    service.encode_fn,
-                    precomputed_sb_vecs=pre_vecs,
-                    stretches=visible_stretches,
-                    stretch_links=visible_links,
-                    as_of=as_of_clean,
+                    store_snap, service.encode_fn, config=pt_cfg, precomputed_sb_vecs=pre_vecs,
+                    stretches=visible_stretches, stretch_links=visible_links, as_of=as_of_clean,
                 )
                 if store_snap.blocks
                 else None

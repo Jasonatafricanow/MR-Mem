@@ -2010,6 +2010,126 @@ def test_p05_lce_b1_m4_prompt_unknown_rebuild_gate_and_purge_receipt(tmp_path: P
         svc.close()
 
 
+def test_p1_unlabeled_surface3_live_wiring_work_profile_and_macro_sops(tmp_path: Path) -> None:
+    """P1: live unlabeled Surface-3 overlay, work-profile macro_overview with SOPs/scars,
+    and MCP memory_sleep optional flags."""
+    from mr_mem.mcp_server import MrMemMcpServer, _TrueSpanV41EmbeddedBackend
+
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "p1_wiring.sqlite",
+        compile_profile="work",
+        encode_fn=_enc,
+        vector_dim=256,
+        compile_fn=None,
+        sleep_llm_fn=None,
+    )
+    try:
+        # 4 distinct-session recurring unlabeled cron incidents (0 facets)
+        for i in range(1, 5):
+            svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_cron_{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-0{i}T09:00:00Z",
+                            "content": (
+                                f"定时任务 cron 调度批次_{i} 执行失败并触发超时告警需要排查重试"
+                            ),
+                        }
+                    ],
+                }
+            )
+        # 2 distinct-session scars on purge.py to induce an SOP
+        for idx in (1, 2):
+            rw = svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_sc_{idx}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-1{idx}T10:00:00Z",
+                            "content": (
+                                f"src/mr_mem_aml/truespan/purge.py 踩坑_{idx}：删除遗留残影"
+                            ),
+                        }
+                    ],
+                }
+            )
+            svc.add(
+                {
+                    "user_id": "u_p1",
+                    "scope": "work:mr-mem",
+                    "session_id": f"s_sc_{idx}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "timestamp": f"2026-12-1{idx}T10:15:00Z",
+                            "content": (
+                                f"证伪 src/mr_mem_aml/truespan/purge.py 踩坑_{idx}：必须先清树表"
+                            ),
+                        }
+                    ],
+                    "contradicts": [rw["touched_ids"][0]],
+                }
+            )
+
+        svc.sleep({"discover_inspirations": False, "discover_tree_sops": True})
+        assert hasattr(svc.runtime, "_cached_stage_d_directed_edges")
+
+        res = svc.search(
+            {
+                "user_id": "u_p1",
+                "scope": "work:mr-mem",
+                "query": "定时任务 cron 调度失败排查",
+                "overview_mode": "always",
+            }
+        )
+        # Unlabeled Surface-3 overlay populated live readout without raw facets
+        ro = svc.runtime.readout()
+        assert getattr(ro, "_unlabeled_s3_gen", -1) == svc._store_gen
+        mo = res["macro_overview"]
+        assert any(t["stable_key"] == "pt_work_mr_mem" for t in mo["trees"])
+        assert all("scar_count" in t and "contract_count" in t for t in mo["trees"])
+        assert len(mo.get("sops", [])) == 1
+
+        exp = svc.export_timeline({"user_id": "u_p1", "scope": "work:mr-mem"})
+        assert any(t["stable_key"] == "pt_work_mr_mem" for t in exp["project_trees"])
+    finally:
+        svc.close()
+
+    # MCP memory_sleep forwards optional flags while keeping exact 6 default tool names
+    mcp_db = tmp_path / "p1_mcp_sleep.sqlite"
+    backend = _TrueSpanV41EmbeddedBackend(sqlite_path=str(mcp_db), compile_profile="work")
+    try:
+        mcp = MrMemMcpServer(backend, user_id="u_mcp")
+        assert [t["name"] for t in mcp._tool_definitions()] == [
+            "memory_add",
+            "memory_search",
+            "memory_sleep",
+            "memory_status",
+            "memory_session_search",
+            "memory_tree",
+        ]
+        sl = mcp._call_tool(
+            "memory_sleep",
+            {
+                "discover_inspirations": True,
+                "inspiration_mode": "daydream",
+                "discover_tree_sops": True,
+                "offline_structural_sleep": True,
+            },
+        )
+        assert sl["status"] == "ok"
+        assert sl["inspiration_report"]["mode"] == "daydream"
+    finally:
+        backend.close()
+
+
 def test_project_tree_v2_module_loc_ratchet() -> None:
     """Anti-entropy LOC ratchet: every active TrueSpan module has a tight monotonic ceiling."""
     truespan_dir = Path(__file__).resolve().parents[1] / "src" / "mr_mem_aml" / "truespan"

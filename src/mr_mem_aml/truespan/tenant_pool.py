@@ -842,6 +842,26 @@ class TenantTrueSpanPool:
             empty_fn=lambda _u, _r: {"ok": True, "dismissed": False, "pair_sig": None},
         )
 
+    def reopen_inspiration_rejection(
+        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
+    ) -> dict[str, Any]:
+        def _check(r: Mapping[str, Any]) -> None:
+            self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier)
+            rid = r.get("rejection_id")
+            if not isinstance(rid, str) or not rid.strip():
+                raise InvalidRequest("rejection_id must be a nonempty string")
+
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.reopen_inspiration_rejection(
+                r, enforced_read_tier=enforced_read_tier
+            ),
+            payload,
+            precheck_fn=_check,
+            empty_fn=lambda _u, r: {
+                "ok": True, "reopened": False, "rejection_id": str(r.get("rejection_id") or ""),
+            },
+        )
+
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self.tenant_isolation == "shared":
             assert self._shared_service is not None

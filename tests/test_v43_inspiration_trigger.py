@@ -1720,3 +1720,140 @@ def test_p05_lce_narrow_derivation_rejection_and_semantic_unknown(tmp_path: Path
     assert res_unk["materials"] == []
     assert insp_store.load_rejected_sigs() == set()
 
+
+def test_p1_http_narrow_dismiss_and_reopen_endpoint(tmp_path: Path) -> None:
+    """P1: HTTP /inspirations/dismiss supports narrow_only=True (REJECTED_DERIVATION)
+    and /inspirations/reopen lifts narrow suppression with abstract_only 403 + audit chain."""
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from mr_mem_aml.config import RuntimeConfig
+    from mr_mem_aml.server import _Server, make_handler
+    from mr_mem_aml.truespan.security import PrincipalAuthPolicy
+    from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
+
+    pool = TenantTrueSpanPool(
+        data_dir=tmp_path / "p1_reopen",
+        tenant_isolation="per_user",
+        compile_profile="work",
+        encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
+        enable_audit=True,
+    )
+    cfg = RuntimeConfig(
+        data_dir=tmp_path / "p1_reopen",
+        compiler={"type": "command", "argv": ["true"]},
+        host="127.0.0.1",
+        port=0,
+        engine_mode="truespan_v41",
+        tenant_isolation="per_user",
+    )
+    auth = PrincipalAuthPolicy(
+        scoped_tokens={
+            "tok-full": {
+                "principal_id": "agent_full",
+                "user_ids": ["*"],
+                "allowed_scopes": ["*"],
+                "capabilities": ["memory.read", "memory.write", "memory.sleep"],
+                "read_tier": "full",
+            },
+            "tok-abs": {
+                "principal_id": "pub_abs",
+                "user_ids": ["*"],
+                "allowed_scopes": ["*"],
+                "capabilities": ["memory.read", "memory.write"],
+                "read_tier": "abstract_only",
+            },
+        },
+        host="127.0.0.1",
+    )
+    srv = _Server(
+        (cfg.host, cfg.port),
+        make_handler(None, None, truespan_service=pool, auth_policy=auth),
+    )
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def _post(
+        path: str, body: dict[str, object], tok: str = "tok-full"
+    ) -> tuple[int, dict[str, object]]:
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    try:
+        st, _ = _post(
+            "/v1/memory/add",
+            {
+                "user_id": "u_nr",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "网关限流静默丢包后增加了独立回执核验",
+                        "timestamp": "2026-08-01T10:00:00Z",
+                    }
+                ],
+            },
+        )
+        assert st == 200
+        content = sanitize_inspiration_content("两处链路均缺回执核验，建议核查？")
+        with pool.lease("u_nr") as svc:
+            svc.get_inspiration_store().insert_material(
+                InspirationRecord(
+                    material_id="insp_nr_1",
+                    pair_sig=compute_pairwise_root_signature(TRIGGER_CROSS_DOMAIN, "N1", "N1"),
+                    trigger_kind=TRIGGER_CROSS_DOMAIN,
+                    content=content,
+                    support_sb_ids=("N1",),
+                    created_at="2026-08-02T00:00:00Z",
+                    expires_at="2099-08-20T00:00:00Z",
+                    status="PENDING",
+                    priority_score=0.9,
+                )
+            )
+
+        c_d, b_d = _post(
+            "/v1/memory/inspirations/dismiss",
+            {"user_id": "u_nr", "material_id": "insp_nr_1", "narrow_only": True},
+        )
+        assert c_d == 200 and b_d["dismissed"] is True and b_d["rejected_recorded"] is False
+        rid = b_d["derivation_rejection_id"]
+        assert isinstance(rid, str) and rid.startswith("dpr_")
+        with pool.lease("u_nr") as svc:
+            ist = svc.get_inspiration_store()
+            assert ist.load_rejected_sigs() == set()
+            assert ist.is_derivation_rejected(TRIGGER_CROSS_DOMAIN, content, ("N1",)) is True
+
+        # abstract_only MUST be blocked with 403 on /reopen
+        c_abs, _ = _post(
+            "/v1/memory/inspirations/reopen",
+            {"user_id": "u_nr", "rejection_id": rid},
+            tok="tok-abs",
+        )
+        assert c_abs == 403
+
+        c_ro, b_ro = _post(
+            "/v1/memory/inspirations/reopen",
+            {"user_id": "u_nr", "rejection_id": rid, "authority_ref": "user:review"},
+        )
+        assert c_ro == 200 and b_ro["reopened"] is True
+        with pool.lease("u_nr") as svc:
+            assert svc.get_inspiration_store().is_derivation_rejected(
+                TRIGGER_CROSS_DOMAIN, content, ("N1",)
+            ) is False
+        assert pool.audit is not None and pool.audit.verify_chain()[0] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        pool.close()
+
+
