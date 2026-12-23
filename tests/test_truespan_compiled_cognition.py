@@ -1149,3 +1149,57 @@ def test_batch_effective_baselines_and_historical_known_at_bitemporal_isolation(
         assert eff_batch[lid].baseline_id == eff_single.baseline_id == b1.baseline_id
     finally:
         svc.close()
+
+
+def test_multibatch_sleep_prepare_advances_watermark_on_unknown_without_looping(
+    tmp_path: Path,
+) -> None:
+    svc = _make_service(tmp_path, compile_profile="work")
+    try:
+        for idx, repo in enumerate(("repo_one", "repo_two"), start=1):
+            _add_msg(
+                svc,
+                session_id=f"S{idx}A",
+                scope=f"work:{repo}",
+                text=f"In {repo}/mod.py we validated schema check alpha.",
+                timestamp=f"2026-08-0{idx}T10:00:00Z",
+            )
+            _add_msg(
+                svc,
+                session_id=f"S{idx}B",
+                scope=f"work:{repo}",
+                text=f"Second check in {repo}/mod.py confirmed schema guard beta.",
+                timestamp=f"2026-08-1{idx}T10:00:00Z",
+            )
+
+        pkt1 = svc.sleep_prepare(
+            {
+                "discover_inspirations": False,
+                "discover_tree_sops": False,
+                "compile_cognition": True,
+                "max_tasks": 1,
+            }
+        )
+        assert pkt1["stage"] == "cognition_baselines" and len(pkt1["tasks"]) == 1
+        lid1 = pkt1["tasks"][0]["lineage_id"]
+        # Return UNKNOWN for batch 1 -> watermark advances for lid1 so batch 2 moves on
+        c1 = svc.sleep_commit(
+            {
+                "job_id": pkt1["job_id"],
+                "results": [{"task_id": pkt1["tasks"][0]["task_id"], "output": "UNKNOWN"}],
+            }
+        )
+        assert c1["unknown_or_no_change"] == 1
+
+        pkt2 = svc.sleep_prepare(
+            {
+                "discover_inspirations": False,
+                "discover_tree_sops": False,
+                "compile_cognition": True,
+                "max_tasks": 1,
+            }
+        )
+        assert pkt2["stage"] == "cognition_baselines" and len(pkt2["tasks"]) == 1
+        assert pkt2["tasks"][0]["lineage_id"] != lid1
+    finally:
+        svc.close()

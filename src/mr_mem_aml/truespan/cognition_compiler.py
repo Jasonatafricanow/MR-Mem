@@ -1001,6 +1001,7 @@ def commit_cognition_sleep_batch(
     cog_store = service.get_cognition_store()
     promoted, staged, suppressed, unknown_cnt, omitted = 0, 0, 0, 0, 0
     baseline_ids: list[str] = []
+    processed_arriving: set[str] = set()
 
     with service._state_lock:
         live_store = service.runtime.store
@@ -1008,6 +1009,7 @@ def commit_cognition_sleep_batch(
             if tid not in result_map:
                 omitted += 1
                 continue
+            processed_arriving.update(cand.arriving_sb_ids)
             prop = parse_cognition_compile_response(result_map[tid], cand)
             res = evaluate_and_commit_proposal(
                 cand=cand, proposal=prop, store=live_store, cognition_store=cog_store,
@@ -1022,8 +1024,14 @@ def commit_cognition_sleep_batch(
                 suppressed += 1
             else:
                 unknown_cnt += 1
-        if job.get("all_exhausted") and not job.get("is_filtered") and not job.get("as_of_clean"):
-            cog_store.set_cognition_watermark_sb_ids(job.get("active_ids") or (), now=wm_now)
+        if not job.get("is_filtered") and not job.get("as_of_clean"):
+            if job.get("all_exhausted") and omitted == 0:
+                cog_store.set_cognition_watermark_sb_ids(job.get("active_ids") or (), now=wm_now)
+            elif processed_arriving:
+                prev_wm = cog_store.get_cognition_watermark_sb_ids()
+                cog_store.set_cognition_watermark_sb_ids(
+                    sorted(prev_wm | processed_arriving), now=wm_now
+                )
 
     return {
         "ok": True,
