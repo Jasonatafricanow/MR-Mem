@@ -742,3 +742,77 @@ def test_export_timeline_hydrates_linked_surface2_analogy_peer_stretches(tmp_pat
         assert st_map["S1"]["slot_operator"] == "补发截图并追加附录条目"
     finally:
         svc.close()
+
+
+def test_bitemporal_a4r_prevents_anisotropic_boilerplate_and_disjoint_repo_gluing() -> None:
+    """Default A4R blocks anisotropic, wrapper-prefix, and disjoint-repo gluing while
+    preserving genuine same-project continuation & retroactive bridges."""
+    import numpy as np
+
+    from mr_mem_aml.truespan.bitemporal_a4r import (
+        BitemporalA4RRuntime,
+        BitemporalBlock,
+        _strip_boilerplate_prefixes,
+    )
+
+    def _blk(bid: str, txt: str, sid: str, day: int) -> BitemporalBlock:
+        ts = f"2026-06-{day:02d}T10:00:00Z"
+        return BitemporalBlock(bid, txt, session_id=sid, occurred_start=ts, known_at=ts)
+
+    rng = np.random.default_rng(20261224)
+    common_cone = np.zeros(32, dtype=np.float32)
+    common_cone[0] = 1.0
+
+    blocks = [
+        _blk("B1", "通用工作进度记录：排查冷链仓库温控探头校准曲线", "S1", 1),
+        _blk("B2", "通用工作进度记录：整理咖啡研磨刻度与浅烘豆冲煮曲线", "S2", 2),
+        _blk("B3", "通用工作进度记录：更新阳台多肉植物配土与浇水周期", "S3", 3),
+        _blk("B4", "通用工作进度记录：复盘篮球护膝尺码与拉伸恢复计划", "S4", 4),
+        _blk("B5", "通用工作进度记录：记录猫粮罐头干物质磷含量检测表", "S5", 5),
+        _blk("B6", "通用工作进度记录：核对家庭宽带光猫桥接模式与内网映射", "S6", 6),
+        _blk("B7", "通用工作进度记录：安排周末海边露营天幕与折叠椅清单", "S7", 7),
+        _blk("B8", "通用工作进度记录：整理季度书单与历史传记读书摘录", "S8", 8),
+        _blk("R_A", "分析 alpha-quant-backtest 项目的架构和结构并输出结构化报告", "S9", 9),
+        _blk("R_B", "分析 beta-trade-web 项目的架构和结构并输出结构化报告", "S10", 10),
+        _blk("HUB", "评审汇总 alpha-quant-backtest 与 beta-trade-web 项目的架构报告", "S11", 11),
+        _blk("P1", "delta-runtime-core 完成契约迁移并补充 schema_guard.py 校验", "S12", 12),
+        _blk("P2", "只读审查 delta-runtime-core 的 schema_guard.py 给出修订清单", "S13", 13),
+        _blk("P3", "复审 delta-runtime-core 确认 schema_guard.py 修订清单与契约迁移", "S14", 14),
+    ]
+
+    stripped = _strip_boilerplate_prefixes([b.text for b in blocks], [b.session_id for b in blocks])
+    assert not stripped[0].startswith("通用工作进度记录：")
+    ident_pref = _strip_boilerplate_prefixes(
+        [f"ColdChainHub：任务记录 {i}" for i in range(10)], [f"CS{i}" for i in range(10)]
+    )
+    assert all(t.startswith("ColdChainHub：") for t in ident_pref)
+
+    topic_vecs: dict[str, np.ndarray] = {}
+    p_dir, r_dir = np.zeros(32, dtype=np.float32), np.zeros(32, dtype=np.float32)
+    p_dir[20], r_dir[25] = 1.0, 1.0
+    for idx, b in enumerate(blocks):
+        noise = 0.02 * rng.standard_normal(32).astype(np.float32)
+        if b.block_id in ("P1", "P2", "P3"):
+            v = 0.85 * common_cone + 0.50 * p_dir + noise
+        elif b.block_id in ("R_A", "R_B", "HUB"):
+            v = 0.85 * common_cone + 0.50 * r_dir + noise
+        else:
+            unit = np.zeros(32, dtype=np.float32)
+            unit[idx + 2] = 1.0
+            v = 0.90 * common_cone + 0.35 * unit
+        topic_vecs[b.text] = v / max(float(np.linalg.norm(v)), 1e-8)
+
+    enc = lambda txts: np.vstack([topic_vecs[t] for t in txts])  # noqa: E731
+    rt = BitemporalA4RRuntime(encode_matter_fn=enc)
+    rt.add_blocks(blocks)
+    snap = rt.snapshot_at("2026-07-01T00:00:00Z")
+    edge_pairs = {(u, v) for u, v, _ in snap.directed_edges}
+
+    unrelated = {f"B{i}" for i in range(1, 9)}
+    assert not any(u in unrelated or v in unrelated for u, v in edge_pairs)
+    assert ("R_A", "R_B") not in edge_pairs
+    assert not any((a, b) == ("R_A", "R_B") for a, b, _ in snap.bridged_reconnections)
+    assert ("P1", "P2") in edge_pairs
+    assert ("P2", "P3") in edge_pairs
+
+

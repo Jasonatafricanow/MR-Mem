@@ -13,6 +13,7 @@ Key mechanisms:
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -77,13 +78,8 @@ class AuthorityProfile:
     contradiction_pressure: int
 
     def meets_floors(
-        self,
-        *,
-        min_independent: int = 2,
-        min_reciprocal: int = 1,
-        min_context: int = 1,
-        min_stability: int = 1,
-        max_contradiction: int = 0,
+        self, *, min_independent: int = 2, min_reciprocal: int = 1,
+        min_context: int = 1, min_stability: int = 1, max_contradiction: int = 0,
     ) -> bool:
         return (
             self.independent_support >= min_independent
@@ -112,35 +108,24 @@ class AuthorityProfile:
 
 
 def pareto_admit_and_converge(
-    candidates: Sequence[tuple[str, AuthorityProfile]],
-    *,
-    min_independent: int = 2,
-    min_reciprocal: int = 1,
-    min_context: int = 1,
-    min_stability: int = 1,
+    candidates: Sequence[tuple[str, AuthorityProfile]], *,
+    min_independent: int = 2, min_reciprocal: int = 1, min_context: int = 1, min_stability: int = 1,
 ) -> dict[str, Any]:
     eligible = [
-        (cid, prof)
-        for cid, prof in candidates
+        (cid, prof) for cid, prof in candidates
         if prof.meets_floors(
-            min_independent=min_independent,
-            min_reciprocal=min_reciprocal,
-            min_context=min_context,
-            min_stability=min_stability,
+            min_independent=min_independent, min_reciprocal=min_reciprocal,
+            min_context=min_context, min_stability=min_stability,
         )
     ]
     if not eligible:
         return {"status": "UNRESOLVED", "winner": None, "undominated": []}
-    undominated: list[tuple[str, AuthorityProfile]] = []
-    for cid_a, prof_a in eligible:
-        if not any(prof_b.dominates(prof_a) for cid_b, prof_b in eligible if cid_b != cid_a):
-            undominated.append((cid_a, prof_a))
+    undominated = [
+        (cid_a, prof_a) for cid_a, prof_a in eligible
+        if not any(prof_b.dominates(prof_a) for cid_b, prof_b in eligible if cid_b != cid_a)
+    ]
     if len(undominated) == 1:
-        return {
-            "status": "CONVERGED",
-            "winner": undominated[0][0],
-            "undominated": [undominated[0][0]],
-        }
+        return {"status": "CONVERGED", "winner": undominated[0][0], "undominated": [undominated[0][0]]}
     return {"status": "UNRESOLVED", "winner": None, "undominated": [c for c, _ in undominated]}
 
 
@@ -162,25 +147,16 @@ class A4RConfig:
     k: int = 3
     min_affinity: float = 0.14
     min_csls: float = 0.03
-    idf_anchor_weight: float = (
-        0.45  # Blends corpus-IDF entity anchor cosine with centered dense V_matter cosine
-    )
-    # Subtract corpus common-mode cone (All-but-the-Top isotropy fix for neural embeddings)
-    center_dense_cone: bool = False
-    max_incremental_parents: int = (
-        1  # LCE_TRAJECTORY_RUNTIME_V1 §4: conjunctive rejoin disabled by default on vector edges
-    )
-    max_auto_children: int = (
-        1  # Prevent noisy 1-to-many fan-out unless explicitly linked via `explicit_after`
-    )
+    idf_anchor_weight: float = 0.45  # Blends corpus-IDF entity anchor cosine with dense V_matter cosine
+    center_dense_cone: bool = True  # All-but-the-Top isotropy centering on multi-topic stores (n >= 8)
+    max_incremental_parents: int = 1  # LCE_TRAJECTORY_RUNTIME_V1 §4: no conjunctive rejoin on vector edges
+    max_auto_children: int = 1  # Prevent noisy 1-to-many fan-out unless linked via `explicit_after`
     enable_bridge_reconnection: bool = True
     min_line_nodes: int = 3
     max_path_nodes: int = 16
     min_independent_support: int = 2
     min_reciprocal_support: int = 1
-    edge_selection_mode: str = (
-        "legacy_topk"  # "legacy_topk" | "continuous_tau_cone" (unbounded K across sessions)
-    )
+    edge_selection_mode: str = "continuous_tau_cone"  # "legacy_topk" | "continuous_tau_cone"
     cross_session_tau_edge: float = 0.36
     cross_session_rel_cliff: float = 0.88
     intra_session_max_step_links: int = 1
@@ -230,6 +206,77 @@ def _raw_evidence_component_count(blocks: Sequence[BitemporalBlock]) -> int:
                     visited.add(nb)
                     q.append(nb)
     return comps
+
+
+_BOILERPLATE_PREFIX_RE = re.compile(r"^([^：:\n]{3,24}[：:])\s*")
+_CONCRETE_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+|[A-Za-z][a-z]+[A-Z][A-Za-z0-9]*"
+    r"|[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|go|rs|md|yml|yaml|json|sql|sqlite|sh|toml|env|cfg|ini|csv))(?!\w)"
+)
+
+
+def _strip_boilerplate_prefixes(texts: Sequence[str], session_ids: Sequence[str]) -> list[str]:
+    """Strip corpus-repeated non-identifier colon headers (e.g. compiler wrappers) before IDF scoring."""
+    n_sess = len({s for s in session_ids if s})
+    if len(texts) < 8 or n_sess < 6:
+        return list(texts)
+    pref_sess: dict[str, set[str]] = defaultdict(set)
+    pref_cnt: Counter[str] = Counter()
+    parsed: list[tuple[str | None, str]] = []
+    for t, sid in zip(texts, session_ids, strict=True):
+        m = _BOILERPLATE_PREFIX_RE.match(t)
+        if m and not _CONCRETE_IDENT_RE.search(m.group(1)):
+            p = m.group(1)
+            parsed.append((p, t[m.end() :].strip()))
+            pref_cnt[p] += 1
+            if sid:
+                pref_sess[p].add(sid)
+        else:
+            parsed.append((None, t))
+    min_sess = max(6, int(0.08 * n_sess))
+    bad = {p for p, ss in pref_sess.items() if pref_cnt[p] >= 8 and len(ss) >= min_sess}
+    if not bad:
+        return list(texts)
+    return [rest if (p in bad and rest) else (rest if p is None else p + rest) for p, rest in parsed]
+
+
+def _disjoint_concrete_ident_mask(texts: Sequence[str], session_ids: Sequence[str]) -> np.ndarray:
+    """True for pairs carrying non-empty, completely disjoint rare concrete repo/code/component identifiers."""
+    n = len(texts)
+    mask = np.zeros((n, n), dtype=bool)
+    if n < 8:
+        return mask
+    raw_sets = [{m.group(0).lower() for m in _CONCRETE_IDENT_RE.finditer(t)} for t in texts]
+    ident_sess: dict[str, set[str]] = defaultdict(set)
+    for idents, sid in zip(raw_sets, session_ids, strict=True):
+        for w in idents:
+            ident_sess[w].add(sid or "")
+    n_sess = max(1, len({s for s in session_ids if s}))
+    max_sess = max(4, int(0.15 * n_sess))
+    rare_sets = [{w for w in s if len(ident_sess[w]) <= max_sess} for s in raw_sets]
+    for i in range(n):
+        si = rare_sets[i]
+        if not si:
+            continue
+        for j in range(i + 1, n):
+            sj = rare_sets[j]
+            if sj and si.isdisjoint(sj):
+                mask[i, j] = mask[j, i] = True
+    return mask
+
+
+def _same_session_mask(session_ids: Sequence[str]) -> np.ndarray:
+    n = len(session_ids)
+    same = np.zeros((n, n), dtype=bool)
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx_s, sid in enumerate(session_ids):
+        if sid:
+            groups[sid].append(idx_s)
+    for idxs in groups.values():
+        if len(idxs) > 1:
+            arr = np.array(idxs, dtype=np.int32)
+            same[np.ix_(arr, arr)] = True
+    return same
 
 
 def _idf_matter_cosine_matrix(texts: Sequence[str]) -> np.ndarray:
@@ -369,21 +416,12 @@ class BitemporalA4RRuntime:
                 )
                 folded.append(
                     BitemporalBlock(
-                        block_id=b.block_id,
-                        text=b.text,
-                        domain=b.domain,
-                        session_id=b.session_id,
-                        state_id=f"{b.block_id}@folded_{len(anc_ids) + 1}",
-                        raw_span_ids=merged_spans,
-                        occurred_start=b.occurred_start,
-                        occurred_end=b.occurred_end,
-                        known_at=b.known_at,
-                        derived_known_at=b.effective_derived_known_at,
-                        explicit_after=merged_after,
-                        updates=(),
-                        forgets=(),
-                        facets=b.facets,
-                        standing=b.standing,
+                        block_id=b.block_id, text=b.text, domain=b.domain, session_id=b.session_id,
+                        state_id=f"{b.block_id}@folded_{len(anc_ids) + 1}", raw_span_ids=merged_spans,
+                        occurred_start=b.occurred_start, occurred_end=b.occurred_end,
+                        known_at=b.known_at, derived_known_at=b.effective_derived_known_at,
+                        explicit_after=merged_after, updates=(), forgets=(),
+                        facets=b.facets, standing=b.standing,
                     )
                 )
         return visible, folded
@@ -444,49 +482,25 @@ class BitemporalA4RRuntime:
         undir_mutual: set[tuple[int, int]] = set()
 
         if self.config.edge_selection_mode == "continuous_tau_cone":
-            # Layer A vs Layer B: separate same-session vs cross-session masks
-            sids = [b.session_id or "" for b in folded]
-            same_sess = np.zeros((n, n), dtype=bool)
-            sid_groups: dict[str, list[int]] = defaultdict(list)
-            for idx_s, sid in enumerate(sids):
-                if sid:
-                    sid_groups[sid].append(idx_s)
-            for idxs in sid_groups.values():
-                if len(idxs) > 1:
-                    arr = np.array(idxs, dtype=np.int32)
-                    same_sess[np.ix_(arr, arr)] = True
+            same_sess = _same_session_mask([b.session_id or "" for b in folded])
             cross_sess = ~same_sess
             np.fill_diagonal(cross_sess, False)
 
-            # Layer B: Cross-session unbounded continuous-tau relative-cliff mutual time-cone
             tau_e = self.config.cross_session_tau_edge
             rel_c = self.config.cross_session_rel_cliff
             cross_elig = precedes & cross_sess & (aff_mat >= tau_e) & (csls >= self.config.min_csls)
             cross_csls = np.where(cross_elig, csls, -9.0)
-            max_fwd_csls = np.max(cross_csls, axis=1)  # best future cross-session CSLS for each u
-            max_back_csls = np.max(cross_csls, axis=0)  # best past cross-session CSLS for each v
-
-            fwd_thr = np.where(
-                max_fwd_csls >= 0.0, rel_c * max_fwd_csls, max_fwd_csls / max(rel_c, 1e-6)
-            )
-            back_thr = np.where(
-                max_back_csls >= 0.0, rel_c * max_back_csls, max_back_csls / max(rel_c, 1e-6)
-            )
-            fwd_pass = cross_elig & (csls >= fwd_thr[:, None])
-            back_pass = cross_elig & (csls >= back_thr[None, :])
-            mutual_cross = fwd_pass & back_pass
-            us, vs = np.where(mutual_cross)
+            max_fwd_csls = np.max(cross_csls, axis=1)
+            max_back_csls = np.max(cross_csls, axis=0)
+            fwd_thr = np.where(max_fwd_csls >= 0.0, rel_c * max_fwd_csls, max_fwd_csls / max(rel_c, 1e-6))
+            back_thr = np.where(max_back_csls >= 0.0, rel_c * max_back_csls, max_back_csls / max(rel_c, 1e-6))
+            us, vs = np.where(cross_elig & (csls >= fwd_thr[:, None]) & (csls >= back_thr[None, :]))
             for u, v in zip(us.tolist(), vs.tolist(), strict=True):
                 dir_mutual.add((u, v))
 
-            # Layer A: Intra-session local continuity (bounded per node)
-            intra_k = max(0, int(self.config.intra_session_max_step_links))
-            if intra_k > 0:
+            if max(0, int(self.config.intra_session_max_step_links)) > 0:
                 intra_elig = (
-                    precedes
-                    & same_sess
-                    & (aff_mat >= self.config.min_affinity)
-                    & (csls >= self.config.min_csls)
+                    precedes & same_sess & (aff_mat >= self.config.min_affinity) & (csls >= self.config.min_csls)
                 )
                 for i in range(n):
                     if not has_time[i]:
@@ -494,18 +508,11 @@ class BitemporalA4RRuntime:
                     f_js = np.where(intra_elig[i])[0]
                     if f_js.size > 0:
                         best_j = int(f_js[np.argmax(csls[i, f_js])])
-                        # Check reverse local optimality within session
                         b_is = np.where(intra_elig[:, best_j])[0]
                         if b_is.size > 0 and int(b_is[np.argmax(csls[b_is, best_j])]) == i:
                             dir_mutual.add((i, best_j))
 
-            # Undirected Temporal-UNKNOWN continuous-tau relative cliff
-            undir_mask = (
-                (~has_time[:, None])
-                & (~has_time[None, :])
-                & (aff_mat >= tau_e)
-                & (csls >= self.config.min_csls)
-            )
+            undir_mask = (~has_time[:, None]) & (~has_time[None, :]) & (aff_mat >= tau_e) & (csls >= self.config.min_csls)
             np.fill_diagonal(undir_mask, False)
             if np.any(undir_mask):
                 u_scores = np.where(undir_mask, aff_mat, -1.0)
@@ -585,6 +592,7 @@ class BitemporalA4RRuntime:
                             if (
                                 float(aff_mat[a, c]) >= min_bridge_aff
                                 and float(aff_mat[b, c]) >= min_bridge_aff
+                                and float(aff_mat[a, b]) > 0.0
                             ):
                                 dir_mutual.add((a, b))
                                 bridges.append((a, b, c))
@@ -656,24 +664,17 @@ class BitemporalA4RRuntime:
         n = len(folded)
         if n == 0:
             return BitemporalSnapshotResult(
-                known_cutoff=known_cutoff,
-                visible_raw_blocks=tuple(visible_raw),
-                folded_active_blocks=(),
-                directed_edges=(),
-                undirected_mutual_edges=(),
-                bridged_reconnections=(),
-                mature_lines=(),
-                all_chains=(),
-                max_line_node_share=0.0,
-                bitemporal_wedge_edges=(),
-                causal_inversions=0,
+                known_cutoff=known_cutoff, visible_raw_blocks=tuple(visible_raw),
+                folded_active_blocks=(), directed_edges=(), undirected_mutual_edges=(),
+                bridged_reconnections=(), mature_lines=(), all_chains=(),
+                max_line_node_share=0.0, bitemporal_wedge_edges=(), causal_inversions=0,
             )
 
         texts = [b.text for b in folded]
+        sids = [b.session_id or "" for b in folded]
         vecs = self.encode_matter_fn(texts).astype(np.float32)
-        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        vecs = vecs / np.maximum(norms, 1e-8)
-        if self.config.center_dense_cone and n >= 4:
+        vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-8)
+        if self.config.center_dense_cone and n >= 8:
             vecs = vecs - np.mean(vecs, axis=0, keepdims=True)
             vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-8)
         dense_cos = np.clip(vecs @ vecs.T, -1.0, 1.0)
@@ -683,12 +684,18 @@ class BitemporalA4RRuntime:
             iso_cos = np.clip(c_vecs @ c_vecs.T, -1.0, 1.0)
         else:
             iso_cos = dense_cos
-        idf_cos = _idf_matter_cosine_matrix(texts)
+        clean_texts = _strip_boilerplate_prefixes(texts, sids)
+        idf_cos = _idf_matter_cosine_matrix(clean_texts)
         w_idf = self.config.idf_anchor_weight
         aff_mat = (1.0 - w_idf) * np.maximum(dense_cos, 0.0) + w_idf * idf_cos
         if n >= 5:
             cross_domain_mask = (iso_cos <= 0.02) & (idf_cos <= 0.06)
             aff_mat = np.where(cross_domain_mask, 0.0, aff_mat)
+        if n >= 8:
+            cross_sess = ~_same_session_mask(sids)
+            np.fill_diagonal(cross_sess, False)
+            disj_ident = _disjoint_concrete_ident_mask(clean_texts, sids)
+            aff_mat = np.where(cross_sess & ((idf_cos <= 0.0) | disj_ident), 0.0, aff_mat)
 
         dir_k, undir_k, bridges = self._directional_and_undirected_mutual_edges(
             folded, aff_mat, self.config.k
@@ -881,19 +888,13 @@ class BitemporalA4RRuntime:
                     u_idx += 1
                     lines.append(
                         self._build_line_obj(
-                            f"L_unk_{u_idx}",
-                            tuple(path),
-                            False,
-                            folded,
-                            aff_mat,
-                            mutual_k_pairs,
-                            mutual_kp_pairs,
+                            f"L_unk_{u_idx}", tuple(path), False,
+                            folded, aff_mat, mutual_k_pairs, mutual_kp_pairs,
                         )
                     )
 
         mature = [
-            ln
-            for ln in lines
+            ln for ln in lines
             if len(ln.block_ids) >= self.config.min_line_nodes
             and ln.authority.meets_floors(
                 min_independent=self.config.min_independent_support,
@@ -903,8 +904,7 @@ class BitemporalA4RRuntime:
         max_share = max((len(ln.block_ids) / max(n, 1) for ln in lines), default=0.0)
 
         return BitemporalSnapshotResult(
-            known_cutoff=known_cutoff,
-            visible_raw_blocks=tuple(visible_raw),
+            known_cutoff=known_cutoff, visible_raw_blocks=tuple(visible_raw),
             folded_active_blocks=tuple(folded),
             directed_edges=tuple(
                 (folded[u].block_id, folded[v].block_id, round(float(aff_mat[u, v]), 4))
@@ -917,11 +917,9 @@ class BitemporalA4RRuntime:
             bridged_reconnections=tuple(
                 (folded[a].block_id, folded[b].block_id, folded[c].block_id) for a, b, c in bridges
             ),
-            mature_lines=tuple(mature),
-            all_chains=tuple(lines),
+            mature_lines=tuple(mature), all_chains=tuple(lines),
             max_line_node_share=round(max_share, 4),
-            bitemporal_wedge_edges=tuple(wedge_edges),
-            causal_inversions=inversions,
+            bitemporal_wedge_edges=tuple(wedge_edges), causal_inversions=inversions,
         )
 
     def _build_line_obj(
