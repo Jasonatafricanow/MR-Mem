@@ -1114,6 +1114,48 @@ _TRUESPAN_POST_ROUTES: dict[str, _TrueSpanRouteSpec] = {
             "ms": ms,
         },
     ),
+    "/v1/memory/derivations/retract": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.retract_derivation(p, enforced_read_tier=rt),
+        audit_event="derivation_retract",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "artifact_kind": str(p.get("artifact_kind") or "") if isinstance(p, dict) else "",
+            "retracted": bool(res.get("retracted", False)),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/derivations/reopen": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.reopen_derivation(p, enforced_read_tier=rt),
+        audit_event="derivation_reopen",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "rejection_id": str(p.get("rejection_id") or "") if isinstance(p, dict) else "",
+            "reopened": bool(res.get("reopened", False)),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/cognition/history": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.cognition_history(p, enforced_read_tier=rt),
+        audit_event="cognition_history",
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "lineage_id": str(p.get("lineage_id") or "") if isinstance(p, dict) else "",
+            "count": len(res.get("compiled_cognition") or ()),
+            "ms": ms,
+        },
+    ),
+    "/v1/memory/cognition/commit": _TrueSpanRouteSpec(
+        dispatch=lambda svc, p, rt: svc.commit_cognition(p, enforced_read_tier=rt),
+        audit_event="cognition_commit",
+        forbid_abstract_only=True,
+        forbid_disallow_raw_spans=True,
+        audit_meta_fn=lambda p, res, _rt, ms: {
+            "lineage_id": str(p.get("lineage_id") or "") if isinstance(p, dict) else "",
+            "promoted": bool(res.get("promoted", False)),
+            "ms": ms,
+        },
+    ),
 }
 
 if not ({spec.audit_event for spec in _TRUESPAN_POST_ROUTES.values()} <= _VALID_AUDIT_EVENTS):

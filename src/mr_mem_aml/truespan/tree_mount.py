@@ -506,7 +506,14 @@ def execute_tree_mount(
 
         st_repo = SQLiteStretchStore(service.sqlite_path)
         stretches = st_repo.load_stretches()
-        links = st_repo.load_stretch_links()
+        from .cognition_readout import (
+            enrich_tree_mount_with_cognition,
+            filter_rejected_sops,
+            filter_rejected_stretch_links,
+        )
+        links = filter_rejected_stretch_links(
+            service, st_repo.load_stretch_links(), {st.stretch_id: st for st in stretches}, as_of=req.as_of
+        )
         if is_filtered:
             allowed_sb_ids = {
                 b.global_id
@@ -556,23 +563,16 @@ def execute_tree_mount(
             blk = sb_by_id.get(gid)
             if blk is None or blk.lifecycle != "active" or blk.forgets:
                 continue
-            trunk_contracts.append(
-                {
-                    "global_id": gid,
-                    "standing": bool(blk.standing),
-                    "text": redact(blk.text),
-                }
-            )
+            trunk_contracts.append({"global_id": gid, "standing": bool(blk.standing), "text": redact(blk.text)})
 
-        # 2. `repo_guardrails_and_analogies`: strictly repo-wide static (module_glob == '*' + analogies)
-        all_sops = [
-            s
-            for s in service.get_project_tree_store().load_sops(
-                stable_key=target.stable_key, as_of=req.as_of
-            )
-            if _sop_has_live_support(s, store)
-            and set(s.support_sb_ids) <= (visible_sb_set | set(sb_by_id.keys()))
-        ]
+        all_sops = filter_rejected_sops(
+            service,
+            [
+                s for s in service.get_project_tree_store().load_sops(stable_key=target.stable_key, as_of=req.as_of)
+                if _sop_has_live_support(s, store) and set(s.support_sb_ids) <= (visible_sb_set | set(sb_by_id.keys()))
+            ],
+            as_of=req.as_of,
+        )
         if is_filtered:
             # Fail-closed: drop any SOP referencing an SB outside the tenant/scoped tree's active set
             all_sops = [s for s in all_sops if set(s.support_sb_ids) <= visible_sb_set]
@@ -641,46 +641,29 @@ def execute_tree_mount(
                     tentative_out.append({"global_id": gid, "text": redact(blk.text)})
 
         result: dict[str, Any] = {
-            "engine_mode": "truespan_v41",
-            "user_id": req.user_id,
-            "scope": req.scope,
-            "profile_mode": eff_mode,
-            "read_tier": "abstract_only" if req.disallow_raw_spans else "full",
-            "matched": True,
-            "tree_id": target.tree_id,
-            "stable_key": target.stable_key,
+            "engine_mode": "truespan_v41", "user_id": req.user_id, "scope": req.scope,
+            "profile_mode": eff_mode, "read_tier": "abstract_only" if req.disallow_raw_spans else "full",
+            "matched": True, "tree_id": target.tree_id, "stable_key": target.stable_key,
             "root_signature": redact(target.root_signature),
             "children": [
-                {
-                    "tree_id": c.tree_id,
-                    "stable_key": c.stable_key,
-                    "root_signature": redact(c.root_signature),
-                    "active_sb_count": len(c.active_sb_ids),
-                }
+                {"tree_id": c.tree_id, "stable_key": c.stable_key, "root_signature": redact(c.root_signature), "active_sb_count": len(c.active_sb_ids)}
                 for c in target.children
             ],
             "trunk_contracts": trunk_contracts,
-            "repo_guardrails_and_analogies": {
-                "repo_sops": repo_sops,
-                "cross_tree_analogies": analogies_out,
-            },
-            "module_guardrails": {
-                "sops": mod_sops,
-                "scars": mod_scars,
-            },
-            "active_frontier": frontier_out,
-            "tentative_drafts": tentative_out,
+            "repo_guardrails_and_analogies": {"repo_sops": repo_sops, "cross_tree_analogies": analogies_out},
+            "module_guardrails": {"sops": mod_sops, "scars": mod_scars},
+            "active_frontier": frontier_out, "tentative_drafts": tentative_out,
             "cache_aligned_blocks": _render_cache_aligned_blocks(
-                stable_key=target.stable_key,
-                trunk_contracts=trunk_contracts,
-                repo_sops=repo_sops,
-                cross_tree_analogies=analogies_out,
-                module_sops=mod_sops,
-                module_scars=mod_scars,
-                active_frontier=frontier_out,
-                tentative_drafts=tentative_out,
+                stable_key=target.stable_key, trunk_contracts=trunk_contracts, repo_sops=repo_sops,
+                cross_tree_analogies=analogies_out, module_sops=mod_sops, module_scars=mod_scars,
+                active_frontier=frontier_out, tentative_drafts=tentative_out,
             ),
         }
+        result = enrich_tree_mount_with_cognition(
+            service, result, target_stable_key=target.stable_key, visible_sb_ids=visible_sb_set,
+            as_of=req.as_of, include_drafts=bool(payload.get("include_cognition_drafts", False)),
+            disallow_raw_spans=req.disallow_raw_spans,
+        )
 
     return project_tree_abstract_only(result) if req.disallow_raw_spans else result
 

@@ -457,12 +457,16 @@ def build_macro_overview_locked(
     effective_stretches: list[Any] = []
     stored_links: list[Any] = []
     try:
+        from mr_mem_aml.truespan.cognition_readout import filter_rejected_stretch_links
         from mr_mem_aml.truespan.timeline_export import load_effective_stretches
 
-        effective_stretches, stored_links = load_effective_stretches(
+        effective_stretches, raw_links = load_effective_stretches(
             store, svc.sqlite_path, as_of_raw=as_of_raw, vis_ids=vis_ids,
             strict_vis=(enforce_user or req_scope is not None),
             stage_d_directed_edges=getattr(svc.runtime, "_cached_stage_d_directed_edges", None) or None,
+        )
+        stored_links = filter_rejected_stretch_links(
+            svc, raw_links, {st.stretch_id: st for st in effective_stretches}, as_of=as_of_raw
         )
     except (sqlite3.Error, ValueError, OSError):
         log.warning("stretch overlay load failed during macro overview", exc_info=True)
@@ -492,8 +496,11 @@ def build_macro_overview_locked(
             })
         cross_analogies_out = [dict(a) for a in forest.cross_tree_analogies[:8]]
         if svc.sqlite_path.exists():
+            from mr_mem_aml.truespan.cognition_readout import filter_rejected_sops
+
             vis_sops = [
-                s.to_dict() for s in svc.get_project_tree_store().load_sops(as_of=as_of_raw)
+                s.to_dict()
+                for s in filter_rejected_sops(svc, svc.get_project_tree_store().load_sops(as_of=as_of_raw), as_of=as_of_raw)
                 if not s.support_sb_ids or all(gid in vis_ids for gid in s.support_sb_ids)
             ]
             sops_out = vis_sops[:8]
@@ -730,6 +737,9 @@ class SearchRequest:
     compile_profile: str | None
     decision_mode: str | None
     explicit_user_id: str | None = None
+    readout_mode: str = "evidence_only"
+    expand_compiled_spans: bool = False
+    compiled_limit: int = 5
 
     @classmethod
     def from_payload(
@@ -851,38 +861,27 @@ class SearchRequest:
                 f"expected one of {sorted(VALID_DECISION_MODES)}"
             )
 
+        from mr_mem_aml.truespan.cognition_readout import resolve_readout_mode
+
+        readout_mode = resolve_readout_mode(payload)
+        expand_compiled_spans = _parse_bool_flag(payload, "expand_compiled_spans", False)
+        compiled_limit = _parse_clamped_int(payload, "compiled_limit", 5, 0, 20)
         return cls(
-            time_from_raw=time_from_raw,
-            time_to_raw=time_to_raw,
-            has_time_window=has_time_window,
-            time_from_ep=time_from_ep,
-            time_to_ep=time_to_ep,
-            query=query,
-            core_q_for_routing=core_q_for_routing,
-            is_temporal_evolution=is_temporal_evolution,
-            req_scope=req_scope,
-            filter_session_id=filter_session_id,
-            is_abstract_only=is_abstract_only,
-            include_spans=include_spans,
-            include_noop=has_time_window and raw_inc_noop,
-            standing_max_chars=standing_max_chars,
-            overview_mode=overview_mode,
-            overview_max_chars=overview_max_chars,
-            max_window_spans=max_window_spans,
-            preset=preset,
-            preset_cfg=preset_cfg,
-            raw_small_corpus_min_cos=payload.get("small_corpus_min_cos"),
-            as_of_raw=as_of_raw,
-            as_of_ep=as_of_ep,
-            include_proposal_ctx=include_proposal_ctx,
-            include_inspiration_piggyback=(
-                include_proposal_ctx and bool(payload.get("include_inspiration_piggyback", False))
-            ),
+            time_from_raw=time_from_raw, time_to_raw=time_to_raw, has_time_window=has_time_window,
+            time_from_ep=time_from_ep, time_to_ep=time_to_ep, query=query,
+            core_q_for_routing=core_q_for_routing, is_temporal_evolution=is_temporal_evolution,
+            req_scope=req_scope, filter_session_id=filter_session_id, is_abstract_only=is_abstract_only,
+            include_spans=include_spans, include_noop=has_time_window and raw_inc_noop,
+            standing_max_chars=standing_max_chars, overview_mode=overview_mode,
+            overview_max_chars=overview_max_chars, max_window_spans=max_window_spans,
+            preset=preset, preset_cfg=preset_cfg, raw_small_corpus_min_cos=payload.get("small_corpus_min_cos"),
+            as_of_raw=as_of_raw, as_of_ep=as_of_ep, include_proposal_ctx=include_proposal_ctx,
+            include_inspiration_piggyback=(include_proposal_ctx and bool(payload.get("include_inspiration_piggyback", False))),
             user_id=explicit_user_id or "default",
             session_id=str(payload.get("session_id") or "default").strip() or "default",
-            compile_profile=req_profile,
-            decision_mode=req_decision_mode,
-            explicit_user_id=explicit_user_id,
+            compile_profile=req_profile, decision_mode=req_decision_mode,
+            explicit_user_id=explicit_user_id, readout_mode=readout_mode,
+            expand_compiled_spans=expand_compiled_spans, compiled_limit=compiled_limit,
         )
 
 
@@ -1256,6 +1255,7 @@ def _format_search_response(
     abstained: bool,
     decision_meta: dict[str, Any] | None,
     pctx: Mapping[str, Any] | None,
+    compiled_cognition: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble final HTTP/MCP search response envelope, data items, and tier projections."""
     data_items: list[dict[str, Any]] = []
@@ -1355,20 +1355,20 @@ def _format_search_response(
                 }
             )
 
+    if not abstained and compiled_cognition:
+        from mr_mem_aml.truespan.cognition_readout import prepend_compiled_cognition_data_items
+
+        data_items = prepend_compiled_cognition_data_items(data_items, compiled_cognition)
+
     result: dict[str, Any] = {
-        "engine_mode": "truespan_v41",
-        "retrieval_mode": retrieval_mode,
-        "preset": req.preset,
-        "as_of": req.as_of_raw,
-        "abstained": abstained,
-        "include_spans": req.include_spans,
-        "summaries": summaries,
-        "spans": spans_out,
-        "standing_blocks": standing_blocks,
-        "forget_tombstones": forget_tombstones,
-        "conflict_pairs": conflict_pairs,
-        "data": data_items,
+        "engine_mode": "truespan_v41", "retrieval_mode": retrieval_mode, "preset": req.preset,
+        "as_of": req.as_of_raw, "abstained": abstained, "include_spans": req.include_spans,
+        "summaries": summaries, "spans": spans_out, "standing_blocks": standing_blocks,
+        "forget_tombstones": forget_tombstones, "conflict_pairs": conflict_pairs, "data": data_items,
     }
+    if req.readout_mode == "compiled_first":
+        result["readout_mode"] = req.readout_mode
+        result["compiled_cognition"] = [] if abstained else list(compiled_cognition or ())
     if top_asset_refs:
         result["asset_refs"] = top_asset_refs
     if time_window_meta is not None:
@@ -1380,6 +1380,10 @@ def _format_search_response(
     if req.is_abstract_only:
         projected = project_search_abstract_only(result)
         projected["abstained"] = abstained
+        if not abstained and compiled_cognition:
+            from mr_mem_aml.truespan.cognition_readout import prepend_compiled_cognition_data_items
+
+            projected["data"] = prepend_compiled_cognition_data_items(projected["data"], compiled_cognition)
         if decision_meta is not None:
             projected["decision_filter"] = decision_meta
         return projected
@@ -1603,27 +1607,32 @@ def execute_service_search(
                     sp_entry["is_noop"] = sp.span_id in noop_sids_out
                 spans_out.append(sp_entry)
 
+        compiled_cognition: list[dict[str, Any]] = []
+        if req.readout_mode == "compiled_first" and not req.has_time_window:
+            from mr_mem_aml.truespan.cognition_readout import select_compiled_cognition_locked
+
+            compiled_cognition, spans_out = select_compiled_cognition_locked(
+                svc, query=req.query, summaries=summaries, spans_out=spans_out,
+                as_of_raw=as_of_str, is_temporal_evolution=req.is_temporal_evolution,
+                is_abstract_only=req.is_abstract_only, scope_index=scope_index,
+                req_scope=req.req_scope, explicit_user_id=req.explicit_user_id,
+                enforce_user=enforce_user, compiled_limit=req.compiled_limit,
+                expand_compiled_spans=req.expand_compiled_spans,
+            )
+
         conflict_pairs = pass_res.conflict_pairs
         pctx: dict[str, Any] | None = None
         if (not req.is_abstract_only) and req.include_proposal_ctx:
             resolved_p = svc._resolve_profile(
-                user_id=req.user_id,
-                request_override=req.compile_profile,
-                scope=req.req_scope,
+                user_id=req.user_id, request_override=req.compile_profile, scope=req.req_scope,
             )
             pctx = svc._build_turn_proposal_context_locked(
-                user_id=req.user_id,
-                session_id=req.session_id,
-                query=req.query.strip(),
-                resolved=resolved_p,
-                include_inspiration_piggyback=req.include_inspiration_piggyback,
+                user_id=req.user_id, session_id=req.session_id, query=req.query.strip(),
+                resolved=resolved_p, include_inspiration_piggyback=req.include_inspiration_piggyback,
                 as_of=as_of_str,
-                query_sb_z_scores=pass_res.z_scores
-                if len(pass_res.z_scores) == len(store.blocks)
-                else None,
+                query_sb_z_scores=pass_res.z_scores if len(pass_res.z_scores) == len(store.blocks) else None,
                 matched_sb_ids=[s["global_id"] for s in summaries],
-                scope=req.req_scope,
-                explicit_user_id=req.explicit_user_id,
+                scope=req.req_scope, explicit_user_id=req.explicit_user_id,
             )
 
     # Run optional Gemini Decisions 1 sidecar filter OUTSIDE svc._state_lock.
@@ -1632,35 +1641,21 @@ def execute_service_search(
     if (
         svc.decision_filter is not None
         and not req.has_time_window
-        and (summaries or standing_blocks or macro_overview is not None)
+        and (summaries or standing_blocks or macro_overview is not None or compiled_cognition)
     ):
         dec_res = svc.decision_filter.filter_readout(
-            query=req.query.strip(),
-            summaries=summaries,
-            spans=spans_out,
-            conflict_pairs=conflict_pairs,
-            dag_neighbors=dag_neighbors,
-            fallback_argmax_used=pass_res.fallback_argmax_used,
-            active_block_count=n_active_vis,
+            query=req.query.strip(), summaries=summaries, spans=spans_out,
+            conflict_pairs=conflict_pairs, dag_neighbors=dag_neighbors,
+            fallback_argmax_used=pass_res.fallback_argmax_used, active_block_count=n_active_vis,
             standing_blocks=standing_blocks if standing_blocks else None,
             has_semantic_standing_hits=bool(pass_res.standing_woken_set),
-            macro_overview_text=(
-                str(macro_overview.get("rendered_text") or "")
-                if macro_overview is not None
-                else None
-            ),
-            as_of=as_of_str,
-            mode_override=req.decision_mode,
+            macro_overview_text=(str(macro_overview.get("rendered_text") or "") if macro_overview is not None else None),
+            as_of=as_of_str, mode_override=req.decision_mode,
         )
-        summaries = dec_res["summaries"]
-        spans_out = dec_res["spans"]
-        conflict_pairs = dec_res["conflict_pairs"]
-        abstained = bool(dec_res["abstained"])
-        decision_meta = dec_res["meta"]
+        summaries, spans_out, conflict_pairs = dec_res["summaries"], dec_res["spans"], dec_res["conflict_pairs"]
+        abstained, decision_meta = bool(dec_res["abstained"]), dec_res["meta"]
         if abstained:
-            macro_overview = None
-            standing_blocks = []
-            top_asset_refs = []
+            macro_overview, standing_blocks, top_asset_refs, compiled_cognition = None, [], [], []
         elif top_asset_refs:
             kept_sids = {sp_d["span_id"] for sp_d in spans_out} | {
                 sid for s in summaries for sid in (s.get("spans") or ())
@@ -1668,19 +1663,12 @@ def execute_service_search(
             top_asset_refs = [ad for ad in top_asset_refs if ad["span_id"] in kept_sids]
 
     return _format_search_response(
-        req,
-        retrieval_mode=retrieval_mode,
-        summaries=summaries,
-        spans_out=spans_out,
-        standing_blocks=standing_blocks,
-        forget_tombstones=forget_tombstones,
-        conflict_pairs=conflict_pairs,
-        top_asset_refs=top_asset_refs,
-        time_window_meta=pass_res.time_window_meta,
-        macro_overview=macro_overview,
-        abstained=abstained,
-        decision_meta=decision_meta,
-        pctx=pctx,
+        req, retrieval_mode=retrieval_mode, summaries=summaries, spans_out=spans_out,
+        standing_blocks=standing_blocks, forget_tombstones=forget_tombstones,
+        conflict_pairs=conflict_pairs, top_asset_refs=top_asset_refs,
+        time_window_meta=pass_res.time_window_meta, macro_overview=macro_overview,
+        abstained=abstained, decision_meta=decision_meta, pctx=pctx,
+        compiled_cognition=compiled_cognition,
     )
 
 

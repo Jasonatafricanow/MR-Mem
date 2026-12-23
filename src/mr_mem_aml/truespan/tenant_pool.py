@@ -787,79 +787,74 @@ class TenantTrueSpanPool:
             "reason": "tenant_not_found",
         }
 
-    def reserve_inspiration(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def reserve_inspiration(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         return self._dispatch_tenant_call(
-            lambda svc, r: svc.reserve_inspiration(r, enforced_read_tier=enforced_read_tier),
-            payload,
-            precheck_fn=lambda r: (
-                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
-                self._require_wake_id(r, check_ttl=True),
-            ),
+            lambda svc, r: svc.reserve_inspiration(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: (self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier), self._require_wake_id(r, check_ttl=True)),
             empty_fn=lambda _u, _r: {"ok": True, "material": None},
         )
 
-    def consume_inspiration(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def consume_inspiration(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         return self._dispatch_tenant_call(
-            lambda svc, r: svc.consume_inspiration(r, enforced_read_tier=enforced_read_tier),
-            payload,
-            precheck_fn=lambda r: (
-                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
-                self._require_wake_id(r),
-            ),
+            lambda svc, r: svc.consume_inspiration(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: (self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier), self._require_wake_id(r)),
             empty_fn=lambda _u, _r: self._empty_wake_settlement(),
         )
 
-    def release_inspiration(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def release_inspiration(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         return self._dispatch_tenant_call(
-            lambda svc, r: svc.release_inspiration(r, enforced_read_tier=enforced_read_tier),
-            payload,
-            precheck_fn=lambda r: (
-                self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
-                self._require_wake_id(r),
-            ),
+            lambda svc, r: svc.release_inspiration(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: (self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier), self._require_wake_id(r)),
             empty_fn=lambda _u, _r: self._empty_wake_settlement(),
         )
 
-    def dismiss_inspiration(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def dismiss_inspiration(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         def _check(r: Mapping[str, Any]) -> None:
             self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier)
-            mid = r.get("material_id")
-            if not isinstance(mid, str) or not mid.strip():
+            if not isinstance(r.get("material_id"), str) or not str(r.get("material_id")).strip():
                 raise InvalidRequest("material_id must be a nonempty string")
 
         return self._dispatch_tenant_call(
-            lambda svc, r: svc.dismiss_inspiration(r, enforced_read_tier=enforced_read_tier),
-            payload,
-            precheck_fn=_check,
-            empty_fn=lambda _u, _r: {"ok": True, "dismissed": False, "pair_sig": None},
+            lambda svc, r: svc.dismiss_inspiration(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=_check, empty_fn=lambda _u, _r: {"ok": True, "dismissed": False, "pair_sig": None},
         )
 
-    def reopen_inspiration_rejection(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def reopen_inspiration_rejection(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         def _check(r: Mapping[str, Any]) -> None:
             self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier)
-            rid = r.get("rejection_id")
-            if not isinstance(rid, str) or not rid.strip():
+            if not isinstance(r.get("rejection_id"), str) or not str(r.get("rejection_id")).strip():
                 raise InvalidRequest("rejection_id must be a nonempty string")
 
         return self._dispatch_tenant_call(
-            lambda svc, r: svc.reopen_inspiration_rejection(
-                r, enforced_read_tier=enforced_read_tier
-            ),
-            payload,
-            precheck_fn=_check,
-            empty_fn=lambda _u, r: {
-                "ok": True, "reopened": False, "rejection_id": str(r.get("rejection_id") or ""),
-            },
+            lambda svc, r: svc.reopen_inspiration_rejection(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=_check, empty_fn=lambda _u, r: {"ok": True, "reopened": False, "rejection_id": str(r.get("rejection_id") or "")},
+        )
+
+    def retract_derivation(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.retract_derivation(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+            empty_fn=lambda _u, _r: {"ok": True, "retracted": False, "effective_baseline_after": None},
+        )
+
+    def reopen_derivation(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.reopen_derivation(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+            empty_fn=lambda _u, r: {"ok": True, "reopened": False, "rejection_id": str(r.get("rejection_id") or "")},
+        )
+
+    def cognition_history(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.cognition_history(r, enforced_read_tier=enforced_read_tier), payload,
+            empty_fn=lambda _u, _r: {"ok": True, "as_of": None, "compiled_cognition": [], "histories": {}, "cognition_drafts": [], "rejections": []},
+        )
+
+    def commit_cognition(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        return self._dispatch_tenant_call(
+            lambda svc, r: svc.commit_cognition(r, enforced_read_tier=enforced_read_tier), payload,
+            precheck_fn=lambda r: self._enforce_inspiration_access(r, enforced_read_tier=enforced_read_tier),
+            empty_fn=lambda _u, _r: {"ok": True, "promoted": False, "reason": "tenant_not_found"},
         )
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -282,6 +282,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
     auto_wire = bool(req.get("auto_wire_high_conf_after", False))
     discover_insp = bool(req.get("discover_inspirations", True))
     discover_tree_sops = bool(req.get("discover_tree_sops", True))
+    compile_cognition = bool(req.get("compile_cognition", False))
     insp_mode_raw = str(req.get("inspiration_mode") or req.get("mode") or "dream").strip().lower()
     if discover_insp and insp_mode_raw not in ("daydream", "dream"):
         raise InvalidRequest(
@@ -388,17 +389,20 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
         if not discover_insp:
             if discover_tree_sops:
                 sop_packet = _maybe_build_tree_sop_prepare_packet(
-                    service,
-                    as_of_clean=as_of_clean,
-                    now_iso=_iso_utc(now_dt),
-                    max_tasks=max_tasks,
-                    phase1_body=phase1_body,
-                    explicit_user_id=explicit_user_id,
-                    req_scope=req_scope,
-                    owner_meta=owner_meta,
+                    service, as_of_clean=as_of_clean, now_iso=_iso_utc(now_dt), max_tasks=max_tasks,
+                    phase1_body=phase1_body, explicit_user_id=explicit_user_id, req_scope=req_scope, owner_meta=owner_meta,
                 )
                 if sop_packet is not None:
                     return sop_packet
+            if compile_cognition:
+                from .cognition_compiler import maybe_build_cognition_prepare_packet
+                cog_pkt = maybe_build_cognition_prepare_packet(
+                    service, as_of_clean=as_of_clean, now_iso=_iso_utc(now_dt), max_tasks=max_tasks,
+                    phase1_body=phase1_body, explicit_user_id=explicit_user_id, req_scope=req_scope,
+                    owner_meta=owner_meta, store_job_fn=_store_job, force_scan=bool(req.get("force_scan", False)),
+                )
+                if cog_pkt is not None:
+                    return cog_pkt
             with service._state_lock:
                 integrity = service.repo.verify_integrity()
                 healthy = all(v == 0 for v in integrity.values())
@@ -812,22 +816,24 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                     ],
                 }
 
-        # Stage 4.5: Tree scar SOP refinement tasks (read-only pull, zero side effects on project_tree_sops)
+        # Stage 4.5: Tree scar SOP refinement & optional Stage 4.6 compiled cognition baselines
         if discover_tree_sops:
             sop_packet = _maybe_build_tree_sop_prepare_packet(
-                service,
-                as_of_clean=as_of_clean,
-                now_iso=_iso_utc(now_dt),
-                max_tasks=max_tasks,
-                phase1_body=phase1_body,
-                stretches=live_stored,
-                stretch_links=stored_links,
-                explicit_user_id=explicit_user_id,
-                req_scope=req_scope,
-                owner_meta=owner_meta,
+                service, as_of_clean=as_of_clean, now_iso=_iso_utc(now_dt), max_tasks=max_tasks,
+                phase1_body=phase1_body, stretches=live_stored, stretch_links=stored_links,
+                explicit_user_id=explicit_user_id, req_scope=req_scope, owner_meta=owner_meta,
             )
             if sop_packet is not None:
                 return sop_packet
+        if compile_cognition:
+            from .cognition_compiler import maybe_build_cognition_prepare_packet
+            cog_pkt = maybe_build_cognition_prepare_packet(
+                service, as_of_clean=as_of_clean, now_iso=_iso_utc(now_dt), max_tasks=max_tasks,
+                phase1_body=phase1_body, explicit_user_id=explicit_user_id, req_scope=req_scope,
+                owner_meta=owner_meta, store_job_fn=_store_job, force_scan=bool(req.get("force_scan", False)),
+            )
+            if cog_pkt is not None:
+                return cog_pkt
 
         # Stage 5: Done — finalize pending sweep, watermarks, and integrity report
         if not is_filtered:
@@ -941,6 +947,9 @@ def sleep_commit(service: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
             return _commit_inspirations(service, job_id, job, result_map)
         if stage == "tree_scar_sop":
             return _commit_tree_scar_sops(service, job_id, job, result_map)
+        if stage == "cognition_baselines":
+            from .cognition_compiler import commit_cognition_sleep_batch
+            return commit_cognition_sleep_batch(service, job, result_map)
         raise InvalidRequest(f"Unsupported sleep job stage: {stage!r}")
 
 
@@ -1466,38 +1475,16 @@ def _maybe_build_tree_sop_prepare_packet(
         tid = f"SOP{idx}"
         draft_by_tid[tid] = draft_sop
         scrubbed_draft = {
-            "trigger_condition": scrub_egress_text(
-                draft_sop.trigger_condition,
-                trust_zone="cloud",
-                redact_credentials=True,
-                redact_pii=True,
-            ),
-            "anti_pattern": scrub_egress_text(
-                draft_sop.anti_pattern,
-                trust_zone="cloud",
-                redact_credentials=True,
-                redact_pii=True,
-            ),
-            "required_guard": scrub_egress_text(
-                draft_sop.required_guard,
-                trust_zone="cloud",
-                redact_credentials=True,
-                redact_pii=True,
-            ),
+            k: scrub_egress_text(getattr(draft_sop, k), trust_zone="cloud", redact_credentials=True, redact_pii=True)
+            for k in ("trigger_condition", "anti_pattern", "required_guard")
         }
-        tasks_out.append(
-            {
-                "task_id": tid,
-                "task_type": "tree_scar_sop",
-                "kind": "tree_scar_sop",
-                "stable_key": draft_sop.stable_key,
-                "module_glob": draft_sop.module_glob,
-                "recurrence_count": draft_sop.recurrence_count,
-                "ratchet_candidate": draft_sop.ratchet_candidate, "support_sb_ids": list(draft_sop.support_sb_ids),
-                "draft_sop": scrubbed_draft,
-                "prompt": build_tree_scar_sop_prompt(draft_sop, scars, previous_sop=existing_by_sha.get(draft_sop.sop_sha256)),
-            }
-        )
+        tasks_out.append({
+            "task_id": tid, "task_type": "tree_scar_sop", "kind": "tree_scar_sop",
+            "stable_key": draft_sop.stable_key, "module_glob": draft_sop.module_glob,
+            "recurrence_count": draft_sop.recurrence_count, "ratchet_candidate": draft_sop.ratchet_candidate,
+            "support_sb_ids": list(draft_sop.support_sb_ids), "draft_sop": scrubbed_draft,
+            "prompt": build_tree_scar_sop_prompt(draft_sop, scars, previous_sop=existing_by_sha.get(draft_sop.sop_sha256)),
+        })
 
     job_id = _store_job(
         service,

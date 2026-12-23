@@ -284,6 +284,7 @@ class TrueSpanV41Service:
         }
         self._inspiration_store: SQLiteInspirationStore | None = None
         self._project_tree_store: SQLiteProjectTreeStore | None = None
+        self._cognition_store: Any | None = None
         self._store_gen: int = 0
         self._tree_forest_cache: dict[
             tuple[str, str, str | None, bool], tuple[int, ProjectTreeForest]
@@ -344,6 +345,14 @@ class TrueSpanV41Service:
             if self._project_tree_store is None:
                 self._project_tree_store = SQLiteProjectTreeStore(self.sqlite_path)
             return self._project_tree_store
+
+    def get_cognition_store(self) -> Any:
+        """Lazily initialize derived Compiled Cognition & Universal Rejection store."""
+        from mr_mem_aml.truespan.cognition_store import SQLiteCognitionStore
+        with self._state_lock:
+            if self._cognition_store is None:
+                self._cognition_store = SQLiteCognitionStore(self.sqlite_path)
+            return self._cognition_store
 
     def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
         conn = self.repo._connect()
@@ -828,13 +837,24 @@ class TrueSpanV41Service:
             self._invalidate_span_dedup_index_locked()
             self.bump_tree_gen(force_full_invalidate=True)
             if payload.get("include_invalidation_receipt") or any(
-                int(res.get(k, 0)) for k in ("purged_tree_bindings", "purged_tree_nodes", "dirtied_tree_nodes", "purged_tree_sops", "purged_inspirations")
+                int(res.get(k, 0)) for k in (
+                    "purged_tree_bindings", "purged_tree_nodes", "dirtied_tree_nodes",
+                    "purged_tree_sops", "purged_inspirations",
+                    "purged_cognition_baselines", "purged_cognition_drafts", "purged_derived_rejections",
+                )
             ):
-                res["invalidation_receipt"] = {
+                rec = {
                     "purged_sbs": int(res.get("purged_sbs", 0)), "trimmed_sbs": int(res.get("trimmed_sbs", 0)),
                     "dirtied_tree_nodes": int(res.get("dirtied_tree_nodes", 0)), "purged_tree_sops": int(res.get("purged_tree_sops", 0)),
                     "invalidated_inspirations": int(res.get("purged_inspirations", 0)),
                 }
+                if any(int(res.get(k, 0)) for k in ("purged_cognition_baselines", "purged_cognition_drafts", "purged_derived_rejections")):
+                    rec.update({
+                        "purged_cognition_baselines": int(res.get("purged_cognition_baselines", 0)),
+                        "purged_cognition_drafts": int(res.get("purged_cognition_drafts", 0)),
+                        "purged_derived_rejections": int(res.get("purged_derived_rejections", 0)),
+                    })
+                res["invalidation_receipt"] = rec
             return res
 
     @staticmethod
@@ -878,13 +898,25 @@ class TrueSpanV41Service:
         """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED (broad or narrow)."""
         return execute_dismiss_inspiration(self, payload, enforced_read_tier=enforced_read_tier)
 
-    def reopen_inspiration_rejection(
-        self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None
-    ) -> dict[str, Any]:
+    def reopen_inspiration_rejection(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         """POST /v1/memory/inspirations/reopen: lift a narrow derivation rejection preserving audit."""
-        return execute_reopen_inspiration_rejection(
-            self, payload, enforced_read_tier=enforced_read_tier
-        )
+        return execute_reopen_inspiration_rejection(self, payload, enforced_read_tier=enforced_read_tier)
+
+    def retract_derivation(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.cognition_readout import execute_retract_derivation
+        return execute_retract_derivation(self, payload, enforced_read_tier=enforced_read_tier)
+
+    def reopen_derivation(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.cognition_readout import execute_reopen_derivation
+        return execute_reopen_derivation(self, payload, enforced_read_tier=enforced_read_tier)
+
+    def cognition_history(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.cognition_readout import execute_cognition_history
+        return execute_cognition_history(self, payload, enforced_read_tier=enforced_read_tier)
+
+    def commit_cognition(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.cognition_readout import execute_commit_explicit_cognition
+        return execute_commit_explicit_cognition(self, payload, enforced_read_tier=enforced_read_tier)
 
     def _consolidate_phase1_unlocked(
         self,
@@ -1015,6 +1047,15 @@ class TrueSpanV41Service:
                     as_of=(str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None),
                     now=req.get("now"), explicit_user_id=explicit_user_id, scope=req_scope,
                     offline_structural=(bool(req["offline_structural_sleep"]) if req.get("offline_structural_sleep") is not None else self.offline_structural_sleep),
+                )
+            if bool(req.get("compile_cognition", False)) and self.runtime.store.blocks:
+                from mr_mem_aml.truespan.cognition_compiler import run_sleep_cognition_compilation
+                body["cognition_report"] = run_sleep_cognition_compilation(
+                    self, as_of=(str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None),
+                    now=(str(req.get("now")).strip() if req.get("now") else None),
+                    explicit_user_id=explicit_user_id, scope=req_scope,
+                    offline_deterministic=bool(req.get("offline_cognition_deterministic", False)),
+                    force_scan=bool(req.get("force_scan", False)),
                 )
             return body
 
@@ -1406,60 +1447,21 @@ class TrueSpanV41Service:
                 self.repo.save_runtime_state(self.runtime)
                 self._dirty = False
 
-    def session_search(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
-    ) -> dict[str, Any]:
+    def session_search(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         """POST /v1/memory/session_search & MCP memory_session_search: zero-LLM raw-span recall."""
-        return execute_service_session_search(
-            self,
-            payload,
-            enforced_read_tier=enforced_read_tier,
-        )
+        return execute_service_session_search(self, payload, enforced_read_tier=enforced_read_tier)
 
-    def export_timeline(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
-    ) -> dict[str, Any]:
+    def export_timeline(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         """POST /v1/memory/export_timeline: zero-LLM, non-truncated read-only timeline export."""
         from mr_mem_aml.truespan.timeline_export import export_timeline_for_service
+        return export_timeline_for_service(self, payload, enforced_read_tier=enforced_read_tier)
 
-        return export_timeline_for_service(
-            self,
-            payload,
-            enforced_read_tier=enforced_read_tier,
-        )
-
-    def tree_mount(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
-    ) -> dict[str, Any]:
+    def tree_mount(self, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None) -> dict[str, Any]:
         """POST /v1/memory/tree & MCP memory_tree: prefix-cache-aligned subtree mount (0 LLM)."""
         from mr_mem_aml.truespan.tree_mount import execute_tree_mount
+        return execute_tree_mount(self, payload, enforced_read_tier=enforced_read_tier)
 
-        return execute_tree_mount(
-            self,
-            payload,
-            enforced_read_tier=enforced_read_tier,
-        )
-
-    def drain_deferred_compile(
-        self,
-        *,
-        timeout: float = 30.0,
-        allow_deterministic_fallback: bool = False,
-    ) -> dict[str, Any]:
+    def drain_deferred_compile(self, *, timeout: float = 30.0, allow_deterministic_fallback: bool = False) -> dict[str, Any]:
         """Wait for queued background deferred SB compilations and settle pending windows."""
         from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
-
-        return _drain_deferred(
-            self,
-            timeout=timeout,
-            allow_deterministic_fallback=allow_deterministic_fallback,
-        )
+        return _drain_deferred(self, timeout=timeout, allow_deterministic_fallback=allow_deterministic_fallback)

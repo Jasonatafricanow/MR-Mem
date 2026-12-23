@@ -928,10 +928,10 @@ class PrincipalAuthPolicy:
             )
 
         if route in (
-            "/v1/memory/inspirations/reserve",
-            "/v1/memory/inspirations/consume",
-            "/v1/memory/inspirations/release",
-            "/v1/memory/inspirations/dismiss",
+            "/v1/memory/inspirations/reserve", "/v1/memory/inspirations/consume",
+            "/v1/memory/inspirations/release", "/v1/memory/inspirations/dismiss",
+            "/v1/memory/inspirations/reopen", "/v1/memory/derivations/retract",
+            "/v1/memory/derivations/reopen", "/v1/memory/cognition/commit",
         ):
             if principal.read_tier == "abstract_only":
                 return AuthorizationResult(
@@ -941,7 +941,11 @@ class PrincipalAuthPolicy:
                 )
             req_cap = (
                 "memory.write"
-                if route == "/v1/memory/inspirations/dismiss"
+                if route in (
+                    "/v1/memory/inspirations/dismiss", "/v1/memory/inspirations/reopen",
+                    "/v1/memory/derivations/retract", "/v1/memory/derivations/reopen",
+                    "/v1/memory/cognition/commit",
+                )
                 else "memory.read"
             )
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
@@ -973,25 +977,14 @@ class PrincipalAuthPolicy:
             "/v1/memory/search",
             "/v1/memory/session_search",
             "/v1/memory/export_timeline",
-            "/v1/memory/tree",
-            "/v1/memory/sleep",
-            "/v1/memory/sleep/prepare",
-            "/v1/memory/sleep/commit",
-            "/v1/export/memories",
-            "/v1/export/segments",
-            "/v1/export/evidence",
+            "/v1/memory/tree", "/v1/memory/cognition/history",
+            "/v1/memory/sleep", "/v1/memory/sleep/prepare", "/v1/memory/sleep/commit",
+            "/v1/export/memories", "/v1/export/segments", "/v1/export/evidence",
         ):
             if route in ("/add", "/v1/memory/add"):
                 cap_ok = "memory.write" in principal.capabilities
-            elif route in (
-                "/v1/memory/sleep",
-                "/v1/memory/sleep/prepare",
-                "/v1/memory/sleep/commit",
-            ):
-                cap_ok = (
-                    "memory.sleep" in principal.capabilities
-                    or "admin" in principal.capabilities
-                )
+            elif route in ("/v1/memory/sleep", "/v1/memory/sleep/prepare", "/v1/memory/sleep/commit"):
+                cap_ok = "memory.sleep" in principal.capabilities or "admin" in principal.capabilities
             elif route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
                 cap_ok = (
                     "memory.sleep" in principal.capabilities
@@ -999,15 +992,9 @@ class PrincipalAuthPolicy:
                     or "admin" in principal.capabilities
                 )
             elif route in (
-                "/v1/memory/search",
-                "/v1/memory/session_search",
-                "/v1/memory/export_timeline",
-                "/v1/memory/tree",
-                "/search",
-                "/discover",
-                "/v1/export/memories",
-                "/v1/export/segments",
-                "/v1/export/evidence",
+                "/v1/memory/search", "/v1/memory/session_search", "/v1/memory/export_timeline",
+                "/v1/memory/tree", "/v1/memory/cognition/history", "/search", "/discover",
+                "/v1/export/memories", "/v1/export/segments", "/v1/export/evidence",
             ):
                 cap_ok = "memory.read" in principal.capabilities
             else:
@@ -1417,7 +1404,7 @@ VALID_EVENT_TYPES = frozenset(
         "inspiration_reserve",
         "inspiration_consume",
         "inspiration_release",
-        "inspiration_dismiss", "inspiration_reopen",
+        "inspiration_dismiss", "inspiration_reopen", "derivation_retract", "derivation_reopen", "cognition_history", "cognition_commit",
     }
 )
 GENESIS_HASH = "0" * 64
