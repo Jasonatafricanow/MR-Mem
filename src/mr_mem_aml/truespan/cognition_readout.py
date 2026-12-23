@@ -38,6 +38,7 @@ from .cognition_store import (
     normalize_sb_ids,
 )
 from .colocated_redaction import build_forgets_text_redactor
+from .metabolism_store import has_readonly_tables
 from .security import (
     InvalidRequest,
     block_matches_tenant_and_scope,
@@ -46,15 +47,10 @@ from .security import (
     should_enforce_shared_user_filter,
 )
 from .stretch import SQLiteStretchStore
-from .tree_mount import _render_cache_aligned_blocks
 
 VALID_READOUT_MODES: frozenset[str] = frozenset({"evidence_only", "compiled_first"})
-_DEFAULT_COMPILED_LIMIT = 5
-_SUPPORT_RANK_WINDOW = 24
-_MIN_SEMANTIC_COS = 0.52
-_PINNED_TOP_ANCHOR_K = 3
-_MACRO_BASELINE_MIN_SBS = 6
-_MAX_SOURCE_MSG_IDS = 12
+_DEFAULT_COMPILED_LIMIT, _SUPPORT_RANK_WINDOW, _MIN_SEMANTIC_COS = 5, 24, 0.52
+_PINNED_TOP_ANCHOR_K, _MACRO_BASELINE_MIN_SBS, _MAX_SOURCE_MSG_IDS = 3, 6, 12
 
 
 def resolve_readout_mode(payload: Mapping[str, Any]) -> str:
@@ -112,13 +108,8 @@ def _sealed_or_forgotten_sb_ids(store: Any) -> set[str]:
 
 
 def _baseline_passes_scope_and_forget(
-    baseline: CognitionBaseline,
-    *,
-    store: Any,
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-    req_scope: str | None,
-    explicit_user_id: str | None,
-    enforce_user: bool,
+    baseline: CognitionBaseline, *, store: Any, scope_index: Mapping[str, Mapping[str, Any]] | None,
+    req_scope: str | None, explicit_user_id: str | None, enforce_user: bool,
     sealed_or_forgotten: AbstractSet[str],
 ) -> tuple[bool, bool, list[str]]:
     """Return `(visible, evidence_complete, stale_sb_ids)` fail-closed on forgets & tenant scope."""
@@ -133,15 +124,10 @@ def _baseline_passes_scope_and_forget(
         if blk is None:
             stale_sbs.append(gid)
             continue
-        if enforce_user or req_scope is not None:
-            if not block_matches_tenant_and_scope(
-                blk,
-                scope_index,
-                user_id=explicit_user_id,
-                scope=req_scope,
-                enforce_user=enforce_user,
-            ):
-                return False, False, []
+        if (enforce_user or req_scope is not None) and not block_matches_tenant_and_scope(
+            blk, scope_index, user_id=explicit_user_id, scope=req_scope, enforce_user=enforce_user
+        ):
+            return False, False, []
         if blk.lifecycle != "active":
             stale_sbs.append(gid)
         else:
@@ -152,40 +138,28 @@ def _baseline_passes_scope_and_forget(
 
 
 def _earlier_revisions_for_lineage(
-    cog_store: SQLiteCognitionStore,
-    eff: CognitionBaseline,
-    *,
-    as_of_ep: float | None,
-    sealed_or_forgotten: AbstractSet[str],
-    redact: Any,
-    limit: int = 3,
+    cog_store: SQLiteCognitionStore, eff: CognitionBaseline, *,
+    as_of_ep: float | None, sealed_or_forgotten: AbstractSet[str], redact: Any, limit: int = 3,
 ) -> list[dict[str, Any]]:
     rejs = cog_store.list_rejections(artifact_kind="cognition_baseline", lineage_key=eff.lineage_id)
     out: list[dict[str, Any]] = []
     for rev in cog_store.get_history(eff.lineage_id):
         if rev.revision_number >= eff.revision_number:
             continue
-        if as_of_ep is not None:
-            rep = parse_epoch(rev.known_at)
-            if rep is not None and rep > as_of_ep + 1e-6:
+        if as_of_ep is not None and (rep := parse_epoch(rev.known_at)) is not None:
+            if rep > as_of_ep + 1e-6:
                 continue
         if any(g in sealed_or_forgotten for g in rev.supporting_sb_ids):
             continue
         if cog_store._matches_any_rejection(
-            rejs,
-            content_hash=rev.content_hash,
-            support_sig=compute_sb_support_signature(rev.supporting_sb_ids),
-            as_of_ep=as_of_ep,
+            rejs, content_hash=rev.content_hash,
+            support_sig=compute_sb_support_signature(rev.supporting_sb_ids), as_of_ep=as_of_ep,
         ):
             continue
-        out.append(
-            {
-                "baseline_id": rev.baseline_id,
-                "revision_number": rev.revision_number,
-                "known_at": rev.known_at,
-                "content": redact(rev.content),
-            }
-        )
+        out.append({
+            "baseline_id": rev.baseline_id, "revision_number": rev.revision_number,
+            "known_at": rev.known_at, "content": redact(rev.content),
+        })
         if len(out) >= limit:
             break
     out.reverse()
@@ -193,17 +167,10 @@ def _earlier_revisions_for_lineage(
 
 
 def _score_compiled_candidates(
-    svc: Any,
-    effective_baselines: Sequence[CognitionBaseline],
-    *,
-    query: str,
-    rank_of_sb: Mapping[str, int],
-    z_of_sb: Mapping[str, float],
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-    req_scope: str | None,
-    explicit_user_id: str | None,
-    enforce_user: bool,
-    sealed_or_forgotten: AbstractSet[str],
+    svc: Any, effective_baselines: Sequence[CognitionBaseline], *, query: str,
+    rank_of_sb: Mapping[str, int], z_of_sb: Mapping[str, float],
+    scope_index: Mapping[str, Mapping[str, Any]] | None, req_scope: str | None,
+    explicit_user_id: str | None, enforce_user: bool, sealed_or_forgotten: AbstractSet[str],
 ) -> list[tuple[float, int, float, CognitionBaseline, bool, list[str], str]]:
     store = svc.runtime.store
     visible: list[tuple[CognitionBaseline, bool, list[str]]] = []
@@ -316,6 +283,91 @@ def _sort_spans_by_relevance(
     ]
 
 
+def order_readout_by_active_heads(
+    summaries: list[dict[str, Any]], spans_out: list[dict[str, Any]],
+    superseded_map: Mapping[str, Sequence[str]], demoted: AbstractSet[str],
+    *, is_temporal_evolution: bool = False,
+) -> None:
+    """Rank summaries/spans in place with chain-local active-head priority & demoted retractions."""
+    eff_z = {str(s["global_id"]): float(s.get("z_score") or 0.0) for s in summaries}
+    if superseded_map and not is_temporal_evolution:
+        for anc_gid, direct_u in superseded_map.items():
+            anc_z = eff_z.get(anc_gid, -1e9)
+            stack, seen_u = list(direct_u), {anc_gid}
+            while stack:
+                u = stack.pop()
+                if u in seen_u:
+                    continue
+                seen_u.add(u)
+                if u in eff_z and anc_z > eff_z[u]:
+                    eff_z[u] = anc_z
+                if u in superseded_map:
+                    stack.extend(superseded_map[u])
+
+    def _s_key(s: dict[str, Any]) -> tuple[int, float, int, float]:
+        gid, rz = str(s["global_id"]), float(s.get("z_score") or 0.0)
+        if is_temporal_evolution:
+            return (0, -rz, 0, -rz)
+        return (1 if gid in demoted else 0, -eff_z.get(gid, rz), 1 if gid in superseded_map else 0, -rz)
+
+    summaries.sort(key=_s_key)
+    sp_rank: dict[str, tuple[int, float, int, float]] = {}
+    for s in summaries:
+        rk = _s_key(s)
+        for sid in s.get("spans") or ():
+            if sid not in sp_rank or rk < sp_rank[sid]:
+                sp_rank[sid] = rk
+    fb = (0, 1e9, 0, 1e9)
+    spans_out.sort(key=lambda sp: (*sp_rank.get(sp["span_id"], fb), 0 if sp.get("role") == "user" else 1))
+
+
+def apply_search_readout_postprocess_locked(
+    svc: Any, ro: Any, eff_sb_mask: Any, req: Any,
+    summaries: list[dict[str, Any]], spans_out: list[dict[str, Any]],
+    *, as_of_str: str | None, scope_index: Any, enforce_user: bool,
+) -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]],
+    list[dict[str, Any]], dict[str, list[dict[str, Any]]] | None,
+]:
+    """Run blocked_prov supersession/ranking, compiled_first, and single-track guardrails."""
+    from .epistemic_classifier import resolve_readout_supersession_and_retractions
+    from .memory_metabolism import load_blocked_provisional_for_service
+    from .tree_mount import collect_search_guardrails_locked
+
+    blocked_prov = load_blocked_provisional_for_service(svc, as_of_ep=req.as_of_ep)
+    summaries, spans_out, sup_map, demoted = resolve_readout_supersession_and_retractions(
+        svc, ro, eff_sb_mask, summaries, spans_out, as_of=as_of_str,
+        blocked_prov=blocked_prov,
+        suppress_explicit=(not req.has_time_window and not req.is_temporal_evolution),
+    )
+    if not req.has_time_window:
+        order_readout_by_active_heads(
+            summaries, spans_out, sup_map, demoted, is_temporal_evolution=req.is_temporal_evolution
+        )
+    compiled: list[dict[str, Any]] = []
+    if req.readout_mode == "compiled_first" and not req.has_time_window:
+        compiled, spans_out = select_compiled_cognition_locked(
+            svc, query=req.query, summaries=summaries, spans_out=spans_out,
+            as_of_raw=as_of_str, is_temporal_evolution=req.is_temporal_evolution,
+            is_abstract_only=req.is_abstract_only, scope_index=scope_index,
+            req_scope=req.req_scope, explicit_user_id=req.explicit_user_id,
+            enforce_user=enforce_user, compiled_limit=req.compiled_limit,
+            expand_compiled_spans=req.expand_compiled_spans,
+        )
+    guardrails: dict[str, list[dict[str, Any]]] | None = None
+    if req.include_guardrails and not req.has_time_window and summaries:
+        store = svc.runtime.store
+        vis_ids = {
+            store.blocks[bi].global_id
+            for bi in range(len(store.blocks))
+            if eff_sb_mask[bi] > 0 and store.blocks[bi].global_id not in blocked_prov
+        }
+        guardrails = collect_search_guardrails_locked(
+            svc, summaries, as_of_raw=as_of_str, visible_sb_ids=vis_ids, compiled_cognition=compiled
+        )
+    return summaries, spans_out, compiled, guardrails
+
+
 def _compress_covered_spans(
     store: Any,
     summaries: list[dict[str, Any]],
@@ -363,20 +415,11 @@ def _find_delta_sb_ids(
 
 
 def select_compiled_cognition_locked(
-    svc: Any,
-    *,
-    query: str,
-    summaries: list[dict[str, Any]],
-    spans_out: list[dict[str, Any]],
-    as_of_raw: str | None,
-    is_temporal_evolution: bool,
-    is_abstract_only: bool,
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-    req_scope: str | None,
-    explicit_user_id: str | None,
-    enforce_user: bool,
-    compiled_limit: int = _DEFAULT_COMPILED_LIMIT,
-    expand_compiled_spans: bool = False,
+    svc: Any, *, query: str, summaries: list[dict[str, Any]], spans_out: list[dict[str, Any]],
+    as_of_raw: str | None, is_temporal_evolution: bool, is_abstract_only: bool,
+    scope_index: Mapping[str, Mapping[str, Any]] | None, req_scope: str | None,
+    explicit_user_id: str | None, enforce_user: bool,
+    compiled_limit: int = _DEFAULT_COMPILED_LIMIT, expand_compiled_spans: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Dual-route Compiled-First Readout selection + covered-SB span compression."""
     if compiled_limit <= 0 or not svc.sqlite_path.exists():
@@ -384,7 +427,10 @@ def select_compiled_cognition_locked(
     store = svc.runtime.store
     as_of_ep = parse_epoch(as_of_raw)
     sealed_or_forgotten = _sealed_or_forgotten_sb_ids(store)
-    cog_store = svc.get_cognition_store()
+    req_tbls = ("cognition_baselines", "cognition_baseline_refs", "derived_cognition_rejections")
+    if not has_readonly_tables(svc.sqlite_path, req_tbls):
+        return [], spans_out
+    cog_store = SQLiteCognitionStore(svc.sqlite_path, readonly=True)
     eff_by_lid = cog_store.load_all_effective_baselines(
         as_of=as_of_raw, forbidden_sb_ids=sealed_or_forgotten
     )
@@ -458,39 +504,60 @@ def select_compiled_cognition_locked(
 def prepend_compiled_cognition_data_items(
     data_items: list[dict[str, Any]],
     compiled_cognition: Sequence[dict[str, Any]],
+    *,
+    guardrails: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Insert `[COMPILED_COGNITION]` items right after pinned standing/forget entries."""
-    if not compiled_cognition:
+    """Insert `[COMPILED_COGNITION]` and optional deduplicated guardrails after standing/forgets."""
+    gr_sops = list((guardrails or {}).get("sops") or ())
+    gr_scars = list((guardrails or {}).get("scars") or ())
+    if not compiled_cognition and not gr_sops and not gr_scars:
         return data_items
     pinned_prefix: list[dict[str, Any]] = []
     rest: list[dict[str, Any]] = []
     for item in data_items:
         kind = str((item.get("metadata") or {}).get("kind") or "")
-        if kind in ("standing", "forget_tombstone"):
-            pinned_prefix.append(item)
-        else:
-            rest.append(item)
+        (pinned_prefix if kind in ("standing", "forget_tombstone") else rest).append(item)
     cog_items: list[dict[str, Any]] = []
     for c in compiled_cognition:
         ev_tag = "" if c.get("evidence_complete", True) else " | partial_evidence"
         unres = f" [UNRESOLVED: {c['unresolved']}]" if c.get("unresolved") else ""
-        cog_items.append(
-            {
-                "id": f"cognition:{c['baseline_id']}",
-                "text": f"[COMPILED_COGNITION rev={c['revision_number']}{ev_tag}] {c['content']}{unres}",
-                "timestamp": str(c.get("known_at") or ""),
-                "metadata": {
-                    "kind": "compiled_cognition",
-                    "baseline_id": c["baseline_id"],
-                    "lineage_id": c["lineage_id"],
-                    "revision_number": int(c["revision_number"]),
-                    "supporting_sb_ids": list(c.get("supporting_sb_ids") or ()),
-                    "delta_sb_ids": list(c.get("delta_sb_ids") or ()),
-                    "evidence_complete": bool(c.get("evidence_complete", True)),
-                    "match_route": str(c.get("match_route") or ""),
-                },
-            }
+        cog_items.append({
+            "id": f"cognition:{c['baseline_id']}",
+            "text": f"[COMPILED_COGNITION rev={c['revision_number']}{ev_tag}] {c['content']}{unres}",
+            "timestamp": str(c.get("known_at") or ""),
+            "metadata": {
+                "kind": "compiled_cognition", "baseline_id": c["baseline_id"],
+                "lineage_id": c["lineage_id"], "revision_number": int(c["revision_number"]),
+                "supporting_sb_ids": list(c.get("supporting_sb_ids") or ()),
+                "delta_sb_ids": list(c.get("delta_sb_ids") or ()),
+                "evidence_complete": bool(c.get("evidence_complete", True)),
+                "match_route": str(c.get("match_route") or ""),
+            },
+        })
+    for sop in gr_sops:
+        s_txt = (
+            f"[GUARDRAIL/SOP | {sop['module_glob']}] "
+            f"避免: {sop['anti_pattern']} -> 必做: {sop['required_guard']}"
         )
+        cog_items.append({
+            "id": f"guardrail:sop:{sop['sop_id']}", "text": s_txt,
+            "timestamp": str(sop.get("known_at") or ""),
+            "metadata": {
+                "kind": "guardrail_sop", "sop_id": sop["sop_id"],
+                "stable_key": str(sop.get("stable_key") or ""), "module_glob": sop["module_glob"],
+                "ratchet_candidate": bool(sop.get("ratchet_candidate")),
+            },
+        })
+    for sc in gr_scars:
+        cog_items.append({
+            "id": f"guardrail:scar:{sc['scar_id']}",
+            "text": f"[SCAR] 证伪教训: {sc['rupture_summary']} -> 护栏: {sc['guard_summary']}",
+            "timestamp": "",
+            "metadata": {
+                "kind": "guardrail_scar", "scar_id": sc["scar_id"],
+                "falsified_sb_id": str(sc.get("falsified_sb_id") or ""),
+            },
+        })
     return [*pinned_prefix, *cog_items, *rest]
 
 
@@ -499,66 +566,70 @@ def prepend_compiled_cognition_data_items(
 # ---------------------------------------------------------------------------
 
 
+def _load_rejections_ro(svc: Any, artifact_kind: str) -> dict[str, list[Any]]:
+    """Read-only rejection lookup avoiding DDL writes when rejection table is absent."""
+    cached = getattr(svc, "_cognition_store", None)
+    if cached is not None:
+        rejs = cached.list_rejections(artifact_kind=artifact_kind)
+    elif has_readonly_tables(svc.sqlite_path, ("derived_cognition_rejections",)):
+        rejs = SQLiteCognitionStore(svc.sqlite_path, readonly=True).list_rejections(
+            artifact_kind=artifact_kind
+        )
+    else:
+        return {}
+    by_key: dict[str, list[Any]] = {}
+    for r in rejs:
+        by_key.setdefault(r.lineage_key, []).append(r)
+    return by_key
+
+
 def filter_rejected_sops(
-    svc: Any,
-    sops: Sequence[Any],
-    *,
-    as_of: str | None = None,
+    svc: Any, sops: Sequence[Any], *, as_of: str | None = None
 ) -> list[Any]:
     """Filter out `ModuleSOP` records actively retracted in `derived_cognition_rejections`."""
     if not sops or not svc.sqlite_path.exists():
         return list(sops)
-    cog_store = svc.get_cognition_store()
-    rejs = cog_store.list_rejections(artifact_kind="module_sop")
-    if not rejs:
+    rejs_by_key = _load_rejections_ro(svc, "module_sop")
+    if not rejs_by_key:
         return list(sops)
-    rejs_by_key: dict[str, list[Any]] = {}
-    for r in rejs:
-        rejs_by_key.setdefault(r.lineage_key, []).append(r)
     as_of_ep = parse_epoch(as_of)
-    out: list[Any] = []
-    for sop in sops:
-        key_rejs = rejs_by_key.get(sop.sop_sha256)
-        if key_rejs and cog_store._matches_any_rejection(
-            key_rejs,
-            content_hash=compute_cognition_content_hash(f"{sop.anti_pattern} -> {sop.required_guard}"),
-            support_sig=compute_sb_support_signature(sop.support_sb_ids),
-            as_of_ep=as_of_ep,
-        ):
-            continue
-        out.append(sop)
-    return out
+    return [
+        sop
+        for sop in sops
+        if not (
+            (kr := rejs_by_key.get(sop.sop_sha256))
+            and SQLiteCognitionStore._matches_any_rejection(
+                kr,
+                content_hash=compute_cognition_content_hash(
+                    f"{sop.anti_pattern} -> {sop.required_guard}"
+                ),
+                support_sig=compute_sb_support_signature(sop.support_sb_ids),
+                as_of_ep=as_of_ep,
+            )
+        )
+    ]
 
 
 def filter_rejected_stretch_links(
-    svc: Any,
-    links: Sequence[Any],
-    stretches_by_id: Mapping[str, Any],
-    *,
-    as_of: str | None = None,
+    svc: Any, links: Sequence[Any], stretches_by_id: Mapping[str, Any], *, as_of: str | None = None
 ) -> list[Any]:
     """Filter out `StretchLink` records actively retracted in `derived_cognition_rejections`."""
     if not links or not svc.sqlite_path.exists():
         return list(links)
-    cog_store = svc.get_cognition_store()
-    rejs = cog_store.list_rejections(artifact_kind="stretch_link")
-    if not rejs:
+    rejs_by_key = _load_rejections_ro(svc, "stretch_link")
+    if not rejs_by_key:
         return list(links)
-    rejs_by_key: dict[str, list[Any]] = {}
-    for r in rejs:
-        rejs_by_key.setdefault(r.lineage_key, []).append(r)
     as_of_ep = parse_epoch(as_of)
     out: list[Any] = []
     for lk in links:
-        key_rejs = rejs_by_key.get(lk.link_id)
-        if key_rejs:
-            sa = stretches_by_id.get(lk.stretch_a_id)
-            sb = stretches_by_id.get(lk.stretch_b_id)
+        kr = rejs_by_key.get(lk.link_id)
+        if kr:
+            sa, sb = stretches_by_id.get(lk.stretch_a_id), stretches_by_id.get(lk.stretch_b_id)
             sup = normalize_sb_ids(
-                (*(sa.member_sb_ids if sa is not None else ()), *(sb.member_sb_ids if sb is not None else ()))
+                (*(sa.member_sb_ids if sa else ()), *(sb.member_sb_ids if sb else ()))
             )
-            if cog_store._matches_any_rejection(
-                key_rejs,
+            if SQLiteCognitionStore._matches_any_rejection(
+                kr,
                 content_hash=compute_cognition_content_hash(lk.rationale or lk.link_id),
                 support_sig=compute_sb_support_signature(sup or (lk.link_id,)),
                 as_of_ep=as_of_ep,
@@ -569,90 +640,62 @@ def filter_rejected_stretch_links(
 
 
 def enrich_tree_mount_with_cognition(
-    svc: Any,
-    result: dict[str, Any],
-    *,
-    target_stable_key: str,
-    visible_sb_ids: AbstractSet[str],
-    as_of: str | None,
-    include_drafts: bool = False,
-    disallow_raw_spans: bool = False,
+    svc: Any, result: dict[str, Any], *, target_stable_key: str,
+    visible_sb_ids: AbstractSet[str], as_of: str | None,
+    include_drafts: bool = False, disallow_raw_spans: bool = False,
 ) -> dict[str, Any]:
     """Attach compiled cognition baselines & optional drafts to `POST /v1/memory/tree` response."""
     if not result.get("matched") or not svc.sqlite_path.exists():
         return result
-    cog_store = svc.get_cognition_store()
-    store = svc.runtime.store
+    cog_store, store = svc.get_cognition_store(), svc.runtime.store
     sealed_or_forgotten = _sealed_or_forgotten_sb_ids(store)
     redact_base = build_forgets_text_redactor(store)
     redact = (lambda t: scrub_abstract_only_text(redact_base(t))) if disallow_raw_spans else redact_base
+
+    def _matches(sk: str, sbs: Sequence[str]) -> bool:
+        return bool((target_stable_key and sk == target_stable_key) or (visible_sb_ids and set(sbs) <= visible_sb_ids))
 
     compiled_items: list[dict[str, Any]] = []
     for eff in cog_store.load_all_effective_baselines(
         as_of=as_of, forbidden_sb_ids=sealed_or_forgotten
     ).values():
-        matches_node = (
-            (target_stable_key and eff.stable_key == target_stable_key)
-            or (bool(visible_sb_ids) and set(eff.supporting_sb_ids) <= visible_sb_ids)
-        )
-        if not matches_node:
+        if not _matches(eff.stable_key, eff.supporting_sb_ids):
             continue
-        compiled_items.append(
-            {
-                "baseline_id": eff.baseline_id,
-                "lineage_id": eff.lineage_id,
-                "revision_number": eff.revision_number,
-                "content": redact(eff.content),
-                "applicability": redact(eff.applicability) if eff.applicability else "",
-                "unresolved": redact(eff.unresolved) if eff.unresolved else "",
-                "supporting_sb_ids": list(eff.supporting_sb_ids),
-                "known_at": eff.known_at,
-            }
-        )
+        compiled_items.append({
+            "baseline_id": eff.baseline_id, "lineage_id": eff.lineage_id,
+            "revision_number": eff.revision_number, "content": redact(eff.content),
+            "applicability": redact(eff.applicability) if eff.applicability else "",
+            "unresolved": redact(eff.unresolved) if eff.unresolved else "",
+            "supporting_sb_ids": list(eff.supporting_sb_ids), "known_at": eff.known_at,
+        })
 
     drafts_out: list[dict[str, Any]] = []
     if include_drafts:
         for dr in cog_store.list_drafts(status="OPEN"):
             if any(g in sealed_or_forgotten for g in dr.supporting_sb_ids):
                 continue
-            if (target_stable_key and dr.stable_key == target_stable_key) or (
-                bool(visible_sb_ids) and set(dr.supporting_sb_ids) <= visible_sb_ids
-            ):
-                drafts_out.append(
-                    {
-                        "draft_id": dr.draft_id,
-                        "lineage_id": dr.lineage_id,
-                        "candidate_content": redact(dr.candidate_content),
-                        "supporting_sb_ids": list(dr.supporting_sb_ids),
-                        "needs_rebuild": dr.needs_rebuild,
-                    }
-                )
+            if _matches(dr.stable_key, dr.supporting_sb_ids):
+                drafts_out.append({
+                    "draft_id": dr.draft_id, "lineage_id": dr.lineage_id,
+                    "candidate_content": redact(dr.candidate_content),
+                    "supporting_sb_ids": list(dr.supporting_sb_ids), "needs_rebuild": dr.needs_rebuild,
+                })
+
+    def _append_block(idx: int, lines: list[str]) -> None:
+        blocks = list(result.get("cache_aligned_blocks") or ())
+        if blocks:
+            blocks[idx] = {"section": blocks[idx]["section"], "text": blocks[idx]["text"] + "\n" + "\n".join(lines)}
+            result["cache_aligned_blocks"] = blocks
 
     if compiled_items:
         result["compiled_cognition"] = compiled_items
-        # Prepend into Segment 1/2 cache-aligned prefix without breaking volatility monotonicity
-        blocks = list(result.get("cache_aligned_blocks") or ())
-        if blocks:
-            cog_lines = [f"[COMPILED_COGNITION:{target_stable_key}]"] + [
-                f"- {c['baseline_id']} (rev {c['revision_number']}) {c['content']}"
-                for c in compiled_items
-            ]
-            blocks[0] = {
-                "section": blocks[0]["section"],
-                "text": blocks[0]["text"] + "\n" + "\n".join(cog_lines),
-            }
-            result["cache_aligned_blocks"] = blocks
+        cog_lns = [f"[COMPILED_COGNITION:{target_stable_key}]"] + [
+            f"- {c['baseline_id']} (rev {c['revision_number']}) {c['content']}" for c in compiled_items
+        ]
+        _append_block(0, cog_lns)
     if drafts_out:
         result["cognition_drafts"] = drafts_out
-        if result.get("cache_aligned_blocks"):
-            blocks = list(result["cache_aligned_blocks"])
-            d_lines = [f"- {d['draft_id']} [DRAFT] {d['candidate_content']}" for d in drafts_out]
-            blocks[-1] = {
-                "section": blocks[-1]["section"],
-                "text": blocks[-1]["text"] + "\n" + "\n".join(d_lines),
-            }
-            result["cache_aligned_blocks"] = blocks
-    _ = _render_cache_aligned_blocks
+        _append_block(-1, [f"- {d['draft_id']} [DRAFT] {d['candidate_content']}" for d in drafts_out])
     return result
 
 
@@ -662,17 +705,8 @@ def enrich_tree_mount_with_cognition(
 
 
 def _resolve_retraction_target_locked(
-    svc: Any,
-    cog_store: SQLiteCognitionStore,
-    *,
-    kind: str,
-    artifact_id: str,
-    lineage_key: str,
-    content: str,
-    source_sbs: tuple[str, ...],
-    reason: str,
-    authority_ref: str,
-    rejected_at: str,
+    svc: Any, cog_store: SQLiteCognitionStore, *, kind: str, artifact_id: str, lineage_key: str,
+    content: str, source_sbs: tuple[str, ...], reason: str, authority_ref: str, rejected_at: str,
 ) -> tuple[str, str, str, tuple[str, ...]]:
     if kind == "cognition_baseline":
         target = cog_store.get_baseline(artifact_id) if artifact_id else (
@@ -715,10 +749,7 @@ def _resolve_retraction_target_locked(
 
 
 def execute_retract_derivation(
-    svc: Any,
-    payload: Mapping[str, Any],
-    *,
-    enforced_read_tier: str | None = None,
+    svc: Any, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
     """POST /v1/memory/derivations/retract: non-destructive retraction across all 5 derived kinds."""
     svc._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
@@ -766,10 +797,7 @@ def execute_retract_derivation(
 
 
 def execute_reopen_derivation(
-    svc: Any,
-    payload: Mapping[str, Any],
-    *,
-    enforced_read_tier: str | None = None,
+    svc: Any, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
     """POST /v1/memory/derivations/reopen: lift a rejection preserving audit history."""
     svc._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
@@ -792,18 +820,13 @@ def execute_reopen_derivation(
         elif rej.artifact_kind == "stretch_link" and isinstance(getattr(svc, "_tree_forest_cache", None), dict):
             svc._tree_forest_cache.clear()
         return {
-            "ok": True,
-            "reopened": True,
-            "rejection": rej.to_dict(),
-            "effective_baseline_after": restored,
+            "ok": True, "reopened": True,
+            "rejection": rej.to_dict(), "effective_baseline_after": restored,
         }
 
 
 def execute_cognition_history(
-    svc: Any,
-    payload: Mapping[str, Any],
-    *,
-    enforced_read_tier: str | None = None,
+    svc: Any, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
     """POST /v1/memory/cognition/history: inspect baselines, worktree drafts & rejections."""
     if not isinstance(payload, Mapping):
@@ -826,15 +849,15 @@ def execute_cognition_history(
         redact_base = build_forgets_text_redactor(store)
         redact = (lambda t: scrub_abstract_only_text(redact_base(t))) if is_abstract else redact_base
 
-        eff_map = (
-            {
-                lineage_id: eff_one
-            }
-            if lineage_id
-            and (eff_one := cog_store.get_effective_baseline(lineage_id, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten))
-            is not None
-            else ({} if lineage_id else cog_store.load_all_effective_baselines(as_of=as_of, forbidden_sb_ids=sealed_or_forgotten))
-        )
+        if lineage_id:
+            eff_one = cog_store.get_effective_baseline(
+                lineage_id, as_of=as_of, forbidden_sb_ids=sealed_or_forgotten
+            )
+            eff_map = {lineage_id: eff_one} if eff_one is not None else {}
+        else:
+            eff_map = cog_store.load_all_effective_baselines(
+                as_of=as_of, forbidden_sb_ids=sealed_or_forgotten
+            )
         effective_out: list[dict[str, Any]] = []
         histories_out: dict[str, list[dict[str, Any]]] = {}
         for eff in eff_map.values():
@@ -843,42 +866,39 @@ def execute_cognition_history(
                 explicit_user_id=explicit_uid, enforce_user=enforce_user,
                 sealed_or_forgotten=sealed_or_forgotten,
             )
-            if vis:
-                d = eff.to_dict()
-                d["content"] = redact(d["content"])
-                d["applicability"] = redact(d["applicability"]) if d["applicability"] else ""
-                d["unresolved"] = redact(d["unresolved"]) if d["unresolved"] else ""
-                d["evidence_complete"] = ev_ok
-                if stale_sbs:
-                    d["stale_support_sb_ids"] = stale_sbs
-                effective_out.append(d)
+            if not vis:
+                continue
+            d = eff.to_dict()
+            d["content"] = redact(d["content"])
+            d["applicability"] = redact(d["applicability"]) if d["applicability"] else ""
+            d["unresolved"] = redact(d["unresolved"]) if d["unresolved"] else ""
+            d["evidence_complete"] = ev_ok
+            if stale_sbs:
+                d["stale_support_sb_ids"] = stale_sbs
+            effective_out.append(d)
         if lineage_id:
-            hist_items: list[dict[str, Any]] = []
-            for rev in cog_store.get_history(lineage_id):
-                vis_r, _, _ = _baseline_passes_scope_and_forget(
+            histories_out[lineage_id] = [
+                {**rev.to_dict(), "content": redact(rev.content)}
+                for rev in cog_store.get_history(lineage_id)
+                if _baseline_passes_scope_and_forget(
                     rev, store=store, scope_index=s_idx, req_scope=req_scope,
                     explicit_user_id=explicit_uid, enforce_user=enforce_user,
                     sealed_or_forgotten=sealed_or_forgotten,
-                )
-                if vis_r:
-                    rd = rev.to_dict()
-                    rd["content"] = redact(rd["content"])
-                    hist_items.append(rd)
-            histories_out[lineage_id] = hist_items
+                )[0]
+            ]
 
         drafts_out: list[dict[str, Any]] = []
         for dr in cog_store.list_drafts(lineage_id=lineage_id):
             if any(g in sealed_or_forgotten for g in dr.supporting_sb_ids):
                 continue
-            if enforce_user or req_scope is not None:
-                if not all(
-                    (b := store.block_by_id.get(g)) is not None
-                    and block_matches_tenant_and_scope(
-                        b, s_idx, user_id=explicit_uid, scope=req_scope, enforce_user=enforce_user
-                    )
-                    for g in dr.supporting_sb_ids
-                ):
-                    continue
+            if (enforce_user or req_scope is not None) and not all(
+                (b := store.block_by_id.get(g)) is not None
+                and block_matches_tenant_and_scope(
+                    b, s_idx, user_id=explicit_uid, scope=req_scope, enforce_user=enforce_user
+                )
+                for g in dr.supporting_sb_ids
+            ):
+                continue
             dd = dr.to_dict()
             dd["candidate_content"] = redact(dd["candidate_content"])
             dd["qualifying_cycles"] = cog_store.draft_observation_count(dr.draft_id)
@@ -889,25 +909,17 @@ def execute_cognition_history(
             for r in cog_store.list_rejections(lineage_key=lineage_id)
         ]
         return {
-            "ok": True,
-            "as_of": as_of,
-            "compiled_cognition": effective_out,
-            "histories": histories_out,
-            "cognition_drafts": drafts_out,
-            "rejections": rejs_out,
+            "ok": True, "as_of": as_of, "compiled_cognition": effective_out,
+            "histories": histories_out, "cognition_drafts": drafts_out, "rejections": rejs_out,
         }
 
 
 def execute_commit_explicit_cognition(
-    svc: Any,
-    payload: Mapping[str, Any],
-    *,
-    enforced_read_tier: str | None = None,
+    svc: Any, payload: Mapping[str, Any], *, enforced_read_tier: str | None = None,
 ) -> dict[str, Any]:
     """Explicit Path-A cognition stage/promote helper (zero LLM, respects rejection & union-find gates)."""
     svc._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-    lid = str(payload.get("lineage_id") or "").strip()
-    content = str(payload.get("content") or "").strip()
+    lid, content = str(payload.get("lineage_id") or "").strip(), str(payload.get("content") or "").strip()
     raw_sbs = payload.get("supporting_sb_ids")
     if not lid or not content or not isinstance(raw_sbs, Sequence) or isinstance(raw_sbs, (str, bytes)):
         raise InvalidRequest("lineage_id, content, and supporting_sb_ids list are required")
@@ -922,45 +934,30 @@ def execute_commit_explicit_cognition(
         cog_store = svc.get_cognition_store()
         prev = cog_store.get_effective_baseline(lid)
         cand = CognitionCompileCandidate(
-            lineage_id=lid,
-            stable_key=stable_key or (prev.stable_key if prev else ""),
-            support_kind=support_kind,
-            arriving_sb_ids=sup,
+            lineage_id=lid, stable_key=stable_key or (prev.stable_key if prev else ""),
+            support_kind=support_kind, arriving_sb_ids=sup,
             authorized_sb_ids=normalize_sb_ids((*(prev.supporting_sb_ids if prev else ()), *sup)),
-            previous_baseline=prev,
-            open_draft=cog_store.find_open_draft(lid),
+            previous_baseline=prev, open_draft=cog_store.find_open_draft(lid),
             relevant_rejections=tuple(
                 cog_store.relevant_rejections(lineage_keys=(lid,), source_sb_ids=sup)
             ),
         )
         prop = ParsedCognitionProposal(
-            status="PROPOSED",
-            content=content,
-            supporting_sb_ids=sup,
-            applicability=applicability,
-            unresolved=unresolved,
+            status="PROPOSED", content=content, supporting_sb_ids=sup,
+            applicability=applicability, unresolved=unresolved,
         )
         res = evaluate_and_commit_proposal(
-            cand=cand,
-            proposal=prop,
-            store=svc.runtime.store,
-            cognition_store=cog_store,
-            known_at=known_at,
-            model_trace={"provider": str(payload.get("provider") or "explicit_path_a")[:128]},
+            cand=cand, proposal=prop, store=svc.runtime.store, cognition_store=cog_store,
+            known_at=known_at, model_trace={"provider": str(payload.get("provider") or "explicit_path_a")[:128]},
         )
         return {"ok": True, **res}
 
 
 __all__ = [
-    "VALID_READOUT_MODES",
-    "enrich_tree_mount_with_cognition",
-    "execute_cognition_history",
-    "execute_commit_explicit_cognition",
-    "execute_reopen_derivation",
-    "execute_retract_derivation",
-    "filter_rejected_sops",
-    "filter_rejected_stretch_links",
-    "prepend_compiled_cognition_data_items",
-    "resolve_readout_mode",
-    "select_compiled_cognition_locked",
+    "VALID_READOUT_MODES", "apply_search_readout_postprocess_locked",
+    "enrich_tree_mount_with_cognition", "execute_cognition_history",
+    "execute_commit_explicit_cognition", "execute_reopen_derivation",
+    "execute_retract_derivation", "filter_rejected_sops", "filter_rejected_stretch_links",
+    "order_readout_by_active_heads", "prepend_compiled_cognition_data_items",
+    "resolve_readout_mode", "select_compiled_cognition_locked",
 ]

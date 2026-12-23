@@ -749,6 +749,7 @@ class SearchRequest:
     readout_mode: str = "evidence_only"
     expand_compiled_spans: bool = False
     compiled_limit: int = 5
+    include_guardrails: bool = False
 
     @classmethod
     def from_payload(
@@ -875,6 +876,9 @@ class SearchRequest:
         readout_mode = resolve_readout_mode(payload)
         expand_compiled_spans = _parse_bool_flag(payload, "expand_compiled_spans", False)
         compiled_limit = _parse_clamped_int(payload, "compiled_limit", 5, 0, 20)
+        include_guardrails = _parse_bool_flag(
+            payload, "include_guardrails", readout_mode == "compiled_first"
+        )
         return cls(
             time_from_raw=time_from_raw, time_to_raw=time_to_raw, has_time_window=has_time_window,
             time_from_ep=time_from_ep, time_to_ep=time_to_ep, query=query,
@@ -891,6 +895,7 @@ class SearchRequest:
             compile_profile=req_profile, decision_mode=req_decision_mode,
             explicit_user_id=explicit_user_id, readout_mode=readout_mode,
             expand_compiled_spans=expand_compiled_spans, compiled_limit=compiled_limit,
+            include_guardrails=include_guardrails,
         )
 
 
@@ -1265,6 +1270,7 @@ def _format_search_response(
     decision_meta: dict[str, Any] | None,
     pctx: Mapping[str, Any] | None,
     compiled_cognition: list[dict[str, Any]] | None = None,
+    guardrails: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Assemble final HTTP/MCP search response envelope, data items, and tier projections."""
     data_items: list[dict[str, Any]] = []
@@ -1364,10 +1370,12 @@ def _format_search_response(
                 }
             )
 
-    if not abstained and compiled_cognition:
+    if not abstained and (compiled_cognition or guardrails):
         from mr_mem_aml.truespan.cognition_readout import prepend_compiled_cognition_data_items
 
-        data_items = prepend_compiled_cognition_data_items(data_items, compiled_cognition)
+        data_items = prepend_compiled_cognition_data_items(
+            data_items, compiled_cognition or (), guardrails=guardrails
+        )
 
     result: dict[str, Any] = {
         "engine_mode": "truespan_v41", "retrieval_mode": retrieval_mode, "preset": req.preset,
@@ -1378,6 +1386,8 @@ def _format_search_response(
     if req.readout_mode == "compiled_first":
         result["readout_mode"] = req.readout_mode
         result["compiled_cognition"] = [] if abstained else list(compiled_cognition or ())
+    if not abstained and guardrails:
+        result["guardrails"] = guardrails
     if top_asset_refs:
         result["asset_refs"] = top_asset_refs
     if time_window_meta is not None:
@@ -1389,10 +1399,12 @@ def _format_search_response(
     if req.is_abstract_only:
         projected = project_search_abstract_only(result)
         projected["abstained"] = abstained
-        if not abstained and compiled_cognition:
+        if not abstained and (compiled_cognition or projected.get("guardrails")):
             from mr_mem_aml.truespan.cognition_readout import prepend_compiled_cognition_data_items
 
-            projected["data"] = prepend_compiled_cognition_data_items(projected["data"], compiled_cognition)
+            projected["data"] = prepend_compiled_cognition_data_items(
+                projected["data"], compiled_cognition or (), guardrails=projected.get("guardrails")
+            )
         if decision_meta is not None:
             projected["decision_filter"] = decision_meta
         return projected
@@ -1611,23 +1623,14 @@ def execute_service_search(
                     sp_entry["is_noop"] = sp.span_id in noop_sids_out
                 spans_out.append(sp_entry)
 
-        if not req.has_time_window and req.readout_mode != "compiled_first":
-            summaries.sort(key=lambda s: -float(s.get("z_score") or 0.0))
-            sp_z = {sid: float(s.get("z_score") or 0.0) for s in reversed(summaries) for sid in s.get("spans") or ()}
-            spans_out.sort(key=lambda sp: (-sp_z.get(sp["span_id"], -1e9), 0 if sp.get("role") == "user" else 1))
+        from mr_mem_aml.truespan.cognition_readout import apply_search_readout_postprocess_locked
 
-        compiled_cognition: list[dict[str, Any]] = []
-        if req.readout_mode == "compiled_first" and not req.has_time_window:
-            from mr_mem_aml.truespan.cognition_readout import select_compiled_cognition_locked
-
-            compiled_cognition, spans_out = select_compiled_cognition_locked(
-                svc, query=req.query, summaries=summaries, spans_out=spans_out,
-                as_of_raw=as_of_str, is_temporal_evolution=req.is_temporal_evolution,
-                is_abstract_only=req.is_abstract_only, scope_index=scope_index,
-                req_scope=req.req_scope, explicit_user_id=req.explicit_user_id,
-                enforce_user=enforce_user, compiled_limit=req.compiled_limit,
-                expand_compiled_spans=req.expand_compiled_spans,
+        summaries, spans_out, compiled_cognition, matched_guardrails = (
+            apply_search_readout_postprocess_locked(
+                svc, ro, eff_sb_mask, req, summaries, spans_out,
+                as_of_str=as_of_str, scope_index=scope_index, enforce_user=enforce_user,
             )
+        )
 
         conflict_pairs = pass_res.conflict_pairs
         pctx: dict[str, Any] | None = None
@@ -1664,7 +1667,8 @@ def execute_service_search(
         summaries, spans_out, conflict_pairs = dec_res["summaries"], dec_res["spans"], dec_res["conflict_pairs"]
         abstained, decision_meta = bool(dec_res["abstained"]), dec_res["meta"]
         if abstained:
-            macro_overview, standing_blocks, top_asset_refs, compiled_cognition = None, [], [], []
+            macro_overview, standing_blocks, top_asset_refs = None, [], []
+            compiled_cognition, matched_guardrails = [], None
         elif top_asset_refs:
             kept_sids = {sp_d["span_id"] for sp_d in spans_out} | {
                 sid for s in summaries for sid in (s.get("spans") or ())
@@ -1677,7 +1681,7 @@ def execute_service_search(
         conflict_pairs=conflict_pairs, top_asset_refs=top_asset_refs,
         time_window_meta=pass_res.time_window_meta, macro_overview=macro_overview,
         abstained=abstained, decision_meta=decision_meta, pctx=pctx,
-        compiled_cognition=compiled_cognition,
+        compiled_cognition=compiled_cognition, guardrails=matched_guardrails,
     )
 
 

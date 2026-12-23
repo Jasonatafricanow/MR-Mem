@@ -1191,6 +1191,31 @@ def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _project_guardrails_abstract_only(raw_gr: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Scrub secrets, PII, and internal path segments from search guardrails in abstract_only."""
+    def _mod(v: Any) -> str:
+        s = scrub_abstract_only_text(str(v or ""))
+        return "[REDACTED_MODULE]" if ("/" in s or "\\" in s) else s
+
+    sops = [
+        {
+            **dict(s), "stable_key": _mod(s.get("stable_key")), "module_glob": _mod(s.get("module_glob")),
+            "trigger_condition": scrub_abstract_only_text(str(s.get("trigger_condition") or "")),
+            "anti_pattern": scrub_abstract_only_text(str(s.get("anti_pattern") or "")),
+            "required_guard": scrub_abstract_only_text(str(s.get("required_guard") or "")),
+        }
+        for s in (raw_gr.get("sops") or ()) if isinstance(s, Mapping)
+    ]
+    scars = [
+        {
+            **dict(sc), "rupture_summary": scrub_abstract_only_text(str(sc.get("rupture_summary") or "")),
+            "guard_summary": scrub_abstract_only_text(str(sc.get("guard_summary") or "")),
+        }
+        for sc in (raw_gr.get("scars") or ()) if isinstance(sc, Mapping)
+    ]
+    return {"sops": sops, "scars": scars}
+
+
 def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
     """Strip ALL raw spans & raw_fallback hits and secondary-redact SB abstracts & facets."""
     out = dict(result)
@@ -1316,42 +1341,28 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(ml, Mapping)
         ]
         clean_trees = [
-            {
-                **dict(tr),
-                "label": redact_pii_text(redact_secrets(str(tr.get("label") or ""))),
-            }
-            for tr in (raw_macro.get("trees") or ())
-            if isinstance(tr, Mapping)
+            {**dict(tr), "label": redact_pii_text(redact_secrets(str(tr.get("label") or "")))}
+            for tr in (raw_macro.get("trees") or ()) if isinstance(tr, Mapping)
         ]
         clean_stretches = [
-            {
-                **dict(sr),
-                "summary": redact_pii_text(redact_secrets(str(sr.get("summary") or ""))),
-            }
-            for sr in (raw_macro.get("stretches") or ())
-            if isinstance(sr, Mapping)
+            {**dict(sr), "summary": redact_pii_text(redact_secrets(str(sr.get("summary") or "")))}
+            for sr in (raw_macro.get("stretches") or ()) if isinstance(sr, Mapping)
         ]
         out["macro_overview"] = {
-            "trees": clean_trees,
-            "stretches": clean_stretches,
-            "timeline": clean_timeline,
-            "rendered_text": clean_rendered,
+            "trees": clean_trees, "stretches": clean_stretches,
+            "timeline": clean_timeline, "rendered_text": clean_rendered,
         }
         if clean_rendered:
-            clean_data.append(
-                {
-                    "id": "macro:overview",
-                    "text": clean_rendered,
-                    "timestamp": "",
-                    "metadata": {
-                        "kind": "macro_overview",
-                        "tree_count": len(clean_trees),
-                        "stretch_count": len(clean_stretches),
-                        "timeline_count": len(clean_timeline),
-                    },
-                }
-            )
+            clean_data.append({
+                "id": "macro:overview", "text": clean_rendered, "timestamp": "",
+                "metadata": {
+                    "kind": "macro_overview", "tree_count": len(clean_trees),
+                    "stretch_count": len(clean_stretches), "timeline_count": len(clean_timeline),
+                },
+            })
 
+    if isinstance(result.get("guardrails"), Mapping):
+        out["guardrails"] = _project_guardrails_abstract_only(result["guardrails"])
     out["summaries"] = clean_summaries
     out["spans"] = []
     if "asset_refs" in result:

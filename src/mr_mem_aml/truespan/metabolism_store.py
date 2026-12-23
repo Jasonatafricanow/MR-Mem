@@ -28,24 +28,16 @@ from .storage_sqlite import open_wal_sqlite, sqlite_write_tx
 DEFAULT_STANDING_COLD_DAYS = 90.0
 
 EXPLICIT_ADD_PROVENANCE_KEYS: tuple[str, ...] = (
-    "producer_principal",
-    "producer_kind",
-    "subagent_provisional",
+    "producer_principal", "producer_kind", "subagent_provisional",
 )
 
 VALID_NOOP_PIVOT_KINDS: tuple[str, ...] = (
-    "PREFERENCE_SHIFT",
-    "RULE_OR_CONSTRAINT",
-    "CORRECTION_OR_NEGATION",
-    "PLAN_SETTLEMENT",
-    "DECISION_PIVOT",
+    "PREFERENCE_SHIFT", "RULE_OR_CONSTRAINT", "CORRECTION_OR_NEGATION",
+    "PLAN_SETTLEMENT", "DECISION_PIVOT",
 )
 
 VALID_NOOP_CANDIDATE_STATUSES: tuple[str, ...] = (
-    "OPEN",
-    "ACKNOWLEDGED",
-    "DISMISSED",
-    "RECOVERED",
+    "OPEN", "ACKNOWLEDGED", "DISMISSED", "RECOVERED",
 )
 
 
@@ -252,12 +244,19 @@ class SQLiteMetabolismStore:
         "CREATE INDEX IF NOT EXISTS idx_noop_rescan_status ON noop_rescan_candidates(status, detected_at);",
     )
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, readonly: bool = False) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
+        self._readonly = readonly
         self._write_lock = threading.RLock()
-        self._init_schema()
+        if not readonly:
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self._readonly:
+            conn = open_readonly_sqlite(self.db_path)
+            if conn is None:
+                raise sqlite3.OperationalError(f"cannot open readonly: {self.db_path}")
+            return conn
         return open_wal_sqlite(self.db_path, secure_delete=True)
 
     @contextmanager
@@ -491,12 +490,9 @@ class SQLiteMetabolismStore:
             except (json.JSONDecodeError, IndexError, KeyError):
                 ts_tup = ()
             out[str(r["global_id"])] = StandingActivityRecord(
-                global_id=str(r["global_id"]),
-                last_reinforced_at=str(r["last_reinforced_at"]),
-                last_hit_at=str(r["last_hit_at"]),
-                hit_count=int(r["hit_count"]),
-                decay_state=str(r["decay_state"]),
-                updated_at=str(r["updated_at"]),
+                global_id=str(r["global_id"]), last_reinforced_at=str(r["last_reinforced_at"]),
+                last_hit_at=str(r["last_hit_at"]), hit_count=int(r["hit_count"]),
+                decay_state=str(r["decay_state"]), updated_at=str(r["updated_at"]),
                 activity_timestamps=ts_tup,
             )
         return out
@@ -574,11 +570,8 @@ class SQLiteMetabolismStore:
 
 
 def purge_metabolism_tables_in_tx(
-    conn: sqlite3.Connection,
-    *,
-    purged_sb_ids: Collection[str],
-    purged_span_ids: Collection[str] = (),
-    clear_all: bool = False,
+    conn: sqlite3.Connection, *, purged_sb_ids: Collection[str],
+    purged_span_ids: Collection[str] = (), clear_all: bool = False,
 ) -> dict[str, int]:
     """Cascade-delete Puzzle 6 sidecar rows inside `purge_truespan_store()` TX."""
     stats = {
@@ -632,40 +625,49 @@ def purge_metabolism_tables_in_tx(
     return stats
 
 
-def has_metabolism_tables(db_path: str | Path) -> bool:
-    """Strictly read-only check avoiding DDL writes on read-only DB mounts during `search()`."""
+def open_readonly_sqlite(db_path: str | Path) -> sqlite3.Connection | None:
+    """Open an existing SQLite DB strictly read-only (`?mode=ro`, fallback `immutable=1`)."""
     p = Path(db_path)
     if not p.is_file():
-        return False
-    uri_base = p.resolve().as_uri()
+        return None
+    uri = p.resolve().as_uri()
     for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
         try:
-            conn = sqlite3.connect(f"{uri_base}{suffix}", uri=True, timeout=5.0)
-            try:
-                row = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('sb_provenance','standing_activity') LIMIT 1;"
-                ).fetchone()
-                return row is not None
-            finally:
-                conn.close()
+            conn = sqlite3.connect(f"{uri}{suffix}", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            return conn
         except sqlite3.Error:
             continue
-    return False
+    return None
+
+def has_readonly_tables(
+    db_path: str | Path, required_tables: Collection[str], *, require_all: bool = True
+) -> bool:
+    """Strictly read-only check for SQLite table existence (0 DDL on read-only mounts)."""
+    req = tuple(dict.fromkeys(str(t) for t in required_tables if t))
+    conn = open_readonly_sqlite(db_path) if req else None
+    if conn is None:
+        return False
+    try:
+        qm = ",".join("?" for _ in req)
+        rows = conn.execute(
+            f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({qm});", req
+        ).fetchall()
+        return (len(rows) == len(req)) if require_all else bool(rows)
+    finally:
+        conn.close()
+
+
+def has_metabolism_tables(db_path: str | Path) -> bool:
+    """Strictly read-only check avoiding DDL writes on read-only DB mounts during `search()`."""
+    return has_readonly_tables(db_path, ("sb_provenance", "standing_activity"), require_all=False)
 
 
 __all__ = [
-    "DEFAULT_STANDING_COLD_DAYS",
-    "EXPLICIT_ADD_PROVENANCE_KEYS",
-    "VALID_NOOP_CANDIDATE_STATUSES",
-    "VALID_NOOP_PIVOT_KINDS",
-    "NoopRescanCandidate",
-    "ProducerKind",
-    "RawClosureAudit",
-    "SBProvenanceRecord",
-    "SQLiteMetabolismStore",
-    "StandingActivityRecord",
-    "StandingDecayVerdict",
-    "TrustState",
-    "has_metabolism_tables",
-    "purge_metabolism_tables_in_tx",
+    "DEFAULT_STANDING_COLD_DAYS", "EXPLICIT_ADD_PROVENANCE_KEYS",
+    "VALID_NOOP_CANDIDATE_STATUSES", "VALID_NOOP_PIVOT_KINDS", "NoopRescanCandidate",
+    "ProducerKind", "RawClosureAudit", "SBProvenanceRecord", "SQLiteMetabolismStore",
+    "StandingActivityRecord", "StandingDecayVerdict", "TrustState",
+    "has_metabolism_tables", "has_readonly_tables",
+    "open_readonly_sqlite", "purge_metabolism_tables_in_tx",
 ]

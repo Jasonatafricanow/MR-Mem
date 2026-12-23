@@ -16,7 +16,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from ._utils import parse_epoch, sb_num_sort_key, utc_now_iso
@@ -37,6 +37,8 @@ from .metabolism_store import (
     StandingDecayVerdict,
     TrustState,
     has_metabolism_tables,
+    has_readonly_tables,
+    open_readonly_sqlite,
     purge_metabolism_tables_in_tx,
 )
 from .security import redact_pii_text, redact_secrets, scrub_egress_text
@@ -460,21 +462,29 @@ def load_blocked_provisional_for_service(svc: Any, *, as_of_ep: float | None = N
     """Read-only lookup of unverified provisional/rejected SB IDs (0 DDL on read-only DB mounts)."""
     if not hasattr(svc, "sqlite_path") or not has_metabolism_tables(svc.sqlite_path):
         return set()
-    as_of_iso = (
-        datetime.fromtimestamp(as_of_ep, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if as_of_ep is not None
-        else None
-    )
-    return svc.get_metabolism_store().load_unverified_provisional_ids(as_of=as_of_iso)
+    conn = open_readonly_sqlite(svc.sqlite_path)
+    if conn is None:
+        return set()
+    try:
+        rows = conn.execute(
+            "SELECT global_id, trust_state, promoted_at FROM sb_provenance "
+            "WHERE trust_state IN ('provisional', 'rejected', 'promoted');"
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        str(r["global_id"]) for r in rows
+        if str(r["trust_state"]) in ("provisional", "rejected")
+        or (
+            str(r["trust_state"]) == "promoted" and as_of_ep is not None and bool(r["promoted_at"])
+            and (parse_epoch(str(r["promoted_at"])) or 0.0) > as_of_ep + 1e-6
+        )
+    }
 
 
 def filter_standing_blocks_for_metabolism(
-    svc: Any,
-    eligible_bis: list[int],
-    woken: AbstractSet[int],
-    *,
-    as_of_ep: float | None = None,
-    cold_after_days: float = DEFAULT_STANDING_COLD_DAYS,
+    svc: Any, eligible_bis: list[int], woken: AbstractSet[int], *,
+    as_of_ep: float | None = None, cold_after_days: float = DEFAULT_STANDING_COLD_DAYS,
     visible_sb_ids: AbstractSet[str] | None = None,
     visible_span_ids: AbstractSet[str] | None = None,
 ) -> tuple[list[int], set[int]]:
@@ -482,9 +492,10 @@ def filter_standing_blocks_for_metabolism(
     if not eligible_bis or not hasattr(svc, "get_metabolism_store"):
         return eligible_bis, set()
     store = svc.runtime.store
-    has_tbl = has_metabolism_tables(svc.sqlite_path)
-    blocked_prov = load_blocked_provisional_for_service(svc, as_of_ep=as_of_ep) if has_tbl else set()
-    act_map = svc.get_metabolism_store().load_all_standing_activity() if has_tbl else {}
+    blocked_prov = load_blocked_provisional_for_service(svc, as_of_ep=as_of_ep)
+    act_map: dict[str, StandingActivityRecord] = {}
+    if has_readonly_tables(svc.sqlite_path, ("standing_activity",)):
+        act_map = SQLiteMetabolismStore(svc.sqlite_path, readonly=True).load_all_standing_activity()
     ref_ep = _corpus_reference_epoch(
         store, as_of_ep=as_of_ep, allowed_sb_ids=visible_sb_ids, allowed_span_ids=visible_span_ids
     )
