@@ -186,15 +186,10 @@ def _parse_iso_epoch(ts: str | None) -> float | None:
 
 
 def collect_standing_blocks_locked(
-    svc: Any,
-    *,
-    eff_sb_mask: np.ndarray,
-    full_sb_vis: np.ndarray,
-    eff_sp_mask: np.ndarray,
-    max_chars: int = DEFAULT_STANDING_MAX_CHARS,
-    include_raw_quotes: bool = True,
-    standing_woken_set: set[int] | None = None,
-    z_scores: np.ndarray | None = None,
+    svc: Any, *, eff_sb_mask: np.ndarray, full_sb_vis: np.ndarray, eff_sp_mask: np.ndarray,
+    max_chars: int = DEFAULT_STANDING_MAX_CHARS, include_raw_quotes: bool = True,
+    standing_woken_set: set[int] | None = None, z_scores: np.ndarray | None = None,
+    as_of_ep: float | None = None,
 ) -> list[dict[str, Any]]:
     """Collect active, non-superseded `standing=True` constraints via 3-tier priority packing:
     Tier-A global output/interaction format directives -> Tier-B query-woken standing hits
@@ -206,15 +201,21 @@ def collect_standing_blocks_locked(
     span_id_to_idx = {sp.span_id: idx for idx, sp in enumerate(store.spans)}
     woken = standing_woken_set or set()
 
+    from .memory_metabolism import (
+        filter_standing_blocks_for_metabolism,
+        load_blocked_provisional_for_service,
+    )
+
+    blocked_prov = load_blocked_provisional_for_service(svc, as_of_ep=as_of_ep)
     eligible_bis: list[int] = []
     for bi, b in enumerate(store.blocks):
-        if not b.standing or b.lifecycle != "active":
+        if not b.standing or b.lifecycle != "active" or b.global_id in blocked_prov:
             continue
         if bi >= len(eff_sb_mask) or eff_sb_mask[bi] <= 0 or full_sb_vis[bi] <= 0:
             continue
         if b.forgets or _FORGET_DIRECTIVE_GUARD_RE.search(b.text or ""):
             continue
-        if any((uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by):
+        if any((uid not in blocked_prov and uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by):
             continue
         if not (b.text or "").strip():
             continue
@@ -222,22 +223,22 @@ def collect_standing_blocks_locked(
 
     if not eligible_bis:
         return []
+    vis_sbs = {store.blocks[i].global_id for i in range(len(store.blocks)) if i < len(eff_sb_mask) and eff_sb_mask[i] > 0}
+    vis_sps = {store.spans[i].span_id for i in range(len(store.spans)) if i < len(eff_sp_mask) and eff_sp_mask[i] > 0}
+    eligible_bis, cold_tier_c_bis = filter_standing_blocks_for_metabolism(
+        svc, eligible_bis, woken, as_of_ep=as_of_ep, visible_sb_ids=vis_sbs, visible_span_ids=vis_sps,
+    )
+    if not eligible_bis:
+        return []
 
-    tier_a = [
-        bi
-        for bi in reversed(eligible_bis)
-        if _STANDING_FORMAT_DIRECTIVE_RE.search(store.blocks[bi].text or "")
-    ]
+    tier_a = [bi for bi in reversed(eligible_bis) if _STANDING_FORMAT_DIRECTIVE_RE.search(store.blocks[bi].text or "")]
     tier_a_set = set(tier_a)
     tier_b = sorted(
         [bi for bi in eligible_bis if bi in woken and bi not in tier_a_set],
-        key=lambda i: (
-            -(float(z_scores[i]) if z_scores is not None and i < len(z_scores) else 0.0),
-            -i,
-        ),
+        key=lambda i: (-(float(z_scores[i]) if z_scores is not None and i < len(z_scores) else 0.0), -i),
     )
     tier_ab_set = tier_a_set | set(tier_b)
-    tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set]
+    tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set and bi not in cold_tier_c_bis]
     prioritized = tier_a + tier_b + tier_c
 
     redact_span_text = build_colocated_span_redactor(store) if include_raw_quotes else None
@@ -1481,14 +1482,9 @@ def execute_service_search(
         macro_overview: dict[str, Any] | None = None
 
         standing_blocks = collect_standing_blocks_locked(
-            svc,
-            eff_sb_mask=eff_sb_mask,
-            full_sb_vis=eff_full_sb_vis,
-            eff_sp_mask=eff_sp_mask,
-            max_chars=req.standing_max_chars,
-            include_raw_quotes=req.include_spans,
-            standing_woken_set=pass_res.standing_woken_set,
-            z_scores=pass_res.z_scores,
+            svc, eff_sb_mask=eff_sb_mask, full_sb_vis=eff_full_sb_vis, eff_sp_mask=eff_sp_mask,
+            max_chars=req.standing_max_chars, include_raw_quotes=req.include_spans,
+            standing_woken_set=pass_res.standing_woken_set, z_scores=pass_res.z_scores, as_of_ep=req.as_of_ep,
         )
         forget_tombstones = (
             collect_forget_tombstones_locked(

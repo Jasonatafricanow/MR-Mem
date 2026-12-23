@@ -31,7 +31,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from typing import Any
 
@@ -99,22 +99,18 @@ class DeferredCompileJob:
     contradicts: tuple[str, ...] = ()
     occurred_at_hint: str | None = None
     enqueued_at: str = ""
+    epistemic_hint: dict[str, Any] = field(default_factory=dict)
+    provenance_hint: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "window_id": self.window_id,
-            "window_sha256": self.window_sha256,
-            "user_id": self.user_id,
-            "session_id": self.session_id,
-            "scope": self.scope,
-            "compile_profile": self.compile_profile,
-            "engine_profile": self.engine_profile,
-            "eff_domain": self.eff_domain,
-            "span_ids": list(self.span_ids),
-            "facets": list(self.facets),
-            "contradicts": list(self.contradicts),
-            "occurred_at_hint": self.occurred_at_hint,
-            "enqueued_at": self.enqueued_at,
+            "window_id": self.window_id, "window_sha256": self.window_sha256,
+            "user_id": self.user_id, "session_id": self.session_id, "scope": self.scope,
+            "compile_profile": self.compile_profile, "engine_profile": self.engine_profile,
+            "eff_domain": self.eff_domain, "span_ids": list(self.span_ids),
+            "facets": list(self.facets), "contradicts": list(self.contradicts),
+            "occurred_at_hint": self.occurred_at_hint, "enqueued_at": self.enqueued_at,
+            "epistemic_hint": dict(self.epistemic_hint), "provenance_hint": dict(self.provenance_hint),
         }
 
     @classmethod
@@ -147,6 +143,8 @@ class DeferredCompileJob:
             ),
             occurred_at_hint=occ,
             enqueued_at=str(raw.get("enqueued_at") or ""),
+            epistemic_hint=dict(raw["epistemic_hint"]) if isinstance(raw.get("epistemic_hint"), Mapping) else {},
+            provenance_hint=dict(raw["provenance_hint"]) if isinstance(raw.get("provenance_hint"), Mapping) else {},
         )
 
 
@@ -315,6 +313,7 @@ def _build_deferred_window_prep_locked(
     rolled_lines: list[str] = []
     rolled_ids: set[str] = set()
     pending_spans: list[Span] = []
+    _, _, allowed_prep = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
     for sess_id in sessions_in_batch:
         f_ln, f_id, r_ln, r_id = service.runtime._partition_frontier_blocks(sess_id)
         frontier_lines.extend(f_ln)
@@ -324,6 +323,9 @@ def _build_deferred_window_prep_locked(
         for psp in service.runtime._pending_frontier_spans(sess_id):
             if psp.span_id not in target_sid_set:
                 pending_spans.append(psp)
+    if allowed_prep is not None:
+        frontier_ids &= allowed_prep
+        rolled_ids &= allowed_prep
 
     if not need_llm_prompt:
         return target_spans, None, sorted(frontier_ids), sessions_in_batch
@@ -361,7 +363,8 @@ def _build_deferred_window_prep_locked(
         "rolled_over_ids": rolled_ids,
         "woken_ids": combined_woken_ids,
         "all_visible_prior_ids": {
-            b.global_id for b in store.blocks if b.lifecycle == "active"
+            b.global_id for b in store.blocks
+            if b.lifecycle == "active" and (allowed_prep is None or b.global_id in allowed_prep)
         },
         "reference_timestamp": ref_ts,
         "prompt": prompt,
@@ -444,20 +447,16 @@ def compile_deferred_job(
             if not target_spans:
                 _remove_pending_job(service.repo, job.window_sha256)
                 return {"status": "noop_no_pending_spans", "touched_ids": [], "compiler_llm_calls": 0}
+            _, _, allowed_job_ids = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
+            safe_contradicts = [c for c in job.contradicts if allowed_job_ids is None or c in allowed_job_ids]
 
             if chosen_llm_fn is None:
                 if allow_deterministic_fallback:
-                    resolved = parse_compile_profile(
-                        job.compile_profile, default=CompileProfile.COMPANION
-                    )
+                    resolved = parse_compile_profile(job.compile_profile, default=CompileProfile.COMPANION)
                     compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
-                        target_spans,
-                        session_id=job.session_id,
-                        resolved_profile=resolved,
-                        frontier_ids=frontier_ids,
-                        contradicts=list(job.contradicts),
-                        occurred_at_hint=job.occurred_at_hint,
-                        facets=list(job.facets),
+                        target_spans, session_id=job.session_id, resolved_profile=resolved,
+                        frontier_ids=frontier_ids, contradicts=safe_contradicts,
+                        occurred_at_hint=job.occurred_at_hint, facets=list(job.facets),
                     )
                     compiler_used = "deterministic"
                 else:
@@ -486,13 +485,9 @@ def compile_deferred_job(
                     job.compile_profile, default=CompileProfile.COMPANION
                 )
                 compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
-                    target_spans,
-                    session_id=job.session_id,
-                    resolved_profile=resolved,
-                    frontier_ids=frontier_ids,
-                    contradicts=list(job.contradicts),
-                    occurred_at_hint=job.occurred_at_hint,
-                    facets=list(job.facets),
+                    target_spans, session_id=job.session_id, resolved_profile=resolved,
+                    frontier_ids=frontier_ids, contradicts=safe_contradicts,
+                    occurred_at_hint=job.occurred_at_hint, facets=list(job.facets),
                 )
                 compiler_used = "deterministic_fallback"
 
@@ -516,7 +511,8 @@ def compile_deferred_job(
                             normed.append(nf)
                     cb.facets = normed
 
-            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans, allowed_prior_ids=service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)[2])
+            _, _, allowed_fg = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
+            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans, allowed_prior_ids=allowed_fg)
 
             safe_raw_out = redact_secrets(raw_out)
             if service.privacy.ingest_mode == "strict_pii":
@@ -524,22 +520,19 @@ def compile_deferred_job(
 
             # Commit SBs against ALREADY-persisted spans (window_spans=[] -> 0 duplicate spans)
             commit_res = service.repo.commit_window(
-                service.runtime.store,
-                [],
-                compiled_sbs,
-                noop_span_ids=noop_sids,
-                window_id=compile_wid,
-                window_sha256=compile_sha,
-                mode="dynamic",
-                compile_profile=job.engine_profile,
-                raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=service.max_spans_per_sb,
-                encode_fn=service.encode_fn,
+                service.runtime.store, [], compiled_sbs, noop_span_ids=noop_sids,
+                window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
+                compile_profile=job.engine_profile, raw_compiler_response=safe_raw_out,
+                max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
             )
+            from mr_mem_aml.truespan.epistemic_classifier import (
+                record_window_epistemic_and_evolution,
+            )
+            from mr_mem_aml.truespan.memory_metabolism import record_window_provenance_and_standing
+            record_window_epistemic_and_evolution(service.runtime.store, service.get_epistemic_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=job.epistemic_hint or None, allowed_sb_ids=allowed_fg)
+            record_window_provenance_and_standing(service.runtime.store, service.get_metabolism_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=job.provenance_hint or None, allowed_sb_ids=allowed_fg)
             service.repo.save_runtime_state(
-                service.runtime,
-                sync_store=False,
-                touched_sessions=sessions_in_batch,
+                service.runtime, sync_store=False, touched_sessions=sessions_in_batch,
             )
             service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"])
             _remove_pending_job(service.repo, job.window_sha256)
@@ -861,20 +854,16 @@ def fast_persist_deferred_spans(
         if spans and hasattr(service, "_register_spans_in_dedup_index_locked"):
             service._register_spans_in_dedup_index_locked(spans)
 
+        from mr_mem_aml.truespan.epistemic_classifier import EXPLICIT_ADD_EPISTEMIC_KEYS
+        from mr_mem_aml.truespan.memory_metabolism import EXPLICIT_ADD_PROVENANCE_KEYS
+        ep_hint = {k: payload[k] for k in EXPLICIT_ADD_EPISTEMIC_KEYS if isinstance(payload, Mapping) and payload.get(k) is not None}
+        pv_hint = {k: payload[k] for k in EXPLICIT_ADD_PROVENANCE_KEYS if isinstance(payload, Mapping) and payload.get(k) is not None}
         job = DeferredCompileJob(
-            window_id=str(commit_res["window_id"]),
-            window_sha256=str(commit_res["window_sha256"]),
-            user_id=user_id,
-            session_id=session_id,
-            scope=scope,
-            compile_profile=resolved.value,
-            engine_profile=engine_profile,
-            eff_domain=eff_domain,
-            span_ids=tuple(span_ids),
-            facets=tuple(facets),
-            contradicts=tuple(contradicts),
-            occurred_at_hint=occurred_at_hint,
-            enqueued_at=_utc_now_iso(),
+            window_id=str(commit_res["window_id"]), window_sha256=str(commit_res["window_sha256"]),
+            user_id=user_id, session_id=session_id, scope=scope, compile_profile=resolved.value,
+            engine_profile=engine_profile, eff_domain=eff_domain, span_ids=tuple(span_ids),
+            facets=tuple(facets), contradicts=tuple(contradicts), occurred_at_hint=occurred_at_hint,
+            enqueued_at=_utc_now_iso(), epistemic_hint=ep_hint, provenance_hint=pv_hint,
         )
 
         if spans:

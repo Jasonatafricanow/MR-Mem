@@ -28,6 +28,17 @@ from mr_mem_aml.truespan.defer_compile import (
     parse_defer_compile_flag,
 )
 from mr_mem_aml.truespan.engine import SpanAssetRef, normalize_span_asset
+from mr_mem_aml.truespan.epistemic_classifier import (
+    add_epistemic_keys_to_window_canon,
+    has_explicit_epistemic_payload,
+    record_window_epistemic_and_evolution,
+)
+from mr_mem_aml.truespan.memory_metabolism import (
+    add_provenance_keys_to_window_canon,
+    has_explicit_provenance_payload,
+    has_provisional_span_overlap,
+    record_window_provenance_and_standing,
+)
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
     extract_explicit_user_id,
@@ -113,6 +124,8 @@ def _compute_add_window_sha256(req: _AddRequest) -> str:
         canon_obj["inline_governance_ops"] = req.inline_gov_ops
     elif req.payload.get("request_id") is None and isinstance(req.inline_proposal, Mapping):
         canon_obj["inline_proposal"] = req.inline_proposal
+    add_epistemic_keys_to_window_canon(canon_obj, req.payload)
+    add_provenance_keys_to_window_canon(canon_obj, req.payload)
     canon = json.dumps(canon_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
@@ -240,19 +253,14 @@ def _dedup_batch_spans_locked(
     deduped_existing_span_ids: list[str] = []
     filter_active = enforce_user_add or req.scope is not None
 
+    prov_override = has_explicit_provenance_payload(req.payload)
     for sp in spans:
         dkey = span_dedup_key(sp.session_id, sp.role, sp.full_text)
         existing_sid = existing_dedup.get(dkey)
         if existing_sid is not None and (
             not filter_active
-            or span_matches_tenant_and_scope(
-                existing_sid,
-                s_idx_add,
-                user_id=req.explicit_user_id,
-                scope=req.scope,
-                enforce_user=enforce_user_add,
-            )
-        ):
+            or span_matches_tenant_and_scope(existing_sid, s_idx_add, user_id=req.explicit_user_id, scope=req.scope, enforce_user=enforce_user_add)
+        ) and not prov_override and not has_provisional_span_overlap(service, (existing_sid,)):
             deduped_span_count += 1
             if existing_sid not in deduped_existing_span_ids:
                 deduped_existing_span_ids.append(existing_sid)
@@ -266,7 +274,7 @@ def _dedup_batch_spans_locked(
     if deduped_span_count == 0:
         return spans, orig_rel_by_sid, 0, [], None
 
-    has_gov_mutation = bool(req.contradicts or req.facets or req.inline_gov_ops)
+    has_gov_mutation = bool(req.contradicts or req.facets or req.inline_gov_ops or has_explicit_epistemic_payload(req.payload) or has_explicit_provenance_payload(req.payload) or has_provisional_span_overlap(service, deduped_existing_span_ids))
     if not kept_raw and has_gov_mutation:
         # Do not swallow explicit conflict/facet/governance mutations via span dedup
         return spans, orig_rel_by_sid, 0, [], None
@@ -435,14 +443,11 @@ def _select_compilation_plan_locked(
             online_prep=online_prep,
         )
 
+    safe_contradicts = [c for c in req.contradicts if c in all_visible_prior_ids]
     compiled_sbs, det_noops, raw_out = service._deterministic_compile_blocks(
-        spans,
-        session_id=req.session_id,
-        resolved_profile=req.resolved,
-        frontier_ids=sorted(frontier_ids_set),
-        contradicts=req.contradicts,
-        occurred_at_hint=req.occurred_at_hint,
-        facets=req.facets,
+        spans, session_id=req.session_id, resolved_profile=req.resolved,
+        frontier_ids=sorted(frontier_ids_set), contradicts=safe_contradicts,
+        occurred_at_hint=req.occurred_at_hint, facets=req.facets,
     )
     return _CompilePlan(
         spans=spans,
@@ -567,7 +572,8 @@ def _commit_add_window_locked(
         service._proposal_telemetry["compiler_llm_calls"] += plan.compiler_llm_calls
 
     _normalize_compiled_facets_locked(service, plan.compiled_sbs)
-    service.runtime.resolve_orphan_self_forgets(plan.compiled_sbs, plan.spans, allowed_prior_ids=service._resolve_tenant_scope_filter_locked(explicit_user_id=req.explicit_user_id, scope=req.scope)[2])
+    _, _, allowed_sb_ids_pre = service._resolve_tenant_scope_filter_locked(explicit_user_id=req.explicit_user_id, scope=req.scope)
+    service.runtime.resolve_orphan_self_forgets(plan.compiled_sbs, plan.spans, allowed_prior_ids=allowed_sb_ids_pre)
     span_assets_by_sid = _build_span_assets_by_sid(
         plan.spans, orig_rel_by_sid, start_idx, req.attachments_by_idx
     )
@@ -576,17 +582,19 @@ def _commit_add_window_locked(
         safe_raw_out = redact_pii_text(safe_raw_out)
 
     commit_res = service.repo.commit_window(
-        service.runtime.store,
-        plan.spans,
-        plan.compiled_sbs,
-        noop_span_ids=list(plan.noop_sids),
-        window_sha256=req.win_sha,
-        mode="dynamic",
-        compile_profile=req.engine_profile,
-        raw_compiler_response=safe_raw_out,
-        max_cumulative_spans=service.max_spans_per_sb,
-        encode_fn=service.encode_fn,
+        service.runtime.store, plan.spans, plan.compiled_sbs,
+        noop_span_ids=list(plan.noop_sids), window_sha256=req.win_sha, mode="dynamic",
+        compile_profile=req.engine_profile, raw_compiler_response=safe_raw_out,
+        max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
         span_assets=span_assets_by_sid or None,
+    )
+    record_window_epistemic_and_evolution(
+        service.runtime.store, service.get_epistemic_store(), touched_ids=commit_res["touched_ids"],
+        compiled_sbs=plan.compiled_sbs, payload=req.payload, inline_proposal=req.inline_proposal, allowed_sb_ids=allowed_sb_ids_pre,
+    )
+    record_window_provenance_and_standing(
+        service.runtime.store, service.get_metabolism_store(), touched_ids=commit_res["touched_ids"],
+        compiled_sbs=plan.compiled_sbs, payload=req.payload, inline_proposal=req.inline_proposal, allowed_sb_ids=allowed_sb_ids_pre,
     )
     s_idx_after: dict[str, dict[str, str]] | None = None
     if plan.spans:
@@ -597,16 +605,10 @@ def _commit_add_window_locked(
                 s_idx[sp.span_id] = {"u": req.user_id, "sc": req.scope or ""}
             service.repo.write_scope_index(scope_conn, s_idx)
             s_idx_after = s_idx
-        service.runtime.next_msg_idx = max(
-            service.runtime.next_msg_idx, max(sp.msg_idx for sp in plan.spans) + 1
-        )
+        service.runtime.next_msg_idx = max(service.runtime.next_msg_idx, max(sp.msg_idx for sp in plan.spans) + 1)
         for sp in plan.spans:
-            service.runtime._session_last_msg_idx[sp.session_id] = max(
-                service.runtime._session_last_msg_idx.get(sp.session_id, 0), sp.msg_idx
-            )
-    service.repo.save_runtime_state(
-        service.runtime, sync_store=False, touched_sessions=sessions_in_batch
-    )
+            service.runtime._session_last_msg_idx[sp.session_id] = max(service.runtime._session_last_msg_idx.get(sp.session_id, 0), sp.msg_idx)
+    service.repo.save_runtime_state(service.runtime, sync_store=False, touched_sessions=sessions_in_batch)
     service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"], scope_index=s_idx_after)
 
     _, _, allowed_sb_ids_post = service._resolve_tenant_scope_filter_locked(
@@ -642,23 +644,12 @@ def execute_service_add(
 
     if eff_defer_compile:
         return fast_persist_deferred_spans(
-            service,
-            user_id=req.user_id,
-            scope=req.scope,
-            session_id=req.session_id,
-            resolved=req.resolved,
-            engine_profile=req.engine_profile,
-            eff_domain=req.eff_domain,
-            doc_mode=req.doc_mode,
-            messages=req.messages,
-            explicit_sk=req.explicit_sk,
-            attachments_by_idx=req.attachments_by_idx,
-            win_sha=req.win_sha,
-            facets=req.facets,
-            contradicts=req.contradicts,
-            occurred_at_hint=req.occurred_at_hint,
-            inline_proposal=req.inline_proposal,
-            payload=req.payload,
+            service, user_id=req.user_id, scope=req.scope, session_id=req.session_id,
+            resolved=req.resolved, engine_profile=req.engine_profile, eff_domain=req.eff_domain,
+            doc_mode=req.doc_mode, messages=req.messages, explicit_sk=req.explicit_sk,
+            attachments_by_idx=req.attachments_by_idx, win_sha=req.win_sha, facets=req.facets,
+            contradicts=req.contradicts, occurred_at_hint=req.occurred_at_hint,
+            inline_proposal=req.inline_proposal, payload=req.payload,
         )
 
     # Serialize online compilation windows via _compile_lock while releasing _state_lock

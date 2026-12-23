@@ -811,6 +811,7 @@ def purge_truespan_store(
             repo.recompute_corpus_stats(conn, surviving_store)
 
             from .cognition_store import purge_cognition_tables_in_tx
+            from .line_projection import purge_pathb_sidecar_tables_in_tx
             from .tree_store import purge_project_tree_tables_in_tx
 
             clear_all_derived = remaining_spans == 0 and remaining_sbs == 0
@@ -820,6 +821,9 @@ def purge_truespan_store(
             )
             cog_purge_stats = purge_cognition_tables_in_tx(
                 conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
+            )
+            purge_pathb_sidecar_tables_in_tx(
+                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, purged_span_ids=target_span_ids, clear_all=clear_all_derived,
             )
 
             purged_spans_count, purged_sbs_count, trimmed_sbs_count = (
@@ -838,8 +842,7 @@ def purge_truespan_store(
         "trimmed_sbs": trimmed_sbs_count, "purged_span_assets": purged_span_assets_count,
         "orphaned_asset_sha256s": orphaned_asset_sha256s,
     }
-    if any(tree_purge_stats.values()):
-        out_res.update(tree_purge_stats)
-    if any(cog_purge_stats.values()):
-        out_res.update(cog_purge_stats)
+    for st_dict in (tree_purge_stats, cog_purge_stats):
+        if any(st_dict.values()):
+            out_res.update(st_dict)
     return out_res
