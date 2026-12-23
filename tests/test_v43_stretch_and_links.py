@@ -1208,6 +1208,29 @@ class V43StretchAndLinksTests(unittest.TestCase):
         cands, _ = prescreen_stretch_pairs(store, stretches, _enc, corpus_matter_mean=None)
         self.assertEqual(cands, [])
 
+    def test_adaptive_dispersion_scale_preserves_dense_and_unblocks_sparse(self) -> None:
+        """_adaptive_disp_scale keeps 1.0 on dense encoders and scales proportionally on sparse."""
+        from mr_mem_aml.truespan.stretch import _adaptive_disp_scale
+
+        # Small pool (< 10) always keeps 1.0
+        small_mat = np.eye(6, dtype=np.float32)
+        self.assertEqual(_adaptive_disp_scale(small_mat, list(range(6))), 1.0)
+
+        # Dense encoder (symmetrized std >= 0.14) keeps 1.0
+        rng = np.random.default_rng(7)
+        dense_sim = rng.normal(0.0, 0.26, size=(24, 24)).astype(np.float32)
+        dense_sim = 0.5 * (dense_sim + dense_sim.T)
+        np.fill_diagonal(dense_sim, 1.0)
+        self.assertEqual(_adaptive_disp_scale(dense_sim, list(range(24))), 1.0)
+
+        # Sparse n-gram encoder (symmetrized std ~ 0.05) scales proportionally (~0.35)
+        sparse_sim = rng.normal(0.0, 0.07, size=(24, 24)).astype(np.float32)
+        sparse_sim = 0.5 * (sparse_sim + sparse_sim.T)
+        np.fill_diagonal(sparse_sim, 1.0)
+        sc = _adaptive_disp_scale(sparse_sim, list(range(24)))
+        self.assertGreaterEqual(sc, 0.25)
+        self.assertLess(sc, 0.55)
+
 
 if __name__ == "__main__":
     unittest.main()

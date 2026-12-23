@@ -1801,6 +1801,19 @@ def extract_stretch_cards(
 # ==============================================================================
 
 
+def _adaptive_disp_scale(sim_mat: np.ndarray, idx: Sequence[int], ref_std: float = 0.14) -> float:
+    """Scale raw cosine thresholds proportionally for low-dispersion sparse/n-gram encoders.
+
+    Dense semantic encoders (off-diagonal std >= 0.14) and small test pools (< 10) keep 1.0.
+    """
+    if len(idx) < 10:
+        return 1.0
+    sub = sim_mat[np.ix_(idx, idx)]
+    iu = np.triu_indices(len(idx), k=1)
+    sd = float(np.std(sub[iu]))
+    return max(0.25, min(1.0, sd / ref_std)) if sd > 1e-6 else 1.0
+
+
 def _center_and_normalize(
     vecs: np.ndarray,
     *,
@@ -1991,14 +2004,23 @@ def prescreen_stretch_pairs(
     op_to_exp_sim = (v_op_sh @ v_exp_sh.T).astype(np.float32)
 
     # Respect caller negative overrides (e.g. unit tests forcing submission), else smooth floor
+    # calibrated to encoder dispersion so sparse n-gram encoders do not suffer 0-recall blackout
+    # on clean non-template semantic cards while dense neural encoders keep exact 1.0 thresholds.
+    scale_r = _adaptive_disp_scale(rup_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_o = _adaptive_disp_scale(op_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_m = _adaptive_disp_scale(m_sim, real_idx) if slot_alpha >= 0.5 else 1.0
+    scale_iso = min(scale_r, scale_o)
+    eff_matter_max = matter_analogy_max_cos * scale_m
+    eff_bridge_cont_min = 0.25 * scale_m
+    eff_bridge_mc_min = 0.45 * scale_m
     if rupture_min_cos < 0.0 or operator_min_cos < 0.0:
         eff_an_rup = rupture_min_cos
         eff_an_op = operator_min_cos
         eff_iso_floor = min(rupture_min_cos, operator_min_cos)
     else:
-        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * rupture_min_cos
-        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * operator_min_cos
-        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * 0.22
+        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * (rupture_min_cos * scale_r)
+        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * (operator_min_cos * scale_o)
+        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * (0.22 * scale_iso)
 
     # Bounded 2-hop local causal neighborhood over `after + updates` (prevents O(N) global
     # giant-component percolation across multi-month stores while still blocking 1- and 2-hop chains).
@@ -2107,7 +2129,8 @@ def prescreen_stretch_pairs(
                 and not stretch_ws_prefixes[i].isdisjoint(stretch_ws_prefixes[j])
             )
 
-            if mc < matter_analogy_max_cos and not is_degenerate[i] and not is_degenerate[j]:
+            is_same_domain = (mc >= eff_matter_max) or (scale_m < 0.7 and idf_ov >= 0.10)
+            if not is_same_domain and not is_degenerate[i] and not is_degenerate[j]:
                 # Suppress same-project/same-day incident echoes in SURFACE2_ANALOGY so genuinely
                 # cross-domain structural isomorphisms win the top frontier slots.
                 if time_gap_sec < 7200.0 and (same_ws or idf_ov >= 0.08):
@@ -2117,13 +2140,13 @@ def prescreen_stretch_pairs(
                     filtered_analogy_same_domain += 1
                     continue
 
-                eff_mech_bonus = 0.06 if slot_alpha >= 0.5 else 0.35
+                eff_mech_bonus = (0.06 * scale_iso) if slot_alpha >= 0.5 else 0.35
                 score_iso = max(
                     min(rc, oc),
                     0.45 * rc + 0.55 * oc + eff_mech_bonus * mech_overlap,
                 )
                 # On centered multi-session stores (slot_alpha >= 0.5), require BOTH rupture & operator
-                # to clear floor and cap tag tie-breaker at 0.06 so cross-rule dual-slot analogies compete fairly.
+                # to clear floor and cap tag tie-breaker so cross-rule dual-slot analogies compete fairly.
                 slot_ok = (
                     (rc >= eff_an_rup and oc >= eff_an_op)
                     if slot_alpha >= 0.5
@@ -2148,11 +2171,12 @@ def prescreen_stretch_pairs(
                             "diagnosis_cos": round(dc, 4),
                             "idf_overlap": round(idf_ov, 4),
                             "tag_overlap": tag_ov,
-                            "score": round(domain_factor * (score_iso + 0.02 * max(0, tag_ov - 1)), 4),
+                            "score": round(domain_factor * (score_iso + 0.02 * scale_iso * max(0, tag_ov - 1)), 4),
                         }
                     )
             elif (
-                matter_analogy_max_cos <= mc <= matter_bridge_max_cos
+                is_same_domain
+                and mc <= matter_bridge_max_cos
                 and not is_fallback[i]
                 and not is_fallback[j]
             ):
@@ -2165,7 +2189,7 @@ def prescreen_stretch_pairs(
                     float(rup_sim[early_idx, late_idx]),
                     float(m_sim[early_idx, late_idx]),
                 )
-                if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
+                if cont_sim >= eff_bridge_cont_min and (idf_ov >= 0.05 or mc >= eff_bridge_mc_min):
                     # Skip near-verbatim duplicate recaps (e.g. adjacent wake-* status clones)
                     # and gently discount high-overlap recaps so genuine multi-day evolutions win.
                     if mc >= 0.94:
