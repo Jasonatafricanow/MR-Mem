@@ -1857,3 +1857,160 @@ def test_p1_http_narrow_dismiss_and_reopen_endpoint(tmp_path: Path) -> None:
         pool.close()
 
 
+def test_stage4_bugfixes_lineage_percolation_fallback_bridge_coarse_salad_and_prompt_clip(
+    tmp_path: Path,
+) -> None:
+    """Regression suite for the 4 Stage-4 audit fixes:
+    1) Fallback-card CROSS_SESSION_BRIDGE rejected & verified 0.76 SURFACE2_ANALOGY admitted.
+    2) Fan-out `after` hub does not collapse independent branches onto N1 in canonical_lineage_root.
+    3) Global coarse (arc, mech) bucket with unrelated slots emits 0 recurrence salad.
+    4) _build_interpreter_prompt clips oversized summaries.
+    """
+    from mr_mem_aml.truespan.inspiration_trigger import _build_interpreter_prompt
+    from mr_mem_aml.truespan.stretch import _deterministic_fallback_card
+
+    store = TrueSpanStore()
+    n_hub = _add_sb(
+        store, bid="B1", msg_idx=1, session_id="S0",
+        text="早期通用起点", ts="2026-07-01T10:00:00Z",
+    )
+    n_a1 = _add_sb(
+        store, bid="B2", msg_idx=2, session_id="S1",
+        text="量化行情链路静默漏报后加回执", ts="2026-08-01T10:00:00Z", after=[n_hub],
+    )
+    n_a2 = _add_sb(
+        store, bid="B3", msg_idx=3, session_id="S1",
+        text="量化回执告警补充校验", ts="2026-08-01T12:00:00Z", after=[n_a1],
+    )
+    n_b1 = _add_sb(
+        store, bid="B4", msg_idx=4, session_id="S2",
+        text="记账写库静默丢失后加独立对账", ts="2026-08-05T10:00:00Z", after=[n_hub],
+    )
+    n_c1 = _add_sb(
+        store, bid="B5", msg_idx=5, session_id="S3",
+        text="食材采购清单与厨房库存整理", ts="2026-08-08T10:00:00Z", after=[n_hub],
+    )
+
+    # Fix 2: Fan-out hub N1 has 3 after-children -> branches stay isolated (NOT collapsed to N1),
+    # while linear tail append n_a2 -> n_a1 still resolves to n_a1!
+    r_a2 = canonical_lineage_root(n_a2, store)
+    r_b1 = canonical_lineage_root(n_b1, store)
+    r_c1 = canonical_lineage_root(n_c1, store)
+    assert r_a2 == n_a1 and r_b1 == n_b1 and r_c1 == n_c1
+    assert len({r_a2, r_b1, r_c1}) == 3
+
+    long_summary = "超长摘要背景" * 500
+    s_a = _make_stretch(
+        sid="S1", sb_ids=[n_a1, n_a2], sessions=["S1"], summary=long_summary,
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="预期表层心跳绿灯代表下游入库成功",
+        slot_r="消息通道静默吞包导致下游真实入库归零",
+        slot_d="核对落盘行数揭穿假健康假象",
+        slot_o="改为下游持久化回执驱动重试与告警",
+        occ="2026-08-01T12:00:00Z",
+    )
+    s_b = _make_stretch(
+        sid="S2", sb_ids=[n_b1], sessions=["S2"], summary="记账链路假成功漏落库改为对账核验",
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="预期接口返回成功代表写入持久层完成",
+        slot_r="静默丢弃改写请求导致底层真实台账缺失",
+        slot_d="对照持久层流水揭穿表层成功误判",
+        slot_o="改为底层独立存储回执校验并补录对齐",
+        occ="2026-08-05T10:00:00Z",
+    )
+    s_c = _make_stretch(
+        sid="S3", sb_ids=[n_c1], sessions=["S3"], summary="周末买菜与冰箱食材库存整理",
+        arc_type="SILENT_BLINDSPOT", tags=["SILENT_DROP"],
+        slot_p="计划按周菜单采购新鲜蔬果",
+        slot_r="冰箱蔬菜腐坏未及时清点造成浪费",
+        slot_d="翻看保鲜层标签确认过期批次",
+        slot_o="改为按两日频次少量采购并贴日期条",
+        occ="2026-08-08T10:00:00Z",
+    )
+    # Build two fallback stretches joined by a fake 0.99 CROSS_SESSION_BRIDGE
+    n_f1 = _add_sb(
+        store, bid="B6", msg_idx=6, session_id="S4",
+        text="早餐排查记录", ts="2026-08-09T10:00:00Z",
+    )
+    n_f2 = _add_sb(
+        store, bid="B7", msg_idx=7, session_id="S5",
+        text="晚餐排查记录", ts="2026-08-10T10:00:00Z",
+    )
+    s_f1 = _make_stretch(
+        sid="S4", sb_ids=[n_f1], sessions=["S4"], summary="早餐",
+        arc_type="DRIFTED_CHAIN", tags=[],
+        slot_p="", slot_r="", slot_d="", slot_o="", occ="2026-08-09T10:00:00Z",
+    )
+    s_f2 = _make_stretch(
+        sid="S5", sb_ids=[n_f2], sessions=["S5"], summary="晚餐",
+        arc_type="DRIFTED_CHAIN", tags=[],
+        slot_p="", slot_r="", slot_d="", slot_o="", occ="2026-08-10T10:00:00Z",
+    )
+    for st in (s_f1, s_f2):
+        c_fb = _deterministic_fallback_card(store, st, [])
+        st.arc_type, st.operator_tags = c_fb.arc_type, list(c_fb.operator_tags)
+        st.slot_expectation = c_fb.slot_expectation
+        st.slot_rupture = c_fb.slot_rupture
+        st.slot_diagnosis = c_fb.slot_diagnosis
+        st.slot_operator = c_fb.slot_operator
+
+    lk_fake_fb = StretchLink(
+        link_id="SL_FAKE_FB", stretch_a_id="S4", stretch_b_id="S5",
+        link_kind="CROSS_SESSION_BRIDGE", confidence=0.99, rationale="fallback clone",
+        derived_known_at="2026-08-10T10:00:00Z",
+    )
+    lk_real_analogy = StretchLink(
+        link_id="SL_REAL_76", stretch_a_id="S1", stretch_b_id="S2",
+        link_kind="SURFACE2_ANALOGY", confidence=0.76,
+        rationale="表层成功掩盖静默丢弃并引入独立回执",
+        derived_known_at="2026-08-05T10:00:00Z",
+    )
+
+    insp_store = SQLiteInspirationStore(tmp_path / "stage4_fixes.sqlite")
+    seen_prompts: list[str] = []
+
+    def _spy(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return json.dumps(
+            [
+                {
+                    "cand_id": "C1",
+                    "verdict": "ACCEPT",
+                    "content": (
+                        "两套链路均因表层成功掩盖静默丢弃，"
+                        "建议核查是否统一抽取独立回执校验？"
+                    ),
+                    "reason": "ok",
+                }
+            ],
+            ensure_ascii=False,
+        )
+
+    res = discover_sleep_inspirations(
+        store,
+        [s_a, s_b, s_c, s_f1, s_f2],
+        inspiration_store=insp_store,
+        stretch_links=[lk_fake_fb, lk_real_analogy],
+        encode_fn=lambda ts: local_ngram_encode(ts, dim=256),
+        llm_fn=_spy,
+        mode="DREAM",
+        now="2026-08-11T00:00:00Z",
+    )
+    # Fix 1: Fake 0.99 fallback bridge blocked; real 0.76 SURFACE2_ANALOGY admitted!
+    assert res["funnel"]["raw_candidates_by_trigger"][TRIGGER_CROSS_DOMAIN] == 1
+    assert len(res["records"]) == 1
+    assert set(res["records"][0].support_sb_ids) == {n_a1, n_a2, n_b1}
+    # Fix 3: Unrelated 3rd stretch s_c prevents global (SILENT_BLINDSPOT, SILENT_DROP) salad!
+    assert res["funnel"]["raw_candidates_by_trigger"][TRIGGER_SURFACE3_RECURRENCE] == 0
+    # Fix 4: Oversized 3,000-char summary clipped inside interpreter prompt!
+    assert len(seen_prompts) == 1 and len(seen_prompts[0]) < 2200
+    cand_clip = InspirationCandidate(
+        trigger_kind=TRIGGER_CROSS_DOMAIN,
+        support_sb_ids=(n_a1, n_b1),
+        stretches=(s_a, s_b),
+    )
+    clipped_p, _ = _build_interpreter_prompt([("C1", cand_clip)], store=store)
+    assert len(clipped_p) < 2200
+
+
+

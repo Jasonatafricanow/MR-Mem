@@ -749,6 +749,7 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
                 visible_stretches,
                 project_forest=project_forest,
                 as_of_ep=as_of_ep,
+                encode_fn=service.encode_fn,
             )
             raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
 

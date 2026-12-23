@@ -1520,6 +1520,39 @@ def _match_offline_operators(joined: str) -> tuple[list[str], str] | None:
     return matched_ops, arc
 
 
+_PLACEHOLDER_TOKENS: tuple[str, ...] = ("定量阈值", "目标组件", "目标对象")
+_DEGENERATE_SHELL_RE = re.compile(
+    r"(?:```|(?:^|\s)#{1,6}\s|\|[\s:-]{2,}\||\[[^\]]{1,60}\]\(|\]\([^\)]*$|"
+    r"</?mr_mem_[a-z_]+|TEST\s+RESULTS|\bYou are\s)",
+    re.IGNORECASE,
+)
+
+
+def is_degenerate_structure_slot(text: str) -> bool:
+    """True if a 4-slot string is markdown/shell noise or placeholder-saturated boilerplate."""
+    s = (text or "").strip()
+    if not s or _DEGENERATE_SHELL_RE.search(s):
+        return True
+    ph_hits = sum(s.count(tok) for tok in _PLACEHOLDER_TOKENS)
+    if ph_hits >= 3:
+        return True
+    if ph_hits >= 1:
+        rem = s
+        for tok in _PLACEHOLDER_TOKENS:
+            rem = rem.replace(tok, "")
+        rem_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", rem))
+        if (ph_hits >= 2 and rem_chars < 6) or rem_chars < 4:
+            return True
+    return False
+
+
+def has_degenerate_structure_card(st: Stretch) -> bool:
+    """True if a process-bearing stretch holds placeholder-saturated or shell-noise core slots."""
+    return is_degenerate_structure_slot(st.slot_rupture) or is_degenerate_structure_slot(
+        st.slot_operator
+    )
+
+
 def _offline_structural_card(
     store: TrueSpanStore,
     st: Stretch,
@@ -1543,7 +1576,11 @@ def _offline_structural_card(
     if not joined or not _CJK_PROCESS_CUE_RE.search(joined):
         return _deterministic_fallback_card(store, st, banned_terms)
     matched = _match_offline_operators(joined)
-    clauses = [c.strip() for c in re.split(r"[。；;！!？?\n|]+", joined) if len(c.strip()) >= 12]
+    clauses = [
+        c.strip()
+        for c in re.split(r"[。；;！!？?\n|]+", joined)
+        if len(c.strip()) >= 12 and not _DEGENERATE_SHELL_RE.search(c.strip())
+    ]
     if matched is None or len(clauses) < 2:
         return _deterministic_fallback_card(store, st, banned_terms)
     matched_ops, arc = matched
@@ -1582,6 +1619,8 @@ def _offline_structural_card(
         lint_structure_card(clean_card, banned_terms)
         or len(clean_card.slot_rupture.strip()) < 10
         or len(clean_card.slot_operator.strip()) < 10
+        or is_degenerate_structure_slot(clean_card.slot_rupture)
+        or is_degenerate_structure_slot(clean_card.slot_operator)
     ):
         return _deterministic_fallback_card(store, st, banned_terms)
     return clean_card
@@ -1896,10 +1935,11 @@ def prescreen_stretch_pairs(
         shrink_alpha=1.0 if eff_matter_mean is not None else 0.0,
     )
 
-    # Shrinkage-stabilized slot centering over REAL (non-fallback) cards so legacy placeholder
-    # boilerplate cards cannot hijack the 4-slot centroid or flood Lane 1 with cos=1.0 clones.
+    # Shrinkage-stabilized slot centering over REAL (non-fallback, non-degenerate) cards so
+    # boilerplate or placeholder-saturated cards cannot hijack the centroid or flood Lane 1/2.
     is_fallback = [is_deterministic_fallback_card(s) for s in eligible]
-    real_idx = [i for i, fb in enumerate(is_fallback) if not fb]
+    is_degenerate = [is_fallback[i] or has_degenerate_structure_card(s) for i, s in enumerate(eligible)]
+    real_idx = [i for i, deg in enumerate(is_degenerate) if not deg]
     n_slot_base = len(real_idx) if len(real_idx) >= 2 else n_elig
     slot_alpha = min(1.0, max(0.0, (n_slot_base - 10) / 20.0))
     raw_exp = encode_fn([s.slot_expectation for s in eligible])
@@ -2067,7 +2107,7 @@ def prescreen_stretch_pairs(
                 and not stretch_ws_prefixes[i].isdisjoint(stretch_ws_prefixes[j])
             )
 
-            if mc < matter_analogy_max_cos and not is_fallback[i] and not is_fallback[j]:
+            if mc < matter_analogy_max_cos and not is_degenerate[i] and not is_degenerate[j]:
                 # Suppress same-project/same-day incident echoes in SURFACE2_ANALOGY so genuinely
                 # cross-domain structural isomorphisms win the top frontier slots.
                 if time_gap_sec < 7200.0 and (same_ws or idf_ov >= 0.08):
@@ -2111,7 +2151,11 @@ def prescreen_stretch_pairs(
                             "score": round(domain_factor * (score_iso + 0.02 * max(0, tag_ov - 1)), 4),
                         }
                     )
-            elif mc <= matter_bridge_max_cos:
+            elif (
+                matter_analogy_max_cos <= mc <= matter_bridge_max_cos
+                and not is_fallback[i]
+                and not is_fallback[j]
+            ):
                 if ti <= tj:
                     early_idx, late_idx = i, j
                 else:
@@ -2363,15 +2407,18 @@ def consolidate_sleep_stretches(
                     )
                     if ok:
                         dk = _max_iso([sa.known_at, sb.known_at])
+                        raw_conf = (
+                            0.5 * (cand["rupture_cos"] + cand["operator_cos"])
+                            if cand["link_kind"] == "SURFACE2_ANALOGY"
+                            else float(cand.get("score", 0.0))
+                        )
                         new_links.append(
                             StretchLink(
                                 link_id=f"SL_{cand['pair_sha256'][:12]}",
                                 stretch_a_id=sa.stretch_id,
                                 stretch_b_id=sb.stretch_id,
                                 link_kind=cand["link_kind"],
-                                confidence=round(
-                                    min(0.99, 0.5 * (cand["rupture_cos"] + cand["operator_cos"])), 4
-                                ),
+                                confidence=round(min(0.99, max(0.0, raw_conf)), 4),
                                 slot_alignment={
                                     "rupture_cos": cand["rupture_cos"],
                                     "operator_cos": cand["operator_cos"],

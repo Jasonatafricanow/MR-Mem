@@ -1133,6 +1133,81 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertGreaterEqual(snap.all_chains[0].authority.contradiction_pressure, 1)
         self.assertFalse(snap.all_chains[0].authority.meets_floors(max_contradiction=0))
 
+    def test_fallback_no_bridge_fallthrough_and_degenerate_slot_guard(self) -> None:
+        """Fallback cards must not fall through into CROSS_SESSION_BRIDGE, and
+        placeholder-saturated/markdown-shell slots must be excluded from analogies."""
+        from mr_mem_aml.truespan.stretch import (
+            _deterministic_fallback_card,
+            has_degenerate_structure_card,
+            is_degenerate_structure_slot,
+        )
+
+        # 1. Degenerate slot guard catches markdown/link shells & placeholder black holes
+        self.assertTrue(is_degenerate_structure_slot("目标对象 在目标对象中目标对象"))
+        self.assertTrue(is_degenerate_structure_slot("## 定量阈值. 目标组件 [目标组件](定量阈值"))
+        self.assertTrue(is_degenerate_structure_slot("```python\nprint(1)"))
+        self.assertFalse(is_degenerate_structure_slot("表层代理信号与真实状态背离导致静默漏报"))
+        self.assertFalse(is_degenerate_structure_slot("目标组件 默认在 定量阈值 正常输出"))
+
+        # 2. Cross-domain fallback cards must NOT fall through into CROSS_SESSION_BRIDGE,
+        #    and placeholder-saturated cards must NOT collide in SURFACE2_ANALOGY
+        store = TrueSpanStore()
+        spans = [
+            _mk_span(
+                1, "早餐选择豆浆油条引发碳水焦虑排查记录",
+                session_id="s_fb1", ts="2026-08-01T10:00:00Z",
+            ),
+            _mk_span(
+                2, "晚餐米饭热量统计表层估算异常排查记录",
+                session_id="s_fb2", ts="2026-08-10T10:00:00Z",
+            ),
+            _mk_span(
+                3, "数据库迁移表结构遗漏核验事件",
+                session_id="s_dg1", ts="2026-08-15T10:00:00Z",
+            ),
+            _mk_span(
+                4, "前端样式模板渲染错位排查事件",
+                session_id="s_dg2", ts="2026-08-20T10:00:00Z",
+            ),
+        ]
+        c_sbs = [
+            _mk_sb("B1", ["M1.1"], "早餐排查异常并复盘记录", session_id="s_fb1", facets=["饮食"]),
+            _mk_sb("B2", ["M2.1"], "晚餐热量异常并复盘记录", session_id="s_fb2", facets=["饮食"]),
+            _mk_sb("B3", ["M3.1"], "数据库迁移排查异常修复", session_id="s_dg1"),
+            _mk_sb("B4", ["M4.1"], "前端样式错位排查修复", session_id="s_dg2"),
+        ]
+        store.ingest_window(spans, c_sbs)
+        stretches = build_stretches_from_store(store)
+        for st in stretches:
+            st.is_closed = True
+            st.is_process_bearing = True
+        fb1, fb2, dg1, dg2 = stretches
+        for st in (fb1, fb2):
+            c_fb = _deterministic_fallback_card(store, st, [])
+            st.arc_type, st.operator_tags = c_fb.arc_type, list(c_fb.operator_tags)
+            st.slot_expectation = c_fb.slot_expectation
+            st.slot_rupture = c_fb.slot_rupture
+            st.slot_diagnosis = c_fb.slot_diagnosis
+            st.slot_operator = c_fb.slot_operator
+        for st in (dg1, dg2):
+            st.arc_type = "SILENT_BLINDSPOT"
+            st.operator_tags = ["SILENT_DROP"]
+            st.slot_expectation = "表层正常"
+            st.slot_rupture = "目标对象 在目标对象中目标对象"
+            st.slot_diagnosis = "排查"
+            st.slot_operator = "## 定量阈值 目标组件 [目标组件](定量阈值"
+            self.assertTrue(has_degenerate_structure_card(st))
+
+        # Orthogonal summaries (mc=0.0 < 0.35), identical slot vectors for fb1/fb2 & dg1/dg2
+        basis = np.eye(4, dtype=np.float32)
+        sum_map = {st.stretch_summary: basis[i] for i, st in enumerate(stretches)}
+
+        def _enc(texts: list[str]) -> np.ndarray:
+            return np.stack([sum_map.get(t, basis[0]) for t in texts], axis=0)
+
+        cands, _ = prescreen_stretch_pairs(store, stretches, _enc, corpus_matter_mean=None)
+        self.assertEqual(cands, [])
+
 
 if __name__ == "__main__":
     unittest.main()
