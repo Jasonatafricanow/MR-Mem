@@ -866,9 +866,9 @@ class TenantTrueSpanPool:
         uid = extract_tenant_id(req, tenant_isolation="per_user")
         discover_insp = bool(req.get("discover_inspirations", False))
         insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
-        if discover_insp and insp_mode_raw not in ("daydream", "dream"):
+        if discover_insp and insp_mode_raw not in ("introspective", "daydream", "dream"):
             raise InvalidRequest(
-                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
+                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'introspective', 'daydream', or 'dream'"
             )
         if not self._tenant_exists(uid):
             empty_sleep: dict[str, Any] = {

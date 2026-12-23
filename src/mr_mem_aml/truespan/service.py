@@ -286,6 +286,7 @@ class TrueSpanV41Service:
         self._project_tree_store: SQLiteProjectTreeStore | None = None
         self._cognition_store: Any | None = None
         self._epistemic_store: Any | None = None
+        self._line_splice_store: Any | None = None
         self._store_gen: int = 0
         self._tree_forest_cache: dict[
             tuple[str, str, str | None, bool], tuple[int, ProjectTreeForest]
@@ -366,6 +367,25 @@ class TrueSpanV41Service:
     def epistemic_snapshot(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         from mr_mem_aml.truespan.epistemic_classifier import build_epistemic_snapshot
         return build_epistemic_snapshot(self, payload)
+
+    def get_line_splice_store(self) -> Any:
+        from mr_mem_aml.truespan.line_projection import SQLiteLineSpliceStore
+        with self._state_lock:
+            if self._line_splice_store is None:
+                self._line_splice_store = SQLiteLineSpliceStore(self.sqlite_path)
+            return self._line_splice_store
+
+    def splice_late_arrival(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from mr_mem_aml.truespan.line_projection import execute_service_splice
+        return execute_service_splice(self, payload)
+
+    def project_local_line(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from mr_mem_aml.truespan.line_projection import execute_service_project_line
+        return execute_service_project_line(self, payload)
+
+    def active_threads(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        from mr_mem_aml.truespan.thread_modes import execute_service_active_threads
+        return execute_service_active_threads(self, payload)
 
     def _read_scope_index_locked(self) -> dict[str, dict[str, str]]:
         conn = self.repo._connect()
@@ -962,89 +982,63 @@ class TrueSpanV41Service:
         discover_insp = bool(req.get("discover_inspirations", False))
         discover_tree_sops = bool(req.get("discover_tree_sops", True))
         insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
-        if discover_insp and insp_mode_raw not in ("daydream", "dream"):
+        if discover_insp and insp_mode_raw not in ("introspective", "daydream", "dream"):
             raise InvalidRequest(
-                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
+                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'introspective', 'daydream', or 'dream'"
             )
+        if insp_mode_raw == "introspective" and (discover_insp or bool(req.get("run_introspection", False))):
+            from mr_mem_aml.truespan.thread_modes import execute_service_introspection
+            with self._sleep_lock:
+                eff_as_of = str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None
+                intro = execute_service_introspection(
+                    self, as_of=eff_as_of, now=req.get("now"),
+                    explicit_user_id=explicit_user_id, scope=req_scope,
+                    dormant_after_days=float(req.get("dormant_after_days", 14.0)),
+                )
+            return {
+                "status": "ok", "healthy": True, "engine_mode": "truespan_v41",
+                "introspection_report": intro,
+                "inspiration_report": {"mode": "introspective", "discovered_materials": 0, "canonical_writes": 0, "non_factual_only": True},
+            }
 
         # Serialize overlapping sleep() jobs via _sleep_lock without blocking search() or add().
         with self._sleep_lock:
             from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
 
             with self._state_lock:
-                _, enforce_user_drain, _ = self._resolve_tenant_scope_filter_locked(
-                    explicit_user_id=explicit_user_id,
-                    scope=req_scope,
-                )
+                _, enforce_user_drain, _ = self._resolve_tenant_scope_filter_locked(explicit_user_id=explicit_user_id, scope=req_scope)
             if self.tenant_isolation == "shared" and explicit_user_id is not None:
                 enforce_user_drain = True
 
             deferred_report = _drain_deferred(
-                self,
-                timeout=30.0,
-                allow_deterministic_fallback=True,
-                user_id=explicit_user_id,
-                scope=req_scope,
-                enforce_user=enforce_user_drain,
+                self, timeout=30.0, allow_deterministic_fallback=True,
+                user_id=explicit_user_id, scope=req_scope, enforce_user=enforce_user_drain,
             )
             body = self._consolidate_phase1_unlocked(
-                as_of=as_of,
-                auto_wire=auto_wire,
-                explicit_user_id=explicit_user_id,
-                scope=req_scope,
+                as_of=as_of, auto_wire=auto_wire, explicit_user_id=explicit_user_id, scope=req_scope,
             )
             body["deferred_compile"] = deferred_report
 
             # Phase 1.5: Offline zero-LLM Trace2Skill SOP induction from recurring tree scars
             if discover_tree_sops and self.runtime.store.blocks:
-                eff_as_of = (
-                    str(explicit_as_of).strip()
-                    if isinstance(explicit_as_of, str) and explicit_as_of.strip()
-                    else None
-                )
-                eff_tree_mode = (
-                    "work"
-                    if (
-                        self.runtime.compile_profile == "work"
-                        or self.default_compile_profile == "work"
-                    )
-                    else "companion"
-                )
+                eff_as_of = str(explicit_as_of).strip() if isinstance(explicit_as_of, str) and explicit_as_of.strip() else None
+                eff_tree_mode = "work" if (self.runtime.compile_profile == "work" or self.default_compile_profile == "work") else "companion"
                 from mr_mem_aml.truespan.stretch import SQLiteStretchStore
 
                 st_repo = SQLiteStretchStore(self.sqlite_path)
-                st_list = st_repo.load_stretches()
-                lk_list = st_repo.load_stretch_links()
+                st_list, lk_list = st_repo.load_stretches(), st_repo.load_stretch_links()
                 with self._state_lock:
-                    _, enforce_user_sop, allowed_sb_ids_sop = (
-                        self._resolve_tenant_scope_filter_locked(
-                            explicit_user_id=explicit_user_id,
-                            scope=req_scope,
-                        )
-                    )
+                    _, enforce_user_sop, allowed_sb_ids_sop = self._resolve_tenant_scope_filter_locked(explicit_user_id=explicit_user_id, scope=req_scope)
                 is_filtered_sop = allowed_sb_ids_sop is not None
                 if is_filtered_sop:
                     assert allowed_sb_ids_sop is not None
-                    st_list = [
-                        st
-                        for st in st_list
-                        if st.member_sb_ids
-                        and all(mid in allowed_sb_ids_sop for mid in st.member_sb_ids)
-                    ]
+                    st_list = [st for st in st_list if st.member_sb_ids and all(mid in allowed_sb_ids_sop for mid in st.member_sb_ids)]
                     kept_st = {st.stretch_id for st in st_list}
-                    lk_list = [
-                        lk
-                        for lk in lk_list
-                        if lk.stretch_a_id in kept_st and lk.stretch_b_id in kept_st
-                    ]
+                    lk_list = [lk for lk in lk_list if lk.stretch_a_id in kept_st and lk.stretch_b_id in kept_st]
                 tree_forest = self.get_or_build_project_forest(
-                    profile_mode=eff_tree_mode,
-                    scope=req_scope,
-                    user_id=(explicit_user_id if enforce_user_sop else None),
-                    as_of=eff_as_of,
-                    stretches=st_list or None,
-                    stretch_links=lk_list or None,
-                    persist=(not is_filtered_sop),
+                    profile_mode=eff_tree_mode, scope=req_scope,
+                    user_id=(explicit_user_id if enforce_user_sop else None), as_of=eff_as_of,
+                    stretches=st_list or None, stretch_links=lk_list or None, persist=(not is_filtered_sop),
                 )
                 live_sop_sb_ids = self._live_sop_sb_ids_locked() if (not is_filtered_sop and eff_as_of is None) else None
                 body["tree_sop_report"] = induce_tree_sops_offline(

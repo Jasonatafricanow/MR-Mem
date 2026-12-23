@@ -1388,28 +1388,31 @@ def discover_sleep_inspirations(
         or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
     ]
 
-    # 3. Run the 3 deterministic structural triggers (0 LLM)
+    # 3. Run layered deterministic structural triggers (DAYDREAM=short-window active frontier; DREAM=full)
+    layered_daydream = mode_norm == "DAYDREAM" and epistemic_store is not None
+    eff_recency = min(float(recency_window_days), 14.0) if layered_daydream else float(recency_window_days)
     cands_prefix = _discover_prefix_hazard_candidates(
         store, visible_stretches, encode_fn,
         project_forest=project_forest, as_of_ep=as_of_ep,
-        recency_window_days=recency_window_days, min_rupture_cos=min_rupture_cos,
+        recency_window_days=eff_recency, min_rupture_cos=min_rupture_cos,
         epistemic_store=epistemic_store, now=now_iso, as_of=as_of,
     )
-    cands_cross = _discover_cross_domain_bridge_candidates(
-        visible_stretches,
-        visible_links,
-        project_forest=project_forest,
-        min_analogy_conf=min_analogy_conf,
-        min_bridge_conf=min_bridge_conf,
-        include_same_domain_bridges=include_same_domain_bridges,
+    cands_cross = (
+        []
+        if layered_daydream
+        else _discover_cross_domain_bridge_candidates(
+            visible_stretches, visible_links, project_forest=project_forest,
+            min_analogy_conf=min_analogy_conf, min_bridge_conf=min_bridge_conf,
+            include_same_domain_bridges=include_same_domain_bridges,
+        )
     )
-    cands_recur = _discover_recurrence_upgrade_candidates(
-        store,
-        visible_stretches,
-        project_forest=project_forest,
-        as_of_ep=as_of_ep,
-        recency_window_days=recency_window_days,
-        encode_fn=encode_fn,
+    cands_recur = (
+        []
+        if layered_daydream
+        else _discover_recurrence_upgrade_candidates(
+            store, visible_stretches, project_forest=project_forest,
+            as_of_ep=as_of_ep, recency_window_days=recency_window_days, encode_fn=encode_fn,
+        )
     )
     raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
 

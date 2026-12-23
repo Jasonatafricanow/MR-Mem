@@ -286,9 +286,9 @@ def sleep_prepare(service: Any, payload: Mapping[str, Any] | None = None) -> dic
     discover_tree_sops = bool(req.get("discover_tree_sops", True))
     compile_cognition = bool(req.get("compile_cognition", False))
     insp_mode_raw = str(req.get("inspiration_mode") or req.get("mode") or "dream").strip().lower()
-    if discover_insp and insp_mode_raw not in ("daydream", "dream"):
+    if discover_insp and insp_mode_raw not in ("introspective", "daydream", "dream"):
         raise InvalidRequest(
-            f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
+            f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'introspective', 'daydream', or 'dream'"
         )
     run_phase1 = bool(req.get("run_phase1", True))
     raw_max_tasks = req.get("max_tasks", 1)
