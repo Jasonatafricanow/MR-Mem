@@ -2012,8 +2012,11 @@ def test_stage4_bugfixes_lineage_percolation_fallback_bridge_coarse_salad_and_pr
     clipped_p, _ = _build_interpreter_prompt([("C1", cand_clip)], store=store)
     assert len(clipped_p) < 2200
     assert "严禁把未证实落地的改动" in clipped_p
+    assert "反事实增量铁律" in clipped_p
+    assert "具体靶点铁律" in clipped_p
 
-    # Closeout: _discover_cross_domain_bridge_candidates blocks <48h CROSS_SESSION_BRIDGE when n>=8
+    # Closeout: default proactive DREAM excludes same-domain CROSS_SESSION_BRIDGE (retrieval-only);
+    # opt-in include_same_domain_bridges=True still enforces the >=48h gap when n>=8.
     from mr_mem_aml.truespan.inspiration_trigger import _discover_cross_domain_bridge_candidates
 
     pad = [
@@ -2053,10 +2056,17 @@ def test_stage4_bugfixes_lineage_percolation_fallback_bridge_coarse_salad_and_pr
         link_kind="CROSS_SESSION_BRIDGE", confidence=0.88, rationale="多日复发合龙",
         derived_known_at="2026-09-08T10:00:00Z",
     )
-    bridge_cands = _discover_cross_domain_bridge_candidates(
+    default_cands = _discover_cross_domain_bridge_candidates(
         [*pad, s_ov1, s_ov2, s_md], [lk_overnight, lk_multiday], project_forest=None
     )
-    assert [c.metadata["link_id"] for c in bridge_cands] == ["SL_MD88"]
+    assert default_cands == []
+    optin_cands = _discover_cross_domain_bridge_candidates(
+        [*pad, s_ov1, s_ov2, s_md],
+        [lk_overnight, lk_multiday],
+        project_forest=None,
+        include_same_domain_bridges=True,
+    )
+    assert [c.metadata["link_id"] for c in optin_cands] == ["SL_MD88"]
 
 
 

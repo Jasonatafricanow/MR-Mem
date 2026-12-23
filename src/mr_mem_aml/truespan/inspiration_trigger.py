@@ -947,8 +947,9 @@ def _discover_cross_domain_bridge_candidates(
     min_analogy_conf: float = 0.72,
     min_bridge_conf: float = 0.75,
     min_bridge_gap_hours: float = 48.0,
+    include_same_domain_bridges: bool = False,
 ) -> list[InspirationCandidate]:
-    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (verified ``SURFACE2_ANALOGY`` or delayed root-cause bridge)."""
+    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (verified cross-domain ``SURFACE2_ANALOGY``; same-domain bridges opt-in)."""
     st_by_id = {s.stretch_id: s for s in stretches}
     enforce_gap = len(stretches) >= 8 and min_bridge_gap_hours > 0.0
     candidates: list[InspirationCandidate] = []
@@ -966,7 +967,7 @@ def _discover_cross_domain_bridge_candidates(
         if lk.link_kind == "SURFACE2_ANALOGY":
             if lk.confidence < min_analogy_conf:
                 continue
-        elif lk.link_kind == "CROSS_SESSION_BRIDGE":
+        elif lk.link_kind == "CROSS_SESSION_BRIDGE" and include_same_domain_bridges:
             if lk.confidence < min_bridge_conf:
                 continue
             if enforce_gap:
@@ -1154,11 +1155,13 @@ def _build_interpreter_prompt(
         "你是慢路径主动灵感解释器。请基于以下通过四道硬门禁的结构候选，为每条候选判断是否有足够信息量生成可证伪、非空洞的主动探讨提示。",
         "",
         "## 严格输出规范（宁缺毋滥）",
-        "1. 若候选仅为泛泛的常规流程、隔日同项目顺延续做或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）；严禁把未证实落地的改动或草稿写成既成事实。",
-        "2. `PREFIX_HAZARD_CHECK`：基于历史段 `O_hist / T_hist` 针对当前前沿 `P_cur -> R_cur` 写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
-        "3. `CROSS_DOMAIN_BRIDGE`：简明点出跨项目结构同构或延迟根因合龙点，给出 1 句探讨性对照核查。",
-        "4. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
-        "5. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
+        "1. 若候选仅为泛泛的常规流程、同项目顺延续做或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）；严禁把未证实落地的改动或草稿写成既成事实。",
+        "2. **反事实增量铁律**：做严格反事实核对——若删去历史段（或段 A），当前段（或段 B）自身已包含全部核查步骤与结论（零净增量“事后诸葛亮”），必须判 `REJECT`。",
+        "3. **具体靶点铁律**：严禁输出无具体落脚点的泛泛清单（如“排查其余入口/其他模块”）；若两段均已彻底结案且无明确在研载体或未闭合风险，必须判 `REJECT`。",
+        "4. `PREFIX_HAZARD_CHECK`：仅当历史段 `O_hist` 提供了当前前沿 `P_cur -> R_cur` 尚未想到的增量核查抓手时，写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
+        "5. `CROSS_DOMAIN_BRIDGE`：仅针对仍存在在研延伸或未闭合风险的跨领域结构同构给出 1 句具体对照核查。",
+        "6. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
+        "7. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
         "",
         '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"UNKNOWN"|"REJECT","content":"...","reason":"1句依据"}]`',
         "",
@@ -1280,6 +1283,7 @@ def discover_sleep_inspirations(
     min_rupture_cos: float = 0.40,
     min_analogy_conf: float = 0.72,
     min_bridge_conf: float = 0.75,
+    include_same_domain_bridges: bool = False,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     revalidation_lock: threading.RLock | threading.Lock | None = None,
     live_store_fn: Callable[[], TrueSpanStore] | None = None,
@@ -1384,6 +1388,7 @@ def discover_sleep_inspirations(
         project_forest=project_forest,
         min_analogy_conf=min_analogy_conf,
         min_bridge_conf=min_bridge_conf,
+        include_same_domain_bridges=include_same_domain_bridges,
     )
     cands_recur = _discover_recurrence_upgrade_candidates(
         store,
