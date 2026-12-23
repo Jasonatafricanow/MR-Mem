@@ -49,7 +49,8 @@ def load_effective_stretches(
             return True
         return (bool(member_ids) and all(mid in vis_ids for mid in member_ids)) if strict_vis else any(mid in vis_ids for mid in member_ids)
 
-    live_built = build_stretches_from_store(store, as_of=as_of_raw, stage_d_directed_edges=stage_d_directed_edges)
+    edges_seq = list(stage_d_directed_edges) if stage_d_directed_edges is not None else None
+    live_built = build_stretches_from_store(store, as_of=as_of_raw, stage_d_directed_edges=edges_seq)
     if not sqlite_path.exists():
         return (
             [
