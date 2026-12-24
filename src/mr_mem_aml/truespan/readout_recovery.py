@@ -66,7 +66,7 @@ def collect_protected_forget_turns(store: Any) -> set[tuple[str, int]]:
     for blk in store.blocks:
         if blk.lifecycle != "active" or getattr(blk, "forgets", None):
             archived_sids.update(blk.spans)
-    sealed_sids = getattr(store, "sealed_span_ids", set())
+    sealed_sids: set[str] = getattr(store, "sealed_span_ids", set())
     protected: set[tuple[str, int]] = set()
     for sp in store.spans:
         if sp.span_id in sealed_sids or sp.span_id in archived_sids:
@@ -91,7 +91,7 @@ def compute_effective_noop_span_ids(
     if not raw_noop:
         return set()
     protected_turns = collect_protected_forget_turns(store)
-    sealed_sids = getattr(store, "sealed_span_ids", set())
+    sealed_sids: set[str] = getattr(store, "sealed_span_ids", set())
 
     by_msg: dict[tuple[str, int], list[int]] = {}
     for si, sp in enumerate(store.spans):
@@ -102,10 +102,10 @@ def compute_effective_noop_span_ids(
         if blk.lifecycle != "active":
             continue
         for sid in blk.spans:
-            si = span_id_to_idx.get(sid)
-            if si is None or sid in sealed_sids:
+            si_opt = span_id_to_idx.get(sid)
+            if si_opt is None or sid in sealed_sids:
                 continue
-            mk = (store.spans[si].session_id, store.spans[si].msg_idx)
+            mk = (store.spans[si_opt].session_id, store.spans[si_opt].msg_idx)
             if mk not in protected_turns:
                 active_bound_clean_msgs.add(mk)
 
@@ -163,7 +163,7 @@ def _expand_adjacent_assistant_replies(
     z_sp_opt: np.ndarray | None,
     q_vecs: np.ndarray | None,
 ) -> None:
-    sealed_sids = getattr(store, "sealed_span_ids", set())
+    sealed_sids: set[str] = getattr(store, "sealed_span_ids", set())
     for sid_m, midx_m in gated_msgs:
         if not any(store.spans[si].role == "user" for si in by_msg.get((sid_m, midx_m), ())):
             continue
@@ -219,7 +219,7 @@ def expand_clean_comessage_spans(
     if not selected_span_indices:
         return []
     protected_turns = collect_protected_forget_turns(store)
-    sealed_sids = getattr(store, "sealed_span_ids", set())
+    sealed_sids: set[str] = getattr(store, "sealed_span_ids", set())
     base_set = set(selected_span_indices)
 
     gated_msgs = {
