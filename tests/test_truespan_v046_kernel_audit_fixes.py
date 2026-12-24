@@ -1535,7 +1535,9 @@ def test_readonly_sqlite_mount_search_zero_ddl_writes(
 
     from mr_mem_aml.truespan.tree_store import ModuleSOP
 
-    db_path = tmp_path / "readonly_search.sqlite"
+    ro_dir = tmp_path / "ro_mount"
+    ro_dir.mkdir(parents=True, exist_ok=True)
+    db_path = ro_dir / "readonly_search.sqlite"
     svc = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
     r1 = svc.add(
         {
@@ -1629,11 +1631,26 @@ def test_readonly_sqlite_mount_search_zero_ddl_writes(
         ):
             monkeypatch.setattr(target_svc, getter, _forbid)
 
-    # Phase A: sidecar tables present, file marked read-only -> zero DDL & zero bytes written
+    def _set_ro_mount(readonly: bool) -> None:
+        sidecars = [db_path.with_name(db_path.name + ext) for ext in ("", "-wal", "-shm")]
+        if readonly:
+            for p in sidecars:
+                if p.exists():
+                    os.chmod(p, stat.S_IREAD)
+            if os.name != "nt":
+                os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+        else:
+            if os.name != "nt":
+                os.chmod(ro_dir, stat.S_IRWXU)
+            for p in sidecars:
+                if p.exists():
+                    os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+
+    # Phase A: sidecar tables present, dir+file marked read-only -> zero DDL & zero bytes written
     svc_ro = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
     _arm_readonly_search(svc_ro)
     before_a = db_path.read_bytes()
-    os.chmod(db_path, stat.S_IREAD)
+    _set_ro_mount(True)
     try:
         res = svc_ro.search(
             {
@@ -1646,8 +1663,9 @@ def test_readonly_sqlite_mount_search_zero_ddl_writes(
         sops_a = (res.get("guardrails") or {}).get("sops") or ()
         assert any(s["sop_id"] == "SOP_RO_OK" for s in sops_a)
         assert db_path.read_bytes() == before_a
+        assert not db_path.with_name(db_path.name + "-shm").exists()
     finally:
-        os.chmod(db_path, stat.S_IREAD | stat.S_IWRITE)
+        _set_ro_mount(False)
         svc_ro.close()
 
     # Phase B: drop all sidecar tables, mark read-only -> degrades gracefully with 0 DDL
@@ -1671,7 +1689,7 @@ def test_readonly_sqlite_mount_search_zero_ddl_writes(
     svc_ro2 = TrueSpanV41Service(sqlite_path=db_path, compile_profile="work")
     _arm_readonly_search(svc_ro2)
     before_b = db_path.read_bytes()
-    os.chmod(db_path, stat.S_IREAD)
+    _set_ro_mount(True)
     try:
         res2 = svc_ro2.search(
             {
@@ -1683,8 +1701,9 @@ def test_readonly_sqlite_mount_search_zero_ddl_writes(
         assert [s["global_id"] for s in res2["summaries"]][0] == sb2
         assert not res2.get("guardrails")
         assert db_path.read_bytes() == before_b
+        assert not db_path.with_name(db_path.name + "-shm").exists()
     finally:
-        os.chmod(db_path, stat.S_IREAD | stat.S_IWRITE)
+        _set_ro_mount(False)
         svc_ro2.close()
 
     conn_chk = sqlite3.connect(str(db_path))

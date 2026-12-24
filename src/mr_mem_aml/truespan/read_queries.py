@@ -913,6 +913,18 @@ class _RetrievalPassResult:
     time_window_meta: dict[str, Any] | None = None
 
 
+def _read_scope_index_readonly(svc: Any) -> Mapping[str, Mapping[str, Any]]:
+    from .metabolism_store import open_readonly_sqlite
+
+    conn = open_readonly_sqlite(svc.sqlite_path)
+    if conn is None:
+        return {}
+    try:
+        return svc.repo.read_scope_index(conn)
+    finally:
+        conn.close()
+
+
 def _compute_visibility_masks(
     svc: Any,
     store: Any,
@@ -973,11 +985,7 @@ def _compute_visibility_masks(
         and req.explicit_user_id is not None
     )
     if need_scope_index:
-        conn = svc.repo._connect()
-        try:
-            scope_index = svc.repo.read_scope_index(conn)
-        finally:
-            conn.close()
+        scope_index = _read_scope_index_readonly(svc)
 
     enforce_user = should_enforce_shared_user_filter(
         getattr(svc, "tenant_isolation", "shared"),
@@ -1711,11 +1719,7 @@ def execute_service_session_search(
             and params.explicit_user_id is not None
         )
         if need_scope_index:
-            conn = svc.repo._connect()
-            try:
-                scope_index = svc.repo.read_scope_index(conn)
-            finally:
-                conn.close()
+            scope_index = _read_scope_index_readonly(svc)
         enforce_user = should_enforce_shared_user_filter(
             getattr(svc, "tenant_isolation", "shared"),
             params.explicit_user_id,

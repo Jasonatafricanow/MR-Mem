@@ -12,6 +12,7 @@ Stores strictly memory-side sidecar tables in the same tenant WAL SQLite DB (`se
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -625,18 +626,41 @@ def purge_metabolism_tables_in_tx(
     return stats
 
 
+def _is_readonly_without_wal(p: Path) -> bool:
+    """True when `p` is read-only and has no non-empty pending WAL file."""
+    try:
+        mode_ro = (
+            (p.stat().st_mode & 0o222) == 0 if os.name != "nt" else (not os.access(p, os.W_OK))
+        )
+        if not (mode_ro or not os.access(p, os.W_OK)):
+            return False
+        wal = p.with_name(p.name + "-wal")
+        return (not wal.is_file()) or wal.stat().st_size == 0
+    except OSError:
+        return False
+
+
 def open_readonly_sqlite(db_path: str | Path) -> sqlite3.Connection | None:
     """Open an existing SQLite DB strictly read-only (`?mode=ro`, fallback `immutable=1`)."""
     p = Path(db_path)
     if not p.is_file():
         return None
     uri = p.resolve().as_uri()
-    for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
+    suffixes = (
+        ("?mode=ro&immutable=1", "?mode=ro")
+        if _is_readonly_without_wal(p)
+        else ("?mode=ro", "?mode=ro&immutable=1")
+    )
+    for suffix in suffixes:
+        conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(f"{uri}{suffix}", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
             return conn
         except sqlite3.Error:
+            if conn is not None:
+                conn.close()
             continue
     return None
 
