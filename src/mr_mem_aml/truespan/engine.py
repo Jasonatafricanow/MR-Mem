@@ -21,6 +21,10 @@ from .contract import (
     resolve_compile_profile,
     tokenize_mixed,
 )
+from .readout_recovery import (
+    compute_effective_noop_span_ids,
+    extract_compound_clause_probes,
+)
 from .segmenter import Span
 
 _PURE_GREETING_QUERY_RE = re.compile(
@@ -1004,7 +1008,7 @@ class TrueSpanReadout:
         active_bound_sids = {
             sid for b in store.blocks if b.lifecycle == "active" for sid in b.spans
         }
-        noop_sids = getattr(store, "noop_span_ids", set())
+        noop_sids = compute_effective_noop_span_ids(store, self.span_id_to_idx)
         self.admitted_span_mask = np.array(
             [
                 0.0
@@ -1737,13 +1741,9 @@ class TrueSpanReadout:
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """
-        v4.1.1 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout:
-        - Preserves exact 60-question `Synthetic-Life-Quant v1.1.1` v4.1 behavior when zero `contradicts` edges exist,
-          and symmetrically pulls dual-alive conflict peers (`[CONFLICT_WITH: Note #k]`) when `contradicts` edges are present.
-        """
+        """v4.1.1 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout with compound-clause & sibling support."""
         core_q, opt_probes = dewrap_query(raw_query)
-        opt_clean = [p.strip() for p in opt_probes if p and p.strip()]
+        opt_clean = [p.strip() for p in opt_probes if p and p.strip()] or extract_compound_clause_probes(core_q)
         eff_sb_mask = self.active_sb_mask if active_sb_mask is None else active_sb_mask
         eff_sp_mask = (
             self.unsealed_span_mask
@@ -1756,16 +1756,12 @@ class TrueSpanReadout:
 
         if len(self.store.blocks) == 0 or float(np.sum(eff_sb_mask)) <= 0:
             return {
-                "sb_indices": [],
-                "visible_note_sb_indices": [],
-                "span_indices": [],
-                "raw_fallback_span_indices": [],
-                "standing_woken_sb_indices": [],
-                "conflict_pairs": [],
-                "conflict_notes": {},
+                "sb_indices": [], "visible_note_sb_indices": [], "span_indices": [],
+                "raw_fallback_span_indices": [], "standing_woken_sb_indices": [],
+                "conflict_pairs": [], "conflict_notes": {},
                 "z_scores": np.zeros(0, dtype=np.float32),
                 "span_affinities": np.zeros(0, dtype=np.float32),
-                "fallback_argmax_used": False,
+                "span_opt_affinities": None, "clause_probes": [], "fallback_argmax_used": False,
             }
 
         q_raw = self.encode_fn([core_q])[0]
@@ -2195,6 +2191,8 @@ class TrueSpanReadout:
             "conflict_notes": conflict_notes,
             "z_scores": z_scores,
             "span_affinities": z_sp,
+            "span_opt_affinities": z_sp_opt_max,
+            "clause_probes": opt_clean,
             "fallback_argmax_used": fallback_argmax_used,
             "active_sb_count": n_active_sbs,
         }

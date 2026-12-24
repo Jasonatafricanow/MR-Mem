@@ -2162,6 +2162,7 @@ def test_project_tree_v2_module_loc_ratchet() -> None:
         "providers.py": 736,
         "purge.py": 860,
         "read_queries.py": 1752,
+        "readout_recovery.py": 340,
         "runtime_modes.py": 1489,
         "security.py": 1775,
         "segmenter.py": 453,

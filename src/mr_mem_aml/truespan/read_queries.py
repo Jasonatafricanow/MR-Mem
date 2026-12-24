@@ -24,6 +24,7 @@ from mr_mem_aml.truespan.contract import (
 )
 from mr_mem_aml.truespan.decision_filter import VALID_DECISION_MODES
 from mr_mem_aml.truespan.engine import dewrap_query, tokenize_mixed
+from mr_mem_aml.truespan.readout_recovery import expand_clean_comessage_spans
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
     block_matches_tenant_and_scope,
@@ -1226,38 +1227,35 @@ def _run_hybrid_retrieval(
     # Small-corpus raw_fallback for unbound surviving spans (e.g. after contaminated SB retraction)
     if not req.is_abstract_only and n_active_vis < 24 and len(ro.v_spans) == len(store.spans):
         all_active_bound = {
-            si
-            for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
-            if eff_sb_mask[bi] > 0
-            for si in sidxs
+            si for bi, sidxs in enumerate(ro.bound_sidxs_per_sb) if eff_sb_mask[bi] > 0 for si in sidxs
         }
-        unbound_vis = [
-            si
-            for si in range(len(store.spans))
-            if si not in all_active_bound and eff_sp_mask[si] > 0
-        ]
+        unbound_vis = [si for si in range(len(store.spans)) if si not in all_active_bound and eff_sp_mask[si] > 0]
         if unbound_vis:
             q_vec_fb = svc.encode_fn([q_clean])[0]
-            sp_cos_fb = (ro.v_spans @ q_vec_fb).astype(np.float32)
-            bm_sp_fb = ro.bm_spans.score(q_clean)
+            sp_cos_fb, bm_sp_fb = (ro.v_spans @ q_vec_fb).astype(np.float32), ro.bm_spans.score(q_clean)
             sel_set = set(selected_span_indices)
+            min_cos = float(req.raw_small_corpus_min_cos or 0.55)
             for si in unbound_vis:
-                if si not in sel_set and (
-                    float(sp_cos_fb[si]) >= float(req.raw_small_corpus_min_cos or 0.55)
-                    or float(bm_sp_fb[si]) >= 0.8
-                ):
+                if si not in sel_set and (float(sp_cos_fb[si]) >= min_cos or float(bm_sp_fb[si]) >= 0.8):
                     selected_span_indices.append(si)
                     raw_fb_set.add(si)
                     sel_set.add(si)
             selected_span_indices.sort()
 
+    if not req.is_abstract_only and req.include_spans and selected_span_indices:
+        selected_span_indices = expand_clean_comessage_spans(
+            store, ro, selected_span_indices, eff_sp_mask=eff_sp_mask,
+            z_sp=res.get("span_affinities", np.zeros(0, dtype=np.float32)),
+            z_sp_opt=res.get("span_opt_affinities"),
+            query_texts=[q_clean] + list(res.get("clause_probes") or ()),
+            encode_fn=svc.encode_fn,
+        )
+
     return _RetrievalPassResult(
-        retrieval_mode="standard",
-        visible_sb_indices=visible_sb_indices,
+        retrieval_mode="standard", visible_sb_indices=visible_sb_indices,
         selected_span_indices=selected_span_indices,
         z_scores=res.get("z_scores", np.zeros(0, dtype=np.float32)),
-        conflict_notes=res.get("conflict_notes", {}),
-        raw_fb_set=raw_fb_set,
+        conflict_notes=res.get("conflict_notes", {}), raw_fb_set=raw_fb_set,
         standing_woken_set=set(res.get("standing_woken_sb_indices", ())),
         fallback_argmax_used=bool(res.get("fallback_argmax_used", False)),
         conflict_pairs=[[a, b] for a, b in res.get("conflict_pairs", ())],
