@@ -1,33 +1,13 @@
-"""Readout-time Gemini Decisions 1 sidecar abstain & noise filter for TrueSpan v4.1+.
+"""Readout-time Gemini Decisions sidecar abstain & noise filter for TrueSpan v4.1+.
 
-TrueSpan v4.1 deliberately avoids fixed Top-K cutoffs and preserves low-z multi-hop DAG
-neighbors (`updates`, `after`, `continued_by`, `contradicts`). However, because whitened
-Null-Z is purely relative (`(z_raw - median) / MAD`) with an `argmax` fallback when no
-block crosses `z_sig`, unanswerable queries, off-topic entity collisions, temporal/location
-mismatches, or short phatic messages can still emit noisy clusters.
-
-This sidecar reuses the MR-Mem readout-bypass architecture on Google's specialized
-**Gemini Decisions API** (`POST /v1beta/decisions`, model `gemini-decision-1`):
-- Evaluates a global `has_relevant_evidence` (`noul`) abstain check AND per-candidate
-  `rel_<global_id>` (`noul`) relevance checks in **one single forward pass** with
-  **zero output tokens**.
-- Local short-circuit: when ``fallback_argmax_used == True`` (zero blocks crossed
-  `z_sig`/`z_span_or`/`z_dir_or`), ``uncertain`` and ``always`` modes immediately abstain
-  locally with **0 cloud calls and 0 ms overhead**.
-- Trigger modes:
-  - ``"off"``: pure zero-LLM TrueSpan readout (default unless enabled).
-  - ``"uncertain"``: elastic trigger when ``max_z < uncertain_max_z`` OR the query carries
-    explicit verification/question or temporal/location anchor cues (catching high-z wrong-
-    month / wrong-location adversarial queries while skipping crisp single-point keyword
-    hits with 0 ms overhead).
-  - ``"always"``: evaluate every non-short-circuited non-empty readout.
-- Multi-hop DAG closure & orphan span cleanup: evaluates up to ``max_eval_candidates``
-  (default 28) top-z blocks, retains ``seed_kept`` plus the full DAG-connected closure
-  (``updates`` / ``updated_by`` / ``after`` / ``continued_by`` / ``conflict_with``) across
-  all returned blocks, drops unlinked tail blocks, and prunes orphan spans from dropped
-  blocks.
-- Paid Tier 1 egress compliance: scrubs credentials (and optional PII) via `PrivacyPolicy`
-  before outbound cloud requests; strictly fail-soft on timeout/error.
+TrueSpan avoids fixed Top-K cutoffs and preserves low-z multi-hop DAG neighbors (`updates`,
+`after`, `continued_by`, `contradicts`). Because whitened Null-Z is relative with an `argmax`
+fallback, unanswerable queries, entity collisions, or temporal/location mismatches can still
+emit noisy clusters. This sidecar calls the **Gemini Decisions API** (`POST /v1beta/decisions`)
+in one zero-output-token pass for global `has_relevant_evidence` and per-block `rel_<gid>`
+pruning, with local `fallback_argmax` short-circuiting (`0` cloud calls), trigger modes
+(`"off"` / `"uncertain"` / `"always"`), DAG-closure + orphan-span cleanup, credential/PII
+egress scrubbing via `PrivacyPolicy`, and fail-soft degradation on timeout/error.
 """
 
 from __future__ import annotations
@@ -82,7 +62,10 @@ _HAS_EVIDENCE_INSTRUCTIONS = (
     "只要至少有一条候选记忆覆盖了其中任意真实子问题或前置演化线索，即判是。\n"
     "3.【隐式画像与常驻约束放行】在不存在上述时间/地点矛盾或虚构越界的前提下，若用户提出的是方案选择、建议咨询或偏好决策，"
     "而候选记忆或常驻约束中记录了该用户的真实健康禁忌、饮食/作息偏好、家庭人际边界或长期协作规矩，"
-    "即使与查询字面关键词零重合，只要能实质影响决策或排除选项，即判是。"
+    "即使与查询字面关键词零重合，只要能实质影响决策或排除选项，即判是。\n"
+    "4.【直接反证与前提纠偏放行】在不存在时间/地点错位的前提下，若用户查询隐含了错误前提（例如假设采纳了某方案、买了某物或执行了某操作），"
+    "而候选记忆记录了同一主题/对象下的直接反证、明确否决/放弃/禁止记录，或实际落地的替代方案，"
+    "能够直接证伪并纠正该错误前提，即判是（切勿把真实反证误判为无关或虚构）。"
 )
 
 
@@ -602,7 +585,8 @@ class GeminiDecisionFilter:
             questions[f"rel_{gid}"] = {
                 "type": "noul",
                 "instructions": (
-                    f"记忆 [{gid}] 是否与用户查询实质相关（包含直接答案、同主题事实、任一子问题的前置演化线索，"
+                    f"记忆 [{gid}] 是否与用户查询实质相关（包含直接答案、同主题事实、"
+                    "能够直接证伪或纠正用户错误前提的反证/否决/替代决策记录、任一子问题的前置演化线索，"
                     "或能实质约束/影响当前方案选择的个人健康禁忌、饮食生活偏好与长期协作规矩），"
                     "且未与查询明确限定的月份/年份或国家/城市地点发生矛盾？"
                     "无关噪音、虚构越界或时间/地点错位必须判否。"

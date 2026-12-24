@@ -434,3 +434,75 @@ def test_eval_abstain_decisions_bypass_three_arm_metrics(tmp_path: Path) -> None
     assert report["summary"]["always"]["total_dag_protected_blocks"] == 1
     md = mod.format_markdown_table(report)
     assert "`uncertain`" in md and "`always`" in md
+
+
+def test_decision_prompt_preserves_counter_evidence_for_false_premise() -> None:
+    seen_qs: list[dict[str, Any]] = []
+
+    def capture_decide(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        seen_qs.append(qs)
+        return {
+            "answers": {
+                "has_relevant_evidence": {"noul": 0.99},
+                "rel_N1": {"noul": 0.99},
+            }
+        }
+
+    flt = GeminiDecisionFilter(GeminiDecisionConfig(mode="always"), decide_fn=capture_decide)
+    out = flt.filter_readout(
+        query="我上次部署的 VictoriaMetrics 现在监控指标正常吗？",
+        summaries=[
+            _make_summary("N1", z_score=5.2, text="用户否决了 VictoriaMetrics，改在 SQLite 落盘")
+        ],
+        spans=[_make_span("N1")],
+        conflict_pairs=[],
+    )
+    assert out["abstained"] is False
+    assert seen_qs
+    has_ev_instr = seen_qs[0]["has_relevant_evidence"]["instructions"]
+    rel_instr = seen_qs[0]["rel_N1"]["instructions"]
+    assert "反证" in has_ev_instr and "错误前提" in has_ev_instr
+    assert "反证" in rel_instr and "错误前提" in rel_instr
+
+
+def test_collect_standing_blocks_returns_empty_when_all_eligible_are_cold_tier_c(
+    monkeypatch: Any,
+) -> None:
+    import types
+
+    import numpy as np
+
+    from mr_mem_aml.truespan import memory_metabolism as mm
+    from mr_mem_aml.truespan import read_queries as rq
+
+    blk = types.SimpleNamespace(
+        global_id="N1",
+        standing=True,
+        lifecycle="active",
+        forgets=[],
+        updated_by=[],
+        text="普通长期记录",
+        session_id="s1",
+        timestamp="2026-01-01T00:00:00Z",
+        spans=["sp1"],
+        facets=[],
+    )
+    store = types.SimpleNamespace(blocks=[blk], spans=[])
+    svc = types.SimpleNamespace(runtime=types.SimpleNamespace(store=store))
+
+    monkeypatch.setattr(mm, "load_blocked_provisional_for_service", lambda *_a, **_k: set())
+    monkeypatch.setattr(
+        mm,
+        "filter_standing_blocks_for_metabolism",
+        lambda *_args, **_kwargs: ([0], {0}),
+    )
+
+    res = rq.collect_standing_blocks_locked(
+        svc,
+        eff_sb_mask=np.array([1.0], dtype=np.float32),
+        full_sb_vis=np.array([1.0], dtype=np.float32),
+        eff_sp_mask=np.array([], dtype=np.float32),
+        z_scores=None,
+        as_of_ep=None,
+    )
+    assert res == []

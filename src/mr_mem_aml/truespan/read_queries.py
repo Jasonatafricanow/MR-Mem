@@ -240,6 +240,8 @@ def collect_standing_blocks_locked(
     tier_ab_set = tier_a_set | set(tier_b)
     tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set and bi not in cold_tier_c_bis]
     prioritized = tier_a + tier_b + tier_c
+    if not prioritized:
+        return []
 
     redact_span_text = build_colocated_span_redactor(store) if include_raw_quotes else None
     per_block_quote_cap = (
