@@ -97,12 +97,21 @@ _FORMULA_IN_SB_RE = re.compile(
 )
 
 # Proper entity/version/ticket/identifier tokens preserved intact in SB.text per LCE_FROZEN §1 & #26:
-# e.g. `v0.4.6`, `TrueSpan v4`, `Python 3.12`, `bge-small-zh-v1.5`, `Stage-1`, `INC-03`, `PR #19`, `Ed25519`.
+# e.g. `v0.4.6`, `TrueSpan V4.1.1`, `HTTP/1.1`, `Mind-Runtime 0.4.6`, `Node.js 20.11.0`, `Python 3.12`,
+# `bge-small-zh-v1.5`, `Stage-1`, `INC-03`, `PR #19`, `Ed25519`.
 _PROPER_ENTITY_VERSION_RE = re.compile(
-    r"(?:\bv\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9._-]+)?\b"
+    r"(?:\b[A-Z][A-Za-z0-9_]*(?:[.-][A-Za-z][A-Za-z0-9_]*)*(?:[-\s/#]+[vV]?\d+(?:\.\d+){0,3}[A-Za-z]?(?:-[A-Za-z0-9._-]+)?)\b"
+    r"|\b[vV]\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9._-]+)?\b"
     r"|\b(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9.]+)+\b"
-    r"|\b[A-Z][A-Za-z0-9_]*(?:[-\s#]+v?\d+(?:\.\d+){0,2})\b"
     r"|\b[A-Za-z]{2,}\d+[A-Za-z0-9]*\b)"
+)
+_GENERIC_METRIC_HEAD_RE = re.compile(
+    r"^(?:Score|Threshold|Latency|Accuracy|Precision|Recall|Cost|Price|Ratio|Rate|Count|Total|Mean|Median|Max|Min|P\d{2}|F1)\b",
+    re.IGNORECASE,
+)
+_TRAILING_MEASURE_UNIT_RE = re.compile(
+    r"^\s*(?:%|ms|msec|sec|seconds|MB|GB|KB|QPS|RPS|fps|Hz|chars|tokens|毫秒|秒|字符)(?![A-Za-z])",
+    re.IGNORECASE,
 )
 _RD_UNIT_EXTRA_RE = re.compile(
     r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|QPS|RPS|fps|Hz|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
@@ -225,6 +234,13 @@ def _mask_proper_entity_identifiers(text: str) -> tuple[str, dict[str, str]]:
             tok,
             flags=re.IGNORECASE,
         ):
+            return tok
+        if _GENERIC_METRIC_HEAD_RE.match(tok):
+            return tok
+        if _TRAILING_MEASURE_UNIT_RE.match(text[m.end() :]):
+            return tok
+        # Do not mask tokens ending in a single unit letter (`31.5s`) when preceded by a metric word
+        if re.search(r"\d+(?:\.\d+)+s$", tok, flags=re.IGNORECASE):
             return tok
         key = f"__ENTID_{len(placeholders)}__"
         placeholders[key] = tok
