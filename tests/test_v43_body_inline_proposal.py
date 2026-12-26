@@ -274,8 +274,8 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r2["admission_path"] == ADMISSION_PATH_FAST
     assert r2["compiler_llm_calls"] == 0
-    assert r2["touched_ids"] == ["N1"]
-    assert len(svc.runtime.store.block_by_id["N1"].spans) >= 3
+    assert r2["touched_ids"] == ["N2"]
+    assert svc.runtime.store.block_by_id["N2"].after == ["N1"]
 
     # 3. `contradicts` dual-alive conflict against N1 using `quotes` anchor (0 LLM)
     r3 = svc.add(
@@ -318,16 +318,16 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r3["admission_path"] == ADMISSION_PATH_FAST
     assert r3["compiler_llm_calls"] == 0
-    assert r3["touched_ids"] == ["N2"]
-    assert "N1" in svc.runtime.store.block_by_id["N2"].contradicts
-    assert "N2" in svc.runtime.store.block_by_id["N1"].contradicted_by
+    assert r3["touched_ids"] == ["N3"]
+    assert "N1" in svc.runtime.store.block_by_id["N3"].contradicts
+    assert "N3" in svc.runtime.store.block_by_id["N1"].contradicted_by
 
     s_res = svc.search(
         {"query": "gateway_probe.py 连接池耗尽 证书过期", "small_corpus_min_cos": 0.1}
     )
-    assert ["N1", "N2"] in s_res["conflict_pairs"]
+    assert ["N1", "N3"] in s_res["conflict_pairs"]
 
-    # 4. `updates` superseding N2 (0 LLM)
+    # 4. `updates` superseding N3 (0 LLM)
     r4 = svc.add(
         {
             "user_id": "work:u1",
@@ -354,7 +354,7 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
                 "items": [
                     {
                         "action": "updates",
-                        "target_id": "N2",
+                        "target_id": "N3",
                         "anchors": ["user"],
                         "text": (
                             "最终抓包订正并取代连接池耗尽猜想，"
@@ -368,7 +368,7 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r4["admission_path"] == ADMISSION_PATH_FAST
     assert r4["compiler_llm_calls"] == 0
-    assert "N2" in svc.runtime.store.block_by_id["N3"].updates
+    assert "N3" in svc.runtime.store.block_by_id["N4"].updates
     assert len(compiler_calls) == 0
 
     integrity = svc.repo.verify_integrity()
@@ -623,8 +623,9 @@ def test_tier3_fail_safe_compiler_fallback_guards_and_telemetry(tmp_path: Path) 
         open_frontier_ids=set(),
         compile_profile="work",
     )
-    assert rolled_adm.admitted is False
-    assert rolled_adm.fallback_reason == "rolled_over_frontier_extend_violation"
+    assert rolled_adm.admitted is True
+    assert rolled_adm.compiled_sbs[0].op == "new"
+    assert rolled_adm.compiled_sbs[0].after == ["N1"]
 
     self_loop_adm = admit_or_fallback(
         {

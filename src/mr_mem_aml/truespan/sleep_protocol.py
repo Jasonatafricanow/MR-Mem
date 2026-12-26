@@ -29,14 +29,15 @@ import numpy as np
 
 from mr_mem_aml.truespan.contract import (
     ContractViolation,
-    close_orphan_assistant_evidence,
     extract_noop_span_ids,
     parse_and_lock_window,
 )
 from mr_mem_aml.truespan.defer_compile import (
     _build_deferred_window_prep_locked,
+    _read_pending_jobs_conn,
     _remove_pending_job,
     _sha256_text,
+    _write_pending_jobs_conn,
     backfill_missing_span_vectors,
     read_pending_deferred_jobs,
 )
@@ -764,7 +765,7 @@ def _commit_deferred_compile(
         sessions_in_batch = ctx["sessions_in_batch"]
         raw_out = result_map[tid]
         try:
-            compiled_sbs, _ = parse_and_lock_window(
+            compiled_sbs, stop_msg_idx = parse_and_lock_window(
                 raw_out,
                 target_spans,
                 prior_step_ids=online_prep["all_visible_prior_ids"],
@@ -773,41 +774,23 @@ def _commit_deferred_compile(
                 domain=pjob.eff_domain,
                 compile_profile=pjob.engine_profile,
                 allow_final_retry_numeric_scrub=True,
-                max_asst_bound_ratio=(0.95 if pjob.engine_profile == "work" else 0.85),
-                max_spans_per_sb=service.max_spans_per_sb,
-                auto_close_orphan_evidence=False,
             )
         except (ValueError, ContractViolation) as exc:
             remaining_tasks[tid] = ctx
             errors.append({"task_id": tid, "error": str(exc)})
             continue
 
-        noop_sids = extract_noop_span_ids(raw_out, target_spans)
-        explicit_skip_sids: set[str] = set()
-        for m_sk in re.finditer(
-            r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
-            raw_out,
-            re.MULTILINE,
-        ):
-            for tok_s in m_sk.group(1).split(","):
-                explicit_skip_sids.add(tok_s.strip())
-        max_msg_by_sess: dict[str, int] = {}
-        for sp_w in target_spans:
-            max_msg_by_sess[sp_w.session_id] = max(
-                max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
-            )
-        trailing_unconfirmed = {
-            sp_w.span_id
-            for sp_w in target_spans
-            if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
-        }
-        compiled_sbs = close_orphan_assistant_evidence(
-            list(online_prep.get("pending_spans", ())) + list(target_spans),
-            compiled_sbs,
-            set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
-            domain=pjob.eff_domain,
-            max_spans_per_sb=service.max_spans_per_sb,
+        consumed_spans = (
+            [sp for sp in target_spans if sp.msg_idx <= stop_msg_idx]
+            if stop_msg_idx is not None
+            else list(target_spans)
         )
+        carried_spans = (
+            [sp for sp in target_spans if sp.msg_idx > stop_msg_idx]
+            if stop_msg_idx is not None
+            else []
+        )
+        noop_sids = extract_noop_span_ids(raw_out, consumed_spans)
 
         compile_sha = _sha256_text(f"deferred_compile:{pjob.window_sha256}")
         compile_wid = f"W_DEF_{pjob.window_sha256[:12]}"
@@ -821,7 +804,7 @@ def _commit_deferred_compile(
                             if nf and nf not in normed:
                                 normed.append(nf)
                         cb.facets = normed
-                service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans)
+                service.runtime.resolve_orphan_self_forgets(compiled_sbs, consumed_spans)
                 safe_raw_out = redact_secrets(raw_out)
                 if service.privacy.ingest_mode == "strict_pii":
                     safe_raw_out = redact_pii_text(safe_raw_out)
@@ -835,15 +818,36 @@ def _commit_deferred_compile(
                     mode="dynamic",
                     compile_profile=pjob.engine_profile,
                     raw_compiler_response=safe_raw_out,
-                    max_cumulative_spans=service.max_spans_per_sb,
+                    max_cumulative_spans=None,
                     encode_fn=service.encode_fn,
+                )
+                service.runtime.settle_compiled_spans(
+                    list(online_prep.get("pending_spans", ())) + consumed_spans,
+                    carried_spans,
                 )
                 service.repo.save_runtime_state(
                     service.runtime,
                     sync_store=False,
                     touched_sessions=sessions_in_batch,
                 )
-                _remove_pending_job(service.repo, pjob.window_sha256)
+                if carried_spans:
+                    rem_sids = [sp.span_id for sp in carried_spans]
+                    rem_sha = _sha256_text(f"{pjob.window_sha256}:carry:{','.join(rem_sids)}")
+                    rem_dict = dict(pjob.to_dict())
+                    rem_dict["window_id"] = f"W_CARRY_{rem_sha[:12]}"
+                    rem_dict["window_sha256"] = rem_sha
+                    rem_dict["span_ids"] = rem_sids
+                    with service.repo.write_transaction() as conn:
+                        kept_jobs = [
+                            j
+                            for j in _read_pending_jobs_conn(conn)
+                            if str(j.get("window_sha256") or "") != pjob.window_sha256
+                        ]
+                        if not any(str(j.get("window_sha256") or "") == rem_sha for j in kept_jobs):
+                            kept_jobs.append(rem_dict)
+                        _write_pending_jobs_conn(conn, kept_jobs)
+                else:
+                    _remove_pending_job(service.repo, pjob.window_sha256)
         backfill_missing_span_vectors(service, pjob.span_ids)
         compiled_windows += 1
         touched_ids.extend(commit_res["touched_ids"])

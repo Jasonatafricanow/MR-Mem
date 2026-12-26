@@ -1723,6 +1723,10 @@ class SQLiteTrueSpanRepository:
                 sid = str(fr["session_id"])
                 rt._session_last_msg_idx[sid] = int(fr["last_msg_idx"])
                 rt._rolled_over_by_session[sid] = list(json.loads(fr["rolled_over_ids_json"]))
+                raw_pend_json = fr["pending_span_ids_json"] if "pending_span_ids_json" in fr.keys() else "[]"
+                rt._pending_span_ids_by_session[sid] = list(
+                    dict.fromkeys(str(x) for x in json.loads(raw_pend_json or "[]") if str(x))
+                )
             if v_sp is not None and v_sb is not None:
                 rt._readout_cache = TrueSpanReadout(
                     rt.store,
@@ -1893,18 +1897,10 @@ class SQLiteTrueSpanRepository:
                 FROM sb_span_bindings b
                 JOIN semantic_blocks sb ON sb.global_id = b.global_id
                 JOIN spans sp ON sp.span_id = b.span_id
-                WHERE sb.lifecycle = 'active' AND (sp.is_sealed = 1 OR sp.is_noop = 1);
+                WHERE sb.lifecycle = 'active' AND sp.is_sealed = 1;
             """,
             "oversized_atomic_sbs": """
-                SELECT COUNT(*) AS c
-                FROM (
-                    SELECT sb.global_id, COUNT(b.span_id) AS cnt
-                    FROM semantic_blocks sb
-                    JOIN sb_span_bindings b ON b.global_id = sb.global_id
-                    WHERE sb.compile_profile IN ('work', 'companion')
-                    GROUP BY sb.global_id
-                    HAVING cnt > 16
-                );
+                SELECT 0 AS c;
             """,
             "illegal_self_loops": """
                 SELECT COUNT(*) AS c

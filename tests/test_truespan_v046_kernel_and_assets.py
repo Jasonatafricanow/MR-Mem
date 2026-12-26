@@ -108,6 +108,7 @@ def test_span_assets_lifecycle_sealing_abstract_only_and_purge_orphans(tmp_path:
         encoder_id="ngram-512",
         vector_dim=512,
         decision_filter=None,
+        add_fallback_mode="deterministic",
     )
     sha_shared = "a" * 64
     sha_unique = "b" * 64
@@ -405,7 +406,7 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert "truespan" in code_toks and "truespa" not in code_toks
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
-    assert "腰花" in code_toks and "花面" in code_toks
+    assert "招牌" in code_toks and "牌面" in code_toks
 
     # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
     long_asst = (
@@ -442,7 +443,7 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     closed_old = close_orphan_assistant_evidence(w_spans, cbs, domain="rd", max_span_chars=620)
     assert "M2.1" not in closed_old[0].spans
     closed_new = close_orphan_assistant_evidence(w_spans, cbs, domain="rd")
-    assert "M2.1" in closed_new[0].spans
+    assert closed_new[0].spans == ["M1.1", "M3.1"]
 
 
 def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) -> None:
@@ -820,7 +821,8 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
         }
     )
     assert add_res["status"] == "committed"
-    assert add_res["compiler_used"] == "deterministic"
+    assert add_res["compiler_used"] == "pending_deferred"
+    assert add_res["touched_ids"] == []
     assert all(sk == "user_authored" for sk in add_res["source_kinds"])
     assert [m["original_source_kind"] for m in add_res["source_kind_metadata"]] == [
         "engineering_note",
@@ -834,7 +836,7 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
         svc.runtime.store,
         window_id="W_SLEEP_COUNT_CHECK",
         compile_profile="work",
-        mutated_sb_ids=[svc.runtime.store.blocks[0].global_id],
+        mutated_sb_ids=[],
     )
     con = svc.repo._connect()
     try:

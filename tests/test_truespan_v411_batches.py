@@ -325,16 +325,28 @@ class Batch1CompilerAndSegmenterTests(unittest.TestCase):
                 bad_dual_raw, spans, prior_step_ids={"N2"}, compile_profile="work"
             )
 
-        # Extending a rolled-over prior ID outside open_frontier_ids must fail validation
+        # Under Append-Only Immutable SB contract, extending N2 converts to a new immutable B block with after=["N2"]
         rolled_raw = (
             "ANALYSIS:\n"
-            f"{sids} -> N2 | illegal extend on rolled over block\n\n"
+            f"{sids} -> N2 | append-only continuation after N2\n\n"
             "JSON:\n"
-            '[{"id": "N2", "text": "试图在已封口的前沿块上继续原地扩展", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n'
+            '[{"id": "N2", "text": "在已封口的前沿块之后自动派生新不可变块续接", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n'
         )
+        rolled_sbs, _ = parse_and_lock_window(
+            rolled_raw,
+            spans,
+            prior_step_ids={"N2"},
+            open_frontier_ids=set(),
+            compile_profile="work",
+        )
+        self.assertEqual(rolled_sbs[0].op, "new")
+        self.assertEqual(rolled_sbs[0].after, ["N2"])
+
+        # Extending a nonexistent prior ID N999 must fail validation
+        unknown_raw = rolled_raw.replace("N2", "N999")
         with self.assertRaises(ContractViolation):
             parse_and_lock_window(
-                rolled_raw,
+                unknown_raw,
                 spans,
                 prior_step_ids={"N2"},
                 open_frontier_ids=set(),
@@ -363,7 +375,7 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
             max_open_frontier_spans=12,
             max_spans_per_sb=16,
         )
-        # Micro-Window 1A (6 spans -> B1/N1, still < 12 spans so N1 stays in OPEN_FRONTIER)
+        # Micro-Window 1A (12 spans -> B1/N1, reaching >= 12 spans so N1 rolls over out of OPEN_FRONTIER)
         msgs_w1a = [
             {
                 "session_id": "S_LONG",
@@ -371,34 +383,14 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
                 "timestamp": f"2026-09-01T10:{i:02d}:00Z",
                 "content": f"步骤 {i} 排查 lines.sqlite WAL 写锁队列重构与事务吞吐验证项 item_{i}",
             }
-            for i in range(1, 7)
+            for i in range(1, 13)
         ]
         prep1a = rt.prepare_micro_window(msgs_w1a)
         sids_1a = [sp.span_id for sp in prep1a["spans"]]
         rt.commit_micro_window(
             prep1a,
-            f"ANALYSIS:\n{', '.join(sids_1a)} -> B1 | first 6 spans\n\nJSON:\n"
-            '[{"id": "B1", "text": "启动 lines.sqlite WAL 写锁队列重构与前半程吞吐验证", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
-        )
-        # Micro-Window 1B: N1 (< 12 spans) is in OPEN_FRONTIER; extend N1 in-place to >= 12 spans!
-        msgs_w1b = [
-            {
-                "session_id": "S_LONG",
-                "role": "user" if i % 2 == 1 else "assistant",
-                "timestamp": f"2026-09-01T10:{i:02d}:00Z",
-                "content": f"步骤 {i} 继续验证 lines.sqlite WAL 单写者队列并发压测项 item_{i}",
-            }
-            for i in range(7, 13)
-        ]
-        prep1b = rt.prepare_micro_window(msgs_w1b)
-        self.assertIn(
-            "N1", prep1b["frontier_ids"], "N1 (<12 spans) must remain open for in-place extend"
-        )
-        sids_1b = [sp.span_id for sp in prep1b["spans"]]
-        rt.commit_micro_window(
-            prep1b,
-            f"ANALYSIS:\n{', '.join(sids_1b)} -> N1 | extend N1 to 12 spans\n\nJSON:\n"
-            '[{"id": "N1", "text": "完成 lines.sqlite WAL 写锁队列第一阶段十二步吞吐排查", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
+            f"ANALYSIS:\n{', '.join(sids_1a)} -> B1 | first 12 spans\n\nJSON:\n"
+            '[{"id": "B1", "text": "完成 lines.sqlite WAL 写锁队列第一阶段十二步吞吐排查", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
         )
         self.assertGreaterEqual(len(rt.store.block_by_id["N1"].spans), 12)
 

@@ -27,7 +27,6 @@ from .contract import (
     ContractViolation,
     build_repair_prompt,
     build_window_prompt,
-    close_orphan_assistant_evidence,
     extract_noop_span_ids,
     parse_and_lock_window,
     resolve_compile_profile,
@@ -248,7 +247,7 @@ class FastLibraryBuilder:
     def partition_parallel_shards(
         messages: Sequence[dict[str, Any]],
         *,
-        target_shard_chars: int = 32000,
+        target_shard_chars: int = 120000,
         isolate_sessions: bool = False,
         doc_mode: str | None = None,
     ) -> list[list[Span]]:
@@ -517,7 +516,7 @@ class FastLibraryBuilder:
         gate2_llm_fn: Callable[[str], str] | None = None,
         compile_batch_fn: Callable[[Sequence[str]], list[str]] | None = None,
         default_profile: str = "work",
-        target_shard_chars: int = 32000,
+        target_shard_chars: int = 120000,
         isolate_sessions: bool = True,
         doc_mode: str | None = None,
         max_compile_retries: int = 2,
@@ -582,20 +581,49 @@ class FastLibraryBuilder:
                     else compile_llm_fn(cur_prompt)
                 )
                 try:
-                    c_sbs, _ = parse_and_lock_window(
+                    c_sbs, stop_msg_idx = parse_and_lock_window(
                         raw_out,
                         w_spans,
                         compile_profile=prof,
                         atomic_truespan=True,
                         allow_final_retry_numeric_scrub=(attempt >= max_compile_retries),
-                        auto_close_orphan_evidence=True,
                     )
-                    noops = sorted(extract_noop_span_ids(raw_out, w_spans))
+                    consumed_spans = (
+                        [sp for sp in w_spans if sp.msg_idx <= stop_msg_idx]
+                        if stop_msg_idx is not None
+                        else list(w_spans)
+                    )
+                    carried_tail = (
+                        [sp for sp in w_spans if sp.msg_idx > stop_msg_idx]
+                        if stop_msg_idx is not None
+                        else []
+                    )
+                    noops = sorted(extract_noop_span_ids(raw_out, consumed_spans))
                     for cb in c_sbs:
                         if cb.facets:
                             cb.facets = list(
                                 dict.fromkeys(_snap_facet(f) for f in cb.facets if f.strip())
                             )[:2]
+                    if carried_tail:
+                        _, tail_sbs, tail_noops, _ = _compile_one_shard(carried_tail)
+                        used_b = {cb.id for cb in c_sbs}
+                        remap: dict[str, str] = {}
+                        next_num = len(c_sbs) + 1
+                        for tcb in tail_sbs:
+                            while f"B{next_num}" in used_b:
+                                next_num += 1
+                            new_bid = f"B{next_num}"
+                            used_b.add(new_bid)
+                            remap[tcb.id] = new_bid
+                            next_num += 1
+                        for tcb in tail_sbs:
+                            tcb.id = remap[tcb.id]
+                            tcb.after = [remap.get(r, r) for r in tcb.after]
+                            tcb.updates = [remap.get(r, r) for r in tcb.updates]
+                            tcb.contradicts = [remap.get(r, r) for r in tcb.contradicts]
+                            tcb.forgets = [remap.get(r, r) for r in tcb.forgets]
+                        c_sbs = list(c_sbs) + list(tail_sbs)
+                        noops = sorted(set(noops) | set(tail_noops))
                     return (w_spans, c_sbs, noops, prof)
                 except ContractViolation as exc:
                     last_errs = exc.errors
@@ -720,6 +748,7 @@ class DynamicSessionRuntime:
         self.next_msg_idx = 1
         self._session_last_msg_idx: dict[str, int] = {}
         self._rolled_over_by_session: dict[str, list[str]] = defaultdict(list)
+        self._pending_span_ids_by_session: dict[str, list[str]] = defaultdict(list)
         self._last_consolidated_sb_idx = 0
         self._cached_stage_d_siblings: dict[int, set[int]] = {}
         self._readout_cache: TrueSpanReadout | None = None
@@ -805,26 +834,65 @@ class DynamicSessionRuntime:
             self._readout_sig = sig
         return self._readout_cache
 
+    def record_pending_spans(self, spans: Sequence[Span]) -> None:
+        """Record uncompiled / carried spans into session-isolated `pending_span_ids`."""
+        for sp in spans:
+            lst = self._pending_span_ids_by_session[sp.session_id]
+            if sp.span_id not in lst:
+                lst.append(sp.span_id)
+
+    def settle_compiled_spans(
+        self,
+        consumed_spans: Sequence[Span],
+        carried_spans: Sequence[Span] = (),
+    ) -> list[str]:
+        """Clear consumed spans from `pending_span_ids` and record any newly carried tail spans."""
+        consumed_ids = {sp.span_id for sp in consumed_spans}
+        active_bound = {
+            sid for b in self.store.blocks if b.lifecycle == "active" for sid in b.spans
+        }
+        settled_out = consumed_ids | active_bound | self.store.sealed_span_ids | self.store.noop_span_ids
+        for sess_id in list(self._pending_span_ids_by_session.keys()):
+            self._pending_span_ids_by_session[sess_id] = [
+                sid
+                for sid in self._pending_span_ids_by_session[sess_id]
+                if sid not in settled_out
+            ]
+        self.record_pending_spans(carried_spans)
+        return [sp.span_id for sp in carried_spans]
+
     def _pending_frontier_spans(self, current_session_id: str) -> list[Span]:
-        """Session-isolated pending unbound assistant spans (concurrent sessions never cross-contaminate pending turns)."""
+        """Session-isolated pending uncompiled spans (explicitly carried/deferred spans + recent unbound assistant tail)."""
         sess_spans = [sp for sp in self.store.spans if sp.session_id == current_session_id]
         if not sess_spans:
-            return []
-        last_user_msg = max((sp.msg_idx for sp in sess_spans if sp.role == "user"), default=-1)
-        if last_user_msg < 0:
             return []
         active_bound = {
             sid for b in self.store.blocks if b.lifecycle == "active" for sid in b.spans
         }
-        return [
+        explicit_ids = set(self._pending_span_ids_by_session.get(current_session_id, ()))
+        explicit_pending = [
             sp
             for sp in sess_spans
-            if sp.role == "assistant"
-            and sp.msg_idx >= last_user_msg
+            if sp.span_id in explicit_ids
             and sp.span_id not in active_bound
             and sp.span_id not in self.store.sealed_span_ids
             and sp.span_id not in self.store.noop_span_ids
-        ][-6:]
+        ]
+        last_user_msg = max((sp.msg_idx for sp in sess_spans if sp.role == "user"), default=-1)
+        trailing_asst: list[Span] = []
+        if last_user_msg >= 0:
+            explicit_set = {sp.span_id for sp in explicit_pending}
+            trailing_asst = [
+                sp
+                for sp in sess_spans
+                if sp.role == "assistant"
+                and sp.msg_idx >= last_user_msg
+                and sp.span_id not in explicit_set
+                and sp.span_id not in active_bound
+                and sp.span_id not in self.store.sealed_span_ids
+                and sp.span_id not in self.store.noop_span_ids
+            ][-6:]
+        return explicit_pending + trailing_asst
 
     def _open_frontier_blocks(self, current_session_id: str) -> tuple[list[str], set[str]]:
         open_lines, open_ids, _, _ = self._partition_frontier_blocks(current_session_id)
@@ -1246,8 +1314,7 @@ class DynamicSessionRuntime:
         profile = resolve_compile_profile(
             self.compile_profile, domain=self.domain, scene=self.scene
         )
-        eff_domain = "rd" if (profile == "work" and self.domain == "chat") else self.domain
-        compiled_sbs, _ = parse_and_lock_window(
+        compiled_sbs, stop_msg_idx = parse_and_lock_window(
             raw_compiler_output,
             spans,
             prior_step_ids=prepared["all_visible_prior_ids"],
@@ -1257,38 +1324,18 @@ class DynamicSessionRuntime:
             scene=self.scene,
             compile_profile=self.compile_profile,
             allow_final_retry_numeric_scrub=allow_final_retry_numeric_scrub,
-            max_asst_bound_ratio=(0.95 if profile == "work" else 0.85),
-            max_spans_per_sb=self.max_spans_per_sb,
-            auto_close_orphan_evidence=False,
         )
-        noop_sids = extract_noop_span_ids(raw_compiler_output, spans)
-        if self.auto_close_orphan_evidence and spans:
-            explicit_skip_sids: set[str] = set()
-            for m_sk in re.finditer(
-                r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
-                raw_compiler_output,
-                re.MULTILINE,
-            ):
-                for tok_s in m_sk.group(1).split(","):
-                    explicit_skip_sids.add(tok_s.strip())
-            max_msg_by_sess: dict[str, int] = {}
-            for sp_w in spans:
-                max_msg_by_sess[sp_w.session_id] = max(
-                    max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
-                )
-            trailing_unconfirmed = {
-                sp_w.span_id
-                for sp_w in spans
-                if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
-            }
-            all_win_spans = list(prepared.get("pending_spans", ())) + list(spans)
-            compiled_sbs = close_orphan_assistant_evidence(
-                all_win_spans,
-                compiled_sbs,
-                set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
-                domain=eff_domain,
-                max_spans_per_sb=self.max_spans_per_sb,
-            )
+        consumed_spans = (
+            [sp for sp in spans if sp.msg_idx <= stop_msg_idx]
+            if stop_msg_idx is not None
+            else list(spans)
+        )
+        carried_spans = (
+            [sp for sp in spans if sp.msg_idx > stop_msg_idx]
+            if stop_msg_idx is not None
+            else []
+        )
+        noop_sids = extract_noop_span_ids(raw_compiler_output, consumed_spans)
 
         for cb in compiled_sbs:
             if cb.facets:
@@ -1299,13 +1346,17 @@ class DynamicSessionRuntime:
                         normed.append(nf)
                 cb.facets = normed
 
-        self.resolve_orphan_self_forgets(compiled_sbs, spans)
+        self.resolve_orphan_self_forgets(compiled_sbs, list(prepared.get("pending_spans", ())) + consumed_spans)
         touched_ids = self.store.ingest_window(
             spans,
             compiled_sbs,
             noop_span_ids=sorted(noop_sids),
             compile_profile=profile,
-            max_cumulative_spans=self.max_spans_per_sb,
+            max_cumulative_spans=None,
+        )
+        carried_ids = self.settle_compiled_spans(
+            list(prepared.get("pending_spans", ())) + consumed_spans,
+            carried_spans,
         )
         if spans:
             self.next_msg_idx = max(self.next_msg_idx, max(sp.msg_idx for sp in spans) + 1)
@@ -1316,9 +1367,11 @@ class DynamicSessionRuntime:
         # Keep `self._readout_cache` alive so next `self.readout()` executes O(Delta) `sync_incremental()`!
         return {
             "touched_ids": touched_ids,
-            "extended_count": sum(1 for b in compiled_sbs if b.op == "extend"),
-            "new_count": sum(1 for b in compiled_sbs if b.op == "new"),
+            "extended_count": 0,
+            "new_count": len(compiled_sbs),
             "noop_spans_count": len(noop_sids),
+            "stop_msg_idx": stop_msg_idx,
+            "carried_span_ids": carried_ids,
             "active_sbs_total": sum(1 for b in self.store.blocks if b.lifecycle == "active"),
         }
 

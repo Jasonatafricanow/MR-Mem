@@ -453,7 +453,10 @@ def compile_deferred_job(
                 return {"status": "noop_no_pending_spans", "touched_ids": [], "compiler_llm_calls": 0}
 
             if chosen_llm_fn is None:
-                if allow_deterministic_fallback:
+                if (
+                    allow_deterministic_fallback
+                    and getattr(service, "add_fallback_mode", "pending") == "deterministic"
+                ):
                     resolved = parse_compile_profile(
                         job.compile_profile, default=CompileProfile.COMPANION
                     )
@@ -461,15 +464,24 @@ def compile_deferred_job(
                         target_spans,
                         session_id=job.session_id,
                         resolved_profile=resolved,
-                        frontier_ids=frontier_ids,
+                        frontier_ids=(),
                         contradicts=list(job.contradicts),
                         occurred_at_hint=job.occurred_at_hint,
                         facets=list(job.facets),
                     )
                     compiler_used = "deterministic"
                 else:
+                    # Never fabricate fake 220c [deterministic] SBs into semantic_blocks when no LLM compiler
+                    # is available; leave raw spans intact in pending_span_ids until a real compiler runs.
+                    service.runtime.record_pending_spans(target_spans)
+                    service.repo.save_runtime_state(
+                        service.runtime,
+                        sync_store=False,
+                        touched_sessions=sessions_in_batch,
+                    )
                     return {"status": "pending_batch", "touched_ids": [], "compiler_llm_calls": 0}
 
+        compile_meta: dict[str, Any] = {}
         if chosen_llm_fn is not None:
             assert online_prep is not None
             try:
@@ -480,28 +492,60 @@ def compile_deferred_job(
                         engine_profile=job.engine_profile,
                         eff_domain=job.eff_domain,
                         compiler_fn=chosen_llm_fn,
+                        out_meta=compile_meta,
                     )
                 )
-            except Exception as exc:  # noqa: BLE001 — fail-soft during sleep/batch drain
+            except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
                 if compiler_used != "sleep_llm" or not allow_deterministic_fallback:
                     raise
-                log.warning(
-                    "deferred compile sleep_llm failed; falling back to deterministic: %s",
-                    sanitize_log_text(str(exc), limit=200),
-                )
-                resolved = parse_compile_profile(
-                    job.compile_profile, default=CompileProfile.COMPANION
-                )
-                compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
-                    target_spans,
-                    session_id=job.session_id,
-                    resolved_profile=resolved,
-                    frontier_ids=frontier_ids,
-                    contradicts=list(job.contradicts),
-                    occurred_at_hint=job.occurred_at_hint,
-                    facets=list(job.facets),
-                )
-                compiler_used = "deterministic_fallback"
+                if getattr(service, "add_fallback_mode", "pending") == "deterministic":
+                    log.warning(
+                        "deferred compile sleep_llm failed; explicit deterministic mode fallback: %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+                    resolved = parse_compile_profile(
+                        job.compile_profile, default=CompileProfile.COMPANION
+                    )
+                    compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
+                        target_spans,
+                        session_id=job.session_id,
+                        resolved_profile=resolved,
+                        frontier_ids=(),
+                        contradicts=list(job.contradicts),
+                        occurred_at_hint=job.occurred_at_hint,
+                        facets=list(job.facets),
+                    )
+                    compiler_used = "deterministic_fallback"
+                else:
+                    log.warning(
+                        "deferred compile sleep_llm failed; retaining spans in pending_span_ids without fake SBs: %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+                    with service._state_lock:
+                        if not getattr(service, "_closed", False):
+                            service.runtime.record_pending_spans(target_spans)
+                            service.repo.save_runtime_state(
+                                service.runtime,
+                                sync_store=False,
+                                touched_sessions=sessions_in_batch,
+                            )
+                    return {
+                        "status": "pending_batch",
+                        "touched_ids": [],
+                        "compiler_llm_calls": compiler_llm_calls,
+                    }
+
+        stop_msg_idx = compile_meta.get("stop_msg_idx")
+        consumed_spans = (
+            [sp for sp in target_spans if sp.msg_idx <= stop_msg_idx]
+            if stop_msg_idx is not None
+            else list(target_spans)
+        )
+        carried_spans = (
+            [sp for sp in target_spans if sp.msg_idx > stop_msg_idx]
+            if stop_msg_idx is not None
+            else []
+        )
 
         with service._state_lock:
             if getattr(service, "_closed", False):
@@ -523,7 +567,7 @@ def compile_deferred_job(
                             normed.append(nf)
                     cb.facets = normed
 
-            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans)
+            service.runtime.resolve_orphan_self_forgets(compiled_sbs, consumed_spans)
 
             safe_raw_out = redact_secrets(raw_out)
             if service.privacy.ingest_mode == "strict_pii":
@@ -540,15 +584,38 @@ def compile_deferred_job(
                 mode="dynamic",
                 compile_profile=job.engine_profile,
                 raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=service.max_spans_per_sb,
+                max_cumulative_spans=None,
                 encode_fn=service.encode_fn,
+            )
+            service.runtime.settle_compiled_spans(
+                list(online_prep.get("pending_spans", ())) + consumed_spans,
+                carried_spans,
             )
             service.repo.save_runtime_state(
                 service.runtime,
                 sync_store=False,
                 touched_sessions=sessions_in_batch,
             )
-            _remove_pending_job(service.repo, job.window_sha256)
+            if carried_spans:
+                rem_sids = tuple(sp.span_id for sp in carried_spans)
+                rem_sha = _sha256_text(f"{job.window_sha256}:carry:{','.join(rem_sids)}")
+                rem_job = dc_replace(
+                    job,
+                    window_id=f"W_CARRY_{rem_sha[:12]}",
+                    window_sha256=rem_sha,
+                    span_ids=rem_sids,
+                )
+                with service.repo.write_transaction() as conn:
+                    existing_jobs = [
+                        j
+                        for j in _read_pending_jobs_conn(conn)
+                        if str(j.get("window_sha256") or "") != job.window_sha256
+                    ]
+                    if not any(str(j.get("window_sha256") or "") == rem_sha for j in existing_jobs):
+                        existing_jobs.append(rem_job.to_dict())
+                    _write_pending_jobs_conn(conn, existing_jobs)
+            else:
+                _remove_pending_job(service.repo, job.window_sha256)
 
     # Backfill span embed_vectors outside _compile_lock / _state_lock so restart hydration stays intact
     backfill_missing_span_vectors(service, job.span_ids)
@@ -871,6 +938,7 @@ def fast_persist_deferred_spans(
         )
 
         if spans:
+            service.runtime.record_pending_spans(spans)
             service.runtime.next_msg_idx = max(
                 service.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
             )

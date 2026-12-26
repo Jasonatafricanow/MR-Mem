@@ -16,7 +16,13 @@ _SENT_SPLIT_RE = re.compile(
     r"(?:(?<=[.!?])|(?<=;))\s+(?=[A-Z0-9\"'“‘(\[\u4e00-\u9fff])|(?<=[。！？；])\s*(?=[^\s。！？；”’)\]])"
 )
 _PIVOT_HEAD_RE = re.compile(
-    r"^(?:另外|顺便|此外|还有|再记|顺带|同时把|By the way|Also,|Separately,|On another note)",
+    r"^(?:另外|顺便|此外|还有|再记|顺带|同时|除此之外|对了|接下来|下一步|"
+    r"By the way|Also\b|Separately|On another note|Meanwhile|In addition)",
+    re.IGNORECASE,
+)
+_FORGET_CLAUSE_RE = re.compile(
+    r"(?:\b(?:forget|forgot|erase|erased|delete|deleted|remove|retract|retracted|stop\s+remembering|never\s+mention)\b"
+    r"|遗忘|忘掉|忘记|抹掉|抹除|作废|不再记住|删除.*记录|彻底删|已封存|已遗忘|已抹除)",
     re.IGNORECASE,
 )
 
@@ -120,28 +126,41 @@ def _split_mixed_blockquote_paragraph(para: str) -> list[str]:
 def _pack_units(
     units: list[str], min_chars: int, max_chars: int, *, sep: str = " ", respect_pivots: bool = True
 ) -> list[str]:
-    """Pack fine sentences or bullet items up to `max_chars` without gluing across discourse pivots."""
+    """Pack sentences or bullet items up to `max_chars` without gluing across discourse pivots
+    or co-located `forgets` clauses (preventing collateral over-sealing of sibling facts)."""
     cleaned = [s.strip() for s in units if s and s.strip()]
     if not cleaned:
         return []
+    has_forget_mix = (
+        len(cleaned) > 1
+        and any(_FORGET_CLAUSE_RE.search(u) for u in cleaned)
+        and any(not _FORGET_CLAUSE_RE.search(u) for u in cleaned)
+    )
     chunks: list[str] = []
     buf = ""
+    buf_is_forget = False
     tiny_floor = max(10, min_chars // 2)
     for unit in cleaned:
         is_pivot = respect_pivots and bool(_PIVOT_HEAD_RE.match(unit))
+        unit_is_forget = bool(_FORGET_CLAUSE_RE.search(unit))
+        forget_boundary = has_forget_mix and bool(buf) and (unit_is_forget != buf_is_forget)
         if not buf:
             buf = unit
-        elif not is_pivot and (
+            buf_is_forget = unit_is_forget
+        elif not is_pivot and not forget_boundary and (
             len(buf) < tiny_floor or (len(buf) + len(sep) + len(unit) <= max_chars)
         ):
             buf = f"{buf}{sep}{unit}"
         else:
             chunks.append(buf)
             buf = unit
+            buf_is_forget = unit_is_forget
     if buf:
+        last_is_forget = bool(chunks and _FORGET_CLAUSE_RE.search(chunks[-1]))
         if (
             chunks
             and not (respect_pivots and _PIVOT_HEAD_RE.match(buf))
+            and not (has_forget_mix and (buf_is_forget != last_is_forget))
             and len(buf) < tiny_floor
             and len(chunks[-1]) + len(sep) + len(buf) <= max_chars + 80
         ):
@@ -187,19 +206,20 @@ def segment_single_message(
     if not text:
         return []
 
-    is_user = role == "user"
     cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     has_cjk = cjk_count >= 8
     essay_flag = is_longform_essay_text(text, doc_mode=doc_mode)
 
     if essay_flag:
-        min_c = 110 if has_cjk else 180
-        max_c = 420 if has_cjk else 640
-        split_thresh = 340 if has_cjk else 520
+        min_c = 140 if has_cjk else 200
+        max_c = 460 if has_cjk else 680
+        split_thresh = 360 if has_cjk else 540
+        list_max_c = 540 if has_cjk else 760
     else:
-        min_c = (24 if has_cjk else 55) if is_user else (90 if has_cjk else 140)
-        max_c = (72 if has_cjk else 195) if is_user else (290 if has_cjk else 380)
-        split_thresh = (48 if has_cjk else 135) if is_user else (240 if has_cjk else 320)
+        min_c = 110 if has_cjk else 180
+        max_c = 360 if has_cjk else 560
+        split_thresh = 320 if has_cjk else 480
+        list_max_c = 480 if has_cjk else 680
 
     raw_pieces: list[tuple[str, str]] = []
     for token in _CODE_FENCE_RE.split(text):
@@ -218,7 +238,8 @@ def segment_single_message(
                 if not p0:
                     continue
                 for p in _split_mixed_blockquote_paragraph(p0) if not essay_flag else [p0]:
-                    # Keep multi-line external blockquote intact up to 520 chars so quote context isn't shredded
+                    # Keep contiguous external pastes & stack/tool logs intact per paragraph
+                    # so Span.full_text stays 100% lossless while prompt rendering digests giant blocks.
                     p_src = classify_piece_source_kind(
                         p,
                         role=role,
@@ -226,33 +247,47 @@ def segment_single_message(
                         explicit_override=source_kind_override,
                         is_longform_essay=essay_flag,
                     )
-                    if p_src in ("pasted_external", "tool_log") and len(p) <= 520:
+                    if p_src in ("pasted_external", "tool_log"):
                         raw_pieces.append(("prose", p))
                         continue
 
                     bullet_parts = _BULLET_LINE_SPLIT_RE.split(p)
                     if len(bullet_parts) > 1:
-                        if len(p) <= max_c:
+                        has_bullet_pivot = (
+                            not essay_flag
+                            and any(_PIVOT_HEAD_RE.match(bp.strip()) for bp in bullet_parts[1:])
+                        )
+                        has_bullet_forget_mix = (
+                            any(_FORGET_CLAUSE_RE.search(bp) for bp in bullet_parts)
+                            and any(not _FORGET_CLAUSE_RE.search(bp) for bp in bullet_parts)
+                        )
+                        if len(p) <= list_max_c and not has_bullet_pivot and not has_bullet_forget_mix:
                             raw_pieces.append(("prose", p))
                         else:
                             for b_chunk in _pack_units(
                                 bullet_parts,
                                 min_c,
-                                max_c,
+                                list_max_c,
                                 sep="\n",
-                                respect_pivots=(is_user and not essay_flag),
+                                respect_pivots=(not essay_flag),
                             ):
                                 raw_pieces.append(("prose", b_chunk))
                         continue
 
                     if len(p) <= split_thresh:
-                        sents_chk = _SENT_SPLIT_RE.split(p) if (is_user and not essay_flag) else [p]
-                        if (
-                            is_user
-                            and not essay_flag
+                        sents_chk = _SENT_SPLIT_RE.split(p) if not essay_flag else [p]
+                        has_sent_pivot = (
+                            not essay_flag
                             and len(sents_chk) > 1
                             and any(_PIVOT_HEAD_RE.match(s.strip()) for s in sents_chk[1:])
-                        ):
+                        )
+                        has_sent_forget_mix = (
+                            not essay_flag
+                            and len(sents_chk) > 1
+                            and any(_FORGET_CLAUSE_RE.search(s) for s in sents_chk)
+                            and any(not _FORGET_CLAUSE_RE.search(s) for s in sents_chk)
+                        )
+                        if has_sent_pivot or has_sent_forget_mix:
                             for chunk in _pack_units(
                                 sents_chk, min_c, max_c, sep=" ", respect_pivots=True
                             ):
@@ -262,16 +297,16 @@ def segment_single_message(
                     else:
                         sents = _SENT_SPLIT_RE.split(p)
                         if len(sents) <= 1:
-                            sub_clauses = re.split(r"(?<=[,:])\s+|(?<=[，：])\s*|\n+", p)
+                            lines_only = [ln.strip() for ln in p.splitlines() if ln.strip()]
                             packed = (
                                 _pack_units(
-                                    sub_clauses,
+                                    lines_only,
                                     min_c,
                                     max_c,
-                                    sep=" ",
-                                    respect_pivots=(is_user and not essay_flag),
+                                    sep="\n",
+                                    respect_pivots=(not essay_flag),
                                 )
-                                if len(sub_clauses) > 1
+                                if len(lines_only) > 1
                                 else [p]
                             )
                         else:
@@ -280,15 +315,14 @@ def segment_single_message(
                                 min_c,
                                 max_c,
                                 sep=" ",
-                                respect_pivots=(is_user and not essay_flag),
+                                respect_pivots=(not essay_flag),
                             )
                         for chunk in packed:
                             raw_pieces.append(("prose", chunk))
 
     merged_pieces: list[tuple[str, str, str]] = []
-    i = 0
-    while i < len(raw_pieces):
-        kind, piece = raw_pieces[i]
+    pack_limit = (260 if has_cjk else 400) if not essay_flag else (380 if has_cjk else 560)
+    for kind, piece in raw_pieces:
         sk_cur = classify_piece_source_kind(
             piece,
             role=role,
@@ -296,28 +330,34 @@ def segment_single_message(
             explicit_override=source_kind_override,
             is_longform_essay=essay_flag,
         )
-        cjk_p = sum(1 for ch in piece if "\u4e00" <= ch <= "\u9fff")
-        if (
-            kind == "prose"
-            and len(piece) < (16 if cjk_p >= 6 else 42)
-            and i + 1 < len(raw_pieces)
-            and raw_pieces[i + 1][0] == "prose"
-            and not _PIVOT_HEAD_RE.match(raw_pieces[i + 1][1])
-        ):
-            sk_nxt = classify_piece_source_kind(
-                raw_pieces[i + 1][1],
-                role=role,
-                kind=raw_pieces[i + 1][0],
-                explicit_override=source_kind_override,
-                is_longform_essay=essay_flag,
+        if merged_pieces:
+            prev_kind, prev_piece, prev_sk = merged_pieces[-1]
+            cjk_prev = sum(1 for ch in prev_piece if "\u4e00" <= ch <= "\u9fff")
+            tiny_prev = len(prev_piece) < (16 if cjk_prev >= 6 else 42) or (
+                prev_piece.lstrip().startswith("#") and "\n" not in prev_piece.strip() and len(prev_piece) < 90
             )
-            if sk_cur == sk_nxt:
-                sep = "\n" if essay_flag and piece.lstrip().startswith("#") else " "
-                merged_pieces.append(("prose", f"{piece}{sep}{raw_pieces[i + 1][1]}", sk_cur))
-                i += 2
+            starts_new_heading = piece.lstrip().startswith("#") and not prev_piece.lstrip().startswith("#")
+            can_pack_short_paras = (
+                prev_kind == "prose"
+                and kind == "prose"
+                and prev_sk == sk_cur
+                and sk_cur in ("user_authored", "longform_essay")
+                and not starts_new_heading
+                and not _PIVOT_HEAD_RE.match(piece)
+                and (
+                    bool(_FORGET_CLAUSE_RE.search(prev_piece))
+                    == bool(_FORGET_CLAUSE_RE.search(piece))
+                )
+                and (
+                    (tiny_prev and len(prev_piece) + 1 + len(piece) <= pack_limit + 140)
+                    or (len(prev_piece) + 1 + len(piece) <= pack_limit)
+                )
+            )
+            if can_pack_short_paras:
+                sep = "\n" if (essay_flag and prev_piece.lstrip().startswith("#")) or "\n" in prev_piece or "\n" in piece else " "
+                merged_pieces[-1] = ("prose", f"{prev_piece}{sep}{piece}", sk_cur)
                 continue
         merged_pieces.append((kind, piece, sk_cur))
-        i += 1
 
     return [
         Span(
@@ -362,8 +402,20 @@ def presegment_messages(
     return all_spans
 
 
-def render_spans_for_prompt(spans: Sequence[Span], *, assistant_span_budget: int = 380) -> str:
-    """Render numbered `M<k>.<p>` spans for compiler prompt WITHOUT collapsing span numbering."""
+def render_spans_for_prompt(
+    spans: Sequence[Span],
+    *,
+    assistant_span_budget: int = 2000,
+    user_span_budget: int = 2000,
+    heavy_payload_budget: int = 1200,
+) -> str:
+    """Render numbered `M<k>.<p>` spans for compiler prompt WITHOUT collapsing span numbering.
+
+    Substantive `user` and `assistant` prose spans are preserved up to ~2,000 chars so
+    conclusions, decisions, and root causes are never choked, while huge `code`,
+    `tool_log`, and `pasted_external` spans are digested to a 1,200-char `head + tail`
+    preview so 50K stack traces cannot drown surrounding dialogue.
+    """
     lines: list[str] = []
     for sp in spans:
         meta = f"{sp.span_id} | {sp.role}:{sp.speaker} | {sp.session_id}"
@@ -374,22 +426,33 @@ def render_spans_for_prompt(spans: Sequence[Span], *, assistant_span_budget: int
         sk = getattr(sp, "source_kind", "user_authored") or "user_authored"
         if sk != "user_authored":
             meta += f" | SRC={sk.upper()}"
-        body = re.sub(r"\s+", " ", sp.full_text).strip() if sp.kind == "prose" else sp.full_text
-        budget = (
-            640 if sk == "longform_essay" else (560 if sp.role == "user" else assistant_span_budget)
+        is_heavy = sp.kind == "code" or sk in ("tool_log", "pasted_external")
+        body = (
+            sp.full_text.strip()
+            if sp.kind == "code"
+            else re.sub(r"\s+", " ", sp.full_text).strip()
         )
+        if is_heavy:
+            budget = max(64, int(heavy_payload_budget))
+        elif sp.role == "user":
+            budget = max(64, int(user_span_budget))
+        else:
+            budget = max(64, int(assistant_span_budget))
         if len(body) > budget:
-            tail = budget // 3
-            head = budget - tail
-            body = f"{body[:head].rstrip()} … {body[-tail:].lstrip()}"
+            sep = " … "
+            usable = max(16, budget - len(sep))
+            tail = usable // 3
+            head = usable - tail
+            body = f"{body[:head].rstrip()}{sep}{body[-tail:].lstrip()}"
         lines.append(f"[{meta}] {body}")
     return "\n".join(lines)
 
 
 def chunk_exchange_windows(
-    spans: Sequence[Span], max_window_chars: int = 36000
+    spans: Sequence[Span], max_window_chars: int = 120000
 ) -> list[list[Span]]:
-    """Split spans into causal sliding windows strictly at user-exchange boundaries (or section boundaries for longform essays)."""
+    """Split spans into causal sliding windows strictly at user-exchange boundaries (or section boundaries for longform essays).
+    Uses a large 120K soft window ceiling by default so normal multi-turn sessions compile whole without 32K micro-chopping."""
     has_asst = any(sp.role == "assistant" for sp in spans)
     is_essay_stream = (
         bool(spans)
@@ -417,22 +480,34 @@ def chunk_exchange_windows(
             windows.append(cur_w)
         return windows
 
+    def _est_prompt_span_chars(s: Span) -> int:
+        header_c = 48 + len(s.session_id) + len(s.timestamp)
+        is_heavy = s.kind == "code" or getattr(s, "source_kind", "user_authored") in (
+            "tool_log",
+            "pasted_external",
+        )
+        body_c = min(len(s.full_text), 1200 if is_heavy else 2000)
+        return header_c + body_c
+
     exchanges: list[list[Span]] = []
     cur_ex: list[Span] = []
+    cur_ex_chars = 0
+    burst_cap = max(2400, min(12000, max_window_chars // 4))
     seen_msg_role: dict[int, str] = {}
     for sp in spans:
         is_new_msg = sp.msg_idx not in seen_msg_role
         seen_msg_role[sp.msg_idx] = sp.role
-        if (
-            is_new_msg
-            and sp.role == "user"
-            and cur_ex
-            and any(x.role == "assistant" for x in cur_ex)
+        sp_est = _est_prompt_span_chars(sp)
+        if is_new_msg and cur_ex and (
+            (sp.role == "user" and any(x.role == "assistant" for x in cur_ex))
+            or (cur_ex_chars + sp_est > burst_cap)
         ):
             exchanges.append(cur_ex)
             cur_ex = [sp]
+            cur_ex_chars = sp_est
         else:
             cur_ex.append(sp)
+            cur_ex_chars += sp_est
     if cur_ex:
         exchanges.append(cur_ex)
 
@@ -440,7 +515,7 @@ def chunk_exchange_windows(
     cur_win: list[Span] = []
     cur_c = 0
     for ex in exchanges:
-        ex_c = sum(len(s.full_text) for s in ex)
+        ex_c = sum(_est_prompt_span_chars(s) for s in ex)
         if cur_win and cur_c + ex_c > max_window_chars:
             windows.append(cur_win)
             cur_win = list(ex)
