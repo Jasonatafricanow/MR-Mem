@@ -726,6 +726,15 @@ def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
     return q, opt_lines
 
 
+_RETROSPECTIVE_HORIZON_QUERY_RE = re.compile(
+    r"(?:截至|截止到?|在[^，。；？\n]{1,20}(?:之前|以前|前夕)|"
+    r"(?:成稿|定稿|复盘|上线|重构|改版|切换|迁移)(?:前|之前|以前)|"
+    r"最初|最早|起初|初版|早期|"
+    r"\b(?:as\s+of|prior\s+to|up\s+until|up\s+to|originally|initially|"
+    r"before\s+(?:the|finalizing|publishing|launching|refactoring|switching|migrating))\b)",
+    re.IGNORECASE,
+)
+
 _FORBIDDEN_ASSET_BINARY_KEYS = frozenset({"data", "bytes", "raw_bytes", "blob", "base64", "content_b64", "content_base64"})
 
 
@@ -2263,6 +2272,8 @@ class TrueSpanReadout:
             z_opt_max: np.ndarray | None = None
             opt_standing_hits: set[int] = set()
             global_single_spike = False
+            bg_med_sb_cos = 0.0
+            bg_med_sp_cos_all = 0.0
 
             if n_active_sbs >= 24:
                 bg_med_sb_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
@@ -2722,26 +2733,77 @@ class TrueSpanReadout:
                         q_seed.append(ubi)
             admitted_sbs.update(core_seed_sbs)
 
+            # Semantically-bounded `after` / `continued_by` neighbor expansion (`[M1b]`, LCE_DESIGN §8 12-06):
+            # - `updates` precursors preserve state-evolution chain (`upd_hop_z`).
+            # - Backward `after` requires query affinity and a higher bar across sessions.
+            # - Forward `continued_by` never auto-expands across different sessions on mature stores (`N >= 24`)
+            #   and tightens within-session forward walks on retrospective/pre-cutoff queries.
+            mature_dag_guard = n_active_sbs >= 24
+            is_retro_horizon = bool(_RETROSPECTIVE_HORIZON_QUERY_RE.search(core_q))
+
+            def _has_neighbor_query_affinity(rbi_chk: int) -> bool:
+                if not mature_dag_guard:
+                    return True
+                if float(b_sb[rbi_chk]) > 1e-6 or float(raw_cos_sb[rbi_chk]) >= bg_med_sb_cos + 0.06:
+                    return True
+                return any(
+                    eff_sp_mask[si_n] > 0
+                    and (
+                        float(b_sp[si_n]) > 1e-6
+                        or float(raw_cos_sp[si_n]) >= bg_med_sp_cos_all + 0.06
+                    )
+                    for si_n in self.bound_sidxs_per_sb[rbi_chk]
+                )
+
             upd_hop_z = min(1.6, float(sup_deref_z)) if sup_deref_z is not None else 1.6
-            hop1_added: set[int] = set()
+            hop1_updates_added: set[int] = set()
+            hop1_after_same_sess: set[int] = set()
+            hop1_legacy_small: set[int] = set()
             updates_chain_bis: set[int] = set()
+            cross_after_z_thr = max(2.75, eff_z_sig - 1.05)
+            same_after_z_thr = 1.80 if mature_dag_guard else 1.60
+            same_cont_z_thr = (
+                max(2.90, eff_z_sig - 0.85)
+                if (mature_dag_guard and is_retro_horizon)
+                else (2.25 if mature_dag_guard else 1.60)
+            )
+
             for bi in list(core_seed_sbs):
                 blk_b = self.store.blocks[bi]
                 for ref_id in blk_b.updates:
                     rbi = id_to_bi.get(ref_id)
                     if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= upd_hop_z:
                         if rbi not in admitted_sbs:
-                            hop1_added.add(rbi)
+                            hop1_updates_added.add(rbi)
                         admitted_sbs.add(rbi)
                         updates_chain_bis.add(rbi)
-                for ref_id in blk_b.after + blk_b.continued_by:
+                for ref_id in blk_b.after:
                     rbi = id_to_bi.get(ref_id)
-                    if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= 1.6:
+                    if rbi is None or eff_sb_mask[rbi] <= 0 or not _has_neighbor_query_affinity(rbi):
+                        continue
+                    same_sess = self.store.blocks[rbi].session_id == blk_b.session_id
+                    req_z = same_after_z_thr if same_sess else cross_after_z_thr
+                    if float(z_scores[rbi]) >= req_z:
                         if rbi not in admitted_sbs:
-                            hop1_added.add(rbi)
+                            if same_sess:
+                                hop1_after_same_sess.add(rbi)
+                            if not mature_dag_guard:
+                                hop1_legacy_small.add(rbi)
                         admitted_sbs.add(rbi)
+                for ref_id in blk_b.continued_by:
+                    rbi = id_to_bi.get(ref_id)
+                    if rbi is None or eff_sb_mask[rbi] <= 0:
+                        continue
+                    same_sess = self.store.blocks[rbi].session_id == blk_b.session_id
+                    if mature_dag_guard and not same_sess:
+                        continue
+                    if float(z_scores[rbi]) >= same_cont_z_thr and _has_neighbor_query_affinity(rbi):
+                        if rbi not in admitted_sbs and not mature_dag_guard:
+                            hop1_legacy_small.add(rbi)
+                        admitted_sbs.add(rbi)
+
             if dag_hop2_z is not None:
-                for bi in list(hop1_added):
+                for bi in list(hop1_updates_added):
                     blk_h1 = self.store.blocks[bi]
                     for ref_id in blk_h1.updates:
                         rbi = id_to_bi.get(ref_id)
@@ -2753,12 +2815,25 @@ class TrueSpanReadout:
                             admitted_sbs.add(rbi)
                             if bi in updates_chain_bis:
                                 updates_chain_bis.add(rbi)
-                    for ref_id in blk_h1.after + blk_h1.continued_by:
+                eff_hop2_after_z = max(float(dag_hop2_z), 2.30) if mature_dag_guard else float(dag_hop2_z)
+                for bi in list(hop1_after_same_sess if mature_dag_guard else hop1_legacy_small):
+                    blk_h1 = self.store.blocks[bi]
+                    cand_refs = (
+                        blk_h1.after
+                        if mature_dag_guard
+                        else (blk_h1.after + blk_h1.continued_by)
+                    )
+                    for ref_id in cand_refs:
                         rbi = id_to_bi.get(ref_id)
                         if (
                             rbi is not None
                             and eff_sb_mask[rbi] > 0
-                            and float(z_scores[rbi]) >= dag_hop2_z
+                            and (
+                                not mature_dag_guard
+                                or self.store.blocks[rbi].session_id == blk_h1.session_id
+                            )
+                            and float(z_scores[rbi]) >= eff_hop2_after_z
+                            and _has_neighbor_query_affinity(rbi)
                         ):
                             admitted_sbs.add(rbi)
 

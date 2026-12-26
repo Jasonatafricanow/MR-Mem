@@ -1070,3 +1070,132 @@ def test_unbounded_1to1_50k_giant_span_and_zero_forget_assistant_echo_leak(
         assert "VAULT-CRIMSON-ZXQWP" not in json.dumps(r_fgt, ensure_ascii=False)
     finally:
         svc.close()
+
+
+def test_wave4_m1b_semantically_bounded_after_blocks_cross_session_post_cutoff_bleed(
+    tmp_path: Path,
+) -> None:
+    """Wave-4 [M1b]: Cross-session forward `continued_by` links (reverse of cross-session `after`)
+    do NOT drag sub-threshold post-cutoff sessions into historical provenance queries on mature
+    stores (`N >= 24`), while same-session relevant `after` context (`context_only=True`) and
+    cross-session `updated_by` state updates remain intact."""
+    enc = _semantic_and_ngram_encoder(256)
+    db_path = tmp_path / "m1b_bounded_after.sqlite"
+    svc = _seed_mature_service(db_path, compile_profile="work", n_blocks=60, encode_fn=enc)
+    try:
+        store = svc.runtime.store
+        m0 = svc.runtime.next_msg_idx
+
+        sp_pre = Span(
+            f"M{m0}.1",
+            f"M{m0}",
+            m0,
+            1,
+            "S_0728",
+            "user",
+            "User",
+            "2026-07-28T09:00:00Z",
+            "prose",
+            "前期复盘顺带聊了单机队列方案压测监控面板颜色样式与PRE_BASE_CHECK_0728扩展设想。",
+        )
+        sp_hit = Span(
+            f"M{m0 + 1}.1",
+            f"M{m0 + 1}",
+            m0 + 1,
+            1,
+            "S_0728",
+            "user",
+            "User",
+            "2026-07-28T09:30:00Z",
+            "prose",
+            "初版评审决定采用 WAL_BATCH_STAGE1 队列架构，并发连接上限暂定 64。",
+        )
+        sp_post = Span(
+            f"M{m0 + 2}.1",
+            f"M{m0 + 2}",
+            m0 + 2,
+            1,
+            "S_0731_POST",
+            "user",
+            "User",
+            "2026-07-31T16:00:00Z",
+            "prose",
+            "七月底二次复盘顺带聊了单机队列方案压测监控面板颜色样式与POST_CUTOFF_SPOILER_0731扩展设想。",
+        )
+
+        res_1 = svc.repo.commit_window(
+            store,
+            [sp_pre, sp_hit],
+            [
+                CompiledSB(
+                    "B1",
+                    "S_0728",
+                    [sp_pre.span_id],
+                    "用户前期讨论单机队列方案监控面板展示设想",
+                    facets=["存储架构"],
+                ),
+                CompiledSB(
+                    "B2",
+                    "S_0728",
+                    [sp_hit.span_id],
+                    "用户初版评审选定 WAL_BATCH_STAGE1 队列连接池方案",
+                    facets=["存储架构"],
+                    after=["B1"],
+                ),
+            ],
+            compile_profile="work",
+            encode_fn=enc,
+        )
+        gid_pre, gid_hit = res_1["touched_ids"][0], res_1["touched_ids"][1]
+
+        res_2 = svc.repo.commit_window(
+            store,
+            [sp_post],
+            [
+                CompiledSB(
+                    "B1",
+                    "S_0731_POST",
+                    [sp_post.span_id],
+                    "用户后续讨论单机队列方案监控面板展示设想",
+                    facets=["存储架构"],
+                    after=[gid_hit],
+                )
+            ],
+            compile_profile="work",
+            encode_fn=enc,
+        )
+        gid_post = res_2["touched_ids"][0]
+        assert gid_post in store.block_by_id[gid_hit].continued_by
+        svc.runtime.next_msg_idx = m0 + 3
+
+        ro_raw = svc.runtime.readout().retrieve_pure_mechanism(
+            "截至7月30日评审之前，初版 WAL_BATCH_STAGE1 数据库连接池队列方案是怎么定的？",
+            z_sig=3.80,
+            z_span_or=5.15,
+            z_dir_or=4.55,
+        )
+        bi_pre = svc.runtime.readout().sb_id_to_idx[gid_pre]
+        bi_post = svc.runtime.readout().sb_id_to_idx[gid_post]
+        assert 1.80 <= float(ro_raw["z_scores"][bi_pre]) < 3.63
+        assert 1.60 <= float(ro_raw["z_scores"][bi_post]) < 3.63
+
+        res = svc.search(
+            {
+                "query": (
+                    "截至7月30日评审之前，初版 WAL_BATCH_STAGE1 "
+                    "数据库连接池队列方案是怎么定的？"
+                ),
+                "preset": "v4.1_interactive",
+            }
+        )
+        ret_gids = {s["global_id"] for s in res["summaries"]}
+        assert gid_hit in ret_gids
+        assert gid_post not in ret_gids
+        assert "POST_CUTOFF_SPOILER_0731" not in res["rendered_context"]
+        assert "2026-07-31" not in res["rendered_context"]
+        assert "并发连接上限暂定 64" in res["rendered_context"]
+        assert gid_pre in ret_gids
+        pre_sum = next(s for s in res["summaries"] if s["global_id"] == gid_pre)
+        assert pre_sum["context_only"] is True
+    finally:
+        svc.close()
