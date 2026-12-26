@@ -2447,6 +2447,7 @@ class TrueSpanV41Service:
         scope_index: Mapping[str, Mapping[str, Any]] | None,
         req_scope: str | None,
         max_tombstones: int = 2,
+        precomputed_probe_vecs: Mapping[str, np.ndarray] | None = None,
     ) -> list[dict[str, Any]]:
         """On-demand third-person `[FORGET]` tombstones when query targets a sealed forget directive (0 raw span leak)."""
         if not query.strip() or max_tombstones <= 0:
@@ -2463,8 +2464,15 @@ class TrueSpanV41Service:
         probe_toks_list = [_tombstone_content_keys(p) for p in probes]
         probe_isos: list[np.ndarray | None] = [None] * len(probes)
         if len(ro.v_sbs) == len(store.blocks) and len(ro.v_sbs_iso) == len(store.blocks):
-            q_vecs = self.encode_fn(probes)
-            for idx_p, q_vec in enumerate(q_vecs):
+            vmap: dict[str, np.ndarray] = (
+                dict(precomputed_probe_vecs) if precomputed_probe_vecs else {}
+            )
+            missing = [p for p in dict.fromkeys(probes) if p not in vmap]
+            if missing:
+                for m_txt, m_vec in zip(missing, self.encode_fn(missing), strict=True):
+                    vmap[m_txt] = m_vec
+            for idx_p, p_txt in enumerate(probes):
+                q_vec = vmap[p_txt]
                 if q_vec.shape[0] == ro.corpus_mean_vec.shape[1]:
                     q_c = q_vec - ro.corpus_mean_vec[0]
                     probe_isos[idx_p] = (
@@ -3198,6 +3206,7 @@ class TrueSpanV41Service:
                     as_of_ep=event_window_ep,
                     scope_index=scope_index,
                     req_scope=req_scope,
+                    precomputed_probe_vecs=res.get("query_vecs"),
                 )
                 if query.strip()
                 else []

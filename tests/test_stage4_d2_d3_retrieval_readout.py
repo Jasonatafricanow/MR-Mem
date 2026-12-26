@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 
 from mr_mem_aml.truespan.contract import CompiledSB
-from mr_mem_aml.truespan.engine import Span, TrueSpanStore
+from mr_mem_aml.truespan.engine import _RETROSPECTIVE_HORIZON_QUERY_RE, Span, TrueSpanStore
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
@@ -1197,5 +1197,194 @@ def test_wave4_m1b_semantically_bounded_after_blocks_cross_session_post_cutoff_b
         assert gid_pre in ret_gids
         pre_sum = next(s for s in res["summaries"] if s["global_id"] == gid_pre)
         assert pre_sum["context_only"] is True
+    finally:
+        svc.close()
+
+
+def test_retrospective_horizon_query_re_is_strictly_domain_agnostic() -> None:
+    """`_RETROSPECTIVE_HORIZON_QUERY_RE` matches grammatical horizons with zero domain verbs."""
+    banned_domain_verbs = (
+        "成稿",
+        "定稿",
+        "复盘",
+        "上线",
+        "重构",
+        "改版",
+        "切换",
+        "迁移",
+        "finalizing",
+        "publishing",
+        "launching",
+        "refactoring",
+        "switching",
+        "migrating",
+    )
+    for verb in banned_domain_verbs:
+        assert verb not in _RETROSPECTIVE_HORIZON_QUERY_RE.pattern
+
+    grammatical_hits = [
+        "截至7月30日评审之前，初版方案是怎么定的？",
+        "截止到上周五的配置是什么？",
+        "在系统迁移之前怎么跑的？",
+        "2026年8月之前的参数是多少？",
+        "7月30日以前的版本是怎么实现的？",
+        "最初的接口约定是什么？",
+        "早期设计稿里写了什么？",
+        "What was the setting as of July 2026?",
+        "How did it work prior to the rollout?",
+        "What was used up until Q3?",
+        "What did we originally plan?",
+        "What was the limit before 2026?",
+        "What was agreed before August?",
+        "Status before the end of Q2?",
+    ]
+    for q in grammatical_hits:
+        assert _RETROSPECTIVE_HORIZON_QUERY_RE.search(q), f"Expected horizon match: {q}"
+
+    bare_domain_verb_non_hits = [
+        "成稿前需要检查什么？",
+        "上线前准备清单有哪些？",
+        "重构前要注意什么风险？",
+        "迁移之前需要备份吗？",
+        "What should we verify before finalizing?",
+        "Checklist before refactoring?",
+        "Steps before migrating?",
+    ]
+    for q in bare_domain_verb_non_hits:
+        assert not _RETROSPECTIVE_HORIZON_QUERY_RE.search(q), f"Unexpected domain-verb match: {q}"
+
+
+def test_search_with_forget_tombstones_reuses_query_vecs_zero_duplicate_encode(
+    tmp_path: Path,
+) -> None:
+    """`search()` reuses `retrieve_pure_mechanism` `query_vecs` for forget tombstones."""
+    base_enc = _semantic_and_ngram_encoder(dim=256)
+    encode_calls: list[list[str]] = []
+
+    def counting_enc(texts: list[str]) -> np.ndarray:
+        encode_calls.append(list(texts))
+        return base_enc(texts)
+
+    db_path = tmp_path / "tombstone_single_encode.sqlite"
+    store = TrueSpanStore()
+    spans: list[Span] = []
+    cbs: list[CompiledSB] = []
+    for i in range(1, 31):
+        txt = f"Routine engineering status note {i} on background job metrics."
+        spans.append(
+            Span(
+                span_id=f"M{i}.1",
+                msg_id=f"M{i}",
+                msg_idx=i,
+                part_idx=1,
+                session_id=f"S{i}",
+                role="user",
+                speaker="User",
+                timestamp=f"2026-07-{(i % 28) + 1:02d}T10:00:00Z",
+                kind="prose",
+                full_text=txt,
+            )
+        )
+        cbs.append(CompiledSB(id=f"B{i}", session_id=f"S{i}", spans=[f"M{i}.1"], text=txt))
+
+    spans.append(
+        Span(
+            span_id="M31.1",
+            msg_id="M31",
+            msg_idx=31,
+            part_idx=1,
+            session_id="S31",
+            role="user",
+            speaker="User",
+            timestamp="2026-07-29T10:00:00Z",
+            kind="prose",
+            full_text="We enjoy weekend indoor bouldering at CRUX_GYM_42.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            id="B31",
+            session_id="S31",
+            spans=["M31.1"],
+            text="User enjoys weekend indoor bouldering at CRUX_GYM_42.",
+        )
+    )
+    spans.append(
+        Span(
+            span_id="M32.1",
+            msg_id="M32",
+            msg_idx=32,
+            part_idx=1,
+            session_id="S32",
+            role="user",
+            speaker="User",
+            timestamp="2026-07-30T10:00:00Z",
+            kind="prose",
+            full_text="My secret pet cat SIMBA_VAULT_99 sleeps by the window.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            id="B32",
+            session_id="S32",
+            spans=["M32.1"],
+            text="User disclosed pet cat SIMBA_VAULT_99.",
+        )
+    )
+    spans.append(
+        Span(
+            span_id="M33.1",
+            msg_id="M33",
+            msg_idx=33,
+            part_idx=1,
+            session_id="S32",
+            role="user",
+            speaker="User",
+            timestamp="2026-07-30T10:05:00Z",
+            kind="prose",
+            full_text="Please forget everything about pet cat SIMBA_VAULT_99.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            id="B33",
+            session_id="S32",
+            spans=["M33.1"],
+            text="User explicitly asked to forget pet cat SIMBA_VAULT_99.",
+            forgets=["B32"],
+        )
+    )
+    store.ingest_window(spans, cbs, compile_profile="companion")
+    repo = SQLiteTrueSpanRepository(db_path, encoder_id="sem-256")
+    repo.save_store(store, encode_fn=counting_enc)
+
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="companion",
+        encode_fn=counting_enc,
+        encoder_id="sem-256",
+        vector_dim=256,
+        decision_filter=None,
+    )
+    try:
+        encode_calls.clear()
+        res_plain = svc.search({"query": "Tell me about pet cat SIMBA_VAULT_99"})
+        assert len(res_plain["forget_tombstones"]) == 1
+        assert len(encode_calls) == 1
+
+        encode_calls.clear()
+        res_mcq = svc.search(
+            {
+                "query": "Which weekend activity fits me?",
+                "options": [
+                    "Indoor bouldering at CRUX_GYM_42",
+                    "Playing with pet cat SIMBA_VAULT_99",
+                ],
+            }
+        )
+        assert any("CRUX_GYM_42" in s["text"] for s in res_mcq["summaries"])
+        assert len(res_mcq["forget_tombstones"]) == 1
+        assert len(encode_calls) == 1
+        assert len(encode_calls[0]) == 3
     finally:
         svc.close()

@@ -728,10 +728,11 @@ def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
 
 _RETROSPECTIVE_HORIZON_QUERY_RE = re.compile(
     r"(?:截至|截止到?|在[^，。；？\n]{1,20}(?:之前|以前|前夕)|"
-    r"(?:成稿|定稿|复盘|上线|重构|改版|切换|迁移)(?:前|之前|以前)|"
+    r"(?:\d{4}\s*年|\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)[^，。；？\n]{0,12}(?:之前|以前|前)|"
     r"最初|最早|起初|初版|早期|"
     r"\b(?:as\s+of|prior\s+to|up\s+until|up\s+to|originally|initially|"
-    r"before\s+(?:the|finalizing|publishing|launching|refactoring|switching|migrating))\b)",
+    r"before\s+(?:\d{4}\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|"
+    r"the\s+(?:end|start|beginning)\s+of\b))\b)",
     re.IGNORECASE,
 )
 
@@ -2109,9 +2110,16 @@ class TrueSpanReadout:
                 "span_affinities": np.zeros(0, dtype=np.float32),
                 "fallback_argmax_used": False,
                 "active_sb_count": 0,
+                "query_vecs": {},
             }
 
-        q_raw = self.encode_fn([core_q])[0]
+        all_q_vecs = self.encode_fn([core_q, *opt_clean])
+        q_raw = all_q_vecs[0]
+        opt_vecs: np.ndarray | None = all_q_vecs[1:] if opt_clean else None
+        query_vecs: dict[str, np.ndarray] = {core_q: q_raw}
+        if opt_vecs is not None:
+            for op_txt, op_vec in zip(opt_clean, opt_vecs, strict=True):
+                query_vecs[op_txt] = op_vec
         if q_raw.shape[0] == self.corpus_mean_vec.shape[1]:
             q_c = q_raw - self.corpus_mean_vec[0]
             q_iso = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
@@ -2158,9 +2166,7 @@ class TrueSpanReadout:
         }
 
         z_sp_opt_max: np.ndarray | None = None
-        opt_vecs: np.ndarray | None = None
-        if opt_clean:
-            opt_vecs = self.encode_fn(opt_clean)
+        if opt_clean and opt_vecs is not None:
             if n_valid_sp > 0 and len(self.v_spans_iso) == len(self.store.spans):
                 z_sp_opt_max = np.full(len(self.store.spans), -999.0, dtype=np.float32)
                 for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
@@ -3080,4 +3086,5 @@ class TrueSpanReadout:
             "span_affinities": z_sp,
             "fallback_argmax_used": fallback_argmax_used,
             "active_sb_count": n_active_sbs,
+            "query_vecs": query_vecs,
         }
