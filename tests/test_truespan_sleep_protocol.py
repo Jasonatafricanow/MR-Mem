@@ -713,7 +713,7 @@ def test_sleep_protocol_auth_boundaries_and_zero_plaintext_audit(
             {"Authorization": f"Bearer {tok_full}"},
         )
         assert st == 200
-        assert prep["stage"] == "done"
+        assert prep["stage"] in ("deferred_compile", "done")
 
         st, err = _http_req(
             port,

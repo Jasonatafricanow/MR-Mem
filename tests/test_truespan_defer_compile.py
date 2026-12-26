@@ -384,7 +384,8 @@ def test_defer_compile_without_online_compiler_persists_across_restart_and_settl
     assert len(ss1["windows"]) == 1
     svc.close()
 
-    # Restart before sleep: pending job survives in SQLite schema_meta and settles on sleep()
+    # Restart before sleep: pending job survives in SQLite schema_meta; without an LLM compiler
+    # sleep() keeps spans in pending_span_ids (0 fake SBs), then settles once sleep_llm_fn runs.
     svc2 = TrueSpanV41Service(
         sqlite_path=db_path,
         compile_profile="companion",
@@ -394,11 +395,30 @@ def test_defer_compile_without_online_compiler_persists_across_restart_and_settl
     )
     try:
         assert svc2.health()["deferred_compile"]["pending_persisted"] == 1
+        sleep_no_llm = svc2.sleep({})
+        assert sleep_no_llm["healthy"] is True
+        assert sleep_no_llm["deferred_compile"]["compiled_windows"] == 0
+        assert sleep_no_llm["deferred_compile"]["remaining_pending"] == 1
+        assert len(svc2.runtime.store.blocks) == 0
+
+        svc2.sleep_llm_fn = lambda _p: json.dumps(
+            {
+                "blocks": [
+                    {
+                        "id": "B1",
+                        "spans": ["M1", "M2"],
+                        "text": "用户提醒助手明早将冷链样本编号 COLD-9918 发送给实验室",
+                    }
+                ],
+                "carry_from": None,
+            },
+            ensure_ascii=False,
+        )
         sleep_res = svc2.sleep({})
         assert sleep_res["healthy"] is True
         assert sleep_res["deferred_compile"]["compiled_windows"] == 1
         assert sleep_res["deferred_compile"]["remaining_pending"] == 0
-        assert len(svc2.runtime.store.blocks) >= 1
+        assert len(svc2.runtime.store.blocks) == 1
         assert len(svc2.runtime.store.spans) == len(res["span_ids"])
         assert all(v == 0 for v in svc2.repo.verify_integrity().values())
     finally:

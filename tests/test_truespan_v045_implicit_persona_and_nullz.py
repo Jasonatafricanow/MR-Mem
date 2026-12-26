@@ -337,6 +337,7 @@ def test_sqlite_vector_dim_metadata_mismatch_raises_clear_error(tmp_path: Path) 
         compile_profile="companion",
         encode_fn=enc16,
         encoder_id="basis-16",
+        add_fallback_mode="deterministic",
         vector_dim=16,
     )
     svc.add({"user_id": "u1", "session_id": "s1", "content": "User avoids seafood due to gout."})

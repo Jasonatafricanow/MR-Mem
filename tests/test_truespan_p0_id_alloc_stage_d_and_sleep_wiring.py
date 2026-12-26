@@ -192,7 +192,7 @@ def test_global_id_allocator_skips_dedup_gaps_for_new_and_rollover(tmp_path: Pat
         assert "TOKEN_KEEP_4" in svc2.runtime.store.block_by_id["N4"].text
         assert "TOKEN_KEEP_5" in svc2.runtime.store.block_by_id["N5"].text
 
-        # Extend N4 once (2 spans = at cap), then extend again to trigger rollover fork -> N7
+        # Under Append-Only Immutable SB contract, each extend forks a new SB with after=["N4"]
         r_ext1 = _inline_add(
             svc2,
             req_id="ext-n4-1",
@@ -203,7 +203,8 @@ def test_global_id_allocator_skips_dedup_gaps_for_new_and_rollover(tmp_path: Pat
             action="extend",
             target_id="N4",
         )
-        assert r_ext1["touched_ids"] == ["N4"]
+        assert r_ext1["touched_ids"] == ["N7"]
+        assert svc2.runtime.store.block_by_id["N7"].after == ["N4"]
 
         r_fork = _inline_add(
             svc2,
@@ -215,9 +216,9 @@ def test_global_id_allocator_skips_dedup_gaps_for_new_and_rollover(tmp_path: Pat
             action="extend",
             target_id="N4",
         )
-        assert r_fork["touched_ids"] == ["N7"]
-        assert svc2.runtime.store.block_by_id["N7"].after == ["N4"]
-        assert len(svc2.runtime.store.blocks) == 5
+        assert r_fork["touched_ids"] == ["N8"]
+        assert svc2.runtime.store.block_by_id["N8"].after == ["N4"]
+        assert len(svc2.runtime.store.blocks) == 6
         assert all(v == 0 for v in svc2.repo.verify_integrity().values())
     finally:
         svc2.close()
@@ -311,7 +312,7 @@ def test_stage_d_sibling_preserved_on_commit_window_fallback_and_incremental_ext
         )
         after_ext = _edge_counts()
         assert after_ext["stage_d_sibling"] == 6
-        assert after_ext["after"] == 2
+        assert after_ext["after"] == 3
 
         # Case B: Force commit_window to take the full-sync fallback (`did_inc == False`)
         monkeypatch.setattr(svc.repo, "_sync_incremental_window_to_conn", lambda *a, **kw: False)
@@ -322,11 +323,11 @@ def test_stage_d_sibling_preserved_on_commit_window_fallback_and_incremental_ext
             text="触发全量回退同步的新增记忆块",
             ts="2026-12-05T10:00:00Z",
         )
-        assert r4["touched_ids"] == ["N4"]
+        assert r4["touched_ids"] == ["N5"]
 
         after_fallback = _edge_counts()
         assert after_fallback["stage_d_sibling"] == 6
-        assert after_fallback["after"] == 2
+        assert after_fallback["after"] == 3
         assert all(v == 0 for v in svc.repo.verify_integrity().values())
     finally:
         svc.close()

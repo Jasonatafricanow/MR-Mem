@@ -15,7 +15,7 @@ from .contract import (
     CompiledSB,
     ContractViolation,
     allows_state_mutation,
-    close_orphan_assistant_evidence,
+    expand_span_pointers,
     extract_noop_span_ids,
     parse_and_lock_window,
     resolve_compile_profile,
@@ -129,11 +129,6 @@ def _format_candidate_line(item: str | Mapping[str, Any], *, max_chars: int) -> 
 def build_body_piggyback_static_prefix(compile_profile: str | None = None) -> str:
     """Return a 100% turn-invariant static prefix for the Host Body inline proposal channel."""
     prof = resolve_compile_profile(compile_profile)
-    num_rule = (
-        "NO decimals/SHAs/line#s/ms/KB/%/currency/dates/years"
-        if prof == "work"
-        else "NO currency/clock-times/%/dates/years/5+digits"
-    )
     return (
         f"[MR-Mem Proposal|{prof}]\n"
         "Append hidden trailer after reply (stripped; never mention):\n"
@@ -142,9 +137,9 @@ def build_body_piggyback_static_prefix(compile_profile: str | None = None) -> st
         '"target_id":"N<k>","anchors":["user"],"text":"..."}]}'
         f"{PROPOSAL_CLOSE_TAG}\n"
         "Optional keys: spans, facets, after, updates, contradicts, forgets, standing, occurred_at_hint(YYYY-MM-DD).\n"
-        f"Rules: user lang; keep entities/files/symbols; {num_rule} in text; "
-        "extend=OPEN_FRONTIER N<k>; updates!=contradicts; "
-        "forgets=prior N<k> (SELF only if same-turn); "
+        "Rules: user lang S-P-O trunk; keep entity/file/version names, NO measurements/SHAs/dates/code in text; "
+        "extend=append SB after N<k> (same matter only); updates/contradicts disjoint; "
+        "forgets=prior N<k> (SELF if same-turn); "
         "standing=true only for durable health/diet/boundary/work rules (false=episodic); "
         "noop=all-green/ack only (never state commits).\n"
         f"{PIGGYBACK_STATIC_PREFIX_END}"
@@ -794,17 +789,11 @@ def _render_canonical_wire(
     noop_sids: Sequence[str],
     skip_sids: Sequence[str],
 ) -> str:
-    analysis_lines: list[str] = []
-    for cb in compiled_sbs:
-        if cb.spans:
-            analysis_lines.append(f"{', '.join(cb.spans)} -> {cb.id} | body_inline {cb.op}")
-    if noop_sids:
-        analysis_lines.append(f"{', '.join(sorted(set(noop_sids), key=_span_sort_key))} -> NOOP | body_inline noop")
-    if skip_sids:
-        analysis_lines.append(f"{', '.join(sorted(set(skip_sids), key=_span_sort_key))} -> SKIP | body_inline skip")
+    del noop_sids, skip_sids
     json_items = [
         {
             "id": cb.id,
+            "spans": list(cb.spans),
             "text": cb.text,
             "standing": cb.standing,
             "facets": list(cb.facets),
@@ -816,12 +805,7 @@ def _render_canonical_wire(
         }
         for cb in compiled_sbs
     ]
-    return (
-        "ANALYSIS:\n"
-        + "\n".join(analysis_lines)
-        + "\n\nJSON:\n"
-        + json.dumps(json_items, ensure_ascii=False)
-    )
+    return json.dumps({"blocks": json_items, "carry_from": None}, ensure_ascii=False)
 
 
 def _resolve_proposal_wire(
@@ -913,11 +897,14 @@ def _resolve_proposal_wire(
             if s not in resolved:
                 resolved.append(s)
 
-        for sid in item.spans:
-            if sid not in all_known_spans:
-                _fail("unknown_span_id", f"items[{item_idx}].spans references unknown span_id '{sid}'")
+        if item.spans:
+            exp_sids, exp_errs = expand_span_pointers(list(item.spans), all_known_spans)
+            if exp_errs:
+                for ee in exp_errs:
+                    _fail("unknown_span_id", f"items[{item_idx}].spans {ee}")
             else:
-                _add_sid(sid)
+                for s in exp_sids:
+                    _add_sid(s)
 
         for midx_rel in item.message_indices:
             if 0 <= midx_rel < len(ordered_msg_idxs):
@@ -941,18 +928,13 @@ def _resolve_proposal_wire(
             elif anc_low in ("turn", "all", "window"):
                 for s in all_window_sids:
                     _add_sid(s)
-            elif _SPAN_ID_RE.match(anc):
-                up = anc.upper()
-                if up not in all_known_spans:
-                    _fail("unknown_span_id", f"items[{item_idx}].anchors references unknown span '{up}'")
+            elif _SPAN_ID_RE.match(anc) or _MSG_ID_RE.match(anc) or re.match(r"^M\d+", anc, re.IGNORECASE):
+                exp_a, err_a = expand_span_pointers([anc], all_known_spans)
+                if err_a:
+                    code_a = "unknown_msg_anchor" if _MSG_ID_RE.match(anc) else "unknown_span_id"
+                    _fail(code_a, f"items[{item_idx}].anchors references unknown '{anc.upper()}'")
                 else:
-                    _add_sid(up)
-            elif _MSG_ID_RE.match(anc):
-                up = anc.upper()
-                if up not in spans_by_msg_id:
-                    _fail("unknown_msg_anchor", f"items[{item_idx}].anchors references unknown message '{up}'")
-                else:
-                    for s in spans_by_msg_id[up]:
+                    for s in exp_a:
                         _add_sid(s)
             else:
                 m_rel = _REL_MSG_ANCHOR_RE.match(anc_low)
@@ -1015,11 +997,39 @@ def _resolve_proposal_wire(
                     resolved.extend(all_window_sids)
                 else:
                     resolved.extend(all_authored_user_sids or all_user_sids or all_window_sids)
+                    for asid in all_asst_sids:
+                        asp = all_known_spans.get(asid)
+                        if (
+                            asp is not None
+                            and asid not in explicit_noop_sids
+                            and asid not in explicit_skip_sids
+                            and not asp.full_text.lstrip().startswith(("<｜", "<|tool", "```tool"))
+                        ):
+                            _add_sid(asid)
             else:
                 _fail(
                     "missing_span_anchors",
                     f"items[{item_idx}] ({item.action}) omitted spans/anchors/message_indices/quotes in a multi-item or multi-turn window",
                 )
+        elif (
+            item.action not in ("noop", "skip")
+            and len(durable_items) == 1
+            and len(user_msg_idxs) == 1
+            and len(asst_msg_idxs) == 1
+            and not item.spans
+            and not item.quotes
+            and tuple(a.lower() for a in item.anchors) in (("user",), ())
+        ):
+            # Deterministic single-exchange turn pairing: bind paired assistant reply alongside user turn
+            for asid in all_asst_sids:
+                asp = all_known_spans.get(asid)
+                if (
+                    asp is not None
+                    and asid not in explicit_noop_sids
+                    and asid not in explicit_skip_sids
+                    and not asp.full_text.lstrip().startswith(("<｜", "<|tool", "```tool"))
+                ):
+                    _add_sid(asid)
         return sorted(set(resolved), key=_span_sort_key)
 
     for idx, item in enumerate(proposal.items):
@@ -1041,20 +1051,41 @@ def _resolve_proposal_wire(
             analysis_lines.append(f"{', '.join(sids)} -> SKIP | {note}")
             continue
 
-        # Durable action: new | extend | updates | contradicts | forgets
+        # Durable action: new | extend (-> append-only new + after) | updates | contradicts | forgets
         after_list = list(item.after)
         updates_list = list(item.updates)
         contradicts_list = list(item.contradicts)
         forgets_list = list(item.forgets)
 
         if item.action == "extend":
-            bid = (item.target_id or item.id or "").strip().upper()
-            if not _GLOBAL_SB_ID_RE.match(bid):
+            target_tid = (item.target_id or item.id or "").strip().upper()
+            if not _GLOBAL_SB_ID_RE.match(target_tid):
                 _fail(
                     "invalid_extend_target",
-                    f"items[{idx}] action='extend' requires OPEN_FRONTIER target_id 'N<k>', got {bid!r}",
+                    f"items[{idx}] action='extend' requires target_id 'N<k>', got {target_tid!r}",
                 )
                 continue
+            for ef_name, ef_vals in (
+                ("after", after_list),
+                ("updates", updates_list),
+                ("contradicts", contradicts_list),
+            ):
+                if target_tid in ef_vals:
+                    _fail(
+                        "self_loop_edge_violation",
+                        f"extend target '{target_tid}' cannot explicitly self-reference '{target_tid}' in {ef_name}",
+                    )
+            while f"B{next_b_num}" in used_block_ids:
+                next_b_num += 1
+            bid = f"B{next_b_num}"
+            next_b_num += 1
+            if (
+                target_tid not in after_list
+                and target_tid not in updates_list
+                and target_tid not in contradicts_list
+                and target_tid not in forgets_list
+            ):
+                after_list.insert(0, target_tid)
         else:
             if item.id and _LOCAL_SB_ID_RE.match(item.id):
                 bid = item.id
@@ -1103,7 +1134,7 @@ def _resolve_proposal_wire(
             continue
         used_block_ids.add(bid)
 
-        # Reject explicit self-loops on non-forgets edges (including on `extend` of `N<k>`).
+        # Reject explicit self-loops on non-forgets edges.
         for ef_name, ef_vals in (
             ("after", after_list),
             ("updates", updates_list),
@@ -1153,6 +1184,7 @@ def _resolve_proposal_wire(
     json_payload = [
         {
             "id": blk["id"],
+            "spans": blk["spans"],
             "text": blk["text"],
             "standing": blk["standing"],
             "facets": blk["facets"],
@@ -1164,12 +1196,7 @@ def _resolve_proposal_wire(
         }
         for blk in block_specs
     ]
-    raw_wire = (
-        "ANALYSIS:\n"
-        + "\n".join(analysis_lines)
-        + "\n\nJSON:\n"
-        + json.dumps(json_payload, ensure_ascii=False)
-    )
+    raw_wire = json.dumps({"blocks": json_payload, "carry_from": None}, ensure_ascii=False)
     return raw_wire, block_specs, explicit_noop_sids, explicit_skip_sids, errors, primary_reason
 
 
@@ -1344,10 +1371,13 @@ def admit_or_fallback(
         if ext_col_errs:
             return _fallback("updates_contradicts_collision", ext_col_errs)
 
-    max_asst_ratio = 0.95 if profile == "work" else 0.85
-    min_u_cov = 0.90 if profile == "work" else 0.88
+    min_u_cov = (
+        0.0
+        if (not block_specs and (explicit_noop_sids or explicit_skip_sids))
+        else (0.90 if profile == "work" else 0.88)
+    )
 
-    # Tier 1: Strict zero-LLM Fast-Path (`allow_final_retry_numeric_scrub=False`)
+    # Tier 1: Strict zero-LLM Fast-Path
     try:
         compiled_sbs, _ = parse_and_lock_window(
             raw_wire,
@@ -1359,25 +1389,19 @@ def admit_or_fallback(
             scene=scene,
             compile_profile=profile,
             min_user_coverage=min_u_cov,
-            max_asst_bound_ratio=max_asst_ratio,
             allow_final_retry_numeric_scrub=False,
-            max_spans_per_sb=max_spans_per_sb,
-            auto_close_orphan_evidence=False,
         )
         noop_sids = extract_noop_span_ids(raw_wire, window_spans) | explicit_noop_sids
-        closed_sbs = close_orphan_assistant_evidence(
-            list(pending_frontier_spans) + list(window_spans),
+        canonical_wire = _render_canonical_wire(
             compiled_sbs,
-            set(noop_sids) | explicit_skip_sids,
-            domain=eff_domain,
-            max_spans_per_sb=max_spans_per_sb,
+            sorted(noop_sids, key=_span_sort_key),
+            sorted(explicit_skip_sids, key=_span_sort_key),
         )
-        canonical_wire = _render_canonical_wire(closed_sbs, sorted(noop_sids, key=_span_sort_key), sorted(explicit_skip_sids, key=_span_sort_key))
         return AdmissionResult(
             admitted=True,
             admission_path=ADMISSION_PATH_FAST,
             llm_calls=0,
-            compiled_sbs=closed_sbs,
+            compiled_sbs=compiled_sbs,
             noop_span_ids=tuple(sorted(noop_sids, key=_span_sort_key)),
             raw_wire_output=canonical_wire,
             fallback_reason=None,
@@ -1387,7 +1411,7 @@ def admit_or_fallback(
     except ContractViolation as strict_exc:
         strict_errors = list(strict_exc.errors)
 
-    # Tier 2: Auto-Repair zero-LLM path — ONLY when ALL violations are scrubbable forbidden literals in SB.text.
+    # Tier 2: Auto-Repair zero-LLM path — ONLY when ALL violations are repairable code-fence/whitespace lint errors.
     if strict_errors and all(_is_repairable_numeric_lint_error(e) for e in strict_errors):
         repaired_ids = tuple(
             dict.fromkeys(e.split(" ", 1)[0].strip().upper() for e in strict_errors if e.strip())
@@ -1403,21 +1427,11 @@ def admit_or_fallback(
                 scene=scene,
                 compile_profile=profile,
                 min_user_coverage=min_u_cov,
-                max_asst_bound_ratio=max_asst_ratio,
                 allow_final_retry_numeric_scrub=True,
-                max_spans_per_sb=max_spans_per_sb,
-                auto_close_orphan_evidence=False,
             )
             noop_sids = extract_noop_span_ids(raw_wire, window_spans) | explicit_noop_sids
-            closed_sbs = close_orphan_assistant_evidence(
-                list(pending_frontier_spans) + list(window_spans),
-                repaired_sbs,
-                set(noop_sids) | explicit_skip_sids,
-                domain=eff_domain,
-                max_spans_per_sb=max_spans_per_sb,
-            )
             canonical_wire = _render_canonical_wire(
-                closed_sbs,
+                repaired_sbs,
                 sorted(noop_sids, key=_span_sort_key),
                 sorted(explicit_skip_sids, key=_span_sort_key),
             )
@@ -1425,7 +1439,7 @@ def admit_or_fallback(
                 admitted=True,
                 admission_path=ADMISSION_PATH_REPAIRED,
                 llm_calls=0,
-                compiled_sbs=closed_sbs,
+                compiled_sbs=repaired_sbs,
                 noop_span_ids=tuple(sorted(noop_sids, key=_span_sort_key)),
                 raw_wire_output=canonical_wire,
                 fallback_reason=None,
@@ -1444,9 +1458,49 @@ def proposal_from_compiled_wire(
     window_spans: Sequence[Span],
 ) -> BodySemanticProposal:
     """
-    Convert a standard `ANALYSIS + JSON` TrueSpan wire string into a `BodySemanticProposal`.
-    Useful for deterministic replay harnesses (e.g. Wave-7 Haystack) and host bridge tooling.
+    Convert a Forward Immutable SB JSON (or legacy `ANALYSIS + JSON`) wire string into a `BodySemanticProposal`.
     """
+    span_map = {sp.span_id: sp for sp in window_spans}
+    stripped = (raw_wire or "").strip()
+    if "ANALYSIS:" not in stripped.upper():
+        parsed = json.loads(stripped)
+        raw_blocks = parsed["blocks"] if isinstance(parsed, dict) and "blocks" in parsed else parsed
+        if not isinstance(raw_blocks, list):
+            raise ValueError("Expected JSON object with 'blocks' list or JSON array")
+        items_fwd: list[BodyProposalItem] = []
+        for idx_b, obj in enumerate(raw_blocks, start=1):
+            if not isinstance(obj, dict):
+                continue
+            bid = str(obj.get("id") or f"B{idx_b}").strip().upper()
+            sids, errs = expand_span_pointers(obj.get("spans") or (), span_map)
+            if errs:
+                raise ValueError("; ".join(errs))
+            updates = tuple(str(x).strip().upper() for x in (obj.get("updates") or ()) if str(x).strip())
+            contradicts = tuple(
+                str(x).strip().upper() for x in (obj.get("contradicts") or ()) if str(x).strip()
+            )
+            forgets = tuple(str(x).strip().upper() for x in (obj.get("forgets") or ()) if str(x).strip())
+            after = tuple(str(x).strip().upper() for x in (obj.get("after") or ()) if str(x).strip())
+            facets = tuple(str(x).strip() for x in (obj.get("facets") or ()) if str(x).strip())
+            action = "forgets" if forgets else ("contradicts" if contradicts else ("updates" if updates else "new"))
+            items_fwd.append(
+                BodyProposalItem(
+                    action=action,
+                    id=bid if bid.startswith("B") else None,
+                    target_id=bid if bid.startswith("N") else None,
+                    spans=tuple(sids),
+                    text=str(obj.get("text") or "").strip(),
+                    standing=bool(obj.get("standing") is True),
+                    facets=facets,
+                    after=after,
+                    updates=updates,
+                    contradicts=contradicts,
+                    forgets=forgets,
+                    occurred_at_hint=obj.get("occurred_at_hint"),
+                )
+            )
+        return BodySemanticProposal(items=tuple(items_fwd))
+
     json_pos = -1
     for marker in ("JSON:", "```json"):
         pos = raw_wire.find(marker)

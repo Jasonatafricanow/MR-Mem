@@ -53,11 +53,11 @@ log = logging.getLogger("mr_mem_aml.truespan.compiler")
 DEFAULT_AGY_COMPILER_PREAMBLE = (
     "You are acting ONLY as a pure-text structured JSON compiler for TrueSpan. "
     "Do NOT call any tools, do NOT inspect files, and output ONLY the requested "
-    "ANALYSIS + JSON contract.\n\n"
+    "TrueSpan JSON contract.\n\n"
 )
 
 DEFAULT_AGY_CONTINUATION_HEADER = (
-    "NEW INDEPENDENT COMPILATION WINDOW (follow the exact TrueSpan ANALYSIS + JSON "
+    "NEW INDEPENDENT COMPILATION WINDOW (follow the exact TrueSpan JSON "
     "contract from Turn 1; compile ONLY the window below and ignore all earlier "
     "turns' raw text):\n\n"
 )
@@ -725,19 +725,23 @@ class _AgyWorkerSlot:
             ]
             if self._conv_id:
                 cmd.extend(["--conversation", self._conv_id])
-            cmd.extend(["-p", send_prompt])
+            use_stdin = os.name == "nt" and len(send_prompt) > 24000 and self._run_fn is subprocess.run
+            if not use_stdin:
+                cmd.extend(["-p", send_prompt])
 
             try:
-                proc = self._run_fn(
-                    cmd,
-                    cwd=str(self.empty_cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout + 15.0,
-                    check=False,
-                )
+                run_kwargs: dict[str, Any] = {
+                    "cwd": str(self.empty_cwd),
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": self.timeout + 15.0,
+                    "check": False,
+                }
+                if use_stdin:
+                    run_kwargs["input"] = send_prompt
+                proc = self._run_fn(cmd, **run_kwargs)
             except subprocess.TimeoutExpired:
                 last_err = f"agy timeout after {self.timeout}s"
                 self.reset()

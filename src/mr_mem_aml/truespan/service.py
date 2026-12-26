@@ -41,7 +41,7 @@ from mr_mem_aml.truespan.contract import (
     FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
     ContractViolation,
-    close_orphan_assistant_evidence,
+    build_repair_prompt,
     en_light_stem,
     extract_noop_span_ids,
     lint_sb_text,
@@ -109,7 +109,7 @@ DEFAULT_STANDING_MAX_CHARS: int = 1200
 DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
 DEFAULT_TIME_WINDOW_MAX_SPANS: int = 200
 VALID_OVERVIEW_MODES: frozenset[str] = frozenset({"auto", "always", "off"})
-VALID_ADD_FALLBACK_MODES: tuple[str, ...] = ("deterministic", "online_llm")
+VALID_ADD_FALLBACK_MODES: tuple[str, ...] = ("pending", "online_llm", "deterministic")
 _UNSET: Any = object()
 
 
@@ -196,10 +196,10 @@ def _resolve_add_fallback_mode(
             default=False,
             name="MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK",
         )
-        return "online_llm" if allow else "deterministic"
+        return "online_llm" if allow else "pending"
     if explicit_compile_fn:
         return "online_llm"
-    return "deterministic"
+    return "pending"
 
 _FORGET_DIRECTIVE_GUARD_RE = FORGET_DIRECTIVE_GUARD_RE
 
@@ -1504,6 +1504,7 @@ class TrueSpanV41Service:
         engine_profile: str,
         eff_domain: str,
         compiler_fn: Callable[[str], str] | None = None,
+        out_meta: dict[str, Any] | None = None,
     ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
         """Run external LLM compiler retries strictly outside ``self._state_lock``."""
         eff_compiler_fn = compiler_fn if compiler_fn is not None else self.compile_fn
@@ -1512,21 +1513,23 @@ class TrueSpanV41Service:
         last_err: Exception | None = None
         raw_out = ""
         compiled_sbs: list[CompiledSB] = []
+        stop_msg_idx: int | None = None
         llm_calls = 0
         for attempt in range(3):
-            call_prompt = (
-                prompt_text
-                if attempt == 0
-                else (
+            if attempt == 0:
+                call_prompt = prompt_text
+            elif isinstance(last_err, ContractViolation):
+                call_prompt = prompt_text + "\n\n" + build_repair_prompt(last_err.errors)
+            else:
+                call_prompt = (
                     prompt_text
-                    + "\n\n[VALIDATION_ERROR_RETRY — FIX STRICTLY AND OUTPUT COMPLETE ANALYSIS + JSON]\n"
+                    + "\n\nCONTRACT VIOLATION — Fix strictly and output ONLY valid Forward SB JSON:\n"
                     + str(last_err)
                 )
-            )
             llm_calls += 1
             raw_out = eff_compiler_fn(call_prompt)
             try:
-                compiled_sbs, _ = parse_and_lock_window(
+                compiled_sbs, stop_msg_idx = parse_and_lock_window(
                     raw_out,
                     spans,
                     prior_step_ids=prep["all_visible_prior_ids"],
@@ -1535,9 +1538,6 @@ class TrueSpanV41Service:
                     domain=eff_domain,
                     compile_profile=engine_profile,
                     allow_final_retry_numeric_scrub=(attempt >= 1),
-                    max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
-                    max_spans_per_sb=self.max_spans_per_sb,
-                    auto_close_orphan_evidence=False,
                 )
                 last_err = None
                 break
@@ -1545,32 +1545,14 @@ class TrueSpanV41Service:
                 last_err = exc
         if last_err is not None:
             raise last_err
-        noop_sids = extract_noop_span_ids(raw_out, spans)
-        explicit_skip_sids: set[str] = set()
-        for m_sk in re.finditer(
-            r"^\s*[-*]?\s*(M\d+\.\d+(?:\s*,\s*M\d+\.\d+)*)\s*(?:->|→|:)\s*SKIP\b",
-            raw_out,
-            re.MULTILINE,
-        ):
-            for tok_s in m_sk.group(1).split(","):
-                explicit_skip_sids.add(tok_s.strip())
-        max_msg_by_sess: dict[str, int] = {}
-        for sp_w in spans:
-            max_msg_by_sess[sp_w.session_id] = max(
-                max_msg_by_sess.get(sp_w.session_id, -1), sp_w.msg_idx
-            )
-        trailing_unconfirmed = {
-            sp_w.span_id
-            for sp_w in spans
-            if sp_w.role == "assistant" and sp_w.msg_idx == max_msg_by_sess.get(sp_w.session_id)
-        }
-        compiled_sbs = close_orphan_assistant_evidence(
-            list(prep.get("pending_spans", ())) + list(spans),
-            compiled_sbs,
-            set(noop_sids) | explicit_skip_sids | trailing_unconfirmed,
-            domain=eff_domain,
-            max_spans_per_sb=self.max_spans_per_sb,
+        consumed_spans = (
+            [sp for sp in spans if sp.msg_idx <= stop_msg_idx]
+            if stop_msg_idx is not None
+            else list(spans)
         )
+        noop_sids = extract_noop_span_ids(raw_out, consumed_spans)
+        if out_meta is not None:
+            out_meta["stop_msg_idx"] = stop_msg_idx
         return spans, compiled_sbs, noop_sids, raw_out, llm_calls
 
     def _record_fallback_reason(self, reason: str | None) -> None:
@@ -1987,16 +1969,18 @@ class TrueSpanV41Service:
                     _, f_ids, _, _ = self.runtime._partition_frontier_blocks(sess_i)
                     frontier_ids_set.update(f_ids)
                     pending_spans.extend(self.runtime._pending_frontier_spans(sess_i))
-                frontier_ids = sorted(frontier_ids_set)
                 all_visible_prior_ids = {
                     b.global_id for b in self.runtime.store.blocks if b.lifecycle == "active"
                 }
+
+                stop_msg_idx: int | None = None
+                leave_all_pending = False
 
                 if isinstance(raw_compiler_override, str) and raw_compiler_override.strip():
                     compiler_used = "override"
                     admission_path = "override"
                     raw_out = raw_compiler_override
-                    compiled_sbs, _ = parse_and_lock_window(
+                    compiled_sbs, stop_msg_idx = parse_and_lock_window(
                         raw_out,
                         spans,
                         prior_step_ids=all_visible_prior_ids,
@@ -2005,18 +1989,13 @@ class TrueSpanV41Service:
                         domain=eff_domain,
                         compile_profile=engine_profile,
                         allow_final_retry_numeric_scrub=True,
-                        max_asst_bound_ratio=(0.95 if engine_profile == "work" else 0.85),
-                        max_spans_per_sb=self.max_spans_per_sb,
-                        auto_close_orphan_evidence=False,
                     )
-                    noop_sids = extract_noop_span_ids(raw_out, spans)
-                    compiled_sbs = close_orphan_assistant_evidence(
-                        list(pending_spans) + list(spans),
-                        compiled_sbs,
-                        noop_sids,
-                        domain=eff_domain,
-                        max_spans_per_sb=self.max_spans_per_sb,
+                    consumed_ovr = (
+                        [sp for sp in spans if sp.msg_idx <= stop_msg_idx]
+                        if stop_msg_idx is not None
+                        else list(spans)
                     )
+                    noop_sids = extract_noop_span_ids(raw_out, consumed_ovr)
                     self._proposal_telemetry["override"] += 1
                 else:
                     adm = admit_or_fallback(
@@ -2062,21 +2041,30 @@ class TrueSpanV41Service:
                                 self._in_flight_max_msg_idx,
                                 max((sp.msg_idx for sp in spans), default=0),
                             )
-                        else:
+                        elif self.add_fallback_mode == "deterministic":
                             compiler_used = "deterministic"
                             compiled_sbs, noop_sids, raw_out = self._deterministic_compile_blocks(
                                 spans,
                                 session_id=session_id,
                                 resolved_profile=resolved,
-                                frontier_ids=frontier_ids,
+                                frontier_ids=(),
                                 contradicts=contradicts,
                                 occurred_at_hint=occurred_at_hint,
                                 facets=facets,
                             )
+                        else:
+                            # Never pollute semantic_blocks with [deterministic] 220c fake SBs when no
+                            # online LLM compiler runs; commit raw spans cleanly into pending_span_ids.
+                            compiler_used = "pending_deferred"
+                            compiled_sbs = []
+                            noop_sids = []
+                            raw_out = ""
+                            leave_all_pending = True
 
             # Outbound LLM compilation runs completely outside self._state_lock.
             if need_online_llm:
                 assert online_prep is not None
+                online_meta: dict[str, Any] = {}
                 try:
                     spans, compiled_sbs, noop_sids, raw_out, compiler_llm_calls = (
                         self._run_online_compiler_unlocked(
@@ -2084,8 +2072,10 @@ class TrueSpanV41Service:
                             spans=spans,
                             engine_profile=engine_profile,
                             eff_domain=eff_domain,
+                            out_meta=online_meta,
                         )
                     )
+                    stop_msg_idx = online_meta.get("stop_msg_idx")
                 except Exception:
                     with self._state_lock:
                         self._in_flight_max_msg_idx = 0
@@ -2105,7 +2095,26 @@ class TrueSpanV41Service:
                                 normed.append(nf)
                         cb.facets = normed
 
-                self.runtime.resolve_orphan_self_forgets(compiled_sbs, spans)
+                consumed_spans = (
+                    []
+                    if leave_all_pending
+                    else (
+                        [sp for sp in spans if sp.msg_idx <= stop_msg_idx]
+                        if stop_msg_idx is not None
+                        else list(spans)
+                    )
+                )
+                carried_spans = (
+                    list(spans)
+                    if leave_all_pending
+                    else (
+                        [sp for sp in spans if sp.msg_idx > stop_msg_idx]
+                        if stop_msg_idx is not None
+                        else []
+                    )
+                )
+                if compiled_sbs:
+                    self.runtime.resolve_orphan_self_forgets(compiled_sbs, consumed_spans)
 
                 span_assets_by_sid: dict[str, list[SpanAssetRef]] = {}
                 if attachments_by_idx and spans:
@@ -2138,9 +2147,13 @@ class TrueSpanV41Service:
                     mode="dynamic",
                     compile_profile=engine_profile,
                     raw_compiler_response=safe_raw_out,
-                    max_cumulative_spans=self.max_spans_per_sb,
+                    max_cumulative_spans=None,
                     encode_fn=self.encode_fn,
                     span_assets=span_assets_by_sid or None,
+                )
+                carried_span_ids = self.runtime.settle_compiled_spans(
+                    list(pending_spans) + consumed_spans,
+                    carried_spans,
                 )
                 if spans:
                     self._register_spans_in_dedup_index_locked(spans)
@@ -2149,6 +2162,48 @@ class TrueSpanV41Service:
                         for sp in spans:
                             s_idx[sp.span_id] = {"u": user_id, "sc": scope or ""}
                         self.repo.write_scope_index(scope_conn, s_idx)
+                        if carried_spans:
+                            from mr_mem_aml.truespan.defer_compile import (
+                                DeferredCompileJob,
+                                _read_pending_jobs_conn,
+                                _sha256_text,
+                                _utc_now_iso,
+                                _write_pending_jobs_conn,
+                            )
+
+                            pend_sha = (
+                                str(commit_res["window_sha256"])
+                                if leave_all_pending
+                                else _sha256_text(
+                                    f"{commit_res['window_sha256']}:carry:{','.join(carried_span_ids)}"
+                                )
+                            )
+                            pend_wid = (
+                                str(commit_res["window_id"])
+                                if leave_all_pending
+                                else f"W_CARRY_{pend_sha[:12]}"
+                            )
+                            p_job = DeferredCompileJob(
+                                window_id=pend_wid,
+                                window_sha256=pend_sha,
+                                user_id=user_id,
+                                session_id=session_id,
+                                scope=scope,
+                                compile_profile=resolved.value,
+                                engine_profile=engine_profile,
+                                eff_domain=eff_domain,
+                                span_ids=tuple(carried_span_ids),
+                                facets=tuple(facets),
+                                contradicts=tuple(contradicts),
+                                occurred_at_hint=occurred_at_hint,
+                                enqueued_at=_utc_now_iso(),
+                            )
+                            cur_jobs = _read_pending_jobs_conn(scope_conn)
+                            if not any(
+                                str(j.get("window_sha256") or "") == pend_sha for j in cur_jobs
+                            ):
+                                cur_jobs.append(p_job.to_dict())
+                                _write_pending_jobs_conn(scope_conn, cur_jobs)
                     self.runtime.next_msg_idx = max(
                         self.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
                     )
@@ -2191,6 +2246,8 @@ class TrueSpanV41Service:
                     "deduped_span_count": deduped_span_count,
                     "source_kinds": [sp.source_kind for sp in spans],
                     "touched_ids": commit_res["touched_ids"],
+                    "stop_msg_idx": stop_msg_idx,
+                    "pending_span_ids": carried_span_ids,
                     "active_sbs_total": sum(
                         1 for b in self.runtime.store.blocks if b.lifecycle == "active"
                     ),

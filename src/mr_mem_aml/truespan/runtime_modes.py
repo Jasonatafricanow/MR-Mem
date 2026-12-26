@@ -105,6 +105,7 @@ class DynamicSessionRuntime:
         self.next_msg_idx = 1
         self._session_last_msg_idx: dict[str, int] = {}
         self._rolled_over_by_session: dict[str, list[str]] = defaultdict(list)
+        self._pending_span_ids_by_session: dict[str, list[str]] = defaultdict(list)
         self._last_consolidated_sb_idx = 0
         self._cached_stage_d_siblings: dict[int, set[int]] = {}
         self._readout_cache: TrueSpanReadout | None = None
@@ -190,26 +191,65 @@ class DynamicSessionRuntime:
             self._readout_sig = sig
         return self._readout_cache
 
+    def record_pending_spans(self, spans: Sequence[Span]) -> None:
+        """Record uncompiled / carried spans into session-isolated `pending_span_ids`."""
+        for sp in spans:
+            lst = self._pending_span_ids_by_session[sp.session_id]
+            if sp.span_id not in lst:
+                lst.append(sp.span_id)
+
+    def settle_compiled_spans(
+        self,
+        consumed_spans: Sequence[Span],
+        carried_spans: Sequence[Span] = (),
+    ) -> list[str]:
+        """Clear consumed spans from `pending_span_ids` and record any newly carried tail spans."""
+        consumed_ids = {sp.span_id for sp in consumed_spans}
+        active_bound = {
+            sid for b in self.store.blocks if b.lifecycle == "active" for sid in b.spans
+        }
+        settled_out = consumed_ids | active_bound | self.store.sealed_span_ids | self.store.noop_span_ids
+        for sess_id in list(self._pending_span_ids_by_session.keys()):
+            self._pending_span_ids_by_session[sess_id] = [
+                sid
+                for sid in self._pending_span_ids_by_session[sess_id]
+                if sid not in settled_out
+            ]
+        self.record_pending_spans(carried_spans)
+        return [sp.span_id for sp in carried_spans]
+
     def _pending_frontier_spans(self, current_session_id: str) -> list[Span]:
-        """Session-isolated pending unbound assistant spans (concurrent sessions never cross-contaminate pending turns)."""
+        """Session-isolated pending uncompiled spans (explicitly carried/deferred spans + recent unbound assistant tail)."""
         sess_spans = [sp for sp in self.store.spans if sp.session_id == current_session_id]
         if not sess_spans:
-            return []
-        last_user_msg = max((sp.msg_idx for sp in sess_spans if sp.role == "user"), default=-1)
-        if last_user_msg < 0:
             return []
         active_bound = {
             sid for b in self.store.blocks if b.lifecycle == "active" for sid in b.spans
         }
-        return [
+        explicit_ids = set(self._pending_span_ids_by_session.get(current_session_id, ()))
+        explicit_pending = [
             sp
             for sp in sess_spans
-            if sp.role == "assistant"
-            and sp.msg_idx >= last_user_msg
+            if sp.span_id in explicit_ids
             and sp.span_id not in active_bound
             and sp.span_id not in self.store.sealed_span_ids
             and sp.span_id not in self.store.noop_span_ids
-        ][-6:]
+        ]
+        last_user_msg = max((sp.msg_idx for sp in sess_spans if sp.role == "user"), default=-1)
+        trailing_asst: list[Span] = []
+        if last_user_msg >= 0:
+            explicit_set = {sp.span_id for sp in explicit_pending}
+            trailing_asst = [
+                sp
+                for sp in sess_spans
+                if sp.role == "assistant"
+                and sp.msg_idx >= last_user_msg
+                and sp.span_id not in explicit_set
+                and sp.span_id not in active_bound
+                and sp.span_id not in self.store.sealed_span_ids
+                and sp.span_id not in self.store.noop_span_ids
+            ][-6:]
+        return explicit_pending + trailing_asst
 
     def _open_frontier_blocks(self, current_session_id: str) -> tuple[list[str], set[str]]:
         open_lines, open_ids, _, _ = self._partition_frontier_blocks(current_session_id)

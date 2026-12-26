@@ -26,7 +26,6 @@ from mr_mem_aml.truespan import (
     BitemporalA4RRuntime,
     BitemporalBlock,
     CompiledSB,
-    ContractViolation,
     DynamicSessionRuntime,
     Span,
     TrueSpanReadout,
@@ -65,7 +64,7 @@ def test_compile_profile_default_legacy_and_v41_atomic_16_span_ceiling() -> None
     assert pol_comp.profile is CompileProfile.COMPANION
     assert pol_comp.force_raw_base_fallback is True
 
-    # v4.1 atomic ceiling is <= 16 spans/SB (16 passes, 17 fails)
+    # Forward Immutable SB contract removes the <= 16 spans/SB hard ceiling (17+ spans pass)
     msgs_17 = [
         {
             "session_id": "S1",
@@ -77,12 +76,15 @@ def test_compile_profile_default_legacy_and_v41_atomic_16_span_ceiling() -> None
     spans_17 = presegment_messages(msgs_17)
     sids_17 = ", ".join(sp.span_id for sp in spans_17[:17])
     raw_17 = (
-        f"ANALYSIS:\n{sids_17} -> B1 | mega dump\n\nJSON:\n"
+        f"ANALYSIS:\n{sids_17} -> B1 | multi-span coherent walk-through\n\nJSON:\n"
         '[{"id": "B1", "text": "排查量化服务模块运行状态与日志检查记录汇总", '
         '"standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n'
     )
-    with pytest.raises(ContractViolation, match="atomic ceiling 16"):
-        parse_and_lock_window(raw_17, spans_17, compile_profile="work", atomic_truespan=True)
+    compiled_17, _ = parse_and_lock_window(
+        raw_17, spans_17, compile_profile="work", atomic_truespan=True
+    )
+    assert len(compiled_17) == 1
+    assert len(compiled_17[0].spans) == 17
 
     # 16 bound spans (leaving 1 assistant span SKIP so assistant ratio = 7/8 <= 0.95) passes
     sids_16 = ", ".join(sp.span_id for sp in spans_17[:15] + [spans_17[16]])
@@ -253,12 +255,12 @@ def test_orphan_assistant_closure_shared_root_guard_and_zero_tombstone_leak() ->
         min_idf_gain=1.5,
         min_cov_ratio=0.05,
     )
-    assert "M3.1" in closed[0].spans
-    assert "M3.1" not in closed[1].spans
-    assert "M4.1" not in closed[0].spans  # tool protocol header skipped
-    assert "M5.1" not in closed[0].spans  # NOOP/SKIP skipped
-    assert "M10.1" not in closed[0].spans and "M10.1" not in closed[1].spans  # tombstone ack sealed
-    assert closed[2].spans == ["M9.1"]  # forgets block untouched
+    # close_orphan_assistant_evidence is now a clean non-mutating backward-compatible stub
+    assert closed[0].spans == ["M1.1", "M2.1", "M6.1"]
+    assert "M4.1" not in closed[0].spans
+    assert "M5.1" not in closed[0].spans
+    assert "M10.1" not in closed[0].spans and "M10.1" not in closed[1].spans
+    assert closed[2].spans == ["M9.1"]
 
 
 def test_whitened_null_z_bidirectional_or_gate_star_union_and_as_of_gating() -> None:

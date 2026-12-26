@@ -729,102 +729,80 @@ class TrueSpanStore:
             cb_contra = list(getattr(cb, "contradicts", ()) or ())
             if cb.op == "extend" and cb.id in self.block_by_id:
                 existing = self.block_by_id[cb.id]
-                merged_spans = sorted(set(existing.spans) | set(cb.spans), key=self._span_key)
-                # Cumulative atomic rollover guard: if in-place extend would exceed `max_cumulative_spans` (e.g. 16),
-                # automatically fork the new increment into a fresh block `N_new` chained via `after = [existing.global_id]`.
-                if (
-                    max_cumulative_spans is not None
-                    and len(merged_spans) > max_cumulative_spans
-                    and not cb.forgets
-                ):
-                    delta_spans = sorted(
-                        set(cb.spans) - set(existing.spans), key=self._span_key
-                    ) or list(cb.spans)
-                    gid = self._next_global_id()
-                    local_to_global[cb.id] = gid
-                    first_sp = self.span_by_id.get(delta_spans[0]) if delta_spans else None
-                    ts = first_sp.timestamp if first_sp else existing.timestamp
-                    g_after = [existing.global_id] + [
-                        x
-                        for r in cb.after
-                        if (x := resolve_ref(r)) is not None
-                        and x != existing.global_id
-                        and x != gid
-                    ]
-                    g_updates = [
-                        x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
-                    ]
-                    g_contra = [
-                        x for r in cb_contra if (x := resolve_ref(r)) is not None and x != gid
-                    ]
-                    sb_fork = StoredSB(
-                        global_id=gid,
-                        session_id=existing.session_id,
-                        spans=delta_spans,
-                        text=cb.text,
-                        timestamp=ts,
-                        standing=cb.standing or existing.standing,
-                        facets=list(dict.fromkeys(list(existing.facets) + list(cb.facets)))[:2],
-                        lifecycle="active",
-                        after=g_after,
-                        updates=g_updates,
-                        forgets=[],
-                        occurred_at_hint=cb_occ or existing.occurred_at_hint,
-                        compile_profile=compile_profile or existing.compile_profile,
-                        contradicts=g_contra,
-                    )
-                    self.blocks.append(sb_fork)
-                    self.block_by_id[gid] = sb_fork
-                    touched_ids.append(gid)
-                    for aid in g_after:
-                        if gid not in self.block_by_id[aid].continued_by:
-                            self.block_by_id[aid].continued_by.append(gid)
-                    for uid in g_updates:
-                        if gid not in self.block_by_id[uid].updated_by:
-                            self.block_by_id[uid].updated_by.append(gid)
-                    for cid in g_contra:
-                        if gid not in self.block_by_id[cid].contradicted_by:
-                            self.block_by_id[cid].contradicted_by.append(gid)
-                    continue
-
-                existing.spans = merged_spans
-                existing.text = cb.text
-                if cb_occ:
-                    existing.occurred_at_hint = cb_occ
-                if cb.standing:
-                    existing.standing = True
-                for fc in cb.facets:
-                    if fc not in existing.facets:
-                        existing.facets.append(fc)
-                for r in cb.after:
-                    gr = resolve_ref(r)
-                    if gr and gr != existing.global_id and gr not in existing.after:
-                        existing.after.append(gr)
-                        if existing.global_id not in self.block_by_id[gr].continued_by:
-                            self.block_by_id[gr].continued_by.append(existing.global_id)
-                for r in cb.updates:
-                    gr = resolve_ref(r)
-                    if gr and gr != existing.global_id and gr not in existing.updates:
-                        existing.updates.append(gr)
-                        if existing.global_id not in self.block_by_id[gr].updated_by:
-                            self.block_by_id[gr].updated_by.append(existing.global_id)
-                for r in cb_contra:
-                    gr = resolve_ref(r)
-                    if gr and gr != existing.global_id:
-                        self.wire_contradiction(existing.global_id, gr)
+                # Enforce 100% Append-Only Immutable SBs: never overwrite existing.text or existing.spans in-place.
+                # Fork a fresh immutable SB chained via `after = [existing.global_id]` (or archive if `forgets`).
+                delta_spans = sorted(
+                    set(cb.spans) - set(existing.spans), key=self._span_key
+                ) or list(cb.spans)
+                gid = self._next_global_id()
+                local_to_global[cb.id] = gid
+                first_sp = self.span_by_id.get(delta_spans[0]) if delta_spans else None
+                ts = first_sp.timestamp if first_sp else existing.timestamp
+                self_forget_ext = any(r.strip().upper() == "SELF" for r in cb.forgets)
+                g_forgets_ext = [
+                    x
+                    for r in cb.forgets
+                    if r.strip().upper() != "SELF" and (x := resolve_ref(r)) is not None
+                ]
                 if cb.forgets:
-                    for r in cb.forgets:
-                        if r.strip().upper() == "SELF":
-                            existing.lifecycle = "archived"
-                        else:
-                            gr = resolve_ref(r)
-                            if gr:
-                                if gr not in existing.forgets:
-                                    existing.forgets.append(gr)
-                                self.block_by_id[gr].lifecycle = "archived"
-                    existing.lifecycle = "archived"
-                local_to_global[cb.id] = existing.global_id
-                touched_ids.append(existing.global_id)
+                    if existing.global_id not in g_forgets_ext:
+                        g_forgets_ext.insert(0, existing.global_id)
+                g_updates = [
+                    x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
+                ]
+                g_contra = [
+                    x
+                    for r in cb_contra
+                    if (x := resolve_ref(r)) is not None and x != gid and x not in g_updates
+                ]
+                g_after_base = (
+                    []
+                    if (
+                        cb.forgets
+                        or existing.global_id in g_updates
+                        or existing.global_id in g_contra
+                    )
+                    else [existing.global_id]
+                )
+                g_after = g_after_base + [
+                    x
+                    for r in cb.after
+                    if (x := resolve_ref(r)) is not None
+                    and x != existing.global_id
+                    and x != gid
+                    and x not in g_updates
+                ]
+                lifecycle_ext = "archived" if (g_forgets_ext or self_forget_ext) else "active"
+                sb_fork = StoredSB(
+                    global_id=gid,
+                    session_id=existing.session_id,
+                    spans=delta_spans,
+                    text=cb.text,
+                    timestamp=ts,
+                    standing=cb.standing,
+                    facets=list(dict.fromkeys(list(cb.facets) or list(existing.facets)))[:2],
+                    lifecycle=lifecycle_ext,
+                    after=g_after,
+                    updates=g_updates,
+                    forgets=g_forgets_ext + ([gid] if self_forget_ext else []),
+                    occurred_at_hint=cb_occ,
+                    compile_profile=compile_profile or existing.compile_profile,
+                    contradicts=g_contra,
+                )
+                self.blocks.append(sb_fork)
+                self.block_by_id[gid] = sb_fork
+                touched_ids.append(gid)
+                for aid in g_after:
+                    if gid not in self.block_by_id[aid].continued_by:
+                        self.block_by_id[aid].continued_by.append(gid)
+                for uid in g_updates:
+                    if gid not in self.block_by_id[uid].updated_by:
+                        self.block_by_id[uid].updated_by.append(gid)
+                for cid in g_contra:
+                    if gid not in self.block_by_id[cid].contradicted_by:
+                        self.block_by_id[cid].contradicted_by.append(gid)
+                for fid in g_forgets_ext:
+                    self.block_by_id[fid].lifecycle = "archived"
                 continue
 
             gid = self._next_global_id()
@@ -895,17 +873,64 @@ class TrueSpanStore:
             for sid in archived_bound
             if sid in self.span_by_id
         }
-        paired_turn_spans = {
-            sp.span_id
-            for sp in self.spans
-            if (
-                (sp.session_id, sp.msg_idx) in archived_sess_msgs
-                or (
-                    sp.role == "assistant" and (sp.session_id, sp.msg_idx - 1) in archived_sess_msgs
-                )
-                or (sp.role == "user" and (sp.session_id, sp.msg_idx + 1) in archived_sess_msgs)
+        active_sess_msgs = {
+            (self.span_by_id[sid].session_id, self.span_by_id[sid].msg_idx)
+            for sid in active_bound
+            if sid in self.span_by_id
+        }
+        # Seal co-message spans ONLY when that message has no active sibling SB (zero collateral over-sealing),
+        # AND seal contiguous paired assistant/tool echo turns following a purely archived user turn
+        # (plus any assistant forget-confirmation echo sub-spans).
+        by_sess_msgs: dict[str, list[tuple[int, str, list[str]]]] = {}
+        msg_bucket: dict[tuple[str, int], list[Span]] = {}
+        for sp in self.spans:
+            msg_bucket.setdefault((sp.session_id, sp.msg_idx), []).append(sp)
+        for (sess_id, m_idx), sp_list in sorted(msg_bucket.items()):
+            by_sess_msgs.setdefault(sess_id, []).append(
+                (m_idx, sp_list[0].role, [x.span_id for x in sp_list])
             )
-            and sp.span_id not in active_bound
+
+        forget_echo_re = re.compile(
+            r"(?:\b(?:forgot|forgotten|erased|deleted|removed|retracted)\b"
+            r"|已封存|已遗忘|已忘掉|已抹除|已抹掉|已删除|已作废|不再记住)",
+            re.IGNORECASE,
+        )
+        echo_chain_sids: set[str] = set()
+        for sess_id, msg_rows in by_sess_msgs.items():
+            sealing_follow_up = False
+            co_located_forget_turn = False
+            for idx_r, (m_idx, role_r, sids_r) in enumerate(msg_rows):
+                in_arch = (sess_id, m_idx) in archived_sess_msgs
+                in_act = (sess_id, m_idx) in active_sess_msgs
+                if in_arch:
+                    if not in_act:
+                        echo_chain_sids.update(sids_r)
+                    if role_r == "user":
+                        sealing_follow_up = not in_act
+                        co_located_forget_turn = in_act
+                    elif role_r == "assistant" and idx_r > 0 and not in_act:
+                        prev_m, prev_role, prev_sids = msg_rows[idx_r - 1]
+                        if (
+                            prev_role == "user"
+                            and prev_m == m_idx - 1
+                            and (sess_id, prev_m) not in active_sess_msgs
+                        ):
+                            echo_chain_sids.update(prev_sids)
+                    continue
+                if role_r == "user":
+                    sealing_follow_up = False
+                    co_located_forget_turn = False
+                elif role_r in ("assistant", "tool", "system"):
+                    if sealing_follow_up and not in_act:
+                        echo_chain_sids.update(sids_r)
+                    elif co_located_forget_turn or sealing_follow_up:
+                        for s_cand in sids_r:
+                            sp_c = self.span_by_id.get(s_cand)
+                            if sp_c is not None and forget_echo_re.search(sp_c.full_text):
+                                echo_chain_sids.add(s_cand)
+
+        paired_turn_spans = {
+            sid for sid in echo_chain_sids if sid not in active_bound
         }
         self.sealed_span_ids = (archived_bound | paired_turn_spans) - active_bound
         for sid, assets in self.span_assets.items():

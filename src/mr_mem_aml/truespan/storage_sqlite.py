@@ -1550,6 +1550,10 @@ class SQLiteTrueSpanRepository:
                 sid = str(fr["session_id"])
                 rt._session_last_msg_idx[sid] = int(fr["last_msg_idx"])
                 rt._rolled_over_by_session[sid] = list(json.loads(fr["rolled_over_ids_json"]))
+                raw_pend_json = fr["pending_span_ids_json"] if "pending_span_ids_json" in fr.keys() else "[]"
+                rt._pending_span_ids_by_session[sid] = list(
+                    dict.fromkeys(str(x) for x in json.loads(raw_pend_json or "[]") if str(x))
+                )
             if v_sp is not None and v_sb is not None:
                 rt._readout_cache = TrueSpanReadout(
                     rt.store,
