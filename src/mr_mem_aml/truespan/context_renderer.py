@@ -111,6 +111,27 @@ _RECENCY_QUERY_RE = re.compile(
     r"(?:最新|最近|目前|当前|现在|最后|后来|最终|\b(?:latest|current|currently|now|most\s+recent|finally)\b)",
     re.IGNORECASE,
 )
+_GENERIC_ROLE_SPEAKERS: frozenset[str] = frozenset(
+    {"user", "assistant", "system", "tool", "speaker", "ai", "agent", "bot", "model"}
+)
+
+
+def format_speaker_header(speaker: str, role: str = "") -> str:
+    """Format span speaker label preserving non-generic human/persona names (`LCE_FROZEN.md` §5)."""
+    spk = str(speaker or "").strip()
+    rl = str(role or "").strip().lower()
+    role_label = (
+        "Assistant"
+        if rl == "assistant"
+        else ("User" if rl == "user" else (rl.capitalize() if rl else ""))
+    )
+    if not spk:
+        return role_label or "Speaker"
+    if spk.lower() in _GENERIC_ROLE_SPEAKERS or not role_label or spk.lower() == role_label.lower():
+        return spk
+    if "(" in spk or "（" in spk:
+        return spk
+    return f"{role_label} ({spk})"
 
 
 def resolve_d4_options(
@@ -244,8 +265,27 @@ def _normalize_span_dict(sp: Any) -> dict[str, Any] | None:
         return None
     role = str(_get_field(sp, "role", "") or "").strip()
     speaker = str(_get_field(sp, "speaker", "") or "").strip()
+    if not speaker or speaker.lower() in _GENERIC_ROLE_SPEAKERS:
+        alt_spk = str(
+            _get_field(sp, "name", "") or _get_field(sp, "author", "") or ""
+        ).strip()
+        if not alt_spk:
+            meta_obj = _get_field(sp, "meta", None)
+            if isinstance(meta_obj, Mapping):
+                alt_spk = str(
+                    meta_obj.get("speaker")
+                    or meta_obj.get("name")
+                    or meta_obj.get("author")
+                    or ""
+                ).strip()
+        if alt_spk and alt_spk.lower() not in _GENERIC_ROLE_SPEAKERS:
+            speaker = alt_spk
     if not speaker:
-        speaker = "Assistant" if role.lower() == "assistant" else ("User" if role else "Speaker")
+        speaker = (
+            "Assistant"
+            if role.lower() == "assistant"
+            else ("User" if role.lower() == "user" else (role.capitalize() if role else "Speaker"))
+        )
     return {
         "span_id": sid,
         "msg_idx": _get_field(sp, "msg_idx", None),
@@ -336,7 +376,10 @@ def _format_span_line(
     indent: str,
 ) -> str:
     ts = str(sp.get("timestamp") or "").strip()
-    speaker = str(sp.get("speaker") or "Speaker").strip()
+    speaker = format_speaker_header(
+        str(sp.get("speaker") or ""),
+        str(sp.get("role") or ""),
+    )
     sid = str(sp.get("span_id") or "").strip()
     ts_part = f"[{ts}] " if ts else ""
     sid_suffix = ""
@@ -738,13 +781,21 @@ def render_evidence_for_llm(
                 all_bound_span_ids.add(q)
                 if q in spans_by_id:
                     qsp = spans_by_id[q]
-                    st_quote_parts.append(f"{qsp['speaker']}: {qsp['full_text']}")
+                    q_lbl = format_speaker_header(
+                        str(qsp.get("speaker") or ""),
+                        str(qsp.get("role") or ""),
+                    )
+                    st_quote_parts.append(f"{q_lbl}: {qsp['full_text']}")
             else:
                 nq = _normalize_span_dict(q)
                 if nq is not None:
                     if nq["span_id"]:
                         all_bound_span_ids.add(nq["span_id"])
-                    st_quote_parts.append(f"{nq['speaker']}: {nq['full_text']}")
+                    nq_lbl = format_speaker_header(
+                        str(nq.get("speaker") or ""),
+                        str(nq.get("role") or ""),
+                    )
+                    st_quote_parts.append(f"{nq_lbl}: {nq['full_text']}")
         ts = str(_get_field(st_raw, "timestamp", "") or "").strip()
         ts_part = f"[{ts}] " if ts else ""
         gid_part = f"({gid}) " if gid else ""
@@ -933,6 +984,7 @@ __all__ = [
     "RenderedEvidenceContext",
     "clean_sb_summary_text",
     "format_message_time_range",
+    "format_speaker_header",
     "guard_span_for_host_limit",
     "render_evidence_for_llm",
     "render_sb_cluster",

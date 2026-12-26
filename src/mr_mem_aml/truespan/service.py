@@ -1364,8 +1364,9 @@ class TrueSpanV41Service:
                 "session_id": session_id,
                 "timestamp": _normalize_timestamp_str(payload.get("timestamp")) or _utc_now_iso(),
             }
-            if payload.get("speaker"):
-                single["speaker"] = str(payload["speaker"]).strip()
+            raw_top_spk = payload.get("speaker") or payload.get("name") or payload.get("author")
+            if raw_top_spk and str(raw_top_spk).strip():
+                single["speaker"] = str(raw_top_spk).strip()
             if top_sk_raw is not None:
                 single["source_kind"] = top_sk_raw
             if isinstance(payload.get("meta"), Mapping):
@@ -1415,12 +1416,23 @@ class TrueSpanV41Service:
                     clean_atts.append(att_dict)
                 if clean_atts:
                     attachments_by_idx[idx] = clean_atts
+            item_meta = item.get("meta") if isinstance(item.get("meta"), Mapping) else None
+            raw_item_spk = (
+                item.get("speaker")
+                or item.get("name")
+                or item.get("author")
+                or (item_meta.get("speaker") if item_meta is not None else None)
+                or (payload.get("speaker") if role == "user" else None)
+            )
+            default_role_spk = (
+                "User"
+                if role == "user"
+                else ("Assistant" if role == "assistant" else role.capitalize())
+            )
             msg_obj: dict[str, Any] = {
                 "session_id": str(item.get("session_id") or session_id).strip() or session_id,
                 "role": role,
-                "speaker": str(
-                    item.get("speaker") or ("User" if role == "user" else "Assistant")
-                ).strip(),
+                "speaker": str(raw_item_spk or default_role_spk).strip() or default_role_spk,
                 "timestamp": _normalize_timestamp_str(item.get("timestamp")) or _utc_now_iso(),
                 "content": content,
             }
@@ -2402,6 +2414,7 @@ class TrueSpanV41Service:
                     quote_spans.append(
                         {
                             "span_id": sp.span_id,
+                            "role": sp.role,
                             "speaker": sp.speaker,
                             "timestamp": sp.timestamp,
                             "full_text": snippet,

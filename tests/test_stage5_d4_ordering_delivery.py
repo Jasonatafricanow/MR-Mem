@@ -22,6 +22,7 @@ from mr_mem_aml.truespan.context_renderer import (
     BENCHMARK_STRUCTURED_OPTIONS,
     NATIVE_UNBOUNDED_OPTIONS,
     D4RenderOptions,
+    format_speaker_header,
     render_evidence_for_llm,
 )
 
@@ -540,3 +541,91 @@ def test_quantitative_structural_improvement_vs_t0_detached_dump() -> None:
     assert d4_intervening == [0, 0, 0, 0, 0, 0]
     assert [g for _, g in sorted(observed_gids)] == ["N1", "N2", "N3", "N4", "N5", "N6"]
     assert "[UPDATED_BY:" not in d4.text
+
+
+def test_wave4_m3_non_generic_human_and_persona_speaker_preservation() -> None:
+    """Wave-4 [M3] (`LCE_FROZEN.md` §5): Non-generic human participant & assistant persona names
+    are preserved in span headers across [STANDING], [HISTORY], and [HOT_TAIL] (including `name`/
+    `author`/`meta.speaker` fallbacks), while generic `User`/`Assistant` remain clean."""
+    assert format_speaker_header("User", "user") == "User"
+    assert format_speaker_header("Assistant", "assistant") == "Assistant"
+    assert format_speaker_header("OpsLead", "") == "OpsLead"
+    assert format_speaker_header("陈默", "user") == "User (陈默)"
+    assert format_speaker_header("Nova", "assistant") == "Assistant (Nova)"
+
+    payload = {
+        "abstained": False,
+        "standing_blocks": [
+            {
+                "global_id": "N1",
+                "timestamp": "2026-06-10T09:00:00Z",
+                "text": "用户约定门店采取线上优先、实体托底策略",
+                "spans": [
+                    {
+                        "span_id": "M1.1",
+                        "role": "user",
+                        "speaker": "陈默",
+                        "timestamp": "2026-06-10T09:00:00Z",
+                        "full_text": "我们线下实体店绝不彻底关门，改成线上接单优先、门店体验托底。",
+                    }
+                ],
+            }
+        ],
+        "summaries": [
+            {
+                "global_id": "N2",
+                "timestamp": "2026-07-05T14:00:00Z",
+                "text": "参与者讨论门店履约分工",
+                "spans": ["M2.1", "M2.2"],
+                "z_score": 6.4,
+            }
+        ],
+        "spans": [
+            {
+                "span_id": "M2.1",
+                "msg_idx": 2,
+                "part_idx": 1,
+                "role": "user",
+                "speaker": "User",
+                "author": "陈默",
+                "timestamp": "2026-07-05T14:00:00Z",
+                "full_text": "下周开始把同城闪送仓并回老店后厨。",
+            },
+            {
+                "span_id": "M2.2",
+                "msg_idx": 2,
+                "part_idx": 2,
+                "role": "assistant",
+                "speaker": "Nova",
+                "timestamp": "2026-07-05T14:00:05Z",
+                "full_text": "已按线上优先、门店托底更新履约动线。",
+            },
+        ],
+        "hot_tail_spans": [
+            {
+                "span_id": "M3.1",
+                "msg_idx": 3,
+                "part_idx": 1,
+                "role": "user",
+                "meta": {"speaker": "苏晴"},
+                "timestamp": "2026-07-06T10:00:00Z",
+                "full_text": "周六门店体验区预约已经排满。",
+            }
+        ],
+    }
+
+    res = render_evidence_for_llm(payload)
+    hist_sec = res.sections["HISTORY"]
+    ht_sec = res.sections["HOT_TAIL"]
+    assert "User (陈默): 我们线下实体店绝不彻底关门" in res.sections["STANDING"]
+    assert (
+        "[2026-07-05T14:00:00Z] User (陈默): 下周开始把同城闪送仓并回老店后厨。 [M2.1]"
+        in hist_sec
+    )
+    assert (
+        "[2026-07-05T14:00:05Z] Assistant (Nova): 已按线上优先、门店托底更新履约动线。 [M2.2]"
+        in hist_sec
+    )
+    assert (
+        "- [2026-07-06T10:00:00Z] User (苏晴): 周六门店体验区预约已经排满。 [M3.1]" in ht_sec
+    )
