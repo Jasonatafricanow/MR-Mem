@@ -358,21 +358,21 @@ def test_decouple_add_fallback_default_deterministic_and_independent_sleep_llm(
         "MR_MEM_TRUESPAN_COMPILER_API_KEY": "comp-key-unused",
     }
     svc_a = TrueSpanV41Service.from_env(env=env_compiler_only, encode_fn=_enc)
-    assert svc_a.add_fallback_mode == "deterministic"
+    assert svc_a.add_fallback_mode == "pending"
     assert svc_a.compile_fn is not None
     assert svc_a.sleep_llm_fn is None  # Strictly decoupled from MR_MEM_TRUESPAN_COMPILER_*!
     res_a = svc_a.add(
         {
             "request_id": "no-inline-1",
             "session_id": "s1",
-            "content": "没有 inline_proposal 时默认走 deterministic 零外置 LLM 编译。",
+            "content": "没有 inline_proposal 时默认进 pending_span_ids 零外置 LLM 编译。",
         }
     )
-    assert res_a["compiler_used"] == "deterministic"
+    assert res_a["compiler_used"] == "pending_deferred"
     assert res_a["compiler_llm_calls"] == 0
     assert len(captured_sleep_reqs) == 0
     health_a = svc_a.health()
-    assert health_a["add_fallback_mode"] == "deterministic"
+    assert health_a["add_fallback_mode"] == "pending"
     assert health_a["sleep_llm_configured"] is False
     svc_a.close()
 
@@ -380,6 +380,7 @@ def test_decouple_add_fallback_default_deterministic_and_independent_sleep_llm(
     env_sleep_openai = {
         "MR_MEM_SQLITE_PATH": str(tmp_path / "env_b.sqlite"),
         "MR_MEM_COMPILE_PROFILE": "work",
+        "MR_MEM_TRUESPAN_ADD_FALLBACK_MODE": "deterministic",
         "MR_MEM_TRUESPAN_SLEEP_LLM_PROVIDER": "openai",
         "MR_MEM_TRUESPAN_SLEEP_LLM_URL": "https://api.deepseek.com/v1",
         "MR_MEM_TRUESPAN_SLEEP_LLM_MODEL": "deepseek-chat",
@@ -561,13 +562,17 @@ def test_sleep_llm_factory_egress_scrub_local_keyless_and_fallback_mode_validati
         )
 
     # Fallback mode resolution checks
-    assert _resolve_add_fallback_mode(env={}) == "deterministic"
+    assert _resolve_add_fallback_mode(env={}) == "pending"
     assert (
         _resolve_add_fallback_mode(env={"MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK": "1"})
         == "online_llm"
     )
     assert (
         _resolve_add_fallback_mode(env={"MR_MEM_TRUESPAN_ALLOW_ONLINE_FALLBACK": "0"})
+        == "pending"
+    )
+    assert (
+        _resolve_add_fallback_mode(env={"MR_MEM_TRUESPAN_ADD_FALLBACK_MODE": "deterministic"})
         == "deterministic"
     )
     assert (
@@ -591,11 +596,11 @@ def test_tenant_pool_from_env_preserves_decoupled_fallback_and_sleep_llm(tmp_pat
     }
     pool = TenantTrueSpanPool.from_env(env=env, encode_fn=_enc)
     try:
-        assert pool.add_fallback_mode == "deterministic"
+        assert pool.add_fallback_mode == "pending"
         assert pool.sleep_llm_fn is not None
         assert pool.sleep_llm_model == "deepseek-chat"
         h = pool.health()
-        assert h["add_fallback_mode"] == "deterministic"
+        assert h["add_fallback_mode"] == "pending"
         assert h["sleep_llm_configured"] is True
         assert h["sleep_llm_model"] == "deepseek-chat"
         assert h["span_dedup_enabled"] is True
@@ -605,10 +610,10 @@ def test_tenant_pool_from_env_preserves_decoupled_fallback_and_sleep_llm(tmp_pat
                 "user_id": "alice",
                 "session_id": "s1",
                 "request_id": "p1",
-                "content": "测试多租户默认 deterministic 兜底且不触发外置编译器。",
+                "content": "测试多租户默认 pending 兜底且不触发外置编译器。",
             }
         )
-        assert res["compiler_used"] == "deterministic"
+        assert res["compiler_used"] == "pending_deferred"
         assert res["compiler_llm_calls"] == 0
     finally:
         pool.close()
@@ -943,7 +948,11 @@ def test_zero_llm_migration_and_1215_1219_duplicate_span_cleanup_e2e(tmp_path: P
         {"user_id": "xiyue", "scope": "xiyue-pi", "query": "阴雨天泡岩茶科幻小说"}
     )
     assert any("岩茶" in s["text"] for s in sres["summaries"])
-    assert any("乌龙茶" in st["text"] for st in sres.get("standing_blocks", []))
+    assert not any("乌龙茶" in st["text"] for st in sres.get("standing_blocks", []))
+    sres_oolong = svc_post.search(
+        {"user_id": "xiyue", "scope": "xiyue-pi", "query": "平时长期偏爱喝什么乌龙茶"}
+    )
+    assert any("乌龙茶" in st["text"] for st in sres_oolong.get("standing_blocks", []))
 
     add_after = svc_post.add(
         {
@@ -969,6 +978,7 @@ def test_cleanup_duplicate_spans_direct_and_date_window(tmp_path: Path) -> None:
         encode_fn=_enc,
         vector_dim=256,
         span_dedup_enabled=False,
+        add_fallback_mode="deterministic",
     )
     text = "每天晚饭后散步三十分钟保持习惯。"
     for rid, ts in (

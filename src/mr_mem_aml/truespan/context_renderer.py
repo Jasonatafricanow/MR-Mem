@@ -30,12 +30,12 @@ Frozen architectural invariants (`docs/LCE_FROZEN.md` §1, §4, §4.1, §5 & `do
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 import heapq
 import math
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 

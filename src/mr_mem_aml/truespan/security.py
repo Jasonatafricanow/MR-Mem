@@ -1107,6 +1107,8 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
         "inspiration_piggyback",
         "inspiration_candidates",
         "inspiration_materials",
+        "rendered_context",
+        "rendered_sections",
     ):
         out.pop(_ctx_key, None)
     return out

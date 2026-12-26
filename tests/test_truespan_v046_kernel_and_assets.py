@@ -516,6 +516,7 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         vector_dim=16,
         decision_filter=None,
     )
+    # Default (`allow_tier_c_standing=False`) omits Tier-C N15, keeping Tier-A + Tier-B
     res_s = svc.search(
         {
             "user_id": "u1",
@@ -525,10 +526,23 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         }
     )
     ids = [b["global_id"] for b in res_s["standing_blocks"]]
-    assert ids[0] == "N13"
-    assert "N14" in ids
-    assert "N15" in ids
-    assert "N1" not in ids
+    assert ids == ["N13", "N14"]
+
+    # Explicit opt-in (`allow_tier_c_standing=True`) packs Tier-A -> Tier-B -> Tier-C newest
+    res_s_tc = svc.search(
+        {
+            "user_id": "u1",
+            "query": "吃啥晚饭",
+            "standing_max_chars": 260,
+            "include_spans": False,
+            "allow_tier_c_standing": True,
+        }
+    )
+    ids_tc = [b["global_id"] for b in res_s_tc["standing_blocks"]]
+    assert ids_tc[0] == "N13"
+    assert "N14" in ids_tc
+    assert "N15" in ids_tc
+    assert "N1" not in ids_tc
     svc.close()
 
 
@@ -604,7 +618,8 @@ def test_small_corpus_sb_id_to_idx_dual_timeline_and_macro_evolution(tmp_path: P
     assert "(evolved from N1)" in res_evo["macro_overview"]["rendered_text"]
     assert any("occurred: 2026-09-01" in s["text"] for s in res_evo["summaries"])
     assert any(
-        "occurred: 2026-09-01" in d["text"]
+        d["metadata"].get("occurred_at_hint") == "2026-09-01"
+        and "Migrated analytics storage to Postgres." in d["text"]
         for d in res_evo["data"]
         if d["metadata"].get("kind") == "summary"
     )

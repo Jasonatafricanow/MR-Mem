@@ -171,6 +171,7 @@ def test_1_ingest_cjk_redaction_luhn_zero_shift_and_reject_on_secret(tmp_path: P
         sqlite_path=db_path,
         compile_profile="work",
         privacy=PrivacyPolicy(ingest_mode="strict_pii", reject_on_secret=False),
+        add_fallback_mode="deterministic",
     )
     try:
         raw_msg = (
@@ -1212,6 +1213,17 @@ def test_7_public_egress_abstract_only_zero_raw_spans(
                 ],
                 "contradicts": [gid1],
                 "facets": ["路由策略"],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": "复核确认蓝色路由方案与现网灰度配置存在冲突",
+                            "facets": ["路由策略"],
+                        }
+                    ],
+                },
             },
             {"Authorization": f"Bearer {tok_full}"},
         )

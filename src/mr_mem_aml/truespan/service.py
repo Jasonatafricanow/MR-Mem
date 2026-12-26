@@ -37,6 +37,7 @@ from mr_mem_aml.truespan.compiler_backends import (
     build_compiler_backend,
     parse_gemini_model_and_thinking,
 )
+from mr_mem_aml.truespan.context_renderer import render_evidence_for_llm
 from mr_mem_aml.truespan.contract import (
     FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
@@ -55,6 +56,7 @@ from mr_mem_aml.truespan.engine import (
     SpanAssetRef,
     StoredSB,
     TrueSpanStore,
+    build_forget_safe_span_accessor,
     dewrap_query,
     normalize_span_asset,
     tokenize_mixed,
@@ -87,8 +89,8 @@ READOUT_PRESETS: dict[str, dict[str, Any]] = {
         "z_span_or": 5.45,
         "z_dir_or": 4.80,
         "dag_hop2_z": 2.10,
-        "stage_d_z": 2.30,
-        "s3_struct_min_seeds": 3,
+        "stage_d_z": None,
+        "s3_struct_min_seeds": None,
         "sup_deref_z": 1.80,
         "raw_fallback_z": 5.30,
     },
@@ -97,8 +99,8 @@ READOUT_PRESETS: dict[str, dict[str, Any]] = {
         "z_span_or": 5.15,
         "z_dir_or": 4.55,
         "dag_hop2_z": 2.10,
-        "stage_d_z": 2.30,
-        "s3_struct_min_seeds": 3,
+        "stage_d_z": None,
+        "s3_struct_min_seeds": None,
         "sup_deref_z": 1.80,
         "raw_fallback_z": 5.30,
     },
@@ -211,6 +213,8 @@ _STANDING_FORMAT_DIRECTIVE_RE = re.compile(
     r"no\s+emojis?|avoid\s+(?:jargon|emojis?|filler|fluff)|step-by-step\s+(?:format|explanation)|"
     r"plain\s+language|formal\s+tone|casual\s+tone|tl;dr|tldr)\b"
     r"|(?:(?:回复|回答|输出|表达|写作|沟通|交互)(?:时|一律|必须|请|要|格式|风格|语气|口吻|规范)"
+    r"|(?:回复|回答|输出)[^\n，。；]{0,8}(?:不要|禁止|不用|切勿|一律|必须|永远)"
+    r"|(?:不要|禁止|不用|切勿|别)(?:用|使用)(?:表格|列表|markdown|代码块|表情)"
     r"|(?:分点|要点列表|表格形式|纯中文|纯英文|双语对照|先给结论|先说结论|直接给结论|不客套|禁(?:止|用)表情|格式要求|输出规范)))",
     re.IGNORECASE,
 )
@@ -1537,6 +1541,7 @@ class TrueSpanV41Service:
                     pending_frontier_spans=prep.get("pending_spans", ()),
                     domain=eff_domain,
                     compile_profile=engine_profile,
+                    atomic_truespan=True,
                     allow_final_retry_numeric_scrub=(attempt >= 1),
                 )
                 last_err = None
@@ -2016,6 +2021,20 @@ class TrueSpanV41Service:
                         admission_path = adm.admission_path
                         compiler_used = "body_inline"
                         compiled_sbs = adm.compiled_sbs
+                        if compiled_sbs:
+                            if contradicts:
+                                valid_contra = [
+                                    cid
+                                    for cid in contradicts
+                                    if cid in all_visible_prior_ids
+                                    and cid not in set(compiled_sbs[0].updates)
+                                ]
+                                if valid_contra:
+                                    compiled_sbs[0].contradicts = list(
+                                        dict.fromkeys([*compiled_sbs[0].contradicts, *valid_contra])
+                                    )
+                            if occurred_at_hint and not compiled_sbs[0].occurred_at_hint:
+                                compiled_sbs[0].occurred_at_hint = occurred_at_hint
                         noop_sids = list(adm.noop_span_ids)
                         raw_out = adm.raw_wire_output
                         repaired_block_ids = list(adm.repaired_block_ids)
@@ -2285,10 +2304,11 @@ class TrueSpanV41Service:
         include_raw_quotes: bool = True,
         standing_woken_set: set[int] | None = None,
         z_scores: np.ndarray | None = None,
+        allow_tier_c_standing: bool = False,
     ) -> list[dict[str, Any]]:
-        """Collect active, non-superseded `standing=True` constraints via 3-tier priority packing:
-        Tier-A global output/interaction format directives -> Tier-B query-woken standing hits
-        -> Tier-C newest-first remaining standing blocks within `max_chars`."""
+        """Collect active, non-superseded `standing=True` constraints:
+        Tier-A global output/interaction format directives -> Tier-B query-woken standing hits.
+        Unrelated Tier-C chronological stuffing is disabled by default (`allow_tier_c_standing=False`)."""
         if max_chars <= 0:
             return []
         store = self.runtime.store
@@ -2326,11 +2346,22 @@ class TrueSpanV41Service:
                 -i,
             ),
         )
-        tier_ab_set = tier_a_set | set(tier_b)
-        tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set]
-        prioritized = tier_a + tier_b + tier_c
+        if allow_tier_c_standing:
+            tier_ab_set = tier_a_set | set(tier_b)
+            tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set]
+            prioritized = tier_a + tier_b + tier_c
+        else:
+            prioritized = tier_a + tier_b
 
-        redact_span_text = build_colocated_span_redactor(store) if include_raw_quotes else None
+        if not prioritized:
+            return []
+
+        if include_raw_quotes:
+            suppressed_st_sids, redact_span_text = build_forget_safe_span_accessor(
+                store, build_colocated_span_redactor(store)
+            )
+        else:
+            suppressed_st_sids, redact_span_text = frozenset(), None
         per_block_quote_cap = (
             max_chars if len(prioritized) == 1 else max(160, max_chars // min(len(prioritized), 4))
         )
@@ -2350,6 +2381,8 @@ class TrueSpanV41Service:
             if include_raw_quotes and redact_span_text is not None:
                 quote_budget_left = min(max_chars - used_chars, per_block_quote_cap)
                 for sid in b.spans:
+                    if sid in suppressed_st_sids:
+                        continue
                     si = span_id_to_idx.get(sid)
                     if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
                         continue
@@ -2655,9 +2688,29 @@ class TrueSpanV41Service:
         occurred_before_raw = payload.get("occurred_before")
         cutoff_raw = occurred_before_raw if occurred_before_raw is not None else as_of_raw
         as_of_ep: float | None = None
-        if cutoff_raw is not None and str(cutoff_raw).strip():
-            as_of_ep = _parse_iso_epoch(str(cutoff_raw))
-        include_stage_d = bool(payload.get("include_stage_d", False))
+        if as_of_raw is not None and str(as_of_raw).strip():
+            as_of_ep = _parse_iso_epoch(str(as_of_raw))
+        event_window_ep: float | None = as_of_ep
+        if occurred_before_raw is not None and str(occurred_before_raw).strip():
+            occ_ep = _parse_iso_epoch(str(occurred_before_raw))
+            if occ_ep is not None:
+                event_window_ep = (
+                    occ_ep if event_window_ep is None else min(event_window_ep, occ_ep)
+                )
+        replay_known_at_raw = payload.get("replay_known_at")
+        replay_known_at_ep: float | None = None
+        if replay_known_at_raw is not None and str(replay_known_at_raw).strip():
+            replay_known_at_ep = _parse_iso_epoch(str(replay_known_at_raw))
+        allow_tier_c_standing = bool(payload.get("allow_tier_c_standing", False))
+        allow_fallback_argmax = bool(payload.get("allow_fallback_argmax", False))
+        enable_surface3 = bool(payload.get("enable_surface3", False)) or (
+            payload.get("s3_struct_min_seeds") is not None
+        )
+        enable_stage_d = bool(
+            payload.get("enable_stage_d", False)
+            or payload.get("include_stage_d", False)
+            or (payload.get("stage_d_z") is not None)
+        )
 
         include_proposal_ctx = (not is_abstract_only) and bool(
             payload.get("include_proposal_context") or payload.get("include_frontier")
@@ -2692,9 +2745,13 @@ class TrueSpanV41Service:
                     "engine_mode": "truespan_v41",
                     "preset": preset,
                     "as_of": as_of_raw,
+                    "abstained": bool(query.strip() and not has_time_window),
                     "summaries": [],
                     "spans": [],
+                    "hot_tail_spans": [],
                     "conflict_pairs": [],
+                    "rendered_context": "",
+                    "rendered_sections": {},
                     "data": [],
                 }
                 if is_abstract_only:
@@ -2742,8 +2799,7 @@ class TrueSpanV41Service:
                     rec_sc = (scope_index.get(sp.span_id) or {}).get("sc", "")
                     if not match_scope(rec_sc, (req_scope,)):
                         sc_sp_vis[idx] = 0.0
-                acl_sp_vis = sc_sp_vis
-                acl_sp_mask = acl_sp_vis
+                acl_sp_mask = sc_sp_vis
 
                 sc_sb = ro.active_sb_mask.copy()
                 for bi, b in enumerate(store.blocks):
@@ -2757,20 +2813,71 @@ class TrueSpanV41Service:
                         sc_sb[bi] = 0.0
                 acl_sb_mask = sc_sb
 
-            # Null-Z runs at known_at = now over the full active store (ONLY multi-tenant ACL masks enter Null-Z).
-            full_sb_mask = ro.active_sb_mask if acl_sb_mask is None else acl_sb_mask
-            full_sp_mask = (
-                ro.unsealed_span_mask
-                if acl_sp_mask is None
-                else (ro.unsealed_span_mask * acl_sp_mask)
-            )
-            eff_sb_mask = full_sb_mask.copy()
-            eff_full_sb_vis = full_sb_mask.copy()
-            eff_sp_mask = full_sp_mask.copy()
-            if as_of_ep is not None:
+            active_sb_mask: np.ndarray | None = acl_sb_mask
+            visible_span_mask: np.ndarray | None = acl_sp_mask
+            sb_full_visible_mask: np.ndarray | None = acl_sb_mask
+
+            # Standard full-store /v1/memory/search operates at `known_at = now` over the full
+            # ingested store (never pre-amputating Null-Z background statistics or causal graph
+            # traversal on `as_of` / `occurred_before`). Only multi-tenant ACL masks and explicit
+            # offline watermark replay (`replay_known_at`) mask pre-Null-Z visibility.
+            if replay_known_at_ep is not None:
+                sp_vis = (
+                    np.ones(len(store.spans), dtype=np.float32)
+                    if acl_sp_mask is None
+                    else acl_sp_mask.copy()
+                )
                 for idx, sp in enumerate(store.spans):
                     ep = _parse_iso_epoch(sp.timestamp)
-                    if ep is not None and ep > as_of_ep + 1e-6:
+                    if ep is not None and ep > replay_known_at_ep + 1e-6:
+                        sp_vis[idx] = 0.0
+                visible_span_mask = sp_vis
+
+                base_sb = ro.active_sb_mask if acl_sb_mask is None else acl_sb_mask
+                sb_any = base_sb.copy()
+                sb_full = base_sb.copy()
+                for bi, b in enumerate(store.blocks):
+                    if b.lifecycle != "active" or base_sb[bi] <= 0:
+                        sb_any[bi] = 0.0
+                        sb_full[bi] = 0.0
+                        continue
+                    sp_eps = [
+                        ep
+                        for sid in b.spans
+                        if sid in store.span_by_id
+                        and (ep := _parse_iso_epoch(store.span_by_id[sid].timestamp)) is not None
+                    ]
+                    if not sp_eps:
+                        b_ep = _parse_iso_epoch(b.timestamp)
+                        if b_ep is not None and b_ep > replay_known_at_ep + 1e-6:
+                            sb_any[bi] = 0.0
+                            sb_full[bi] = 0.0
+                    else:
+                        if min(sp_eps) > replay_known_at_ep + 1e-6:
+                            sb_any[bi] = 0.0
+                        if max(sp_eps) > replay_known_at_ep + 1e-6:
+                            sb_full[bi] = 0.0
+                active_sb_mask = sb_any
+                sb_full_visible_mask = sb_full
+
+            # Null-Z runs at known_at = now over the full active store (ONLY multi-tenant ACL / replay_known_at enter Null-Z).
+            full_sb_mask = ro.active_sb_mask if active_sb_mask is None else active_sb_mask
+            full_sp_mask = (
+                ro.unsealed_span_mask
+                if visible_span_mask is None
+                else (ro.unsealed_span_mask * visible_span_mask)
+            )
+            eff_sb_mask = full_sb_mask.copy()
+            eff_full_sb_vis = (
+                full_sb_mask.copy()
+                if sb_full_visible_mask is None
+                else sb_full_visible_mask.copy()
+            )
+            eff_sp_mask = full_sp_mask.copy()
+            if event_window_ep is not None:
+                for idx, sp in enumerate(store.spans):
+                    ep = _parse_iso_epoch(sp.timestamp)
+                    if ep is not None and ep > event_window_ep + 1e-6:
                         eff_sp_mask[idx] = 0.0
                 for bi, b in enumerate(store.blocks):
                     if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
@@ -2787,17 +2894,16 @@ class TrueSpanV41Service:
                     if sp_eps:
                         min_ep = min(occ_ep, min(sp_eps)) if occ_ep is not None else min(sp_eps)
                         max_ep = min(occ_ep, max(sp_eps)) if occ_ep is not None else max(sp_eps)
-                        if min_ep > as_of_ep + 1e-6:
+                        if min_ep > event_window_ep + 1e-6:
                             eff_sb_mask[bi] = 0.0
-                        if max_ep > as_of_ep + 1e-6:
+                        if max_ep > event_window_ep + 1e-6:
                             eff_full_sb_vis[bi] = 0.0
                     else:
                         b_ep = occ_ep if occ_ep is not None else _parse_iso_epoch(b.timestamp)
-                        if b_ep is not None and b_ep > as_of_ep + 1e-6:
+                        if b_ep is not None and b_ep > event_window_ep + 1e-6:
                             eff_sb_mask[bi] = 0.0
                             eff_full_sb_vis[bi] = 0.0
 
-            n_active_full = int(np.sum(full_sb_mask > 0))
             n_active_vis = int(np.sum(eff_sb_mask > 0))
 
             retrieval_mode = "standard"
@@ -2807,24 +2913,26 @@ class TrueSpanV41Service:
             if has_time_window:
                 retrieval_mode = "time_window"
                 eff_to_ep: float | None = time_to_ep
-                if as_of_ep is not None:
-                    eff_to_ep = as_of_ep if eff_to_ep is None else min(eff_to_ep, as_of_ep)
+                if event_window_ep is not None:
+                    eff_to_ep = (
+                        event_window_ep if eff_to_ep is None else min(eff_to_ep, event_window_ep)
+                    )
 
                 if include_noop:
                     tw_sp_mask = np.array(
                         [0.0 if sp.span_id in store.sealed_span_ids else 1.0 for sp in store.spans],
                         dtype=np.float32,
                     )
-                    if acl_sp_mask is not None:
-                        tw_sp_mask = tw_sp_mask * acl_sp_mask
-                    if as_of_ep is not None:
+                    if visible_span_mask is not None:
+                        tw_sp_mask = tw_sp_mask * visible_span_mask
+                    if event_window_ep is not None:
                         tw_sp_mask = tw_sp_mask * (
                             np.array(
                                 [
                                     0.0
                                     if (
                                         (ep := _parse_iso_epoch(sp.timestamp)) is not None
-                                        and ep > as_of_ep + 1e-6
+                                        and ep > event_window_ep + 1e-6
                                     )
                                     else 1.0
                                     for sp in store.spans
@@ -2873,6 +2981,8 @@ class TrueSpanV41Service:
                 z_scores = np.zeros(len(store.blocks), dtype=np.float32)
                 conflict_notes = {}
                 raw_fb_set = set()
+                hot_tail_set: set[int] = set()
+                raw_deref_sb_set = set(visible_sb_indices)
                 standing_woken_set: set[int] = set()
                 fallback_argmax_used = False
                 res = {"conflict_pairs": []}
@@ -2886,6 +2996,14 @@ class TrueSpanV41Service:
                     "truncated": tw_truncated,
                 }
             else:
+                eff_s3_seeds = (
+                    int(payload["s3_struct_min_seeds"])
+                    if payload.get("s3_struct_min_seeds") is not None
+                    else preset_cfg.get("s3_struct_min_seeds")
+                )
+                eff_stage_d_sibs = (
+                    (self.runtime._cached_stage_d_siblings or None) if enable_stage_d else None
+                )
                 res = ro.retrieve_pure_mechanism(
                     query.strip(),
                     z_sig=preset_cfg["z_sig"],
@@ -2894,166 +3012,177 @@ class TrueSpanV41Service:
                     sup_deref_z=preset_cfg["sup_deref_z"],
                     raw_fallback_z=preset_cfg["raw_fallback_z"],
                     dag_hop2_z=preset_cfg["dag_hop2_z"],
-                    s3_struct_min_seeds=preset_cfg["s3_struct_min_seeds"],
-                    stage_d_siblings=(
-                        (self.runtime._cached_stage_d_siblings or None)
-                        if include_stage_d
-                        else None
-                    ),
+                    s3_struct_min_seeds=eff_s3_seeds,
+                    stage_d_siblings=eff_stage_d_sibs,
                     stage_d_z=preset_cfg["stage_d_z"],
-                    active_sb_mask=acl_sb_mask,
-                    visible_span_mask=acl_sp_mask,
-                    sb_full_visible_mask=acl_sb_mask,
+                    enable_surface3=enable_surface3,
+                    allow_fallback_argmax=allow_fallback_argmax,
+                    small_corpus_min_cos=float(payload.get("small_corpus_min_cos") or 0.50),
+                    active_sb_mask=active_sb_mask,
+                    visible_span_mask=visible_span_mask,
+                    sb_full_visible_mask=sb_full_visible_mask,
                 )
 
                 z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
                 conflict_notes = dict(res.get("conflict_notes", {}))
                 raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
+                hot_tail_set = set(res.get("hot_tail_span_indices", ()))
                 standing_woken_set = set(res.get("standing_woken_sb_indices", ()))
                 fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
                 visible_sb_indices = list(res["visible_note_sb_indices"])
+                raw_deref_sb_set = set(res.get("raw_deref_sb_indices", visible_sb_indices))
                 selected_span_indices = list(res["span_indices"])
 
-                if (
-                    not visible_sb_indices
-                    and not selected_span_indices
-                    and 0 < n_active_full < 24
-                    and len(ro.v_sbs) == len(store.blocks)
-                ):
-                    min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
-                    q_vec = self.encode_fn([query.strip()])[0]
-                    sb_cos = (ro.v_sbs @ q_vec).astype(np.float32)
-                    sp_cos = (
-                        (ro.v_spans @ q_vec).astype(np.float32)
-                        if len(ro.v_spans) == len(store.spans)
-                        else np.zeros(len(store.spans), dtype=np.float32)
-                    )
-                    scored_small: list[tuple[float, int]] = []
-                    for bi, b in enumerate(store.blocks):
-                        if full_sb_mask[bi] <= 0 or b.lifecycle != "active":
-                            continue
-                        if b.updated_by and any(
-                            succ in store.block_by_id
-                            and store.block_by_id[succ].lifecycle == "active"
-                            and (succ_idx := ro.sb_id_to_idx.get(succ)) is not None
-                            and full_sb_mask[succ_idx] > 0
-                            for succ in b.updated_by
-                        ):
-                            continue
-                        best_c = float(sb_cos[bi])
-                        for sid in b.spans:
-                            si = ro.span_id_to_idx.get(sid)
-                            if si is not None and full_sp_mask[si] > 0:
-                                best_c = max(best_c, float(sp_cos[si]))
-                        if best_c >= min_cos:
-                            scored_small.append((best_c, bi))
-                    scored_small.sort(key=lambda x: -x[0])
-                    visible_sb_indices = [bi for _, bi in scored_small]
-                    seen_sp: set[int] = set()
-                    for bi in visible_sb_indices:
-                        for sid in store.blocks[bi].spans:
-                            si = ro.span_id_to_idx.get(sid)
-                            if si is not None and full_sp_mask[si] > 0 and si not in seen_sp:
-                                seen_sp.add(si)
-                                selected_span_indices.append(si)
-                    selected_span_indices.sort()
+                # Post-Null-Z event-window output projection (`as_of` / `occurred_before`):
+                # Null-Z whitening & causal/update graph traversal ALREADY executed on the full
+                # `known_at = now` store; project ONLY the target evidence output to `<= event_window_ep`.
+                if event_window_ep is not None:
+                    def _sb_in_event_window(bi_chk: int) -> bool:
+                        blk_chk = store.blocks[bi_chk]
+                        occ_chk = (
+                            _parse_iso_epoch(blk_chk.occurred_at_hint)
+                            if blk_chk.occurred_at_hint
+                            else None
+                        )
+                        sp_eps_chk = [
+                            ep_s
+                            for sid_s in blk_chk.spans
+                            if sid_s in store.span_by_id
+                            and (ep_s := _parse_iso_epoch(store.span_by_id[sid_s].timestamp))
+                            is not None
+                        ]
+                        if sp_eps_chk:
+                            eff_ep = (
+                                min(occ_chk, max(sp_eps_chk))
+                                if occ_chk is not None
+                                else max(sp_eps_chk)
+                            )
+                            return eff_ep <= event_window_ep + 1e-6
+                        b_ep_chk = (
+                            occ_chk if occ_chk is not None else _parse_iso_epoch(blk_chk.timestamp)
+                        )
+                        return b_ep_chk is None or b_ep_chk <= event_window_ep + 1e-6
 
-                if not is_abstract_only and n_active_full < 24 and len(ro.v_spans) == len(store.spans):
-                    all_active_bound = {
-                        si
-                        for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
-                        if full_sb_mask[bi] > 0
-                        for si in sidxs
+                    def _sp_in_event_window(si_chk: int) -> bool:
+                        sp_ep_chk = _parse_iso_epoch(store.spans[si_chk].timestamp)
+                        return sp_ep_chk is None or sp_ep_chk <= event_window_ep + 1e-6
+
+                    proj_sbs: set[int] = set()
+                    proj_raw_deref_sbs: set[int] = set()
+                    proj_spans: set[int] = {
+                        si for si in selected_span_indices if _sp_in_event_window(si)
                     }
-                    unbound_vis = [
-                        si
-                        for si in range(len(store.spans))
-                        if si not in all_active_bound and full_sp_mask[si] > 0
-                    ]
-                    if unbound_vis:
-                        min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
-                        q_vec_fb = self.encode_fn([query.strip()])[0]
-                        sp_cos_fb = (ro.v_spans @ q_vec_fb).astype(np.float32)
-                        bm_sp_fb = ro.bm_spans.score(query.strip())
-                        sel_set = set(selected_span_indices)
-                        for si in unbound_vis:
-                            if si not in sel_set and (
-                                float(sp_cos_fb[si]) >= min_cos or float(bm_sp_fb[si]) >= 0.8
-                            ):
-                                selected_span_indices.append(si)
-                                raw_fb_set.add(si)
-                                sel_set.add(si)
-                        selected_span_indices.sort()
-
-                # Post-Null-Z historical window projection (never alters Null-Z background statistics)
-                if as_of_ep is not None:
-                    projected_sbs: list[int] = []
-                    extra_sids: list[str] = []
-                    for bi in visible_sb_indices:
-                        if eff_sb_mask[bi] > 0 and eff_full_sb_vis[bi] > 0:
-                            if bi not in projected_sbs:
-                                projected_sbs.append(bi)
+                    visited_back: set[int] = set()
+                    back_queue: list[tuple[int, bool]] = []
+                    for bi_v in visible_sb_indices:
+                        is_hit_v = bi_v in raw_deref_sb_set
+                        if _sb_in_event_window(bi_v):
+                            proj_sbs.add(bi_v)
+                            if is_hit_v:
+                                proj_raw_deref_sbs.add(bi_v)
                         else:
-                            q_anc = list(store.blocks[bi].updates)
-                            seen_anc = {store.blocks[bi].global_id}
-                            while q_anc:
-                                aid = q_anc.pop(0)
-                                if aid in seen_anc:
-                                    continue
-                                seen_anc.add(aid)
-                                abi = ro.sb_id_to_idx.get(aid)
-                                if abi is None:
-                                    continue
-                                if eff_sb_mask[abi] > 0 and eff_full_sb_vis[abi] > 0:
-                                    if abi not in projected_sbs:
-                                        projected_sbs.append(abi)
-                                        extra_sids.extend(store.blocks[abi].spans)
-                                else:
-                                    q_anc.extend(store.blocks[abi].updates)
-                    visible_sb_indices = projected_sbs
-                    standing_woken_set = {bi for bi in standing_woken_set if eff_sb_mask[bi] > 0}
-                    for sid in extra_sids:
-                        si_anc = ro.span_id_to_idx.get(sid)
-                        if (
-                            si_anc is not None
-                            and eff_sp_mask[si_anc] > 0
-                            and si_anc not in selected_span_indices
-                        ):
-                            selected_span_indices.append(si_anc)
-                    selected_span_indices = sorted(
-                        si for si in selected_span_indices if eff_sp_mask[si] > 0
-                    )
-                    raw_fb_set = {si for si in raw_fb_set if eff_sp_mask[si] > 0}
-                    vis_gid_allow = {
-                        store.blocks[bi].global_id
-                        for bi in range(len(store.blocks))
-                        if eff_sb_mask[bi] > 0 and eff_full_sb_vis[bi] > 0
+                            back_queue.append((bi_v, is_hit_v))
+                    while back_queue:
+                        cur_b, cur_hit = back_queue.pop()
+                        if cur_b in visited_back:
+                            continue
+                        visited_back.add(cur_b)
+                        blk_cur = store.blocks[cur_b]
+                        for prev_gid in blk_cur.updates:
+                            prev_bi = ro.sb_id_to_idx.get(prev_gid)
+                            if (
+                                prev_bi is None
+                                or full_sb_mask[prev_bi] <= 0
+                                or store.blocks[prev_bi].lifecycle != "active"
+                            ):
+                                continue
+                            if _sb_in_event_window(prev_bi):
+                                proj_sbs.add(prev_bi)
+                                if cur_hit:
+                                    proj_raw_deref_sbs.add(prev_bi)
+                                    for si_p in ro.bound_sidxs_per_sb[prev_bi]:
+                                        if full_sp_mask[si_p] > 0 and _sp_in_event_window(si_p):
+                                            proj_spans.add(si_p)
+                            else:
+                                back_queue.append((prev_bi, cur_hit))
+                        for prev_gid in blk_cur.after:
+                            prev_bi = ro.sb_id_to_idx.get(prev_gid)
+                            if (
+                                prev_bi is None
+                                or full_sb_mask[prev_bi] <= 0
+                                or store.blocks[prev_bi].lifecycle != "active"
+                            ):
+                                continue
+                            if _sb_in_event_window(prev_bi):
+                                proj_sbs.add(prev_bi)
+                            else:
+                                back_queue.append((prev_bi, False))
+
+                    visible_sb_indices = sorted(proj_sbs)
+                    raw_deref_sb_set = proj_raw_deref_sbs
+                    selected_span_indices = sorted(proj_spans)
+                    hot_tail_set = {si for si in hot_tail_set if si in proj_spans}
+                    raw_fb_set = {si for si in raw_fb_set if si in proj_spans}
+                    standing_woken_set = {
+                        bi for bi in standing_woken_set if _sb_in_event_window(bi)
                     }
+                    vis_gids = {store.blocks[bi].global_id for bi in visible_sb_indices}
                     conflict_notes = {
-                        bi: [p for p in peers if p in vis_gid_allow]
+                        bi: [p for p in peers if p in vis_gids]
                         for bi, peers in conflict_notes.items()
-                        if eff_sb_mask[bi] > 0
+                        if bi in proj_sbs
                     }
+                    conflict_notes = {bi: peers for bi, peers in conflict_notes.items() if peers}
                     res = dict(res)
                     res["conflict_pairs"] = [
                         (a, b)
                         for a, b in res.get("conflict_pairs", ())
-                        if a in vis_gid_allow and b in vis_gid_allow
+                        if a in vis_gids and b in vis_gids
                     ]
+
+            eff_standing_vis = eff_full_sb_vis
+            if event_window_ep is not None:
+                eff_standing_vis = eff_full_sb_vis.copy()
+                for bi_st, blk_st in enumerate(store.blocks):
+                    sp_eps_st = [
+                        ep_s
+                        for sid_s in blk_st.spans
+                        if sid_s in store.span_by_id
+                        and (ep_s := _parse_iso_epoch(store.span_by_id[sid_s].timestamp))
+                        is not None
+                    ]
+                    if sp_eps_st and max(sp_eps_st) > event_window_ep + 1e-6:
+                        eff_standing_vis[bi_st] = 0.0
+                    elif not sp_eps_st:
+                        b_ep_st = _parse_iso_epoch(blk_st.timestamp)
+                        if b_ep_st is not None and b_ep_st > event_window_ep + 1e-6:
+                            eff_standing_vis[bi_st] = 0.0
+
+            if self.decision_filter is not None:
+                df_cfg_pre = getattr(self.decision_filter, "config", None)
+                eff_dec_mode_pre = req_decision_mode or (
+                    getattr(df_cfg_pre, "mode", "always") if df_cfg_pre is not None else "always"
+                )
+            else:
+                eff_dec_mode_pre = "off"
+            eff_allow_tier_c = allow_tier_c_standing or (
+                eff_dec_mode_pre != "off" and n_active_vis < 8
+            )
 
             standing_blocks = self._collect_standing_blocks_locked(
                 eff_sb_mask=eff_sb_mask,
-                full_sb_vis=eff_full_sb_vis,
+                full_sb_vis=eff_standing_vis,
                 eff_sp_mask=eff_sp_mask,
                 max_chars=standing_max_chars,
                 include_raw_quotes=include_spans,
                 standing_woken_set=standing_woken_set,
                 z_scores=z_scores,
+                allow_tier_c_standing=eff_allow_tier_c,
             )
             forget_tombstones = (
                 self._collect_forget_tombstones_locked(
                     query=query,
-                    as_of_ep=as_of_ep,
+                    as_of_ep=event_window_ep,
                     scope_index=scope_index,
                     req_scope=req_scope,
                 )
@@ -3113,6 +3242,8 @@ class TrueSpanV41Service:
                     "occurred_at_hint": b.occurred_at_hint,
                     "facets": list(b.facets),
                     "spans": list(b.spans),
+                    "raw_deref": bi in raw_deref_sb_set,
+                    "context_only": bi not in raw_deref_sb_set,
                     "updates": list(b.updates),
                     "updated_by": list(b.updated_by),
                     "after": list(b.after),
@@ -3129,9 +3260,13 @@ class TrueSpanV41Service:
             spans_out: list[dict[str, Any]] = []
             if include_spans:
                 noop_sids_out = getattr(store, "noop_span_ids", set())
-                redact_span_text = build_colocated_span_redactor(store)
+                suppressed_sids, redact_span_text = build_forget_safe_span_accessor(
+                    store, build_colocated_span_redactor(store)
+                )
                 for si in selected_span_indices:
                     sp = store.spans[si]
+                    if sp.span_id in suppressed_sids:
+                        continue
                     sp_entry: dict[str, Any] = {
                         "span_id": sp.span_id,
                         "msg_id": sp.msg_id,
@@ -3145,6 +3280,7 @@ class TrueSpanV41Service:
                         "source_kind": sp.source_kind,
                         "full_text": redact_span_text(sp),
                         "raw_fallback": si in raw_fb_set,
+                        "hot_tail": si in hot_tail_set,
                     }
                     sp_assets = _visible_asset_dicts_for_span(sp.span_id)
                     if sp_assets:
@@ -3184,7 +3320,7 @@ class TrueSpanV41Service:
         if (
             self.decision_filter is not None
             and not has_time_window
-            and (summaries or standing_blocks or macro_overview is not None)
+            and (summaries or spans_out or standing_blocks or macro_overview is not None)
         ):
             dec_res = self.decision_filter.filter_readout(
                 query=query.strip(),
@@ -3219,103 +3355,114 @@ class TrueSpanV41Service:
                 }
                 top_asset_refs = [ad for ad in top_asset_refs if ad["span_id"] in kept_sids]
 
+        # Local deterministic Null-Z abstention when zero summaries, zero spans/hot-tail,
+        # zero woken standing memories, and zero macro overview matched the query.
+        if self.decision_filter is not None:
+            df_cfg = getattr(self.decision_filter, "config", None)
+            eff_dec_mode = req_decision_mode or (
+                getattr(df_cfg, "mode", "always") if df_cfg is not None else "always"
+            )
+        else:
+            eff_dec_mode = "off"
+        if (
+            not abstained
+            and not has_time_window
+            and bool(query.strip())
+            and not summaries
+            and not spans_out
+            and not standing_woken_set
+            and macro_overview is None
+            and (eff_dec_mode == "off" or not standing_blocks)
+        ):
+            abstained = True
+            standing_blocks = []
+            top_asset_refs = []
+
+        hot_tail_spans_out = (
+            [sp_d for sp_d in spans_out if sp_d.get("hot_tail")]
+            if (include_spans and not abstained)
+            else []
+        )
+
+        d4_top_k = (
+            int(payload["d4_top_k"]) if payload.get("d4_top_k") is not None else None
+        )
+        d4_ctx = render_evidence_for_llm(
+            {
+                "abstained": abstained,
+                "forget_tombstones": forget_tombstones,
+                "standing_blocks": standing_blocks,
+                "summaries": summaries,
+                "spans": spans_out if include_spans else [],
+                "hot_tail_spans": hot_tail_spans_out if include_spans else [],
+                "conflict_pairs": conflict_pairs,
+            },
+            query=query.strip(),
+            top_k=d4_top_k,
+        )
+
+        summary_by_gid = {str(s["global_id"]): s for s in summaries}
+        standing_by_gid = {str(sb_st["global_id"]): sb_st for sb_st in standing_blocks}
         data_items: list[dict[str, Any]] = []
-        if not abstained:
-            for sb_st in standing_blocks:
-                quote_suffix = ""
-                if sb_st.get("spans"):
-                    quotes = " | ".join(
-                        f"{qsp['speaker']}: {qsp['full_text']}" for qsp in sb_st["spans"]
-                    )
-                    quote_suffix = f" ({quotes})"
-                data_items.append(
-                    {
-                        "id": f"standing:{sb_st['global_id']}",
-                        "text": f"[STANDING] {sb_st['text']}{quote_suffix}",
-                        "timestamp": sb_st["timestamp"],
-                        "metadata": {
-                            "kind": "standing",
-                            "global_id": sb_st["global_id"],
-                            "session_id": sb_st["session_id"],
-                            "facets": sb_st["facets"],
-                            "pinned_standing": True,
-                        },
-                    }
-                )
-        for ft in forget_tombstones:
-            data_items.append(
-                {
-                    "id": f"forget:{ft['global_id']}",
-                    "text": ft["text"],
-                    "timestamp": ft["timestamp"],
-                    "metadata": {
-                        "kind": "forget_tombstone",
-                        "global_id": ft["global_id"],
-                        "target_ids": ft["target_ids"],
-                    },
-                }
-            )
+        macro_inserted = False
+        macro_item: dict[str, Any] | None = None
         if not abstained and macro_overview is not None and macro_overview.get("rendered_text"):
-            data_items.append(
-                {
-                    "id": "macro:overview",
-                    "text": macro_overview["rendered_text"],
-                    "timestamp": "",
-                    "metadata": {
-                        "kind": "macro_overview",
-                        "tree_count": len(macro_overview.get("trees") or ()),
-                        "stretch_count": len(macro_overview.get("stretches") or ()),
-                        "timeline_count": len(macro_overview.get("timeline") or ()),
-                    },
-                }
-            )
-        for s in summaries:
-            cf_tag = (
-                f" [CONFLICT_WITH: {', '.join(s['conflict_with'])}]"
-                if s["conflict_with"]
-                else ""
-            )
-            meta_d: dict[str, Any] = {
-                "kind": "summary",
-                "global_id": s["global_id"],
-                "session_id": s["session_id"],
-                "facets": s["facets"],
-                "updates": s.get("updates", []),
-                "updated_by": s.get("updated_by", []),
-                "after": s.get("after", []),
-                "continued_by": s.get("continued_by", []),
-                "conflict_with": s["conflict_with"],
-                "z_score": s["z_score"],
+            macro_txt = str(macro_overview["rendered_text"])
+            macro_item = {
+                "id": "macro:overview",
+                "text": macro_txt,
+                "content": macro_txt,
+                "timestamp": "",
+                "metadata": {
+                    "kind": "macro_overview",
+                    "tree_count": len(macro_overview.get("trees") or ()),
+                    "stretch_count": len(macro_overview.get("stretches") or ()),
+                    "timeline_count": len(macro_overview.get("timeline") or ()),
+                },
             }
-            if s.get("occurred_at_hint"):
-                meta_d["occurred_at_hint"] = s["occurred_at_hint"]
-            if "decision_prob" in s:
-                meta_d["decision_prob"] = s["decision_prob"]
+
+        for it in d4_ctx.items:
+            meta_d: dict[str, Any] = dict(it.metadata)
+            kind = str(meta_d.get("kind") or "")
+            if macro_item is not None and not macro_inserted and kind in ("summary", "hot_tail_span"):
+                data_items.append(macro_item)
+                macro_inserted = True
+            if it.span_ids:
+                meta_d["span_ids"] = list(it.span_ids)
+            if kind == "standing":
+                meta_d["pinned_standing"] = True
+                st_orig = standing_by_gid.get(str(meta_d.get("global_id") or ""))
+                if st_orig is not None and "session_id" in st_orig:
+                    meta_d.setdefault("session_id", st_orig["session_id"])
+            elif kind == "summary":
+                s_orig = summary_by_gid.get(str(meta_d.get("global_id") or ""))
+                if s_orig is not None:
+                    if s_orig.get("occurred_at_hint"):
+                        meta_d["occurred_at_hint"] = s_orig["occurred_at_hint"]
+                    if "decision_prob" in s_orig:
+                        meta_d["decision_prob"] = s_orig["decision_prob"]
+            elif kind == "hot_tail_span":
+                meta_d["hot_tail"] = True
             data_items.append(
                 {
-                    "id": f"sb:{s['global_id']}",
-                    "text": f"{s['text']}{cf_tag}",
-                    "timestamp": s["timestamp"],
+                    "id": it.item_id,
+                    "text": it.text,
+                    "content": it.text,
+                    "timestamp": it.timestamp,
                     "metadata": meta_d,
                 }
             )
-        if include_spans:
-            for sp_d in spans_out:
-                data_items.append(
-                    {
-                        "id": f"span:{sp_d['span_id']}",
-                        "text": f"{sp_d['speaker']}: {sp_d['full_text']}",
-                        "timestamp": sp_d["timestamp"],
-                        "metadata": {
-                            "kind": "span",
-                            "span_id": sp_d["span_id"],
-                            "session_id": sp_d["session_id"],
-                            "role": sp_d["role"],
-                            "source_kind": sp_d["source_kind"],
-                            "raw_fallback": sp_d["raw_fallback"],
-                        },
-                    }
-                )
+        if macro_item is not None and not macro_inserted:
+            data_items.append(macro_item)
+
+        rendered_sections = dict(d4_ctx.sections)
+        rendered_context = d4_ctx.text
+        if macro_item is not None:
+            macro_sec = f"[MACRO_OVERVIEW]\n{macro_item['text']}"
+            rendered_sections["MACRO_OVERVIEW"] = macro_sec
+            rendered_context = (
+                f"{macro_sec}\n\n{rendered_context}" if rendered_context else macro_sec
+            )
 
         result: dict[str, Any] = {
             "engine_mode": "truespan_v41",
@@ -3326,9 +3473,12 @@ class TrueSpanV41Service:
             "include_spans": include_spans,
             "summaries": summaries,
             "spans": spans_out,
+            "hot_tail_spans": hot_tail_spans_out,
             "standing_blocks": standing_blocks,
             "forget_tombstones": forget_tombstones,
             "conflict_pairs": conflict_pairs,
+            "rendered_context": rendered_context,
+            "rendered_sections": rendered_sections,
             "data": data_items,
         }
         if top_asset_refs:
@@ -3342,6 +3492,7 @@ class TrueSpanV41Service:
         if is_abstract_only:
             projected = project_search_abstract_only(result)
             projected["abstained"] = abstained
+            projected["hot_tail_spans"] = []
             if decision_meta is not None:
                 projected["decision_filter"] = decision_meta
             return projected

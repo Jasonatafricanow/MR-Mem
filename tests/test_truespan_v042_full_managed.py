@@ -854,7 +854,10 @@ def test_passive_search_zero_sidecar_load_unless_explicit_overview(tmp_path: Pat
 
         # Default passive search MUST NOT instantiate or invoke D5/D6 sidecar
         res_passive = svc.search(
-            {"user_id": "u1", "query": "按时间顺序总结一下这两天运维做了哪些事情"}
+            {
+                "user_id": "u1",
+                "query": "按时间顺序总结一下这两天网关证书轮换与读写分离配置做了哪些事情",
+            }
         )
         assert svc._sidecar is None
         assert "macro_overview" not in res_passive
@@ -864,7 +867,7 @@ def test_passive_search_zero_sidecar_load_unless_explicit_overview(tmp_path: Pat
         res_opt_in = svc.search(
             {
                 "user_id": "u1",
-                "query": "按时间顺序总结一下这两天运维做了哪些事情",
+                "query": "按时间顺序总结一下这两天网关证书轮换与读写分离配置做了哪些事情",
                 "overview_mode": "always",
             }
         )

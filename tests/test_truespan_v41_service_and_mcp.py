@@ -113,7 +113,9 @@ def test_container_entrypoint_loads_truespan_v41_env_before_api_key_checks(tmp_p
 
 def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("MR_MEM_TRUESPAN_ADD_FALLBACK_MODE", "deterministic")
     db_path = tmp_path / "sidecar_v41.sqlite"
     cfg = RuntimeConfig(
         data_dir=tmp_path / "data",

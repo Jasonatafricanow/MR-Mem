@@ -20,8 +20,8 @@ from typing import Any
 
 from mr_mem_aml.truespan.context_renderer import (
     BENCHMARK_STRUCTURED_OPTIONS,
-    D4RenderOptions,
     NATIVE_UNBOUNDED_OPTIONS,
+    D4RenderOptions,
     render_evidence_for_llm,
 )
 
@@ -69,7 +69,7 @@ class _StubReadoutBundle:
 
 
 def test_section_order_chronological_nesting_and_zero_updated_by_pollution() -> None:
-    """Selected SBs sort chronologically (T1 -> T2) with nested dated raw spans and zero [UPDATED_BY:] text."""
+    """Selected SBs sort chronologically (T1 -> T2) with nested spans and zero [UPDATED_BY:]."""
     search_payload: dict[str, Any] = {
         "engine_mode": "truespan_v41",
         "abstained": False,
@@ -99,7 +99,10 @@ def test_section_order_chronological_nesting_and_zero_updated_by_pollution() -> 
                 "session_id": "s2",
                 "timestamp": "2026-09-05T15:30:00Z",
                 "occurred_at_hint": "2026-09-05",
-                "text": "[2026-09-05T15:30:00Z | occurred: 2026-09-05] 用户根据压测瓶颈上调网关连接池上限 [confirmed; after]",
+                "text": (
+                    "[2026-09-05T15:30:00Z | occurred: 2026-09-05] "
+                    "用户根据压测瓶颈上调网关连接池上限 [confirmed; after]"
+                ),
                 "spans": ["M8.1", "M8.2"],
                 "updates": ["N2"],
                 "updated_by": [],
@@ -110,7 +113,10 @@ def test_section_order_chronological_nesting_and_zero_updated_by_pollution() -> 
                 "session_id": "s1",
                 "timestamp": "2026-09-02T10:00:00Z",
                 "occurred_at_hint": "2026-09-02",
-                "text": "用户初始设定网关连接池上限 (已被 N5 更新) [UPDATED_BY: N5] (later settled, see N5)",
+                "text": (
+                    "用户初始设定网关连接池上限 (已被 N5 更新) "
+                    "[UPDATED_BY: N5] (later settled, see N5)"
+                ),
                 "spans": ["M2.1"],
                 "updates": [],
                 "updated_by": ["N5"],
@@ -211,7 +217,7 @@ def test_section_order_chronological_nesting_and_zero_updated_by_pollution() -> 
 
 
 def test_native_unbounded_1_to_1_dereference_has_zero_magic_caps() -> None:
-    """Native & benchmark profiles impose zero 1,800c / [:12] / cap=3 truncation on multi-span or long SBs."""
+    """Native & benchmark profiles impose zero 1,800c / [:12] / cap=3 truncation on long SBs."""
     assert NATIVE_UNBOUNDED_OPTIONS.host_max_item_chars is None
     assert NATIVE_UNBOUNDED_OPTIONS.host_max_total_chars is None
     assert BENCHMARK_STRUCTURED_OPTIONS.host_max_item_chars is None
@@ -258,12 +264,20 @@ def test_native_unbounded_1_to_1_dereference_has_zero_magic_caps() -> None:
 
 
 def test_conflict_peers_forget_abstention_standing_non_eviction_and_raw_of_sb_hits() -> None:
-    """Conflict peers pull together chronologically without verbose editorial stamps; context_only emits 1-line SB; abstained=True emits only [FORGET]."""
+    """Conflict peers sort chronologically without editorial stamps; context_only is 1-line."""
     payload = {
         "abstained": False,
         "standing_blocks": [
-            {"global_id": "N1", "text": "常驻规则一：保持简洁", "timestamp": "2026-08-01T00:00:00Z"},
-            {"global_id": "N2", "text": "常驻规则二：标注来源", "timestamp": "2026-08-01T00:00:00Z"},
+            {
+                "global_id": "N1",
+                "text": "常驻规则一：保持简洁",
+                "timestamp": "2026-08-01T00:00:00Z",
+            },
+            {
+                "global_id": "N2",
+                "text": "常驻规则二：标注来源",
+                "timestamp": "2026-08-01T00:00:00Z",
+            },
         ],
         "summaries": [
             {
@@ -287,7 +301,8 @@ def test_conflict_peers_forget_abstention_standing_non_eviction_and_raw_of_sb_hi
                 "text": "前序背景讨论：梳理高可用演练范围",
                 "timestamp": "2026-08-04T09:00:00Z",
                 "spans": ["M6.1"],
-                "context_only": True,  # raw_of_sb="hits": context-walked neighbor carries 1-line SB only
+                # raw_of_sb="hits": context-walked neighbor carries 1-line SB only
+                "context_only": True,
                 "z_score": 7.4,
             },
             {
@@ -421,15 +436,57 @@ def test_structured_bundle_and_explicit_host_guard_option() -> None:
 
 
 def test_quantitative_structural_improvement_vs_t0_detached_dump() -> None:
-    """Quantify structural D4 gains over T0's z-scrambled summary-top / detached-span-bottom dump."""
+    """Quantify structural D4 gains over T0's scrambled summary-top / detached-span-bottom dump."""
     # 6 chronological events retrieved in scrambled z_score order with updates
     events = [
-        ("N1", "2026-07-01T09:00:00Z", 4.1, "立项确定存储引擎选型", "M1.1", "选定 SQLite WAL，批量刷盘间隔 200ms。"),
-        ("N2", "2026-07-03T11:00:00Z", 8.9, "调整刷盘参数并记录压测吞吐", "M2.1", "把刷盘间隔改成 50ms，TPS 升至 4200，提交 7f3a91c。"),
-        ("N3", "2026-07-05T14:00:00Z", 3.8, "补充冷备快照压缩算法设置", "M3.1", "快照改用 zstd level=3，单包体积降至 18MB。"),
-        ("N4", "2026-07-08T16:30:00Z", 9.4, "修复高并发连接泄漏缺陷", "M4.1", "定位 pool.py L142 未释放游标，补丁 9e0d2b4 清零泄漏。"),
-        ("N5", "2026-07-10T10:15:00Z", 6.2, "上线双机热备心跳探针", "M5.1", "探针间隔定为 5s，连续 3 次超时触发告警。"),
-        ("N6", "2026-07-12T18:00:00Z", 7.7, "确认最终生产连接数配额", "M6.1", "最终锁定 max_conns=256，内存水位稳定在 61.5%。"),
+        (
+            "N1",
+            "2026-07-01T09:00:00Z",
+            4.1,
+            "立项确定存储引擎选型",
+            "M1.1",
+            "选定 SQLite WAL，批量刷盘间隔 200ms。",
+        ),
+        (
+            "N2",
+            "2026-07-03T11:00:00Z",
+            8.9,
+            "调整刷盘参数并记录压测吞吐",
+            "M2.1",
+            "把刷盘间隔改成 50ms，TPS 升至 4200，提交 7f3a91c。",
+        ),
+        (
+            "N3",
+            "2026-07-05T14:00:00Z",
+            3.8,
+            "补充冷备快照压缩算法设置",
+            "M3.1",
+            "快照改用 zstd level=3，单包体积降至 18MB。",
+        ),
+        (
+            "N4",
+            "2026-07-08T16:30:00Z",
+            9.4,
+            "修复高并发连接泄漏缺陷",
+            "M4.1",
+            "定位 pool.py L142 未释放游标，补丁 9e0d2b4 清零泄漏。",
+        ),
+        (
+            "N5",
+            "2026-07-10T10:15:00Z",
+            6.2,
+            "上线双机热备心跳探针",
+            "M5.1",
+            "探针间隔定为 5s，连续 3 次超时触发告警。",
+        ),
+        (
+            "N6",
+            "2026-07-12T18:00:00Z",
+            7.7,
+            "确认最终生产连接数配额",
+            "M6.1",
+            "最终锁定 max_conns=256，内存水位稳定在 61.5%。",
+        ),
     ]
     # Simulate z-descending order + T0 [UPDATED_BY:] pollution + detached spans
     z_sorted = sorted(events, key=lambda e: e[2], reverse=True)
@@ -456,7 +513,7 @@ def test_quantitative_structural_improvement_vs_t0_detached_dump() -> None:
         ],
     }
 
-    # T0 flat `data` representation: all summaries first (in input order), all spans detached at bottom
+    # T0 flat `data`: all summaries first (input order), all spans detached at bottom
     t0_lines = [f"sb:{s['global_id']} {s['text']}" for s in payload["summaries"]] + [
         f"span:{sp['span_id']} {sp['full_text']}" for sp in payload["spans"]
     ]
@@ -465,13 +522,13 @@ def test_quantitative_structural_improvement_vs_t0_detached_dump() -> None:
         sb_idx = next(i for i, ln in enumerate(t0_lines) if f"sb:{gid}" in ln)
         sp_idx = next(i for i, ln in enumerate(t0_lines) if f"span:{sid}" in ln)
         t0_intervening.append(sp_idx - sb_idx - 1)
-    assert min(t0_intervening) >= 5  # T0 always separates summary from its raw span by >= 5 unrelated lines!
+    assert min(t0_intervening) >= 5
 
     # D4 rendered representation
     d4 = render_evidence_for_llm(payload)
     d4_lines = [ln for ln in d4.sections["HISTORY"].splitlines() if ln.strip() != "[HISTORY]"]
 
-    # Every SB summary at line 2*k is IMMEDIATELY followed by its bound span at line 2*k + 1 (distance == 0)
+    # Every SB summary at line 2*k is IMMEDIATELY followed by its bound span (distance == 0)
     d4_intervening = []
     observed_gids = []
     for gid, _, _, _, sid, _ in events:

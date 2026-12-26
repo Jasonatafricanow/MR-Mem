@@ -823,6 +823,7 @@ def test_zero_self_pollution_relevance_gate_abstract_only_and_exhale_settlement(
         encode_fn=lambda texts: local_ngram_encode(texts, dim=256),
         encoder_id="test-ngram-256",
         vector_dim=256,
+        add_fallback_mode="deterministic",
     )
 
     seed_turns = [

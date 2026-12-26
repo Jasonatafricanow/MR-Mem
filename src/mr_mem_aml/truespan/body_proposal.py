@@ -1056,9 +1056,11 @@ def _resolve_proposal_wire(
         updates_list = list(item.updates)
         contradicts_list = list(item.contradicts)
         forgets_list = list(item.forgets)
+        extend_target_id: str | None = None
 
         if item.action == "extend":
             target_tid = (item.target_id or item.id or "").strip().upper()
+            extend_target_id = target_tid
             if not _GLOBAL_SB_ID_RE.match(target_tid):
                 _fail(
                     "invalid_extend_target",
@@ -1152,6 +1154,7 @@ def _resolve_proposal_wire(
         block_specs.append(
             {
                 "id": bid,
+                "extend_target_id": extend_target_id,
                 "action": item.action,
                 "spans": sids,
                 "text": item.text,
@@ -1353,7 +1356,7 @@ def admit_or_fallback(
     if existing_blocks_by_id:
         ext_col_errs: list[str] = []
         for blk in block_specs:
-            bid = str(blk["id"])
+            bid = str(blk.get("extend_target_id") or blk["id"])
             if not bid.startswith("N") or bid not in existing_blocks_by_id:
                 continue
             existing = existing_blocks_by_id[bid]
@@ -1413,8 +1416,20 @@ def admit_or_fallback(
 
     # Tier 2: Auto-Repair zero-LLM path — ONLY when ALL violations are repairable code-fence/whitespace lint errors.
     if strict_errors and all(_is_repairable_numeric_lint_error(e) for e in strict_errors):
+        extend_target_by_bid = {
+            str(blk["id"]).upper(): str(blk["extend_target_id"]).upper()
+            for blk in block_specs
+            if blk.get("extend_target_id")
+        }
         repaired_ids = tuple(
-            dict.fromkeys(e.split(" ", 1)[0].strip().upper() for e in strict_errors if e.strip())
+            dict.fromkeys(
+                extend_target_by_bid.get(
+                    e.split(" ", 1)[0].strip().upper(),
+                    e.split(" ", 1)[0].strip().upper(),
+                )
+                for e in strict_errors
+                if e.strip()
+            )
         )
         try:
             repaired_sbs, _ = parse_and_lock_window(
