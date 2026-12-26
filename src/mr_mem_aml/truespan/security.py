@@ -41,26 +41,6 @@ VALID_CAPABILITIES = frozenset(
         "memory.sleep",
         "memory.purge",
         "admin",
-        "consensus.read",
-        "consensus.observe",
-        "consensus.resolve",
-        "consensus.admin",
-    }
-)
-CONSENSUS_CAPABILITIES = frozenset(
-    {
-        "consensus.read",
-        "consensus.observe",
-        "consensus.resolve",
-        "consensus.admin",
-    }
-)
-VALID_CONSENSUS_CHANNELS = frozenset(
-    {
-        "owner_explicit",
-        "tool_verified",
-        "sleep_curated",
-        "agent_observed",
     }
 )
 VALID_READ_TIERS = frozenset({"full", "abstract_only"})
@@ -546,11 +526,9 @@ class Principal:
     allowed_scopes: tuple[str, ...]
     capabilities: frozenset[str]
     read_tier: str = "full"  # "full" | "abstract_only"
-    allowed_consensus_pools: tuple[str, ...] = ()
-    consensus_channel: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        return {
             "principal_id": self.principal_id,
             "kind": self.kind,
             "user_ids": list(self.user_ids),
@@ -558,202 +536,6 @@ class Principal:
             "capabilities": self.capabilities,
             "read_tier": self.read_tier,
         }
-        if self.allowed_consensus_pools:
-            out["allowed_consensus_pools"] = list(self.allowed_consensus_pools)
-        if self.consensus_channel:
-            out["consensus_channel"] = self.consensus_channel
-        return out
-
-
-class AuthorizationResult(tuple):
-    """2-tuple ``(allowed, reason)`` also carrying resolved ``effective_scope``.
-
-    Subclasses ``tuple`` of length 2 so callers unpacking
-    ``allowed, reason = policy.authorize(...)`` remain backward-compatible.
-    """
-
-    effective_scope: str | None
-
-    def __new__(
-        cls,
-        allowed: bool,
-        reason: str | None,
-        *,
-        effective_scope: str | None = None,
-    ) -> AuthorizationResult:
-        obj = super().__new__(cls, (bool(allowed), reason))
-        obj.effective_scope = effective_scope
-        return obj
-
-    @property
-    def allowed(self) -> bool:
-        return bool(self[0])
-
-    @property
-    def reason(self) -> str | None:
-        return self[1]
-
-
-def extract_explicit_user_id(payload: Mapping[str, Any] | None) -> str | None:
-    """Return explicitly supplied ``user_id`` or ``tenant_id`` (or ``None`` if omitted)."""
-    if not isinstance(payload, Mapping):
-        return None
-    raw_u = payload.get("user_id")
-    raw_t = payload.get("tenant_id")
-    if raw_u is not None and not isinstance(raw_u, str):
-        raise InvalidRequest("user_id must be a string")
-    if raw_t is not None and not isinstance(raw_t, str):
-        raise InvalidRequest("tenant_id must be a string")
-    u = raw_u.strip() if isinstance(raw_u, str) else ""
-    t = raw_t.strip() if isinstance(raw_t, str) else ""
-    if u and t and u != t:
-        raise InvalidRequest("conflicting user_id and tenant_id in request")
-    return u or t or None
-
-
-def should_enforce_shared_user_filter(
-    tenant_isolation: str,
-    explicit_user_id: str | None,
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-) -> bool:
-    """Return True when shared-mode operations must isolate spans/blocks by ``user_id``."""
-    if tenant_isolation != "shared":
-        return False
-    if not explicit_user_id or not explicit_user_id.strip():
-        return False
-    if not scope_index:
-        return False
-    return any(
-        isinstance(meta, Mapping) and bool(str(meta.get("u") or "").strip())
-        for meta in scope_index.values()
-    )
-
-
-def span_matches_tenant_and_scope(
-    span_id: str,
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-    *,
-    user_id: str | None = None,
-    scope: str | None = None,
-    enforce_user: bool = False,
-) -> bool:
-    """Fail-closed ownership & scope predicate for a single span ID."""
-    if not enforce_user and scope is None:
-        return True
-    if scope_index is None:
-        return False
-    meta = scope_index.get(span_id)
-    if not isinstance(meta, Mapping):
-        return False
-    if enforce_user:
-        owner = str(meta.get("u") or "").strip()
-        if not user_id or owner != user_id.strip():
-            return False
-    if scope is not None:
-        rec_scope = str(meta.get("sc") or "").strip()
-        if not match_scope(rec_scope, (scope,)):
-            return False
-    return True
-
-
-def block_matches_tenant_and_scope(
-    block: Any,
-    scope_index: Mapping[str, Mapping[str, Any]] | None,
-    *,
-    user_id: str | None = None,
-    scope: str | None = None,
-    enforce_user: bool = False,
-) -> bool:
-    """Fail-closed ownership & scope predicate for a SummaryBlock (all spans must match)."""
-    if not enforce_user and scope is None:
-        return True
-    spans = getattr(block, "spans", None)
-    if not spans:
-        return False
-    return all(
-        span_matches_tenant_and_scope(
-            sid,
-            scope_index,
-            user_id=user_id,
-            scope=scope,
-            enforce_user=enforce_user,
-        )
-        for sid in spans
-    )
-
-
-def _parse_single_scoped_token(meta: Any) -> dict[str, Any]:
-    if not isinstance(meta, dict):
-        raise ValueError("scoped token entry must be an object")
-    principal_id = meta.get("principal_id")
-    if not isinstance(principal_id, str) or not principal_id.strip():
-        raise ValueError("scoped token entry requires nonempty string principal_id")
-
-    raw_cp = meta.get("allowed_consensus_pools")
-    if raw_cp is None:
-        allowed_consensus_pools: list[str] = []
-    elif isinstance(raw_cp, list) and all(isinstance(p, str) and p.strip() for p in raw_cp):
-        allowed_consensus_pools = [p.strip() for p in raw_cp]
-    else:
-        raise ValueError(
-            "scoped token entry allowed_consensus_pools must be a list of nonempty strings"
-        )
-
-    raw_ch = meta.get("consensus_channel")
-    if raw_ch is None:
-        consensus_channel: str | None = None
-    elif isinstance(raw_ch, str) and raw_ch.strip() in VALID_CONSENSUS_CHANNELS:
-        consensus_channel = raw_ch.strip()
-    else:
-        raise ValueError(
-            f"scoped token entry consensus_channel must be one of {sorted(VALID_CONSENSUS_CHANNELS)}"
-        )
-
-    caps = meta.get("capabilities")
-    if not isinstance(caps, list) or not caps or not all(
-        isinstance(c, str) and c in VALID_CAPABILITIES for c in caps
-    ):
-        raise ValueError(
-            f"scoped token entry requires nonempty capabilities subset of {sorted(VALID_CAPABILITIES)}"
-        )
-    caps_set = frozenset(caps)
-
-    user_ids = meta.get("user_ids")
-    is_c_only = bool(allowed_consensus_pools) and caps_set.issubset(CONSENSUS_CAPABILITIES)
-    if (user_ids is None or user_ids == []) and is_c_only:
-        clean_user_ids: list[str] = []
-    elif isinstance(user_ids, list) and user_ids and all(
-        isinstance(u, str) and u.strip() for u in user_ids
-    ):
-        clean_user_ids = [u.strip() for u in user_ids]
-    else:
-        raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
-
-    raw_scopes = meta.get("allowed_scopes")
-    if raw_scopes is None:
-        allowed_scopes = ["*"]
-    elif isinstance(raw_scopes, list) and raw_scopes and all(
-        isinstance(s, str) and s.strip() for s in raw_scopes
-    ):
-        allowed_scopes = [s.strip() for s in raw_scopes]
-    else:
-        raise ValueError(
-            "scoped token entry allowed_scopes must be a nonempty list of nonempty strings"
-        )
-
-    read_tier = meta.get("read_tier", "full")
-    if not isinstance(read_tier, str) or read_tier.strip() not in VALID_READ_TIERS:
-        raise ValueError(f"scoped token entry read_tier must be one of {sorted(VALID_READ_TIERS)}")
-
-    return {
-        "principal_id": principal_id.strip(),
-        "user_ids": clean_user_ids,
-        "allowed_scopes": allowed_scopes,
-        "capabilities": caps_set,
-        "read_tier": read_tier.strip(),
-        "allowed_consensus_pools": allowed_consensus_pools,
-        "consensus_channel": consensus_channel,
-    }
 
 
 def parse_scoped_tokens(raw: str) -> dict[str, dict[str, Any]]:
@@ -768,7 +550,57 @@ def parse_scoped_tokens(raw: str) -> dict[str, dict[str, Any]]:
     for tok_key, meta in data.items():
         if not isinstance(tok_key, str) or not tok_key.strip():
             raise ValueError("scoped token keys must be nonempty strings")
-        parsed[tok_key.strip()] = _parse_single_scoped_token(meta)
+        if not isinstance(meta, dict):
+            raise ValueError("scoped token entry must be an object")
+        principal_id = meta.get("principal_id")
+        if not isinstance(principal_id, str) or not principal_id.strip():
+            raise ValueError("scoped token entry requires nonempty string principal_id")
+        user_ids = meta.get("user_ids")
+        if (
+            not isinstance(user_ids, list)
+            or not user_ids
+            or not all(isinstance(u, str) and u.strip() for u in user_ids)
+        ):
+            raise ValueError("scoped token entry requires nonempty list of nonempty user_ids")
+
+        raw_scopes = meta.get("allowed_scopes")
+        if raw_scopes is None:
+            allowed_scopes = ["*"]
+        else:
+            if (
+                not isinstance(raw_scopes, list)
+                or not raw_scopes
+                or not all(isinstance(s, str) and s.strip() for s in raw_scopes)
+            ):
+                raise ValueError(
+                    "scoped token entry allowed_scopes must be a nonempty list of nonempty strings"
+                )
+            allowed_scopes = [s.strip() for s in raw_scopes]
+
+        caps = meta.get("capabilities")
+        if (
+            not isinstance(caps, list)
+            or not caps
+            or not all(isinstance(c, str) and c in VALID_CAPABILITIES for c in caps)
+        ):
+            raise ValueError(
+                f"scoped token entry requires nonempty capabilities subset of "
+                f"{sorted(VALID_CAPABILITIES)}"
+            )
+
+        read_tier = meta.get("read_tier", "full")
+        if not isinstance(read_tier, str) or read_tier.strip() not in VALID_READ_TIERS:
+            raise ValueError(
+                f"scoped token entry read_tier must be one of {sorted(VALID_READ_TIERS)}"
+            )
+
+        parsed[tok_key.strip()] = {
+            "principal_id": principal_id.strip(),
+            "user_ids": [u.strip() for u in user_ids],
+            "allowed_scopes": allowed_scopes,
+            "capabilities": frozenset(caps),
+            "read_tier": read_tier.strip(),
+        }
     return parsed
 
 
@@ -821,16 +653,6 @@ class PrincipalAuthPolicy:
                     ),
                     "capabilities": frozenset(entry["capabilities"]),
                     "read_tier": str(entry.get("read_tier", "full")).strip(),
-                    "allowed_consensus_pools": tuple(
-                        str(p).strip()
-                        for p in entry.get("allowed_consensus_pools", ())
-                        if str(p).strip()
-                    ),
-                    "consensus_channel": (
-                        str(entry["consensus_channel"]).strip()
-                        if entry.get("consensus_channel")
-                        else None
-                    ),
                 }
         self.auth_enabled = (
             self.auth_token is not None
@@ -899,8 +721,6 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=VALID_CAPABILITIES,
                 read_tier="full",
-                allowed_consensus_pools=("*",),
-                consensus_channel="owner_explicit",
             )
         if not presented or not presented.strip():
             return None
@@ -913,23 +733,12 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=VALID_CAPABILITIES,
                 read_tier="full",
-                allowed_consensus_pools=("*",),
-                consensus_channel="owner_explicit",
             )
         if self.auth_token is not None and hmac.compare_digest(cand, self.auth_token):
             caps = (
-                frozenset(
-                    {
-                        "memory.read",
-                        "memory.write",
-                        "memory.sleep",
-                        "consensus.read",
-                        "consensus.observe",
-                        "consensus.resolve",
-                    }
-                )
+                frozenset({"memory.read", "memory.write", "memory.sleep"})
                 if self.admin_token is not None
-                else (VALID_CAPABILITIES - frozenset({"consensus.admin"}))
+                else VALID_CAPABILITIES
             )
             return Principal(
                 principal_id="global",
@@ -938,8 +747,6 @@ class PrincipalAuthPolicy:
                 allowed_scopes=("*",),
                 capabilities=caps,
                 read_tier="full",
-                allowed_consensus_pools=("*",),
-                consensus_channel="agent_observed",
             )
         if self.scoped_tokens:
             matched: dict[str, Any] | None = None
@@ -954,8 +761,6 @@ class PrincipalAuthPolicy:
                     allowed_scopes=matched["allowed_scopes"],
                     capabilities=matched["capabilities"],
                     read_tier=matched["read_tier"],
-                    allowed_consensus_pools=matched["allowed_consensus_pools"],
-                    consensus_channel=matched["consensus_channel"],
                 )
         return None
 
@@ -966,10 +771,8 @@ class PrincipalAuthPolicy:
         route: str,
         target_user_id: str | None = None,
         target_scope: str | None = None,
-        target_pool_id: str | None = None,
-        target_pool_ids: Sequence[str] | None = None,
-    ) -> AuthorizationResult:
-        """Verify capability x user_id x scope for a route and return effective_scope."""
+    ) -> tuple[bool, str | None]:
+        """Verify capability x user_id x scope for a route."""
         # Resolve effective scope: explicit scope wins; if omitted and user_id uses
         # legacy `namespace:name` syntax, treat that as scope candidate when needed.
         eff_scope: str | None = (
@@ -987,14 +790,12 @@ class PrincipalAuthPolicy:
 
         if route == "/admin/flush":
             if "admin" not in principal.capabilities:
-                return AuthorizationResult(
-                    False, "forbidden: admin capability required", effective_scope=eff_scope
-                )
-            return AuthorizationResult(True, None, effective_scope=eff_scope)
+                return False, "forbidden: admin capability required"
+            return True, None
 
         if route in ("/admin/purge", "/v1/memory/purge"):
             if "admin" in principal.capabilities:
-                return AuthorizationResult(True, None, effective_scope=eff_scope)
+                return True, None
             user_ok = (
                 isinstance(target_user_id, str)
                 and bool(target_user_id.strip())
@@ -1002,38 +803,26 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if "memory.purge" in principal.capabilities and user_ok and scope_ok:
-                return AuthorizationResult(True, None, effective_scope=eff_scope)
-            return AuthorizationResult(
-                False, "forbidden: purge capability or scope denied", effective_scope=eff_scope
-            )
+                return True, None
+            return False, "forbidden: purge capability or scope denied"
 
         if route in (
-            "/v1/memory/inspirations/reserve", "/v1/memory/inspirations/consume",
-            "/v1/memory/inspirations/release", "/v1/memory/inspirations/dismiss",
-            "/v1/memory/inspirations/reopen", "/v1/memory/derivations/retract",
-            "/v1/memory/derivations/reopen", "/v1/memory/cognition/commit",
+            "/v1/memory/inspirations/reserve",
+            "/v1/memory/inspirations/consume",
+            "/v1/memory/inspirations/release",
+            "/v1/memory/inspirations/dismiss",
         ):
             if principal.read_tier == "abstract_only":
-                return AuthorizationResult(
-                    False,
-                    "forbidden: abstract_only read_tier cannot access inspirations",
-                    effective_scope=eff_scope,
-                )
+                return False, "forbidden: abstract_only read_tier cannot access inspirations"
             req_cap = (
                 "memory.write"
-                if route in (
-                    "/v1/memory/inspirations/dismiss", "/v1/memory/inspirations/reopen",
-                    "/v1/memory/derivations/retract", "/v1/memory/derivations/reopen",
-                    "/v1/memory/cognition/commit",
-                )
+                if route == "/v1/memory/inspirations/dismiss"
                 else "memory.read"
             )
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
                 if req_cap not in principal.capabilities:
-                    return AuthorizationResult(
-                        False, "forbidden: scope or capability denied", effective_scope=eff_scope
-                    )
-                return AuthorizationResult(True, None, effective_scope=eff_scope)
+                    return False, "forbidden: scope or capability denied"
+                return True, None
             cap_ok = req_cap in principal.capabilities
             user_ok = (
                 isinstance(target_user_id, str)
@@ -1042,10 +831,8 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if not (cap_ok and user_ok and scope_ok):
-                return AuthorizationResult(
-                    False, "forbidden: scope or capability denied", effective_scope=eff_scope
-                )
-            return AuthorizationResult(True, None, effective_scope=eff_scope)
+                return False, "forbidden: scope or capability denied"
+            return True, None
 
         if route in (
             "/add",
@@ -1057,14 +844,24 @@ class PrincipalAuthPolicy:
             "/v1/memory/search",
             "/v1/memory/session_search",
             "/v1/memory/export_timeline",
-            "/v1/memory/tree", "/v1/memory/cognition/history",
-            "/v1/memory/sleep", "/v1/memory/sleep/prepare", "/v1/memory/sleep/commit",
-            "/v1/export/memories", "/v1/export/segments", "/v1/export/evidence",
+            "/v1/memory/sleep",
+            "/v1/memory/sleep/prepare",
+            "/v1/memory/sleep/commit",
+            "/v1/export/memories",
+            "/v1/export/segments",
+            "/v1/export/evidence",
         ):
             if route in ("/add", "/v1/memory/add"):
                 cap_ok = "memory.write" in principal.capabilities
-            elif route in ("/v1/memory/sleep", "/v1/memory/sleep/prepare", "/v1/memory/sleep/commit"):
-                cap_ok = "memory.sleep" in principal.capabilities or "admin" in principal.capabilities
+            elif route in (
+                "/v1/memory/sleep",
+                "/v1/memory/sleep/prepare",
+                "/v1/memory/sleep/commit",
+            ):
+                cap_ok = (
+                    "memory.sleep" in principal.capabilities
+                    or "admin" in principal.capabilities
+                )
             elif route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
                 cap_ok = (
                     "memory.sleep" in principal.capabilities
@@ -1072,9 +869,14 @@ class PrincipalAuthPolicy:
                     or "admin" in principal.capabilities
                 )
             elif route in (
-                "/v1/memory/search", "/v1/memory/session_search", "/v1/memory/export_timeline",
-                "/v1/memory/tree", "/v1/memory/cognition/history", "/search", "/discover",
-                "/v1/export/memories", "/v1/export/segments", "/v1/export/evidence",
+                "/v1/memory/search",
+                "/v1/memory/session_search",
+                "/v1/memory/export_timeline",
+                "/search",
+                "/discover",
+                "/v1/export/memories",
+                "/v1/export/segments",
+                "/v1/export/evidence",
             ):
                 cap_ok = "memory.read" in principal.capabilities
             else:
@@ -1082,10 +884,8 @@ class PrincipalAuthPolicy:
 
             if principal.kind != "scoped" and "*" in principal.user_ids and "*" in principal.allowed_scopes:
                 if not cap_ok:
-                    return AuthorizationResult(
-                        False, "forbidden: scope or capability denied", effective_scope=eff_scope
-                    )
-                return AuthorizationResult(True, None, effective_scope=eff_scope)
+                    return False, "forbidden: scope or capability denied"
+                return True, None
 
             user_ok = (
                 isinstance(target_user_id, str)
@@ -1094,219 +894,15 @@ class PrincipalAuthPolicy:
             )
             scope_ok = match_scope(eff_scope, principal.allowed_scopes)
             if not (cap_ok and user_ok and scope_ok):
-                return AuthorizationResult(
-                    False, "forbidden: scope or capability denied", effective_scope=eff_scope
-                )
-            if route == "/v1/memory/search" and target_pool_ids and principal.kind == "scoped":
-                is_c_adm = "consensus.admin" in principal.capabilities
-                if not (is_c_adm or "consensus.read" in principal.capabilities):
-                    return AuthorizationResult(
-                        False, "forbidden: consensus.read capability denied", effective_scope=eff_scope
-                    )
-                for pid in target_pool_ids:
-                    if isinstance(pid, str) and pid.strip():
-                        if not match_scope(pid.strip(), principal.allowed_consensus_pools):
-                            return AuthorizationResult(
-                                False, "forbidden: consensus pool denied", effective_scope=eff_scope
-                            )
-            return AuthorizationResult(True, None, effective_scope=eff_scope)
+                return False, "forbidden: scope or capability denied"
+            return True, None
 
-        if route in (
-            "/v1/consensus/observe",
-            "/v1/consensus/resolve",
-            "/v1/consensus/alias",
-            "/v1/consensus/view",
-        ):
-            is_c_admin = principal.kind in ("none", "admin") or (
-                "consensus.admin" in principal.capabilities
-            )
-            if route == "/v1/consensus/view":
-                cap_ok = is_c_admin or ("consensus.read" in principal.capabilities)
-            elif route == "/v1/consensus/observe":
-                cap_ok = is_c_admin or ("consensus.observe" in principal.capabilities)
-            elif route == "/v1/consensus/resolve":
-                cap_ok = is_c_admin or ("consensus.resolve" in principal.capabilities)
-            else:
-                cap_ok = is_c_admin
-            if not cap_ok:
-                return AuthorizationResult(
-                    False, "forbidden: consensus capability denied", effective_scope=eff_scope
-                )
-            if principal.kind != "scoped":
-                return AuthorizationResult(True, None, effective_scope=eff_scope)
-
-            pools_to_check: list[str] = []
-            if isinstance(target_pool_id, str) and target_pool_id.strip():
-                pools_to_check.append(target_pool_id.strip())
-            if target_pool_ids:
-                for p in target_pool_ids:
-                    if isinstance(p, str) and p.strip() and p.strip() not in pools_to_check:
-                        pools_to_check.append(p.strip())
-            if not pools_to_check:
-                return AuthorizationResult(
-                    False, "forbidden: consensus pool_id required", effective_scope=eff_scope
-                )
-            for pid in pools_to_check:
-                if not match_scope(pid, principal.allowed_consensus_pools):
-                    return AuthorizationResult(
-                        False, "forbidden: consensus pool denied", effective_scope=eff_scope
-                    )
-            return AuthorizationResult(True, None, effective_scope=eff_scope)
-
-        return AuthorizationResult(
-            False, "forbidden: unauthorized route", effective_scope=eff_scope
-        )
+        return True, None
 
 
 # ---------------------------------------------------------------------------
 # 5. Public-domain zero-raw-span abstract-only projection
 # ---------------------------------------------------------------------------
-
-_URI_OR_ABS_PATH_RE = re.compile(
-    r"(?:https?|file|workdesk|ssh|s3)://[^\s\"'<>）)】\]]+"
-    r"|[A-Za-z]:\\[^\s\"'<>）)】\]]+"
-    r"|(?<![A-Za-z0-9_])/(?:[A-Za-z0-9_.-]+/){2,}[A-Za-z0-9_.-]+",
-    re.IGNORECASE,
-)
-
-
-def scrub_abstract_only_text(text: str) -> str:
-    """Scrub secrets, high-sensitivity PII, and URIs/absolute paths for abstract_only outputs."""
-    if not text:
-        return text
-    out = redact_secrets(text)
-    out = redact_pii_text(out)
-    return _URI_OR_ABS_PATH_RE.sub("[REDACTED_URI]", out)
-
-
-_LEGACY_RAW_ITEM_PREFIXES = ("raw:", "msg:", "span:", "evidence:")
-_LEGACY_SEGMENT_RAW_KEYS = frozenset(
-    {"raw_text", "raw_snippets", "spans", "messages", "full_text", "snippet", "source_refs"}
-)
-
-
-def project_legacy_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Enforce zero-raw-span + secret/PII/URI redaction on legacy ``POST /search`` responses."""
-    out = dict(result)
-    clean_data: list[dict[str, Any]] = []
-    for item in result.get("data") or ():
-        if not isinstance(item, Mapping):
-            continue
-        item_id = str(item.get("id") or "")
-        if item_id.startswith(_LEGACY_RAW_ITEM_PREFIXES):
-            continue
-        clean_item = dict(item)
-        if isinstance(clean_item.get("content"), str):
-            clean_item["content"] = scrub_abstract_only_text(clean_item["content"])
-        if isinstance(clean_item.get("text"), str):
-            clean_item["text"] = scrub_abstract_only_text(clean_item["text"])
-        for raw_key in ("spans", "source_refs", "raw_quotes", "own_spans"):
-            if raw_key in clean_item:
-                clean_item[raw_key] = {} if raw_key == "own_spans" else []
-        clean_data.append(clean_item)
-    out["data"] = clean_data
-    out["read_tier"] = "abstract_only"
-    return out
-
-
-def _scrub_discover_card_abstract_only(card: Mapping[str, Any]) -> dict[str, Any]:
-    clean = dict(card)
-    for text_key in (
-        "content",
-        "matter",
-        "logic",
-        "stretch_summary",
-        "holder",
-        "stance",
-        "text",
-        "summary",
-    ):
-        if isinstance(clean.get(text_key), str):
-            clean[text_key] = scrub_abstract_only_text(clean[text_key])
-    if "source_refs" in clean:
-        clean["source_refs"] = []
-    if "own_spans" in clean:
-        clean["own_spans"] = {}
-    if "spans" in clean:
-        clean["spans"] = []
-    return clean
-
-
-def project_legacy_discover_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Enforce zero-raw-span + secret/PII/URI redaction on legacy ``POST /discover`` responses."""
-    out = dict(result)
-    clean_data: list[dict[str, Any]] = []
-    for item in result.get("data") or ():
-        if not isinstance(item, Mapping):
-            continue
-        clean_item = _scrub_discover_card_abstract_only(item)
-        if isinstance(item.get("left"), Mapping):
-            clean_item["left"] = _scrub_discover_card_abstract_only(item["left"])
-        if isinstance(item.get("right"), Mapping):
-            clean_item["right"] = _scrub_discover_card_abstract_only(item["right"])
-        clean_data.append(clean_item)
-    out["data"] = clean_data
-    out["read_tier"] = "abstract_only"
-    return out
-
-
-def project_legacy_export_memories_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Redact content/attributes/segments and strip raw source_refs on ``/v1/export/memories``."""
-    out = dict(result)
-    clean_data: list[dict[str, Any]] = []
-    for item in result.get("data") or ():
-        if not isinstance(item, Mapping):
-            continue
-        clean_item = dict(item)
-        if isinstance(clean_item.get("content"), str):
-            clean_item["content"] = scrub_abstract_only_text(clean_item["content"])
-        raw_attrs = clean_item.get("attributes")
-        if isinstance(raw_attrs, Mapping):
-            clean_attrs: dict[str, Any] = {}
-            for k, v in raw_attrs.items():
-                if k in ("pointers", "spans", "raw_text", "raw_spans", "source_refs"):
-                    continue
-                clean_attrs[k] = scrub_abstract_only_text(v) if isinstance(v, str) else v
-            clean_item["attributes"] = clean_attrs
-        clean_item["source_refs"] = []
-        raw_segs = clean_item.get("segments")
-        if isinstance(raw_segs, list):
-            clean_segs: list[dict[str, Any]] = []
-            for seg in raw_segs:
-                if not isinstance(seg, Mapping):
-                    continue
-                sc = dict(seg)
-                if isinstance(sc.get("summary"), str):
-                    sc["summary"] = scrub_abstract_only_text(sc["summary"])
-                clean_segs.append(sc)
-            clean_item["segments"] = clean_segs
-        clean_data.append(clean_item)
-    out["data"] = clean_data
-    out["read_tier"] = "abstract_only"
-    return out
-
-
-def project_legacy_export_segments_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Project compiled segment summaries under ``abstract_only``; 403 if raw snippets appear."""
-    out = dict(result)
-    clean_data: list[dict[str, Any]] = []
-    for item in result.get("data") or ():
-        if not isinstance(item, Mapping):
-            continue
-        for rk in _LEGACY_SEGMENT_RAW_KEYS:
-            if rk in item and item[rk]:
-                raise ForbiddenRequest(
-                    "forbidden: abstract_only read_tier cannot export raw segment snippets"
-                )
-        clean_item = dict(item)
-        if isinstance(clean_item.get("summary"), str):
-            clean_item["summary"] = scrub_abstract_only_text(clean_item["summary"])
-        if isinstance(clean_item.get("text"), str):
-            clean_item["text"] = scrub_abstract_only_text(clean_item["text"])
-        clean_data.append(clean_item)
-    out["data"] = clean_data
-    out["read_tier"] = "abstract_only"
-    return out
 
 
 def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:
@@ -1325,55 +921,6 @@ def _project_asset_refs_abstract_only(raw_refs: Any) -> list[dict[str, Any]]:
             seen.add(key)
             out.append({"sha256": sha, "mime_type": mime})
     return out
-
-
-def _project_guardrails_abstract_only(raw_gr: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """Scrub secrets, PII, and internal path segments from search guardrails in abstract_only."""
-    def _mod(v: Any) -> str:
-        s = scrub_abstract_only_text(str(v or ""))
-        return "[REDACTED_MODULE]" if ("/" in s or "\\" in s) else s
-
-    sops = [
-        {
-            **dict(s), "stable_key": _mod(s.get("stable_key")), "module_glob": _mod(s.get("module_glob")),
-            "trigger_condition": scrub_abstract_only_text(str(s.get("trigger_condition") or "")),
-            "anti_pattern": scrub_abstract_only_text(str(s.get("anti_pattern") or "")),
-            "required_guard": scrub_abstract_only_text(str(s.get("required_guard") or "")),
-        }
-        for s in (raw_gr.get("sops") or ()) if isinstance(s, Mapping)
-    ]
-    scars = [
-        {
-            **dict(sc), "rupture_summary": scrub_abstract_only_text(str(sc.get("rupture_summary") or "")),
-            "guard_summary": scrub_abstract_only_text(str(sc.get("guard_summary") or "")),
-        }
-        for sc in (raw_gr.get("scars") or ()) if isinstance(sc, Mapping)
-    ]
-    return {"sops": sops, "scars": scars}
-
-
-def _scrub_consensus_view_for_abstract_only(raw_cv: Mapping[str, Any]) -> dict[str, Any]:
-    clean_cv = dict(raw_cv)
-    for key in ("steady", "active_bounded"):
-        clean_items: list[dict[str, Any]] = []
-        for item in raw_cv.get(key) or ():
-            if not isinstance(item, Mapping):
-                continue
-            cc = dict(item)
-            for tk in ("summary", "subject_label", "scope_constraint"):
-                if isinstance(cc.get(tk), str):
-                    cc[tk] = scrub_abstract_only_text(cc[tk])
-            cc.pop("traces", None)
-            clean_items.append(cc)
-        clean_cv[key] = clean_items
-    return clean_cv
-
-
-def _apply_abstract_only_overlays(result: Mapping[str, Any], out: dict[str, Any]) -> None:
-    if isinstance(result.get("guardrails"), Mapping):
-        out["guardrails"] = _project_guardrails_abstract_only(result["guardrails"])
-    if isinstance(result.get("consensus_view"), Mapping):
-        out["consensus_view"] = _scrub_consensus_view_for_abstract_only(result["consensus_view"])
 
 
 def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1501,25 +1048,41 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(ml, Mapping)
         ]
         clean_trees = [
-            {**dict(tr), "label": redact_pii_text(redact_secrets(str(tr.get("label") or "")))}
-            for tr in (raw_macro.get("trees") or ()) if isinstance(tr, Mapping)
+            {
+                **dict(tr),
+                "label": redact_pii_text(redact_secrets(str(tr.get("label") or ""))),
+            }
+            for tr in (raw_macro.get("trees") or ())
+            if isinstance(tr, Mapping)
         ]
         clean_stretches = [
-            {**dict(sr), "summary": redact_pii_text(redact_secrets(str(sr.get("summary") or "")))}
-            for sr in (raw_macro.get("stretches") or ()) if isinstance(sr, Mapping)
+            {
+                **dict(sr),
+                "summary": redact_pii_text(redact_secrets(str(sr.get("summary") or ""))),
+            }
+            for sr in (raw_macro.get("stretches") or ())
+            if isinstance(sr, Mapping)
         ]
         out["macro_overview"] = {
-            "trees": clean_trees, "stretches": clean_stretches,
-            "timeline": clean_timeline, "rendered_text": clean_rendered,
+            "trees": clean_trees,
+            "stretches": clean_stretches,
+            "timeline": clean_timeline,
+            "rendered_text": clean_rendered,
         }
         if clean_rendered:
-            clean_data.append({
-                "id": "macro:overview", "text": clean_rendered, "timestamp": "",
-                "metadata": {
-                    "kind": "macro_overview", "tree_count": len(clean_trees),
-                    "stretch_count": len(clean_stretches), "timeline_count": len(clean_timeline),
-                },
-            })
+            clean_data.append(
+                {
+                    "id": "macro:overview",
+                    "text": clean_rendered,
+                    "timestamp": "",
+                    "metadata": {
+                        "kind": "macro_overview",
+                        "tree_count": len(clean_trees),
+                        "stretch_count": len(clean_stretches),
+                        "timeline_count": len(clean_timeline),
+                    },
+                }
+            )
 
     out["summaries"] = clean_summaries
     out["spans"] = []
@@ -1544,9 +1107,10 @@ def project_search_abstract_only(result: Mapping[str, Any]) -> dict[str, Any]:
         "inspiration_piggyback",
         "inspiration_candidates",
         "inspiration_materials",
+        "rendered_context",
+        "rendered_sections",
     ):
         out.pop(_ctx_key, None)
-    _apply_abstract_only_overlays(result, out)
     return out
 
 
@@ -1570,12 +1134,10 @@ VALID_EVENT_TYPES = frozenset(
         "export_segments",
         "export_evidence",
         "export_timeline",
-        "tree_mount",
         "inspiration_reserve",
         "inspiration_consume",
         "inspiration_release",
-        "inspiration_dismiss", "inspiration_reopen", "derivation_retract", "derivation_reopen", "cognition_history", "cognition_commit",
-        "consensus_observe", "consensus_resolve", "consensus_alias", "consensus_view",
+        "inspiration_dismiss",
     }
 )
 GENESIS_HASH = "0" * 64

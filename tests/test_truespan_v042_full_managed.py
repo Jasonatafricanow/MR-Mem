@@ -281,7 +281,7 @@ def test_on_demand_forget_tombstone_zero_raw_leak_and_no_pink_elephant(tmp_path:
                 "forgets": ["N1"],
             },
             {
-                "text": "用户讨论今天中午在杭州吃手工面",
+                "text": "用户讨论今天中午在杭州吃招牌面",
                 "facets": ["饮食"],
             },
         ]
@@ -341,7 +341,7 @@ def test_on_demand_forget_tombstone_zero_raw_leak_and_no_pink_elephant(tmp_path:
             "messages": [
                 {
                     "role": "user",
-                    "content": "今天中午在杭州吃了一碗手工面。",
+                    "content": "今天中午在杭州吃了一碗招牌面。",
                     "timestamp": "2026-12-10T12:00:00Z",
                 },
                 {
@@ -495,9 +495,19 @@ def test_time_window_replay_include_spans_and_macro_overview_routing(tmp_path: P
             }
         )
 
-    # 4. Macro overview auto-routing on global chronological summary query
-    res_macro = svc.search(
+    # 4. Passive search defaults to overview_mode="off" (0 synchronous D5/D6 hooks);
+    #    explicit overview_mode="auto" activates macro overview routing.
+    res_passive = svc.search(
         {"user_id": "u1", "query": "按时间顺序总结一下今天发生的所有事情"}
+    )
+    assert "macro_overview" not in res_passive
+
+    res_macro = svc.search(
+        {
+            "user_id": "u1",
+            "query": "按时间顺序总结一下今天发生的所有事情",
+            "overview_mode": "auto",
+        }
     )
     assert res_macro["retrieval_mode"] == "macro_overview"
     assert res_macro["abstained"] is False
@@ -682,7 +692,11 @@ def test_v042_audit_fixes_continuity_abstain_standing_and_include_noop(tmp_path:
 
         # (2b) Even WITH global scope words, Decisions 1 abstention MUST NOT be overridden
         res_fake2 = svc.search(
-            {"user_id": "u1", "query": "按时间顺序总结全部考直升机驾照的事"}
+            {
+                "user_id": "u1",
+                "query": "按时间顺序总结全部考直升机驾照的事",
+                "overview_mode": "auto",
+            }
         )
         assert res_fake2["abstained"] is True
         assert "macro_overview" not in res_fake2
@@ -801,3 +815,150 @@ def test_offline_reembed_vectors_zero_llm_and_invariants_zero(tmp_path: Path) ->
         assert svc2.runtime.readout().v_sbs.shape[1] == 256
     finally:
         svc2.close()
+
+
+def test_passive_search_zero_sidecar_load_unless_explicit_overview(tmp_path: Path) -> None:
+    """Default passive /v1/memory/search executes 0 D5/D6 sidecar hooks even on macro phrasing."""
+    compiler = _make_scripted_compiler(
+        [
+            {"text": "周二上午完成网关证书轮换与压测验收", "facets": ["运维"]},
+            {"text": "周三下午上线读写分离配置并校验延迟指标", "facets": ["运维"], "after": ["N1"]},
+        ]
+    )
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "passive_no_sidecar.sqlite",
+        compile_profile="work",
+        encode_fn=local_ngram_encode,
+        encoder_id="test-ngram",
+        vector_dim=512,
+        compile_fn=compiler,
+        compiler_model="mock",
+    )
+    try:
+        for idx, (ts, text) in enumerate(
+            (
+                ("2026-12-10T09:00:00Z", "周二上午完成网关证书轮换与压测验收。"),
+                ("2026-12-11T15:00:00Z", "周三下午上线读写分离配置并校验延迟指标。"),
+            ),
+            start=1,
+        ):
+            svc.add(
+                {
+                    "request_id": f"ps-{idx}",
+                    "user_id": "u1",
+                    "session_id": f"s-{idx}",
+                    "messages": [{"role": "user", "content": text, "timestamp": ts}],
+                }
+            )
+        assert svc._sidecar is None
+
+        # Default passive search MUST NOT instantiate or invoke D5/D6 sidecar
+        res_passive = svc.search(
+            {
+                "user_id": "u1",
+                "query": "按时间顺序总结一下这两天网关证书轮换与读写分离配置做了哪些事情",
+            }
+        )
+        assert svc._sidecar is None
+        assert "macro_overview" not in res_passive
+        assert len(res_passive["summaries"]) >= 1
+
+        # Explicit overview_mode="always" opts into D5 macro overview lazily
+        res_opt_in = svc.search(
+            {
+                "user_id": "u1",
+                "query": "按时间顺序总结一下这两天网关证书轮换与读写分离配置做了哪些事情",
+                "overview_mode": "always",
+            }
+        )
+        assert svc._sidecar is not None
+        assert "macro_overview" in res_opt_in
+    finally:
+        svc.close()
+
+
+def test_as_of_and_occurred_before_preserve_full_null_z_background_without_pre_masking(
+    tmp_path: Path,
+) -> None:
+    """retrieve_pure_mechanism runs at full known_at=now store (0 pre-Null-Z as_of lobotomy),
+    while as_of / occurred_before project strictly post-Null-Z onto returned evidence."""
+    compiler = _make_scripted_compiler(
+        [
+            {"text": "主数据库读写端口定为 5432 并启用连接池", "facets": ["数据库"]},
+            {
+                "text": "主数据库读写端口从 5432 切换为 6432 PgBouncer 端口",
+                "facets": ["数据库"],
+                "updates": ["N1"],
+            },
+        ]
+    )
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "post_null_z_asof.sqlite",
+        compile_profile="work",
+        encode_fn=local_ngram_encode,
+        encoder_id="test-ngram",
+        vector_dim=512,
+        compile_fn=compiler,
+        compiler_model="mock",
+    )
+    try:
+        svc.add(
+            {
+                "request_id": "az-1",
+                "user_id": "u1",
+                "session_id": "s1",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "主数据库读写端口定为 5432 并启用连接池。",
+                        "timestamp": "2026-12-01T10:00:00Z",
+                    }
+                ],
+            }
+        )
+        svc.add(
+            {
+                "request_id": "az-2",
+                "user_id": "u1",
+                "session_id": "s2",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "主数据库读写端口从 5432 切换为 6432 PgBouncer 端口。",
+                        "timestamp": "2026-12-10T10:00:00Z",
+                    }
+                ],
+            }
+        )
+
+        ro = svc.runtime.readout()
+        orig_retrieve = ro.retrieve_pure_mechanism
+        observed_masks: list[tuple[Any, Any]] = []
+
+        def _spy_retrieve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            observed_masks.append(
+                (kwargs.get("active_sb_mask"), kwargs.get("visible_span_mask"))
+            )
+            return orig_retrieve(*args, **kwargs)
+
+        ro.retrieve_pure_mechanism = _spy_retrieve  # type: ignore[method-assign]
+
+        # Historical query before the Dec 10 update:
+        # 1) Null-Z runs against full store (single-tenant => both masks None, 0 corpus lobotomy)
+        # 2) Post-Null-Z projection restores ancestor N1 (5432) and hides future N2 (6432)
+        res_hist = svc.search(
+            {
+                "user_id": "u1",
+                "query": "主数据库读写端口是多少",
+                "occurred_before": "2026-12-05T00:00:00Z",
+            }
+        )
+        assert len(observed_masks) == 1
+        assert observed_masks[0] == (None, None)
+        summary_texts = " ".join(s["text"] for s in res_hist["summaries"])
+        span_texts = " ".join(sp["full_text"] for sp in res_hist["spans"])
+        assert "5432" in summary_texts
+        assert "6432" not in summary_texts
+        assert "6432" not in span_texts
+    finally:
+        svc.close()

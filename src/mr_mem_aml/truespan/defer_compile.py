@@ -24,22 +24,21 @@ with `defer_compile=True`) by splitting ingestion into two safe, idempotent stag
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import json
 import logging
 import queue
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from dataclasses import replace as dc_replace
+from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 
 from mr_mem.contracts.compile_profile import CompileProfile, parse_compile_profile
-from mr_mem_aml.truespan._utils import sha256_text as _sha256_text
-from mr_mem_aml.truespan._utils import utc_now_iso as _utc_now_iso
 from mr_mem_aml.truespan.contract import CompiledSB, build_window_prompt
 from mr_mem_aml.truespan.engine import SpanAssetRef, TrueSpanReadout, normalize_span_asset
 from mr_mem_aml.truespan.security import (
@@ -53,6 +52,14 @@ from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 log = logging.getLogger(__name__)
 
 PENDING_DEFERRED_META_KEY = "deferred_compile_pending_json"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def parse_defer_compile_flag(payload: Mapping[str, Any], explicit_flag: bool = False) -> bool:
@@ -99,18 +106,22 @@ class DeferredCompileJob:
     contradicts: tuple[str, ...] = ()
     occurred_at_hint: str | None = None
     enqueued_at: str = ""
-    epistemic_hint: dict[str, Any] = field(default_factory=dict)
-    provenance_hint: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "window_id": self.window_id, "window_sha256": self.window_sha256,
-            "user_id": self.user_id, "session_id": self.session_id, "scope": self.scope,
-            "compile_profile": self.compile_profile, "engine_profile": self.engine_profile,
-            "eff_domain": self.eff_domain, "span_ids": list(self.span_ids),
-            "facets": list(self.facets), "contradicts": list(self.contradicts),
-            "occurred_at_hint": self.occurred_at_hint, "enqueued_at": self.enqueued_at,
-            "epistemic_hint": dict(self.epistemic_hint), "provenance_hint": dict(self.provenance_hint),
+            "window_id": self.window_id,
+            "window_sha256": self.window_sha256,
+            "user_id": self.user_id,
+            "session_id": self.session_id,
+            "scope": self.scope,
+            "compile_profile": self.compile_profile,
+            "engine_profile": self.engine_profile,
+            "eff_domain": self.eff_domain,
+            "span_ids": list(self.span_ids),
+            "facets": list(self.facets),
+            "contradicts": list(self.contradicts),
+            "occurred_at_hint": self.occurred_at_hint,
+            "enqueued_at": self.enqueued_at,
         }
 
     @classmethod
@@ -143,8 +154,6 @@ class DeferredCompileJob:
             ),
             occurred_at_hint=occ,
             enqueued_at=str(raw.get("enqueued_at") or ""),
-            epistemic_hint=dict(raw["epistemic_hint"]) if isinstance(raw.get("epistemic_hint"), Mapping) else {},
-            provenance_hint=dict(raw["provenance_hint"]) if isinstance(raw.get("provenance_hint"), Mapping) else {},
         )
 
 
@@ -313,7 +322,6 @@ def _build_deferred_window_prep_locked(
     rolled_lines: list[str] = []
     rolled_ids: set[str] = set()
     pending_spans: list[Span] = []
-    _, _, allowed_prep = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
     for sess_id in sessions_in_batch:
         f_ln, f_id, r_ln, r_id = service.runtime._partition_frontier_blocks(sess_id)
         frontier_lines.extend(f_ln)
@@ -323,9 +331,6 @@ def _build_deferred_window_prep_locked(
         for psp in service.runtime._pending_frontier_spans(sess_id):
             if psp.span_id not in target_sid_set:
                 pending_spans.append(psp)
-    if allowed_prep is not None:
-        frontier_ids &= allowed_prep
-        rolled_ids &= allowed_prep
 
     if not need_llm_prompt:
         return target_spans, None, sorted(frontier_ids), sessions_in_batch
@@ -363,8 +368,7 @@ def _build_deferred_window_prep_locked(
         "rolled_over_ids": rolled_ids,
         "woken_ids": combined_woken_ids,
         "all_visible_prior_ids": {
-            b.global_id for b in store.blocks
-            if b.lifecycle == "active" and (allowed_prep is None or b.global_id in allowed_prep)
+            b.global_id for b in store.blocks if b.lifecycle == "active"
         },
         "reference_timestamp": ref_ts,
         "prompt": prompt,
@@ -447,21 +451,37 @@ def compile_deferred_job(
             if not target_spans:
                 _remove_pending_job(service.repo, job.window_sha256)
                 return {"status": "noop_no_pending_spans", "touched_ids": [], "compiler_llm_calls": 0}
-            _, _, allowed_job_ids = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
-            safe_contradicts = [c for c in job.contradicts if allowed_job_ids is None or c in allowed_job_ids]
 
             if chosen_llm_fn is None:
-                if allow_deterministic_fallback:
-                    resolved = parse_compile_profile(job.compile_profile, default=CompileProfile.COMPANION)
+                if (
+                    allow_deterministic_fallback
+                    and getattr(service, "add_fallback_mode", "pending") == "deterministic"
+                ):
+                    resolved = parse_compile_profile(
+                        job.compile_profile, default=CompileProfile.COMPANION
+                    )
                     compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
-                        target_spans, session_id=job.session_id, resolved_profile=resolved,
-                        frontier_ids=frontier_ids, contradicts=safe_contradicts,
-                        occurred_at_hint=job.occurred_at_hint, facets=list(job.facets),
+                        target_spans,
+                        session_id=job.session_id,
+                        resolved_profile=resolved,
+                        frontier_ids=(),
+                        contradicts=list(job.contradicts),
+                        occurred_at_hint=job.occurred_at_hint,
+                        facets=list(job.facets),
                     )
                     compiler_used = "deterministic"
                 else:
+                    # Never fabricate fake 220c [deterministic] SBs into semantic_blocks when no LLM compiler
+                    # is available; leave raw spans intact in pending_span_ids until a real compiler runs.
+                    service.runtime.record_pending_spans(target_spans)
+                    service.repo.save_runtime_state(
+                        service.runtime,
+                        sync_store=False,
+                        touched_sessions=sessions_in_batch,
+                    )
                     return {"status": "pending_batch", "touched_ids": [], "compiler_llm_calls": 0}
 
+        compile_meta: dict[str, Any] = {}
         if chosen_llm_fn is not None:
             assert online_prep is not None
             try:
@@ -472,24 +492,60 @@ def compile_deferred_job(
                         engine_profile=job.engine_profile,
                         eff_domain=job.eff_domain,
                         compiler_fn=chosen_llm_fn,
+                        out_meta=compile_meta,
                     )
                 )
-            except Exception as exc:  # noqa: BLE001 — fail-soft during sleep/batch drain
+            except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
                 if compiler_used != "sleep_llm" or not allow_deterministic_fallback:
                     raise
-                log.warning(
-                    "deferred compile sleep_llm failed; falling back to deterministic: %s",
-                    sanitize_log_text(str(exc), limit=200),
-                )
-                resolved = parse_compile_profile(
-                    job.compile_profile, default=CompileProfile.COMPANION
-                )
-                compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
-                    target_spans, session_id=job.session_id, resolved_profile=resolved,
-                    frontier_ids=frontier_ids, contradicts=safe_contradicts,
-                    occurred_at_hint=job.occurred_at_hint, facets=list(job.facets),
-                )
-                compiler_used = "deterministic_fallback"
+                if getattr(service, "add_fallback_mode", "pending") == "deterministic":
+                    log.warning(
+                        "deferred compile sleep_llm failed; explicit deterministic mode fallback: %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+                    resolved = parse_compile_profile(
+                        job.compile_profile, default=CompileProfile.COMPANION
+                    )
+                    compiled_sbs, noop_sids, raw_out = service._deterministic_compile_blocks(
+                        target_spans,
+                        session_id=job.session_id,
+                        resolved_profile=resolved,
+                        frontier_ids=(),
+                        contradicts=list(job.contradicts),
+                        occurred_at_hint=job.occurred_at_hint,
+                        facets=list(job.facets),
+                    )
+                    compiler_used = "deterministic_fallback"
+                else:
+                    log.warning(
+                        "deferred compile sleep_llm failed; retaining spans in pending_span_ids without fake SBs: %s",
+                        sanitize_log_text(str(exc), limit=200),
+                    )
+                    with service._state_lock:
+                        if not getattr(service, "_closed", False):
+                            service.runtime.record_pending_spans(target_spans)
+                            service.repo.save_runtime_state(
+                                service.runtime,
+                                sync_store=False,
+                                touched_sessions=sessions_in_batch,
+                            )
+                    return {
+                        "status": "pending_batch",
+                        "touched_ids": [],
+                        "compiler_llm_calls": compiler_llm_calls,
+                    }
+
+        stop_msg_idx = compile_meta.get("stop_msg_idx")
+        consumed_spans = (
+            [sp for sp in target_spans if sp.msg_idx <= stop_msg_idx]
+            if stop_msg_idx is not None
+            else list(target_spans)
+        )
+        carried_spans = (
+            [sp for sp in target_spans if sp.msg_idx > stop_msg_idx]
+            if stop_msg_idx is not None
+            else []
+        )
 
         with service._state_lock:
             if getattr(service, "_closed", False):
@@ -511,8 +567,7 @@ def compile_deferred_job(
                             normed.append(nf)
                     cb.facets = normed
 
-            _, _, allowed_fg = service._resolve_tenant_scope_filter_locked(explicit_user_id=job.user_id, scope=job.scope)
-            service.runtime.resolve_orphan_self_forgets(compiled_sbs, target_spans, allowed_prior_ids=allowed_fg)
+            service.runtime.resolve_orphan_self_forgets(compiled_sbs, consumed_spans)
 
             safe_raw_out = redact_secrets(raw_out)
             if service.privacy.ingest_mode == "strict_pii":
@@ -520,23 +575,47 @@ def compile_deferred_job(
 
             # Commit SBs against ALREADY-persisted spans (window_spans=[] -> 0 duplicate spans)
             commit_res = service.repo.commit_window(
-                service.runtime.store, [], compiled_sbs, noop_span_ids=noop_sids,
-                window_id=compile_wid, window_sha256=compile_sha, mode="dynamic",
-                compile_profile=job.engine_profile, raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=service.max_spans_per_sb, encode_fn=service.encode_fn,
-                origin_tenant=job.user_id,
+                service.runtime.store,
+                [],
+                compiled_sbs,
+                noop_span_ids=noop_sids,
+                window_id=compile_wid,
+                window_sha256=compile_sha,
+                mode="dynamic",
+                compile_profile=job.engine_profile,
+                raw_compiler_response=safe_raw_out,
+                max_cumulative_spans=None,
+                encode_fn=service.encode_fn,
             )
-            from mr_mem_aml.truespan.epistemic_classifier import (
-                record_window_epistemic_and_evolution,
+            service.runtime.settle_compiled_spans(
+                list(online_prep.get("pending_spans", ())) + consumed_spans,
+                carried_spans,
             )
-            from mr_mem_aml.truespan.memory_metabolism import record_window_provenance_and_standing
-            record_window_epistemic_and_evolution(service.runtime.store, service.get_epistemic_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=job.epistemic_hint or None, allowed_sb_ids=allowed_fg)
-            record_window_provenance_and_standing(service.runtime.store, service.get_metabolism_store(), touched_ids=commit_res["touched_ids"], compiled_sbs=compiled_sbs, payload=job.provenance_hint or None, allowed_sb_ids=allowed_fg)
             service.repo.save_runtime_state(
-                service.runtime, sync_store=False, touched_sessions=sessions_in_batch,
+                service.runtime,
+                sync_store=False,
+                touched_sessions=sessions_in_batch,
             )
-            service.bump_tree_gen(new_sb_ids=commit_res["touched_ids"])
-            _remove_pending_job(service.repo, job.window_sha256)
+            if carried_spans:
+                rem_sids = tuple(sp.span_id for sp in carried_spans)
+                rem_sha = _sha256_text(f"{job.window_sha256}:carry:{','.join(rem_sids)}")
+                rem_job = dc_replace(
+                    job,
+                    window_id=f"W_CARRY_{rem_sha[:12]}",
+                    window_sha256=rem_sha,
+                    span_ids=rem_sids,
+                )
+                with service.repo.write_transaction() as conn:
+                    existing_jobs = [
+                        j
+                        for j in _read_pending_jobs_conn(conn)
+                        if str(j.get("window_sha256") or "") != job.window_sha256
+                    ]
+                    if not any(str(j.get("window_sha256") or "") == rem_sha for j in existing_jobs):
+                        existing_jobs.append(rem_job.to_dict())
+                    _write_pending_jobs_conn(conn, existing_jobs)
+            else:
+                _remove_pending_job(service.repo, job.window_sha256)
 
     # Backfill span embed_vectors outside _compile_lock / _state_lock so restart hydration stays intact
     backfill_missing_span_vectors(service, job.span_ids)
@@ -659,8 +738,10 @@ class DeferredCompileQueue:
             worker = self._worker
             self._idle_cond.notify_all()
         if worker is not None and worker.is_alive():
-            with contextlib.suppress(queue.Full):
+            try:
                 self._queue.put_nowait(None)
+            except Exception:
+                pass
             worker.join(timeout=max(0.1, float(wait_timeout)))
 
 
@@ -688,26 +769,14 @@ def drain_deferred_compile(
     *,
     timeout: float = 30.0,
     allow_deterministic_fallback: bool = False,
-    user_id: str | None = None,
-    scope: str | None = None,
-    enforce_user: bool = False,
 ) -> dict[str, Any]:
     """Wait for queued background jobs and settle any persisted pending deferred windows."""
-    from mr_mem_aml.truespan.security import match_scope
-
     q = getattr(service, "_deferred_compile_queue", None)
     idle = True
     if q is not None:
         idle = q.wait_idle(timeout=timeout)
 
-    def _job_matches(job: DeferredCompileJob) -> bool:
-        if enforce_user and (not user_id or job.user_id != user_id.strip()):
-            return False
-        if scope is not None and not match_scope(job.scope or "", (scope,)):
-            return False
-        return True
-
-    pending_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _job_matches(j)]
+    pending_jobs = read_pending_deferred_jobs(service.repo)
     compiled_windows = 0
     compiled_via_llm = 0
     compiled_via_deterministic = 0
@@ -732,19 +801,16 @@ def drain_deferred_compile(
 
     # Ensure any previously persisted unencoded spans also have embed_vectors backfilled
     # when draining during sleep() / batch consolidation.
-    if (allow_deterministic_fallback or compiled_windows > 0) and not (
-        enforce_user or scope is not None
-    ):
+    if allow_deterministic_fallback or compiled_windows > 0:
         backfill_missing_span_vectors(service, None)
 
-    remaining_jobs = [j for j in read_pending_deferred_jobs(service.repo) if _job_matches(j)]
     return {
         "idle": bool(idle),
         "compiled_windows": compiled_windows,
         "compiled_via_llm": compiled_via_llm,
         "compiled_via_deterministic": compiled_via_deterministic,
         "touched_ids": touched_ids,
-        "remaining_pending": len(remaining_jobs),
+        "remaining_pending": len(read_pending_deferred_jobs(service.repo)),
         "skipped_no_compiler": skipped,
     }
 
@@ -838,7 +904,19 @@ def fast_persist_deferred_spans(
                 if refs_for_sp:
                     span_assets_by_sid[sp.span_id] = refs_for_sp
 
-        # Commit ONLY spans + span_assets to SQLite WAL with encode_fn=None -> millisecond latency
+        # Stage-1 synchronous incremental vector + token_df persistence (<15ms, 0 new SQLite tables).
+        # Memoize batch encoding once so SQLite embed_vectors write and in-memory TrueSpanReadout
+        # incremental sync share the exact same float32 embeddings without double encoding.
+        stage1_memo: dict[tuple[str, ...], Any] = {}
+
+        def _stage1_encode(txts: list[str]) -> Any:
+            key = tuple(txts)
+            cached = stage1_memo.get(key)
+            if cached is None:
+                cached = service.encode_fn(txts)
+                stage1_memo[key] = cached
+            return cached
+
         commit_res = service.repo.commit_window(
             service.runtime.store,
             spans,
@@ -849,26 +927,38 @@ def fast_persist_deferred_spans(
             compile_profile=engine_profile,
             raw_compiler_response="",
             max_cumulative_spans=service.max_spans_per_sb,
-            encode_fn=None,
+            encode_fn=_stage1_encode if spans else None,
             span_assets=span_assets_by_sid or None,
-            origin_tenant=user_id,
         )
         if spans and hasattr(service, "_register_spans_in_dedup_index_locked"):
             service._register_spans_in_dedup_index_locked(spans)
+        if spans and getattr(service.runtime, "_readout_cache", None) is not None:
+            ro_cache = service.runtime._readout_cache
+            orig_ro_enc = ro_cache.encode_fn
+            ro_cache.encode_fn = _stage1_encode
+            try:
+                service.runtime.readout()
+            finally:
+                ro_cache.encode_fn = orig_ro_enc
 
-        from mr_mem_aml.truespan.epistemic_classifier import EXPLICIT_ADD_EPISTEMIC_KEYS
-        from mr_mem_aml.truespan.memory_metabolism import EXPLICIT_ADD_PROVENANCE_KEYS
-        ep_hint = {k: payload[k] for k in EXPLICIT_ADD_EPISTEMIC_KEYS if isinstance(payload, Mapping) and payload.get(k) is not None}
-        pv_hint = {k: payload[k] for k in EXPLICIT_ADD_PROVENANCE_KEYS if isinstance(payload, Mapping) and payload.get(k) is not None}
         job = DeferredCompileJob(
-            window_id=str(commit_res["window_id"]), window_sha256=str(commit_res["window_sha256"]),
-            user_id=user_id, session_id=session_id, scope=scope, compile_profile=resolved.value,
-            engine_profile=engine_profile, eff_domain=eff_domain, span_ids=tuple(span_ids),
-            facets=tuple(facets), contradicts=tuple(contradicts), occurred_at_hint=occurred_at_hint,
-            enqueued_at=_utc_now_iso(), epistemic_hint=ep_hint, provenance_hint=pv_hint,
+            window_id=str(commit_res["window_id"]),
+            window_sha256=str(commit_res["window_sha256"]),
+            user_id=user_id,
+            session_id=session_id,
+            scope=scope,
+            compile_profile=resolved.value,
+            engine_profile=engine_profile,
+            eff_domain=eff_domain,
+            span_ids=tuple(span_ids),
+            facets=tuple(facets),
+            contradicts=tuple(contradicts),
+            occurred_at_hint=occurred_at_hint,
+            enqueued_at=_utc_now_iso(),
         )
 
         if spans:
+            service.runtime.record_pending_spans(spans)
             service.runtime.next_msg_idx = max(
                 service.runtime.next_msg_idx, max(sp.msg_idx for sp in spans) + 1
             )

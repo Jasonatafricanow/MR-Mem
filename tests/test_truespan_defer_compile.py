@@ -6,6 +6,8 @@ import json
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -13,16 +15,10 @@ import numpy as np
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.decision_filter import GeminiDecisionConfig
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
-from tests.conftest import (
-    http_post_url as _http_post,
-)
-from tests.conftest import (
-    start_truespan_server,
-    stop_truespan_server,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +36,30 @@ def _hash_encode(texts: list[str], dim: int = 64) -> np.ndarray:
         if norm > 1e-9:
             out[idx] /= norm
     return out
+
+
+def _http_post(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    token: str = "dev-tok",
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def _make_valid_compiler_output(span_ids: list[str], summary_text: str) -> str:
@@ -100,8 +120,11 @@ def test_defer_compile_fast_persist_under_blocking_compiler_and_immediate_sessio
         engine_mode="truespan_v41",
         auth_token_env="TEST_DEFER_TOK",
     )
-    httpd, _, srv_thread, port = start_truespan_server(cfg, service=svc)
+    httpd, _ = build_truespan_v41_server(cfg, service=svc)
+    port = httpd.server_address[1]
     base = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
 
     try:
         msgs = [
@@ -211,7 +234,9 @@ def test_defer_compile_fast_persist_under_blocking_compiler_and_immediate_sessio
             reloaded.close()
     finally:
         gate.set()
-        stop_truespan_server(httpd, svc, srv_thread)
+        httpd.shutdown()
+        httpd.server_close()
+        svc.close()
 
 
 def test_defer_compile_does_not_block_behind_foreground_online_compile(tmp_path: Path) -> None:
@@ -359,7 +384,8 @@ def test_defer_compile_without_online_compiler_persists_across_restart_and_settl
     assert len(ss1["windows"]) == 1
     svc.close()
 
-    # Restart before sleep: pending job survives in SQLite schema_meta and settles on sleep()
+    # Restart before sleep: pending job survives in SQLite schema_meta; without an LLM compiler
+    # sleep() keeps spans in pending_span_ids (0 fake SBs), then settles once sleep_llm_fn runs.
     svc2 = TrueSpanV41Service(
         sqlite_path=db_path,
         compile_profile="companion",
@@ -369,11 +395,30 @@ def test_defer_compile_without_online_compiler_persists_across_restart_and_settl
     )
     try:
         assert svc2.health()["deferred_compile"]["pending_persisted"] == 1
+        sleep_no_llm = svc2.sleep({})
+        assert sleep_no_llm["healthy"] is True
+        assert sleep_no_llm["deferred_compile"]["compiled_windows"] == 0
+        assert sleep_no_llm["deferred_compile"]["remaining_pending"] == 1
+        assert len(svc2.runtime.store.blocks) == 0
+
+        svc2.sleep_llm_fn = lambda _p: json.dumps(
+            {
+                "blocks": [
+                    {
+                        "id": "B1",
+                        "spans": ["M1", "M2"],
+                        "text": "用户提醒助手明早将冷链样本编号 COLD-9918 发送给实验室",
+                    }
+                ],
+                "carry_from": None,
+            },
+            ensure_ascii=False,
+        )
         sleep_res = svc2.sleep({})
         assert sleep_res["healthy"] is True
         assert sleep_res["deferred_compile"]["compiled_windows"] == 1
         assert sleep_res["deferred_compile"]["remaining_pending"] == 0
-        assert len(svc2.runtime.store.blocks) >= 1
+        assert len(svc2.runtime.store.blocks) == 1
         assert len(svc2.runtime.store.spans) == len(res["span_ids"])
         assert all(v == 0 for v in svc2.repo.verify_integrity().values())
     finally:
@@ -403,8 +448,10 @@ def test_tenant_pool_defer_compile_and_invalid_type_rejected(
         tenant_isolation="per_user",
         auth_token_env="TEST_POOL_DEFER_TOK",
     )
-    httpd, _, th, port = start_truespan_server(cfg, service=pool)
-    base = f"http://127.0.0.1:{port}"
+    httpd, _ = build_truespan_v41_server(cfg, service=pool)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
     try:
         st_bad, err_body = _http_post(
             f"{base}/v1/memory/add",
@@ -451,19 +498,21 @@ def test_tenant_pool_defer_compile_and_invalid_type_rejected(
         assert st_ss == 200
         assert len(ss["windows"]) == 1
     finally:
-        stop_truespan_server(httpd, pool, th)
+        httpd.shutdown()
+        httpd.server_close()
+        pool.close()
 
 
-def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocked_compiler(
+def test_defer_compile_stage1_under_50ms_sync_hot_tail_indexing_and_blocked_compiler(
     tmp_path: Path,
 ) -> None:
-    """Prove Stage-1 fast WAL persist stays < 50ms with 0 LLM and 0 encoder hot-path calls."""
+    """Prove Stage-1 fast WAL persist stays < 50ms with 0 LLM calls, synchronously indexes hot-tail
+    span vectors + token_df in a single batch, and makes Turn-0 /search 100% recallable."""
     gate = threading.Event()
     encode_calls: list[int] = []
 
-    def _slow_encode(texts: list[str]) -> np.ndarray:
+    def _tracked_local_encode(texts: list[str]) -> np.ndarray:
         encode_calls.append(len(texts))
-        time.sleep(0.25)
         return _hash_encode(texts, dim=64)
 
     def _blocked_compile(prompt: str) -> str:
@@ -478,13 +527,15 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
     svc = TrueSpanV41Service(
         sqlite_path=tmp_path / "fast50ms.sqlite",
         compile_profile="work",
-        encode_fn=_slow_encode,
+        encode_fn=_tracked_local_encode,
         vector_dim=64,
         compile_fn=_blocked_compile,
     )
     try:
-        # Warm up SQLite schema/file handle with an unrelated read before timing Stage 1
+        # Warm up SQLite schema/file handle + readout cache before timing Stage 1
         _ = svc.health()
+        _ = svc.runtime.readout()
+        encode_calls.clear()
         t0 = time.monotonic()
         res = svc.add(
             {
@@ -510,13 +561,15 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
         assert res["deferred_compile"] is True
         assert res["compiler_llm_calls"] == 0
         assert res["msg_range"] == ["M1", "M2"]
-        # Strictly zero encoder calls and zero compiler wait on the synchronous Stage-1 path
-        assert len(encode_calls) == 0
-        assert elapsed_ms < 150.0, (
-            f"Stage-1 WAL persist unexpectedly blocked: {elapsed_ms:.1f}ms"
+        # Single memoized batch encode for Stage-1 hot-tail vector persistence (0 duplicate!)
+        assert encode_calls == [2]
+        assert elapsed_ms < 50.0, (
+            f"Stage-1 WAL persist + hot-tail index exceeded 50ms: {elapsed_ms:.1f}ms"
         )
 
-        # Immediately searchable via zero-LLM session_search while compiler is blocked
+        # Immediately searchable via `/search` (hot_tail_spans) and `session_search`!
+        sr = svc.search({"user_id": "jason", "query": "FAST_WAL_LATENCY_GUARD_42"})
+        assert any("FAST_WAL_LATENCY_GUARD_42" in sp["full_text"] for sp in sr["hot_tail_spans"])
         ss = svc.session_search(
             {"user_id": "jason", "query": "FAST_WAL_LATENCY_GUARD_42", "match_mode": "literal"}
         )
@@ -526,7 +579,7 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
         drain = svc.drain_deferred_compile(timeout=10.0)
         assert drain["idle"] is True
         assert drain["remaining_pending"] == 0
-        assert len(encode_calls) >= 1  # Stage-2 asynchronously encoded SB + backfilled span vectors
+        assert len(encode_calls) >= 2  # Stage-2 asynchronously encoded the compiled SB
         assert all(v == 0 for v in svc.repo.verify_integrity().values())
     finally:
         gate.set()

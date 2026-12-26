@@ -18,6 +18,4 @@ USER mrmem
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3).close()"
-# Default starts the HTTP sidecar (requires MRMEM_AML_TOKEN).
-# Override CMD with ["mr-mem-mcp"] for stdio MCP mode.
-CMD ["python", "scripts/container_entrypoint.py"]
+ENTRYPOINT ["python", "scripts/container_entrypoint.py"]

@@ -14,12 +14,8 @@ __version__ = "4.3.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # bitemporal_a4r
-    "A4RConfig": ("mr_mem_aml.truespan.bitemporal_a4r", "A4RConfig"),
-    "AuthorityProfile": ("mr_mem_aml.truespan.bitemporal_a4r", "AuthorityProfile"),
     "BitemporalA4RRuntime": ("mr_mem_aml.truespan.bitemporal_a4r", "BitemporalA4RRuntime"),
     "BitemporalBlock": ("mr_mem_aml.truespan.bitemporal_a4r", "BitemporalBlock"),
-    "LineTrajectory": ("mr_mem_aml.truespan.bitemporal_a4r", "LineTrajectory"),
-    "pareto_admit_and_converge": ("mr_mem_aml.truespan.bitemporal_a4r", "pareto_admit_and_converge"),
     # contract
     "COMPILE_PROFILES": ("mr_mem_aml.truespan.contract", "COMPILE_PROFILES"),
     "STATIC_SYSTEM_PREFIX_END": ("mr_mem_aml.truespan.contract", "STATIC_SYSTEM_PREFIX_END"),
@@ -49,7 +45,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "tokenize_mixed": ("mr_mem_aml.truespan.engine", "tokenize_mixed"),
     # runtime_modes
     "DynamicSessionRuntime": ("mr_mem_aml.truespan.runtime_modes", "DynamicSessionRuntime"),
-    "FastLibraryBuilder": ("mr_mem_aml.truespan.runtime_modes", "FastLibraryBuilder"),
     "local_ngram_encode": ("mr_mem_aml.truespan.runtime_modes", "local_ngram_encode"),
     # segmenter
     "VALID_SOURCE_KINDS": ("mr_mem_aml.truespan.segmenter", "VALID_SOURCE_KINDS"),
@@ -68,13 +63,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "span_dedup_key": ("mr_mem_aml.truespan.service", "span_dedup_key"),
     "SCHEMA_VERSION": ("mr_mem_aml.truespan.storage_sqlite", "SCHEMA_VERSION"),
     "SQLiteTrueSpanRepository": ("mr_mem_aml.truespan.storage_sqlite", "SQLiteTrueSpanRepository"),
-    # zero-LLM migration & duplicate-span cleanup
-    "cleanup_duplicate_spans": ("mr_mem_aml.truespan.migration", "cleanup_duplicate_spans"),
-    "migrate_mrmem_vector_to_truespan": (
-        "mr_mem_aml.truespan.migration",
-        "migrate_mrmem_vector_to_truespan",
-    ),
-    "read_mrmem_vector_entries": ("mr_mem_aml.truespan.migration", "read_mrmem_vector_entries"),
     # v4.3 security, multi-tenant pool, and cascade purge
     "AuditLedger": ("mr_mem_aml.truespan.security", "AuditLedger"),
     "ForbiddenRequest": ("mr_mem_aml.truespan.security", "ForbiddenRequest"),
@@ -112,40 +100,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "parse_body_proposal": ("mr_mem_aml.truespan.body_proposal", "parse_body_proposal"),
     "proposal_from_compiled_wire": ("mr_mem_aml.truespan.body_proposal", "proposal_from_compiled_wire"),
     "split_body_piggyback_instruction": ("mr_mem_aml.truespan.body_proposal", "split_body_piggyback_instruction"),
-    # v4.3 Surface-1 emergent Project Tree & label-free Surface-3 discovery
+    # v4.3 Surface-1 emergent Project Tree
     "ProjectNode": ("mr_mem_aml.truespan.project_tree", "ProjectNode"),
     "ProjectTreeConfig": ("mr_mem_aml.truespan.project_tree", "ProjectTreeConfig"),
     "ProjectTreeForest": ("mr_mem_aml.truespan.project_tree", "ProjectTreeForest"),
-    "ScarRecord": ("mr_mem_aml.truespan.project_tree", "ScarRecord"),
     "SubLineNode": ("mr_mem_aml.truespan.project_tree", "SubLineNode"),
-    "ModuleSOP": ("mr_mem_aml.truespan.tree_store", "ModuleSOP"),
-    "PersistedTreeNode": ("mr_mem_aml.truespan.tree_store", "PersistedTreeNode"),
-    "SQLiteProjectTreeStore": ("mr_mem_aml.truespan.tree_store", "SQLiteProjectTreeStore"),
-    "TreeMountRequest": ("mr_mem_aml.truespan.tree_mount", "TreeMountRequest"),
-    "project_tree_abstract_only": ("mr_mem_aml.truespan.tree_mount", "project_tree_abstract_only"),
-    "Surface3DiscoveryConfig": (
-        "mr_mem_aml.truespan.surface3_cohorts",
-        "Surface3DiscoveryConfig",
-    ),
-    "Surface3DiscoveryResult": (
-        "mr_mem_aml.truespan.surface3_cohorts",
-        "Surface3DiscoveryResult",
-    ),
-    "UnlabeledSurface3Cohort": (
-        "mr_mem_aml.truespan.surface3_cohorts",
-        "UnlabeledSurface3Cohort",
-    ),
     "build_emergent_project_trees": ("mr_mem_aml.truespan.project_tree", "build_emergent_project_trees"),
-    "classify_domain_surface_orthogonality": (
-        "mr_mem_aml.truespan.surface3_cohorts",
-        "classify_domain_surface_orthogonality",
-    ),
-    "discover_unlabeled_surface3_cohorts": (
-        "mr_mem_aml.truespan.surface3_cohorts",
-        "discover_unlabeled_surface3_cohorts",
-    ),
-    "extract_event_frame": ("mr_mem_aml.truespan.tree_anchors", "extract_event_frame"),
-    "merge_surface3_groups": ("mr_mem_aml.truespan.surface3_cohorts", "merge_surface3_groups"),
+    "extract_event_frame": ("mr_mem_aml.truespan.project_tree", "extract_event_frame"),
     # v4.3 proactive inspiration trigger contract, lineage-root ledger & pre-turn piggyback
     "DEFAULT_INSPIRATION_TTL_DAYS": (
         "mr_mem_aml.truespan.inspiration_trigger",

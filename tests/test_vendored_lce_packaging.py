@@ -9,12 +9,12 @@ from pathlib import Path
 
 from mr_mem._vendor.lce import VENDORED_LCE_COMMIT, VENDORED_LCE_LICENSE
 from mr_mem.contracts import Scope, ScopeDomain
-from mr_mem.integrations.lce_path_a import LcePathA
 from mr_mem.memory.contracts import MemoryLifecycle, SemanticMemoryCandidate
 from mr_mem.memory.source import SourceRef
 from mr_mem.memory.store import CanonicalMemoryStore
 from mr_mem_aml.__main__ import _check
 from mr_mem_aml.config import RuntimeConfig
+from tests._lce_path_a_harness import LcePathA
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

@@ -8,10 +8,10 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
-from ._utils import utc_now_iso as _utc_now_iso
 from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore
 from .runtime_modes import DynamicSessionRuntime
 from .security import (
@@ -169,6 +169,10 @@ _CONTAMINATION_STOPWORDS: frozenset[str] = frozenset(
         "原文",
     }
 )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _extract_content_tokens(text: str) -> set[str]:
@@ -401,7 +405,6 @@ def purge_truespan_store(
     span_ids: Sequence[str] | None = None,
     strict_retract_contaminated_sb: bool = True,
     tenant_isolation: str = "shared",
-    pre_commit_hook: Callable[[set[str], set[str], bool], None] | None = None,
 ) -> dict[str, Any]:
     """Execute physical cascading deletion with Support-Delta & Contamination Guard.
 
@@ -436,13 +439,6 @@ def purge_truespan_store(
     trimmed_sbs_count = 0
     purged_span_assets_count = 0
     orphaned_asset_sha256s: list[str] = []
-    tree_purge_stats: dict[str, int] = {
-        "purged_tree_bindings": 0,
-        "purged_tree_nodes": 0,
-        "dirtied_tree_nodes": 0,
-        "purged_tree_sops": 0,
-    }
-    cog_purge_stats: dict[str, int] = {}
     remaining_spans = 0
     remaining_sbs = 0
 
@@ -462,12 +458,10 @@ def purge_truespan_store(
         def _span_owned_by_user(sid: str) -> bool:
             if tenant_isolation == "per_user":
                 return True
+            if not has_scope_ownership:
+                return True
             meta = scope_index.get(sid)
             if meta is None:
-                # Fail closed whenever scope_index lacks ownership in shared mode
-                # (only permit legacy unindexed single-tenant stores for unscoped default user).
-                if not has_scope_ownership and scope is None and uid == "default":
-                    return True
                 return False
             return meta.get("u") == uid
 
@@ -560,8 +554,6 @@ def purge_truespan_store(
         if not target_span_ids and not purged_sb_ids:
             remaining_spans = len(span_rows)
             remaining_sbs = len(sb_rows)
-            if is_whole_tenant and pre_commit_hook is not None:
-                pre_commit_hook(set(), set(), True)
         else:
             # 1. Identify all affected windows
             affected_window_ids: set[str] = set()
@@ -774,9 +766,17 @@ def purge_truespan_store(
                     if x not in target_span_ids
                 ]
                 conn.execute(
-                    "UPDATE session_frontiers SET open_frontier_ids_json = ?, rolled_over_ids_json = ?, "
-                    "pending_span_ids_json = ?, updated_at = ? WHERE session_id = ?;",
-                    (json.dumps(open_ids, ensure_ascii=False), json.dumps(rolled_ids, ensure_ascii=False), json.dumps(pend_ids, ensure_ascii=False), now, fsid),
+                    "UPDATE session_frontiers "
+                    "SET open_frontier_ids_json = ?, rolled_over_ids_json = ?, "
+                    "pending_span_ids_json = ?, updated_at = ? "
+                    "WHERE session_id = ?;",
+                    (
+                        json.dumps(open_ids, ensure_ascii=False),
+                        json.dumps(rolled_ids, ensure_ascii=False),
+                        json.dumps(pend_ids, ensure_ascii=False),
+                        now,
+                        fsid,
+                    ),
                 )
 
             # 8. Update scope index in schema_meta
@@ -813,27 +813,9 @@ def purge_truespan_store(
                 orphaned_asset_sha256s = sorted(affected_asset_sha256s - still_active)
             repo.recompute_corpus_stats(conn, surviving_store)
 
-            from .cognition_store import purge_cognition_tables_in_tx
-            from .line_projection import purge_pathb_sidecar_tables_in_tx
-            from .tree_store import purge_project_tree_tables_in_tx
-
-            clear_all_derived = remaining_spans == 0 and remaining_sbs == 0
-            trimmed_set = set(trimmed_sb_surviving.keys())
-            tree_purge_stats = purge_project_tree_tables_in_tx(
-                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
-            )
-            cog_purge_stats = purge_cognition_tables_in_tx(
-                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, clear_all=clear_all_derived,
-            )
-            purge_pathb_sidecar_tables_in_tx(
-                conn, purged_sb_ids=purged_sb_ids, trimmed_sb_ids=trimmed_set, purged_span_ids=target_span_ids, clear_all=clear_all_derived,
-            )
-
-            purged_spans_count, purged_sbs_count, trimmed_sbs_count = (
-                len(target_span_ids), len(purged_sb_ids), len(trimmed_sb_surviving),
-            )
-            if pre_commit_hook is not None and (purged_sb_ids or trimmed_set or is_whole_tenant):
-                pre_commit_hook(set(purged_sb_ids), set(trimmed_set), bool(is_whole_tenant))
+            purged_spans_count = len(target_span_ids)
+            purged_sbs_count = len(purged_sb_ids)
+            trimmed_sbs_count = len(trimmed_sb_surviving)
 
     # 10. Binary zeroing & WAL truncation (+ VACUUM on whole-tenant / whole-session purge)
     if purged_spans_count > 0 or purged_sbs_count > 0:
@@ -841,13 +823,12 @@ def purge_truespan_store(
         _refresh_runtime_from_repo(repo, runtime)
         repo.verify_integrity()
 
-    out_res: dict[str, Any] = {
-        "status": "ok", "user_id": uid,
-        "purged_spans": purged_spans_count, "purged_sbs": purged_sbs_count,
-        "trimmed_sbs": trimmed_sbs_count, "purged_span_assets": purged_span_assets_count,
+    return {
+        "status": "ok",
+        "user_id": uid,
+        "purged_spans": purged_spans_count,
+        "purged_sbs": purged_sbs_count,
+        "trimmed_sbs": trimmed_sbs_count,
+        "purged_span_assets": purged_span_assets_count,
         "orphaned_asset_sha256s": orphaned_asset_sha256s,
     }
-    for st_dict in (tree_purge_stats, cog_purge_stats):
-        if any(st_dict.values()):
-            out_res.update(st_dict)
-    return out_res

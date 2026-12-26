@@ -18,6 +18,8 @@ import hashlib
 import json
 import sqlite3
 import threading
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,8 +33,25 @@ from mr_mem_aml.redaction import infer_trust_zone, sanitize_log_text
 from mr_mem_aml.runtime import MemoryRuntime
 from mr_mem_aml.server import RuntimeHost, build_server
 from mr_mem_aml.source_store import user_scope
-from tests.conftest import http_post as _http_post
 from tests.test_nb_compiler import FakeBackend
+
+
+def _http_post(
+    port: int, path: str, body: dict, headers: dict[str, str] | None = None
+) -> tuple[int, dict]:
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
 
 # ---------------------------------------------------------------------------
 # 1. Ingest redaction, ptr['own'] zero-shift alignment, & reject_on_secret
@@ -41,15 +60,15 @@ from tests.test_nb_compiler import FakeBackend
 
 def test_ingest_redaction_cjk_adjacent_preserves_name_and_aligns_pointers(tmp_path: Path) -> None:
     syn_key = "sk-test-synthetic-" + "1234567890abcdef"
-    raw_input = f"请帮我保存密钥{syn_key}并继续开发林明远模块"
+    raw_input = f"请帮我保存密钥{syn_key}并继续开发示例用户模块"
     step1_out = (
-        "ANALYSIS\n人与助手对话。\nM1：新：继续开发林明远模块\nJSON:\n"
+        "ANALYSIS\n人与助手对话。\nM1：新：继续开发示例用户模块\nJSON:\n"
         + json.dumps(
             [
                 {
                     "turns": "M1",
-                    "text": "人要求继续开发林明远模块",
-                    "matter": "继续开发林明远模块",
+                    "text": "人要求继续开发示例用户模块",
+                    "matter": "继续开发示例用户模块",
                     "when": "before",
                     "status": "confirmed",
                     "standing": False,
@@ -81,7 +100,7 @@ def test_ingest_redaction_cjk_adjacent_preserves_name_and_aligns_pointers(tmp_pa
         )
         rt.flush("u_red")
 
-        # Raw SQLite messages.content must NOT contain the synthetic key, MUST keep name "林明远"
+        # Raw SQLite messages.content must NOT contain the synthetic key, MUST keep name "示例用户"
         con = sqlite3.connect(tmp_path / "rt" / "aml_source.sqlite")
         try:
             stored_texts = [r[0] for r in con.execute("SELECT content FROM messages").fetchall()]
@@ -91,7 +110,7 @@ def test_ingest_redaction_cjk_adjacent_preserves_name_and_aligns_pointers(tmp_pa
         stored = stored_texts[0]
         assert syn_key not in stored
         assert "[REDACTED_SECRET]" in stored
-        assert "林明远" in stored
+        assert "示例用户" in stored
 
         # Compiled SB character-span pointer ptr['own'] must align with scrubbed text (zero shift)
         mems = rt.core.canonical.load_all()
@@ -104,7 +123,7 @@ def test_ingest_redaction_cjk_adjacent_preserves_name_and_aligns_pointers(tmp_pa
             sliced = cut_chars(msg.content, spans) if spans is not None else msg.content
             assert sliced == stored
             assert syn_key not in sliced
-            assert "林明远" in sliced
+            assert "示例用户" in sliced
     finally:
         rt.close()
 
@@ -196,7 +215,7 @@ def test_cloud_egress_redacts_compiler_embedding_and_cache_while_local_passthrou
     syn_ghp = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
     syn_phone = "13800138000"
     syn_id = "110101199001011234"
-    sample = f"联系人林明远 手机{syn_phone} 身份证{syn_id} 令牌{syn_ghp}"
+    sample = f"联系人示例用户 手机{syn_phone} 身份证{syn_id} 令牌{syn_ghp}"
 
     assert infer_trust_zone("https://api.example.com/v1") == "cloud"
     assert infer_trust_zone("http://127.0.0.1:11434/v1") == "local"
@@ -236,7 +255,7 @@ def test_cloud_egress_redacts_compiler_embedding_and_cache_while_local_passthrou
     assert syn_ghp not in sent_prompt
     assert syn_phone not in sent_prompt
     assert syn_id not in sent_prompt
-    assert "林明远" in sent_prompt
+    assert "示例用户" in sent_prompt
 
     cache_file = tmp_path / "cloud_vec.sqlite"
     cloud_emb = OpenAICompatibleEmbedding(
@@ -252,7 +271,7 @@ def test_cloud_egress_redacts_compiler_embedding_and_cache_while_local_passthrou
     assert syn_ghp not in sent_emb_text
     assert syn_phone not in sent_emb_text
     assert syn_id not in sent_emb_text
-    assert "林明远" in sent_emb_text
+    assert "示例用户" in sent_emb_text
 
     # Verify _VectorCache stored the hash of the SCRUBBED text, NOT the raw text
     raw_key = hashlib.sha256(f"emb-test|4|{sample}".encode()).hexdigest()

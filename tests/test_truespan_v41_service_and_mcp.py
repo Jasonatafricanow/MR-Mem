@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import threading
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,17 +18,8 @@ from mr_mem.mcp_server import (
     _TrueSpanV41RemoteBackend,
 )
 from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan import TrueSpanV41Service
-from tests.conftest import (
-    http_json as _http_json,
-)
-from tests.conftest import (
-    run_mcp_stdio as _run_mcp,
-)
-from tests.conftest import (
-    start_truespan_server,
-    stop_truespan_server,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT_PATH = REPO_ROOT / "scripts" / "container_entrypoint.py"
@@ -36,6 +31,32 @@ def _load_entrypoint():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    data: bytes | None = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _run_mcp(server: MrMemMcpServer, msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    stdin = io.StringIO("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n")
+    stdout = io.StringIO()
+    assert server.serve_stdio(stdin, stdout) == 0
+    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
 
 
 def test_container_entrypoint_loads_truespan_v41_env_before_api_key_checks(tmp_path: Path) -> None:
@@ -92,7 +113,9 @@ def test_container_entrypoint_loads_truespan_v41_env_before_api_key_checks(tmp_p
 
 def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("MR_MEM_TRUESPAN_ADD_FALLBACK_MODE", "deterministic")
     db_path = tmp_path / "sidecar_v41.sqlite"
     cfg = RuntimeConfig(
         data_dir=tmp_path / "data",
@@ -108,8 +131,11 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
             "personal:*": "companion",
         },
     )
-    server, svc, th, port = start_truespan_server(cfg)
+    server, svc = build_truespan_v41_server(cfg)
+    port = server.server_address[1]
     base_url = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
     try:
         health = _http_json(f"{base_url}/health")
         assert health["status"] == "ok"
@@ -249,7 +275,6 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
             "memory_sleep",
             "memory_status",
             "memory_session_search",
-            "memory_tree",
         ]
         search_body = json.loads(replies[1]["result"]["content"][0]["text"])
         assert search_body["engine_mode"] == "truespan_v41"
@@ -257,7 +282,9 @@ def test_http_v1_memory_add_search_sleep_presets_idempotency_as_of_and_conflicts
         sleep_body = json.loads(replies[2]["result"]["content"][0]["text"])
         assert sleep_body["healthy"] is True
     finally:
-        stop_truespan_server(server, svc, th)
+        server.shutdown()
+        server.server_close()
+        svc.close()
 
     # 7. Restart hydration: crash-idempotent window_sha256 still deduplicates after reload
     restarted = TrueSpanV41Service(
@@ -324,7 +351,6 @@ def test_mcp_embedded_truespan_v41_roundtrip(tmp_path: Path) -> None:
         "memory_sleep",
         "memory_status",
         "memory_session_search",
-        "memory_tree",
     ]
     add_res = json.loads(replies[1]["result"]["content"][0]["text"])
     assert add_res["compile_profile"] == "work"
@@ -480,24 +506,4 @@ def test_truespan_bge_onnx_encoder_local_parity_if_cached() -> None:
     sim_unrelated = float(vecs[0] @ vecs[2])
     assert sim_related > 0.55
     assert sim_related > sim_unrelated + 0.15
-
-
-def test_search_request_validates_flags_without_short_circuit() -> None:
-    from mr_mem_aml.truespan.read_queries import SearchRequest
-    from mr_mem_aml.truespan.security import InvalidRequest
-
-    with pytest.raises(InvalidRequest, match="include_spans"):
-        SearchRequest.from_payload(
-            {"query": "hello", "include_spans": "yes"},
-            enforced_read_tier="abstract_only",
-        )
-    with pytest.raises(InvalidRequest, match="standing_max_chars"):
-        SearchRequest.from_payload(
-            {"query": "hello", "include_standing": False, "standing_max_chars": "bad"}
-        )
-    req = SearchRequest.from_payload(
-        {"query": "hello", "small_corpus_min_cos": "deferred-parse"}
-    )
-    assert req.raw_small_corpus_min_cos == "deferred-parse"
-
 

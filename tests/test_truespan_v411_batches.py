@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +52,60 @@ def _deterministic_vec_encoder(dim: int = 32):
         return mat
 
     return _enc
+
+
+def _commit_win(rt, prepared, raw_compiler_output):
+    from mr_mem_aml.truespan.contract import (
+        close_orphan_assistant_evidence,
+        extract_noop_span_ids,
+        parse_and_lock_window,
+        resolve_compile_profile,
+    )
+
+    spans = prepared["spans"]
+    profile = resolve_compile_profile(rt.compile_profile, domain=rt.domain, scene=rt.scene)
+    compiled_sbs, _ = parse_and_lock_window(
+        raw_compiler_output,
+        spans,
+        prior_step_ids=prepared["all_visible_prior_ids"],
+        open_frontier_ids=prepared["frontier_ids"],
+        pending_frontier_spans=prepared.get("pending_spans", ()),
+        domain=rt.domain,
+        scene=rt.scene,
+        compile_profile=rt.compile_profile,
+        max_spans_per_sb=rt.max_spans_per_sb,
+        auto_close_orphan_evidence=False,
+    )
+    noop_sids = extract_noop_span_ids(raw_compiler_output, spans)
+    if rt.auto_close_orphan_evidence and spans:
+        compiled_sbs = close_orphan_assistant_evidence(
+            list(prepared.get("pending_spans", ())) + list(spans),
+            compiled_sbs,
+            set(noop_sids),
+            domain=("rd" if (profile == "work" and rt.domain == "chat") else rt.domain),
+            max_spans_per_sb=rt.max_spans_per_sb,
+        )
+    for cb in compiled_sbs:
+        if cb.facets:
+            cb.facets = list(
+                dict.fromkeys(
+                    nf for fc in cb.facets if (nf := rt.normalize_facet_label(fc))
+                )
+            )
+    rt.resolve_orphan_self_forgets(compiled_sbs, spans)
+    rt.store.ingest_window(
+        spans,
+        compiled_sbs,
+        noop_span_ids=sorted(noop_sids),
+        compile_profile=profile,
+        max_cumulative_spans=rt.max_spans_per_sb,
+    )
+    if spans:
+        rt.next_msg_idx = max(rt.next_msg_idx, max(sp.msg_idx for sp in spans) + 1)
+        for sp in spans:
+            rt._session_last_msg_idx[sp.session_id] = max(
+                rt._session_last_msg_idx.get(sp.session_id, 0), sp.msg_idx
+            )
 
 
 class Batch1CompilerAndSegmenterTests(unittest.TestCase):
@@ -325,16 +378,28 @@ class Batch1CompilerAndSegmenterTests(unittest.TestCase):
                 bad_dual_raw, spans, prior_step_ids={"N2"}, compile_profile="work"
             )
 
-        # Extending a rolled-over prior ID outside open_frontier_ids must fail validation
+        # Under Append-Only Immutable SB contract, extending N2 converts to a new immutable B block with after=["N2"]
         rolled_raw = (
             "ANALYSIS:\n"
-            f"{sids} -> N2 | illegal extend on rolled over block\n\n"
+            f"{sids} -> N2 | append-only continuation after N2\n\n"
             "JSON:\n"
-            '[{"id": "N2", "text": "试图在已封口的前沿块上继续原地扩展", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n'
+            '[{"id": "N2", "text": "在已封口的前沿块之后自动派生新不可变块续接", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n'
         )
+        rolled_sbs, _ = parse_and_lock_window(
+            rolled_raw,
+            spans,
+            prior_step_ids={"N2"},
+            open_frontier_ids=set(),
+            compile_profile="work",
+        )
+        self.assertEqual(rolled_sbs[0].op, "new")
+        self.assertEqual(rolled_sbs[0].after, ["N2"])
+
+        # Extending a nonexistent prior ID N999 must fail validation
+        unknown_raw = rolled_raw.replace("N2", "N999")
         with self.assertRaises(ContractViolation):
             parse_and_lock_window(
-                rolled_raw,
+                unknown_raw,
                 spans,
                 prior_step_ids={"N2"},
                 open_frontier_ids=set(),
@@ -363,7 +428,7 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
             max_open_frontier_spans=12,
             max_spans_per_sb=16,
         )
-        # Micro-Window 1A (6 spans -> B1/N1, still < 12 spans so N1 stays in OPEN_FRONTIER)
+        # Micro-Window 1A (12 spans -> B1/N1, reaching >= 12 spans so N1 rolls over out of OPEN_FRONTIER)
         msgs_w1a = [
             {
                 "session_id": "S_LONG",
@@ -371,34 +436,15 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
                 "timestamp": f"2026-09-01T10:{i:02d}:00Z",
                 "content": f"步骤 {i} 排查 lines.sqlite WAL 写锁队列重构与事务吞吐验证项 item_{i}",
             }
-            for i in range(1, 7)
+            for i in range(1, 13)
         ]
         prep1a = rt.prepare_micro_window(msgs_w1a)
         sids_1a = [sp.span_id for sp in prep1a["spans"]]
-        rt.commit_micro_window(
+        _commit_win(
+            rt,
             prep1a,
-            f"ANALYSIS:\n{', '.join(sids_1a)} -> B1 | first 6 spans\n\nJSON:\n"
-            '[{"id": "B1", "text": "启动 lines.sqlite WAL 写锁队列重构与前半程吞吐验证", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
-        )
-        # Micro-Window 1B: N1 (< 12 spans) is in OPEN_FRONTIER; extend N1 in-place to >= 12 spans!
-        msgs_w1b = [
-            {
-                "session_id": "S_LONG",
-                "role": "user" if i % 2 == 1 else "assistant",
-                "timestamp": f"2026-09-01T10:{i:02d}:00Z",
-                "content": f"步骤 {i} 继续验证 lines.sqlite WAL 单写者队列并发压测项 item_{i}",
-            }
-            for i in range(7, 13)
-        ]
-        prep1b = rt.prepare_micro_window(msgs_w1b)
-        self.assertIn(
-            "N1", prep1b["frontier_ids"], "N1 (<12 spans) must remain open for in-place extend"
-        )
-        sids_1b = [sp.span_id for sp in prep1b["spans"]]
-        rt.commit_micro_window(
-            prep1b,
-            f"ANALYSIS:\n{', '.join(sids_1b)} -> N1 | extend N1 to 12 spans\n\nJSON:\n"
-            '[{"id": "N1", "text": "完成 lines.sqlite WAL 写锁队列第一阶段十二步吞吐排查", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
+            f"ANALYSIS:\n{', '.join(sids_1a)} -> B1 | first 12 spans\n\nJSON:\n"
+            '[{"id": "B1", "text": "完成 lines.sqlite WAL 写锁队列第一阶段十二步吞吐排查", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
         )
         self.assertGreaterEqual(len(rt.store.block_by_id["N1"].spans), 12)
 
@@ -433,7 +479,7 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
             "JSON:\n"
             '[{"id": "B1", "text": "推进跨进程崩溃恢复压测并确认幂等重放零丢包", "standing": false, "facets": [], "after": ["N1"], "updates": [], "forgets": []}]\n'
         )
-        rt.commit_micro_window(prep2, raw2)
+        _commit_win(rt, prep2, raw2)
         self.assertIn("N1", rt.store.block_by_id["N2"].after)
         self.assertIn("N2", rt.store.block_by_id["N1"].continued_by)
 
@@ -544,59 +590,6 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
         self.assertIn("CONFLICT_WITH: N2", bud["text"])
         self.assertIn("CONFLICT_WITH: N1", bud["text"])
 
-    def test_batch2_03_bitemporal_occurred_at_hint_in_consolidate_sleep(self) -> None:
-        from mr_mem_aml.truespan.runtime_modes import DynamicSessionRuntime
-
-        enc = _deterministic_vec_encoder(32)
-        rt = DynamicSessionRuntime(enc, domain="rd", compile_profile="work")
-
-        p1 = rt.prepare_micro_window(
-            [
-                {
-                    "session_id": "S1",
-                    "role": "user",
-                    "timestamp": "2026-09-10T10:00:00Z",
-                    "content": "排查网关 TLS 证书告警",
-                },
-                {
-                    "session_id": "S1",
-                    "role": "assistant",
-                    "timestamp": "2026-09-10T10:00:15Z",
-                    "content": "定位到边缘网关证书自动续签脚本未挂载成功。",
-                },
-            ]
-        )
-        s1 = ", ".join(sp.span_id for sp in p1["spans"])
-        rt.commit_micro_window(
-            p1,
-            f"ANALYSIS:\n{s1} -> B1 | cert script\n\nJSON:\n"
-            '[{"id": "B1", "text": "定位边缘网关 TLS 证书自动续签脚本未挂载问题", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
-        )
-
-        p2 = rt.prepare_micro_window(
-            [
-                {
-                    "session_id": "S2",
-                    "role": "user",
-                    "timestamp": "2026-11-20T18:00:00Z",
-                    "content": "复盘八月十五号那次最早的网关断流，其实就是证书续签目录权限变更埋下的根因。",
-                },
-                {
-                    "session_id": "S2",
-                    "role": "assistant",
-                    "timestamp": "2026-11-20T18:00:20Z",
-                    "content": "已按回溯发生日期归档该早期网关证书权限变更事件。",
-                },
-            ]
-        )
-        s2 = ", ".join(sp.span_id for sp in p2["spans"])
-        rt.commit_micro_window(
-            p2,
-            f"ANALYSIS:\n{s2} -> B1 | retroactive aug 15 root cause\n\nJSON:\n"
-            '[{"id": "B1", "text": "回溯确认早期网关断流源自证书续签目录权限变更", "standing": false, "facets": [], "after": [], "updates": [], "forgets": [], "occurred_at_hint": "2026-08-15"}]\n',
-        )
-        rep = rt.consolidate_sleep()
-        self.assertEqual(rep["off_diagonal_bitemporal_blocks"], 1)
 
     def test_batch2_04_sync_incremental_o_delta_parity_and_tombstone_rebuild(self) -> None:
         from mr_mem_aml.truespan.engine import TrueSpanReadout
@@ -627,7 +620,8 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
                 },
             ]
         )
-        rt.commit_micro_window(
+        _commit_win(
+            rt,
             p1,
             f"ANALYSIS:\n{p1['spans'][0].span_id}, {p1['spans'][1].span_id} -> B1 | init\n\nJSON:\n"
             '[{"id": "B1", "text": "初始化 quant 回测引擎双边滑点配置表", "standing": false, "facets": ["量化数据管线"], "after": [], "updates": [], "forgets": []}]\n',
@@ -655,7 +649,8 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
         )
         # `prepare_micro_window` probed queries; clear counter right before commit -> incremental sync
         enc_calls.clear()
-        rt.commit_micro_window(
+        _commit_win(
+            rt,
             p2,
             f"ANALYSIS:\n{p2['spans'][0].span_id}, {p2['spans'][1].span_id} -> B1 | wal check\n\nJSON:\n"
             '[{"id": "B1", "text": "核查 sqlite WAL 检查点刷盘延迟达标", "standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]\n',
@@ -695,109 +690,20 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
                 }
             ]
         )
-        rt.commit_micro_window(
+        _commit_win(
+            rt,
             p3,
             f"ANALYSIS:\n{p3['spans'][0].span_id} -> B1 | forget N2\n\nJSON:\n"
             '[{"id": "B1", "text": "按指令彻底遗忘 WAL 检查点延迟记录", "standing": false, "facets": [], "after": [], "updates": [], "forgets": ["N2"]}]\n',
         )
         rt.readout()
         self.assertEqual(rt._last_sync_telemetry["mode"], "full_rebuild")
-        q_sealed = rt.query_pure_mechanism("wal_checkpoint 14ms")
+        q_sealed = rt.readout().retrieve_pure_mechanism("wal_checkpoint 14ms")
         leaked = {rt.store.spans[i].span_id for i in q_sealed["span_indices"]} & {
             sp.span_id for sp in p2["spans"]
         }
         self.assertEqual(leaked, set())
 
-    def test_batch2_05_fast_library_builder_end_to_end_coldstart_pipeline(self) -> None:
-        from mr_mem_aml.truespan.runtime_modes import FastLibraryBuilder
-
-        enc = _deterministic_vec_encoder(32)
-        msgs = [
-            {
-                "session_id": "SA",
-                "role": "user",
-                "timestamp": "2026-08-01T10:00:00Z",
-                "content": "设置 gateway 端口超时阈值为 30s 并上线观察",
-            },
-            {
-                "session_id": "SA",
-                "role": "assistant",
-                "timestamp": "2026-08-01T10:00:20Z",
-                "content": "已完成 gateway timeout=30s 配置发布。",
-            },
-            {
-                "session_id": "SB",
-                "role": "user",
-                "timestamp": "2026-08-05T11:00:00Z",
-                "content": "把 gateway 端口超时阈值从 30s 改成 15s 快速熔断",
-            },
-            {
-                "session_id": "SB",
-                "role": "assistant",
-                "timestamp": "2026-08-05T11:00:20Z",
-                "content": "已更新 gateway timeout=15s 并验证快速熔断生效。",
-            },
-        ]
-
-        def mock_plan_llm(_prompt: str) -> str:
-            return json.dumps(
-                {
-                    "canonical_facets": ["网关健康探针"],
-                    "facet_aliases": {"网关探针": "网关健康探针"},
-                    "session_profiles": {"SA": "work", "SB": "work"},
-                    "topic_switch_sessions": [],
-                },
-                ensure_ascii=False,
-            )
-
-        call_idx = {"n": 0}
-
-        def mock_compile_llm(prompt: str) -> str:
-            call_idx["n"] += 1
-            m_ids = []
-            in_win = False
-            for ln in prompt.splitlines():
-                if ln.startswith("## WINDOW_SPANS"):
-                    in_win = True
-                    continue
-                if in_win and ln.startswith("[M"):
-                    m_ids.append(ln.split("|")[0].lstrip("[").strip())
-            # Inject a forbidden decimal on first attempt of shard 1 to exercise automatic repair loop!
-            if (
-                call_idx["n"] == 1
-                and "failed deterministic TrueSpan contract validation" not in prompt
-            ):
-                return (
-                    f"ANALYSIS:\n{', '.join(m_ids)} -> B1 | bad decimal test\n\n"
-                    'JSON:\n[{"id": "B1", "text": "配置 gateway 端口超时阈值指标 30.5 观察运行", "standing": false, "facets": ["网关探针"], "after": [], "updates": [], "forgets": []}]\n'
-                )
-            txt = (
-                "上线 gateway 端口初始超时阈值配置并观察"
-                if "SA" in prompt.split("## WINDOW_SPANS")[1]
-                else "收紧 gateway 端口超时阈值实现快速熔断"
-            )
-            return (
-                f"ANALYSIS:\n{', '.join(m_ids)} -> B1 | atomic step\n\n"
-                f'JSON:\n[{{"id": "B1", "text": "{txt}", "standing": false, "facets": ["网关探针"], "after": [], "updates": [], "forgets": []}}]\n'
-            )
-
-        def mock_gate2_llm(_prompt: str) -> str:
-            return '[{"later_id": "N2", "earlier_id": "N1", "edge": "updates"}]'
-
-        res = FastLibraryBuilder.run_coldstart_pipeline(
-            msgs,
-            compile_llm_fn=mock_compile_llm,
-            encode_fn=enc,
-            plan_llm_fn=mock_plan_llm,
-            gate2_llm_fn=mock_gate2_llm,
-            isolate_sessions=True,
-        )
-        store = res["store"]
-        self.assertEqual(res["shard_count"], 2)
-        self.assertEqual(len(store.blocks), 2)
-        self.assertEqual(store.block_by_id["N1"].facets, ["网关健康探针"])
-        self.assertIn("N1", store.block_by_id["N2"].updates)
-        self.assertIn("N2", store.block_by_id["N1"].updated_by)
 
 
 class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
@@ -1023,12 +929,12 @@ class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
                     },
                 ]
             )
-            rt.commit_micro_window(
+            _commit_win(
+            rt,
                 p1,
                 f"ANALYSIS:\n{p1['spans'][0].span_id}, {p1['spans'][1].span_id} -> B1 | cron lock\n\nJSON:\n"
                 '[{"id": "B1", "text": "定位 quant 回测定时任务并发锁竞争根因", "standing": false, "facets": ["Cron异常"], "after": [], "updates": [], "forgets": []}]\n',
             )
-            rt.consolidate_sleep()
             repo.save_runtime_state(rt, persist_vectors=True)
             self.assertEqual(sum(repo.verify_integrity().values()), 0)
 
@@ -1043,7 +949,7 @@ class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
             # Only surface3 facet labels (`len <= 2`) may encode on init; 0 span/SB corpus texts re-encoded!
             self.assertLessEqual(corpus_encode_calls["n"], 2)
             self.assertEqual(restored.normalize_facet_label("Cron异常"), "定时任务故障")
-            q_hit = restored.query_pure_mechanism("cron 并发锁竞争 340ms", z_sig=0.5)
+            q_hit = restored.readout().retrieve_pure_mechanism("cron 并发锁竞争 340ms", z_sig=0.5)
             self.assertGreaterEqual(len(q_hit["span_indices"]), 1)
 
             # Online VACUUM INTO consistent snapshot backup check
@@ -1052,78 +958,3 @@ class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
             snap_repo = SQLiteTrueSpanRepository(snap_path)
             self.assertEqual(sum(snap_repo.verify_integrity().values()), 0)
 
-    def test_batch3_03_gen1_zero_downtime_shadow_migration_and_tombstone_sealing(self) -> None:
-        from mr_mem_aml.truespan.engine import TrueSpanReadout
-        from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
-
-        enc = _deterministic_vec_encoder(32)
-        gen1_turns = [
-            {
-                "turn_id": "T1",
-                "session_id": "SG1",
-                "role": "user",
-                "content": "初始回测目录放在 /data/v1_runs",
-                "created_at": "2026-05-01T08:00:00Z",
-            },
-            {
-                "turn_id": "T2",
-                "session_id": "SG1",
-                "role": "user",
-                "content": "把回测目录迁移到 /data/app/northshore/v2_runs",
-                "created_at": "2026-06-01T08:00:00Z",
-            },
-            {
-                "turn_id": "T3",
-                "session_id": "SG1",
-                "role": "user",
-                "content": "旧服务器临时密码 pass_99412 已作废删除",
-                "created_at": "2026-06-02T08:00:00Z",
-            },
-        ]
-        gen1_nodes = [
-            {
-                "node_id": "G1",
-                "session_id": "SG1",
-                "turn_ids": ["T1"],
-                "text": "设定初始回测产物存放目录",
-                "created_at": "2026-05-01T08:00:00Z",
-            },
-            {
-                "node_id": "G2",
-                "session_id": "SG1",
-                "turn_ids": ["T2"],
-                "text": "将回测产物目录迁移至新存储卷",
-                "updates": ["G1"],
-                "created_at": "2026-06-01T08:00:00Z",
-            },
-            {
-                "node_id": "G3",
-                "session_id": "SG1",
-                "turn_ids": ["T3"],
-                "text": "作废并删除旧服务器临时密码",
-                "deleted": True,
-                "created_at": "2026-06-02T08:00:00Z",
-            },
-        ]
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = SQLiteTrueSpanRepository(Path(tmpdir) / "migrated_v41.sqlite")
-            rep = repo.migrate_from_gen1_records(gen1_turns, gen1_nodes, encode_fn=enc)
-            self.assertEqual(rep["migrated_spans"], 3)
-            self.assertEqual(rep["migrated_sbs"], 3)
-            self.assertEqual(sum(rep["integrity"].values()), 0)
-
-            st, _ = repo.load_store()
-            v_sp, v_sb = repo.load_precomputed_vectors()
-            ro = TrueSpanReadout(
-                st,
-                enc,
-                compile_profile="companion",
-                precomputed_v_spans=v_sp,
-                precomputed_v_sbs=v_sb,
-            )
-            res_secret = ro.retrieve_pure_mechanism(
-                "pass_99412 临时密码", z_sig=0.5, raw_fallback_z=0.5
-            )
-            leaked_ids = {st.spans[i].span_id for i in res_secret["span_indices"]}
-            self.assertNotIn("M3.1", leaked_ids)

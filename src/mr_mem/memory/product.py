@@ -51,63 +51,6 @@ class MemoryAttention:
                 raise ValueError(f"{name} must be bool")
 
 
-class SurfaceMode(StrEnum):
-    EXPLICIT_SEARCH = "explicit_search"
-    AUTOMATIC = "automatic"
-    SPONTANEOUS = "spontaneous"
-    LCE = "lce"
-
-
-@dataclass(frozen=True, slots=True)
-class SurfaceDecision:
-    allowed: bool
-    score: float
-    reasons: tuple[str, ...] = ()
-
-
-class MemorySurfacePolicy:
-    """Read-side visibility policy; decay changes attention, never truth."""
-
-    def __init__(self, *, decay_lambda: float = 0.03, resolved_factor: float = 0.25) -> None:
-        if not math.isfinite(decay_lambda) or decay_lambda < 0:
-            raise ValueError("decay_lambda must be finite and non-negative")
-        if not math.isfinite(resolved_factor) or not 0 <= resolved_factor <= 1:
-            raise ValueError("resolved_factor must be finite and in [0, 1]")
-        self._decay_lambda = decay_lambda
-        self._resolved_factor = resolved_factor
-
-    def evaluate(
-        self,
-        memory: CommittedMemory,
-        attention: MemoryAttention,
-        *,
-        mode: SurfaceMode,
-        now: datetime,
-    ) -> SurfaceDecision:
-        require_aware_utc(now, "now")
-        if memory.memory_id != attention.memory_id:
-            raise ValueError("attention must belong to the evaluated Memory")
-        if memory.lifecycle is not MemoryLifecycle.ACTIVE:
-            return SurfaceDecision(False, 0.0, ("inactive_memory",))
-        reasons: list[str] = []
-        if mode in (SurfaceMode.AUTOMATIC, SurfaceMode.SPONTANEOUS):
-            if attention.dont_surface:
-                reasons.append("dont_surface")
-            if attention.digested:
-                reasons.append("digested")
-        if reasons:
-            return SurfaceDecision(False, 0.0, tuple(reasons))
-        age_days = max(0.0, (now - memory.committed_at).total_seconds() / 86400.0)
-        score = (
-            attention.importance
-            * (1.0 + math.log1p(attention.activation_count))
-            * math.exp(-self._decay_lambda * age_days)
-        )
-        if attention.resolved:
-            score *= self._resolved_factor
-        return SurfaceDecision(True, round(score, 6))
-
-
 class ThreadStatus(StrEnum):
     OPEN = "open"
     RESOLVED = "resolved"
@@ -279,18 +222,6 @@ class MemoryProductStore:
             resolved=current.resolved if resolved is None else resolved,
             digested=current.digested if digested is None else digested,
             dont_surface=current.dont_surface if dont_surface is None else dont_surface,
-        )
-        self._put_attention(updated)
-        return updated
-
-    def reinforce(self, memory_id: str, *, at: datetime) -> MemoryAttention:
-        self._writable()
-        require_aware_utc(at, "at")
-        current = self.attention(memory_id)
-        updated = replace(
-            current,
-            activation_count=current.activation_count + 1,
-            last_reinforced_at=at,
         )
         self._put_attention(updated)
         return updated
@@ -533,31 +464,6 @@ class MemoryProductStore:
                 (thread_id,),
             )
         return True
-
-    def abandon_thread(self, thread_id: str, *, at: datetime) -> MemoryThread:
-        self._writable()
-        require_aware_utc(at, "at")
-        thread = self.get_thread(thread_id)
-        if thread is None:
-            raise ValueError(f"unknown thread: {thread_id}")
-        if thread.status is ThreadStatus.ABANDONED:
-            return thread
-        if thread.status is not ThreadStatus.OPEN:
-            raise ValueError("only OPEN threads can be abandoned")
-        updated = replace(thread, status=ThreadStatus.ABANDONED, updated_at=at)
-        self._put_thread(updated)
-        return updated
-
-    def suppress_thread(self, thread_id: str, suppressed: bool = True) -> MemoryThread:
-        self._writable()
-        if type(suppressed) is not bool:
-            raise ValueError("suppressed must be bool")
-        thread = self.get_thread(thread_id)
-        if thread is None:
-            raise ValueError(f"unknown thread: {thread_id}")
-        updated = replace(thread, suppressed=suppressed)
-        self._put_thread(updated)
-        return updated
 
     def surface_threads(
         self,

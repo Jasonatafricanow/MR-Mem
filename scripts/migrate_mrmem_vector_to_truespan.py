@@ -26,21 +26,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
-from mr_mem_aml.truespan.migration import (
-    cleanup_duplicate_spans,
-    migrate_mrmem_vector_to_truespan,
-)
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.service import (
     _make_bge_onnx_encoder,
     _make_fastembed_encoder,
 )
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
+from scripts._legacy_migration import (
+    cleanup_duplicate_spans,
+    migrate_mrmem_vector_to_truespan,
+)
 
 
 def _build_local_encoder(

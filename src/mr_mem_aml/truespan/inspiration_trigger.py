@@ -1,50 +1,53 @@
-"""Proactive Inspiration Trigger Contract, Derivation-Level Negative Ledger & Pre-Turn Piggyback.
+"""Proactive Inspiration Trigger Contract, Lineage-Root Negative Ledger & Pre-Turn Piggyback (`exp/v43`).
 
-1. Narrow downstream contract `InspirationMaterial(material_id, content)`.
-2. Four zero-LLM hard admission gates (`H1` live support, `H2` tension, `H3` cross-session, `H4` dedup/rejection).
-3. Narrow LCE derivation rejection `(scope, content_hash, support_signature)` auto-reopening on new evidence.
-4. Honest `Semantic UNKNOWN` interpreter stopping boundary without poisoning negative ledgers.
+Implements:
+1. Narrow downstream contract ``InspirationMaterial(material_id, content)`` compatible with
+   ``Mind-Runtime lce_inspiration.py``.
+2. Four zero-LLM deterministic hard admission gates (``check_inspiration_hard_gates``):
+   - H1: Live Canonical Support (``lifecycle == 'active'``, unsealed, not superseded, ``known_at <= as_of``)
+   - H2: Non-Trivial Tension Gate (blocks ``NONE`` / ``ROUTINE_LINEAR`` unless dual-live ``contradicts``)
+   - H3: Cross-Session Independence (``>= 2`` distinct sessions for pairwise, ``>= 3`` for recurrence)
+   - H4: Drift-Resistant Lineage-Root Blocklist & Idempotent Dedup (``rejected_inspirations``,
+     ``rejected_stretch_pairs``, existing ``PENDING / RESERVED / CONSUMED`` pool)
+3. Drift-resistant lineage root extraction (``canonical_lineage_root``) tracing ``after`` and
+   ``updates``/``revises`` predecessors back to the earliest stable root ``sb_id``, ensuring
+   tail appends never cause dismissed pairs to resurface.
+4. Derived SQLite WAL persistence (``SQLiteInspirationStore``: ``inspiration_materials`` and
+   ``rejected_inspirations``), 3-way feedback settlement (``settle_inspiration_feedback``),
+   and automatic support-invalidation sweep (``revalidate_pending_inspirations``).
+5. Slow-path sleep discovery (``discover_sleep_inspirations``) with hard mode caps
+   (``DAYDREAM <= 3``, ``DREAM <= 10``), mandatory ``security.scrub_egress_text``, epistemic
+   downgrade prefix ``[待核实推演 | 非既定事实]``, and zero internal ID/score leakage.
+6. Relevance-gated pre-turn piggyback selection (``select_preturn_inspiration_piggyback``):
+   zero writes to canonical ``spans`` / ``semantic_blocks``, at most 1 candidate when the user
+   turn hits a matching ``ProjectTree`` or achieves whitened ``max_z >= 2.5`` on support SBs.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
+import sqlite3
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from mr_mem_aml.truespan._utils import (
-    extract_json_array as _extract_json_array,
-)
-from mr_mem_aml.truespan._utils import (
-    parse_epoch as _parse_epoch,
-)
+from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.engine import (
     StoredSB,
     TrueSpanReadout,
     TrueSpanStore,
     compute_whitened_null_z,
     tokenize_mixed,
-)
-from mr_mem_aml.truespan.inspiration_store import (  # noqa: F401
-    DerivedProposalRejection,
-    InspirationMaterial,
-    InspirationRecord,
-    RejectedInspiration,
-    SQLiteInspirationStore,
-    _is_sb_live_canonical,
-    _iso_utc,
-    _sb_numeric_key,
-    _utc_now,
-    compute_proposal_content_hash,
-    compute_support_signature,
 )
 from mr_mem_aml.truespan.project_tree import ProjectTreeForest
 from mr_mem_aml.truespan.security import (
@@ -59,10 +62,8 @@ from mr_mem_aml.truespan.stretch import (
     SQLiteStretchStore,
     Stretch,
     StretchLink,
-    _adaptive_disp_scale,
+    _resolve_sb_timestamps,
     compute_pair_sha256,
-    has_degenerate_structure_card,
-    is_degenerate_structure_slot,
     is_deterministic_fallback_card,
 )
 
@@ -108,6 +109,37 @@ _INTERNAL_ID_LEAK_RE = re.compile(
 _INTERNAL_SCORE_LEAK_RE = re.compile(
     r"(?i)(?:conf(?:idence)?|score|max_z|z_score|rup_cos|op_cos|matter_cos)\s*[:=]\s*[-+]?\d+(?:\.\d+)?"
 )
+_SB_NUM_RE = re.compile(r"^[A-Za-z]+(\d+)$")
+
+
+def _utc_now(now: str | datetime | None = None) -> datetime:
+    if isinstance(now, datetime):
+        return now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    if isinstance(now, str) and now.strip():
+        dt = parse_iso_utc(now)
+        if dt is not None:
+            return dt.astimezone(UTC)
+    return datetime.now(UTC)
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_epoch(ts: str | None) -> float | None:
+    if not ts or not str(ts).strip():
+        return None
+    dt = parse_iso_utc(str(ts).strip())
+    return dt.timestamp() if dt is not None else None
+
+
+def _sb_numeric_key(sb_id: str) -> tuple[int, str]:
+    m = _SB_NUM_RE.match(sb_id.strip())
+    if m:
+        return (int(m.group(1)), sb_id.strip())
+    return (10**9, sb_id.strip())
+
+
 def _normalize_center_rows(vecs: np.ndarray, *, shrink_alpha: float = 1.0) -> np.ndarray:
     arr = np.asarray(vecs, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0:
@@ -119,9 +151,80 @@ def _normalize_center_rows(vecs: np.ndarray, *, shrink_alpha: float = 1.0) -> np
     return (arr / norms).astype(np.float32)
 
 
+def _extract_json_array(raw_output: str) -> list[dict[str, Any]]:
+    text = (raw_output or "").strip()
+    if not text:
+        return []
+    m_fence = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if m_fence:
+        text = m_fence.group(1).strip()
+    lo = text.find("[")
+    hi = text.rfind("]")
+    if lo == -1 or hi < lo:
+        return []
+    try:
+        parsed = json.loads(text[lo : hi + 1])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [row for row in parsed if isinstance(row, dict)]
+
+
 # ---------------------------------------------------------------------------
 # Public Narrow Contract & Internal Record Dataclasses
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class InspirationMaterial:
+    """Narrow downstream-consumable proactive cognition material (compatible with Mind-Runtime)."""
+
+    material_id: str
+    content: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.material_id, str) or not self.material_id.strip():
+            raise ValueError("material_id must be a nonempty string")
+        if not isinstance(self.content, str) or not self.content.strip():
+            raise ValueError("content must be a nonempty string")
+
+    def to_dict(self) -> dict[str, str]:
+        return {"material_id": self.material_id, "content": self.content}
+
+
+@dataclass(frozen=True)
+class InspirationRecord:
+    """Full persisted record stored in derived SQLite table ``inspiration_materials``."""
+
+    material_id: str
+    pair_sig: str
+    trigger_kind: str
+    content: str
+    anchor_tree_ids: tuple[str, ...] = ()
+    support_sb_ids: tuple[str, ...] = ()
+    created_at: str = ""
+    expires_at: str = ""
+    status: str = "PENDING"
+    priority_score: float = 0.0
+    reserved_wake_id: str | None = None
+    reserved_at: str | None = None
+    consumed_at: str | None = None
+
+    def to_material(self) -> InspirationMaterial:
+        return InspirationMaterial(material_id=self.material_id, content=self.content)
+
+
+@dataclass(frozen=True)
+class RejectedInspiration:
+    """Permanent negative-constraint entry stored in ``rejected_inspirations``."""
+
+    pair_sig: str
+    trigger_kind: str
+    root_anchors: tuple[str, ...] = ()
+    dismissed_material_id: str = ""
+    reason: str = ""
+    rejected_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,81 +259,48 @@ class InspirationCandidate:
 # ---------------------------------------------------------------------------
 
 
-def _record_sb_edges(
-    gid: str,
-    updates: Sequence[str],
-    after: Sequence[str],
-    valid_ids: Mapping[str, Any],
-    upd_preds: dict[str, set[str]],
-    after_preds: dict[str, set[str]],
-    after_succs: dict[str, set[str]],
-) -> None:
-    for p in updates:
-        if p and p != gid and p in valid_ids:
-            upd_preds[gid].add(p)
-    for p in after:
-        if p and p != gid and p in valid_ids:
-            after_preds[gid].add(p)
-            after_succs[p].add(gid)
-
-
-def _finalize_linear_preds(
-    ord_map: dict[str, int],
-    upd_preds: dict[str, set[str]],
-    after_preds: dict[str, set[str]],
-    after_succs: dict[str, set[str]],
-) -> tuple[dict[str, set[str]], dict[str, int]]:
-    """Keep all ``updates`` edges plus strictly linear (deg-1) ``after`` edges to prevent percolation."""
-    preds: dict[str, set[str]] = defaultdict(set)
-    for gid in ord_map:
-        preds[gid].update(upd_preds.get(gid, ()))
-        ap_set = after_preds.get(gid)
-        if ap_set and len(ap_set) == 1:
-            ap = next(iter(ap_set))
-            if len(after_succs.get(ap, ())) == 1:
-                preds[gid].add(ap)
-    return preds, ord_map
-
-
 def _build_predecessor_graph(
     repository: TrueSpanStore | SQLiteTrueSpanRepository | Mapping[str, StoredSB],
 ) -> tuple[dict[str, set[str]], dict[str, int]]:
-    """Return ``(predecessors_by_sb, order_by_sb)`` over ``updates`` and unbranched ``after`` chains."""
+    """Return ``(predecessors_by_sb, order_by_sb)`` following ``after`` and ``updates``."""
+    preds: dict[str, set[str]] = defaultdict(set)
     ord_map: dict[str, int] = {}
-    upd_preds: dict[str, set[str]] = defaultdict(set)
-    after_preds: dict[str, set[str]] = defaultdict(set)
-    after_succs: dict[str, set[str]] = defaultdict(set)
 
     if isinstance(repository, TrueSpanStore):
         for idx, blk in enumerate(repository.blocks):
             ord_map[blk.global_id] = idx
-            _record_sb_edges(blk.global_id, blk.updates, blk.after, repository.block_by_id, upd_preds, after_preds, after_succs)
-        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
+            preds.setdefault(blk.global_id, set())
+            for p in (*blk.after, *blk.updates):
+                if p and p != blk.global_id and p in repository.block_by_id:
+                    preds[blk.global_id].add(p)
+        return preds, ord_map
 
     if isinstance(repository, SQLiteTrueSpanRepository):
         conn = repository._connect()
         try:
             for r in conn.execute("SELECT global_id, sb_ord FROM semantic_blocks;").fetchall():
-                ord_map[str(r["global_id"])] = int(r["sb_ord"])
+                gid = str(r["global_id"])
+                ord_map[gid] = int(r["sb_ord"])
+                preds.setdefault(gid, set())
             for r in conn.execute(
-                "SELECT src_id, dst_id, edge_kind FROM governance_edges WHERE edge_kind IN ('after', 'updates');"
+                "SELECT src_id, dst_id FROM governance_edges WHERE edge_kind IN ('after', 'updates');"
             ).fetchall():
-                src, dst, kind = str(r["src_id"]), str(r["dst_id"]), str(r["edge_kind"])
+                src = str(r["src_id"])
+                dst = str(r["dst_id"])
                 if src and dst and src != dst:
-                    if kind == "updates":
-                        upd_preds[src].add(dst)
-                    else:
-                        after_preds[src].add(dst)
-                        after_succs[dst].add(src)
+                    preds[src].add(dst)
         finally:
             conn.close()
-        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
+        return preds, ord_map
 
     if isinstance(repository, Mapping):
         for idx, (gid, blk) in enumerate(repository.items()):
             ord_map[gid] = idx
-            _record_sb_edges(gid, getattr(blk, "updates", ()), getattr(blk, "after", ()), repository, upd_preds, after_preds, after_succs)
-        return _finalize_linear_preds(ord_map, upd_preds, after_preds, after_succs)
+            preds.setdefault(gid, set())
+            for p in (*getattr(blk, "after", ()), *getattr(blk, "updates", ())):
+                if p and p != gid and p in repository:
+                    preds[gid].add(p)
+        return preds, ord_map
 
     raise TypeError(f"Unsupported repository type for canonical_lineage_root: {type(repository)!r}")
 
@@ -360,6 +430,790 @@ def _compute_cohort_roots_and_sig(
 # ---------------------------------------------------------------------------
 
 
+class SQLiteInspirationStore:
+    """Derived WAL SQLite persistence for proactive inspiration pool and permanent negative ledger.
+
+    Lives alongside existing v4.1.1 canonical tables without modifying any canonical table or DDL.
+    """
+
+    DDL_STATEMENTS: tuple[str, ...] = (
+        """
+        CREATE TABLE IF NOT EXISTS inspiration_materials (
+            material_id             TEXT PRIMARY KEY,
+            pair_sig                TEXT NOT NULL,
+            trigger_kind            TEXT NOT NULL CHECK (trigger_kind IN (
+                                        'PREFIX_HAZARD_CHECK',
+                                        'CROSS_DOMAIN_BRIDGE',
+                                        'SURFACE3_RECURRENCE_UPGRADE'
+                                    )),
+            content                 TEXT NOT NULL,
+            anchor_tree_ids_json    TEXT NOT NULL DEFAULT '[]',
+            support_sb_ids_json     TEXT NOT NULL DEFAULT '[]',
+            priority_score          REAL NOT NULL DEFAULT 0.0,
+            created_at              TEXT NOT NULL,
+            expires_at              TEXT NOT NULL,
+            status                  TEXT NOT NULL CHECK (status IN (
+                                        'PENDING',
+                                        'RESERVED',
+                                        'CONSUMED',
+                                        'DISMISSED',
+                                        'EXPIRED',
+                                        'INVALIDATED_BY_SUPPORT'
+                                    )),
+            reserved_wake_id        TEXT,
+            reserved_at             TEXT,
+            consumed_at             TEXT
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_insp_materials_status ON inspiration_materials(status, priority_score DESC, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_insp_materials_pair_sig ON inspiration_materials(pair_sig, status);",
+        """
+        CREATE TABLE IF NOT EXISTS rejected_inspirations (
+            pair_sig                TEXT PRIMARY KEY,
+            trigger_kind            TEXT NOT NULL,
+            root_anchors_json       TEXT NOT NULL DEFAULT '[]',
+            dismissed_material_id   TEXT NOT NULL DEFAULT '',
+            reason                  TEXT NOT NULL DEFAULT '',
+            rejected_at             TEXT NOT NULL
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS inspiration_meta (
+            meta_key                TEXT PRIMARY KEY,
+            meta_value              TEXT NOT NULL,
+            updated_at              TEXT NOT NULL
+        );
+        """,
+    )
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.RLock()
+        self.init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, closing(self._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                yield conn
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+    def init_schema(self) -> None:
+        with self._write_tx() as conn:
+            for stmt in self.DDL_STATEMENTS:
+                conn.execute(stmt)
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(inspiration_materials);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("reserved_wake_id", "TEXT"),
+                ("reserved_at", "TEXT"),
+                ("consumed_at", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE inspiration_materials ADD COLUMN {col_name} {col_ddl};"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_insp_materials_wake "
+                "ON inspiration_materials(reserved_wake_id, status);"
+            )
+
+    @staticmethod
+    def _row_to_record(r: sqlite3.Row) -> InspirationRecord:
+        keys = set(r.keys())
+        return InspirationRecord(
+            material_id=str(r["material_id"]),
+            pair_sig=str(r["pair_sig"]),
+            trigger_kind=str(r["trigger_kind"]),
+            content=str(r["content"]),
+            anchor_tree_ids=tuple(str(x) for x in json.loads(r["anchor_tree_ids_json"] or "[]")),
+            support_sb_ids=tuple(str(x) for x in json.loads(r["support_sb_ids_json"] or "[]")),
+            created_at=str(r["created_at"]),
+            expires_at=str(r["expires_at"]),
+            status=str(r["status"]),
+            priority_score=float(r["priority_score"]),
+            reserved_wake_id=(
+                str(r["reserved_wake_id"])
+                if "reserved_wake_id" in keys and r["reserved_wake_id"] is not None
+                else None
+            ),
+            reserved_at=(
+                str(r["reserved_at"])
+                if "reserved_at" in keys and r["reserved_at"] is not None
+                else None
+            ),
+            consumed_at=(
+                str(r["consumed_at"])
+                if "consumed_at" in keys and r["consumed_at"] is not None
+                else None
+            ),
+        )
+
+    def insert_material(self, record: InspirationRecord) -> None:
+        if record.trigger_kind not in VALID_TRIGGER_KINDS:
+            raise ValueError(f"Unsupported trigger_kind: {record.trigger_kind!r}")
+        if record.status not in VALID_INSPIRATION_STATUSES:
+            raise ValueError(f"Unsupported status: {record.status!r}")
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO inspiration_materials(
+                    material_id, pair_sig, trigger_kind, content,
+                    anchor_tree_ids_json, support_sb_ids_json, priority_score,
+                    created_at, expires_at, status,
+                    reserved_wake_id, reserved_at, consumed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    record.material_id,
+                    record.pair_sig,
+                    record.trigger_kind,
+                    record.content,
+                    json.dumps(list(record.anchor_tree_ids), ensure_ascii=False),
+                    json.dumps(list(record.support_sb_ids), ensure_ascii=False),
+                    float(record.priority_score),
+                    record.created_at,
+                    record.expires_at,
+                    record.status,
+                    record.reserved_wake_id,
+                    record.reserved_at,
+                    record.consumed_at,
+                ),
+            )
+
+    def get_material(self, material_id: str) -> InspirationRecord | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM inspiration_materials WHERE material_id = ?;",
+                (material_id,),
+            ).fetchone()
+            return self._row_to_record(row) if row is not None else None
+
+    def list_materials(
+        self,
+        *,
+        statuses: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[InspirationRecord]:
+        with closing(self._connect()) as conn:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                sql = (
+                    f"SELECT * FROM inspiration_materials WHERE status IN ({placeholders}) "
+                    "ORDER BY priority_score DESC, created_at DESC, material_id ASC"
+                )
+                params: list[Any] = list(statuses)
+            else:
+                sql = (
+                    "SELECT * FROM inspiration_materials "
+                    "ORDER BY priority_score DESC, created_at DESC, material_id ASC"
+                )
+                params = []
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+            rows = conn.execute(sql + ";", params).fetchall()
+            return [self._row_to_record(r) for r in rows]
+
+    def update_status(
+        self,
+        material_id: str,
+        new_status: str,
+        *,
+        now: str | datetime | None = None,
+    ) -> bool:
+        if new_status not in VALID_INSPIRATION_STATUSES:
+            raise ValueError(f"Unsupported status: {new_status!r}")
+        with self._write_tx() as conn:
+            if new_status in ("PENDING", "DISMISSED", "EXPIRED", "INVALIDATED_BY_SUPPORT"):
+                cur = conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = ?, reserved_wake_id = NULL, reserved_at = NULL "
+                    "WHERE material_id = ?;",
+                    (new_status, material_id),
+                )
+            elif new_status == "CONSUMED":
+                now_iso = _iso_utc(_utc_now(now))
+                cur = conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = ?, reserved_at = NULL, "
+                    "    consumed_at = COALESCE(consumed_at, ?) "
+                    "WHERE material_id = ?;",
+                    (new_status, now_iso, material_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE inspiration_materials SET status = ? WHERE material_id = ?;",
+                    (new_status, material_id),
+                )
+            return cur.rowcount > 0
+
+    def _revalidate_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        store: TrueSpanStore | None,
+        now_ep: float,
+        as_of_ep: float | None = None,
+        span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> dict[str, int]:
+        rows = conn.execute(
+            "SELECT * FROM inspiration_materials WHERE status IN ('PENDING', 'RESERVED') "
+            "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
+        ).fetchall()
+        checked = 0
+        valid = 0
+        expired = 0
+        invalidated = 0
+        for row in rows:
+            rec = self._row_to_record(row)
+            checked += 1
+            exp_ep = _parse_epoch(rec.expires_at)
+            if exp_ep is not None and now_ep > exp_ep:
+                conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                    "WHERE material_id = ?;",
+                    (rec.material_id,),
+                )
+                expired += 1
+                continue
+            if store is not None:
+                support_ok = bool(rec.support_sb_ids)
+                if support_ok:
+                    for sb_id in rec.support_sb_ids:
+                        ok_sb, _ = _is_sb_live_canonical(
+                            sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
+                        )
+                        if not ok_sb:
+                            support_ok = False
+                            break
+                if not support_ok:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'INVALIDATED_BY_SUPPORT', "
+                        "    reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ?;",
+                        (rec.material_id,),
+                    )
+                    invalidated += 1
+                    continue
+            valid += 1
+        return {
+            "checked": checked,
+            "valid": valid,
+            "expired": expired,
+            "invalidated_by_support": invalidated,
+        }
+
+    def reserve_next(
+        self,
+        wake_id: str,
+        now: datetime | str | None = None,
+        lease_ttl_minutes: int = 30,
+        *,
+        store: TrueSpanStore | None = None,
+        as_of: str | None = None,
+        span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> InspirationMaterial | None:
+        """Atomically lease the top non-expired ``PENDING`` material for ``wake_id``.
+
+        Runs inside a single ``BEGIN IMMEDIATE`` transaction:
+        1. Revalidates ``PENDING``/``RESERVED`` records (expiry + canonical SB liveness).
+        2. Reclaims zombie ``RESERVED`` leases older than ``lease_ttl_minutes`` back to ``PENDING``.
+        3. Honors idempotency if ``wake_id`` already holds a valid ``RESERVED`` (returns it)
+           or already-consumed record (clears lease timestamp residual and returns ``None``).
+        4. Locks the highest-priority non-expired ``PENDING`` record as ``RESERVED`` and returns
+           only the narrow two-field ``InspirationMaterial(material_id, content)``.
+        """
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("wake_id must be a nonempty string")
+        if (
+            isinstance(lease_ttl_minutes, bool)
+            or not isinstance(lease_ttl_minutes, int)
+            or lease_ttl_minutes < 1
+        ):
+            raise ValueError("lease_ttl_minutes must be a positive integer")
+        clean_wake = wake_id.strip()
+        now_dt = _utc_now(now)
+        now_ep = now_dt.timestamp()
+        now_iso = _iso_utc(now_dt)
+        as_of_ep = _parse_epoch(as_of)
+        ttl_seconds = float(lease_ttl_minutes) * 60.0
+
+        with self._write_tx() as conn:
+            self._revalidate_in_tx(
+                conn,
+                store=store,
+                now_ep=now_ep,
+                as_of_ep=as_of_ep,
+                span_timestamps=span_timestamps,
+            )
+            reserved_rows = conn.execute(
+                "SELECT material_id, reserved_at FROM inspiration_materials "
+                "WHERE status = 'RESERVED';"
+            ).fetchall()
+            for rrow in reserved_rows:
+                res_ep = _parse_epoch(rrow["reserved_at"])
+                if res_ep is None or (now_ep - res_ep) > ttl_seconds:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ? AND status = 'RESERVED';",
+                        (str(rrow["material_id"]),),
+                    )
+            held = conn.execute(
+                "SELECT material_id, content, status, reserved_at FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? "
+                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
+                "         created_at DESC LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if held is not None:
+                held_status = str(held["status"])
+                held_mid = str(held["material_id"])
+                if held_status == "RESERVED":
+                    return InspirationMaterial(
+                        material_id=held_mid,
+                        content=str(held["content"]),
+                    )
+                if held_status == "CONSUMED":
+                    if held["reserved_at"] is not None:
+                        conn.execute(
+                            "UPDATE inspiration_materials SET reserved_at = NULL "
+                            "WHERE material_id = ?;",
+                            (held_mid,),
+                        )
+                    return None
+                conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET reserved_wake_id = NULL, reserved_at = NULL "
+                    "WHERE material_id = ?;",
+                    (held_mid,),
+                )
+                return None
+
+            cand_rows = conn.execute(
+                "SELECT material_id, content, expires_at FROM inspiration_materials "
+                "WHERE status = 'PENDING' "
+                "ORDER BY priority_score DESC, created_at DESC, material_id ASC;"
+            ).fetchall()
+            chosen: sqlite3.Row | None = None
+            for crow in cand_rows:
+                exp_ep = _parse_epoch(crow["expires_at"])
+                if exp_ep is not None and now_ep > exp_ep:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ?;",
+                        (str(crow["material_id"]),),
+                    )
+                    continue
+                chosen = crow
+                break
+
+            if chosen is None:
+                return None
+
+            chosen_mid = str(chosen["material_id"])
+            chosen_content = str(chosen["content"])
+            conn.execute(
+                "UPDATE inspiration_materials "
+                "SET status = 'RESERVED', reserved_wake_id = ?, reserved_at = ? "
+                "WHERE material_id = ? AND status = 'PENDING';",
+                (clean_wake, now_iso, chosen_mid),
+            )
+            return InspirationMaterial(material_id=chosen_mid, content=chosen_content)
+
+    def consume_for_wake(
+        self,
+        wake_id: str,
+        now: datetime | str | None = None,
+        *,
+        store: TrueSpanStore | None = None,
+        as_of: str | None = None,
+        span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+        verify_only: bool = False,
+        return_detail: bool | None = None,
+    ) -> Any:
+        """Atomically revalidate H1 support and transition ``RESERVED`` -> ``CONSUMED`` for ``wake_id``.
+
+        Inside a single ``BEGIN IMMEDIATE`` write transaction, before flipping ``RESERVED`` to
+        ``CONSUMED``, re-checks expiry and runs ``_is_sb_live_canonical`` (H1) across all
+        supporting ``sb_id`` entries whenever ``store`` is provided. If a concurrent ``forgets``
+        or ``updates`` invalidated any supporting block after ``reserve_next``, atomically marks
+        the row ``INVALIDATED_BY_SUPPORT`` (never ``CONSUMED``) and returns a rejection payload
+        ``{consumed=False, invalidated_by_support=True, ...}``.
+
+        Returns a structured dict when ``return_detail=True`` or when ``store`` / ``verify_only``
+        is supplied (unless ``return_detail=False``); otherwise returns ``material_id | None``
+        for legacy callers.
+        """
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("wake_id must be a nonempty string")
+        clean_wake = wake_id.strip()
+        now_dt = _utc_now(now)
+        now_ep = now_dt.timestamp()
+        now_iso = _iso_utc(now_dt)
+        as_of_ep = _parse_epoch(as_of)
+        want_detail = (
+            bool(return_detail)
+            if return_detail is not None
+            else (store is not None or bool(verify_only))
+        )
+
+        def _finish(detail: dict[str, Any]) -> Any:
+            if want_detail:
+                return detail
+            return detail["material_id"] if detail["consumed"] else None
+
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? "
+                "ORDER BY CASE status WHEN 'RESERVED' THEN 0 WHEN 'CONSUMED' THEN 1 ELSE 2 END, "
+                "         created_at DESC "
+                "LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if row is None:
+                return _finish(
+                    {
+                        "consumed": False,
+                        "valid": False,
+                        "invalidated_by_support": False,
+                        "material_id": None,
+                        "rejected_material_id": None,
+                        "status": None,
+                        "reason": "not_found",
+                    }
+                )
+            rec = self._row_to_record(row)
+            mat_id = rec.material_id
+            st = rec.status
+            if st == "RESERVED":
+                exp_ep = _parse_epoch(rec.expires_at)
+                if exp_ep is not None and now_ep > exp_ep:
+                    conn.execute(
+                        "UPDATE inspiration_materials "
+                        "SET status = 'EXPIRED', reserved_wake_id = NULL, reserved_at = NULL "
+                        "WHERE material_id = ? AND status = 'RESERVED';",
+                        (mat_id,),
+                    )
+                    return _finish(
+                        {
+                            "consumed": False,
+                            "valid": False,
+                            "invalidated_by_support": False,
+                            "material_id": None,
+                            "rejected_material_id": mat_id,
+                            "status": "EXPIRED",
+                            "reason": "expired",
+                        }
+                    )
+                if store is not None:
+                    support_ok = bool(rec.support_sb_ids)
+                    fail_why = "" if support_ok else "empty_support_sb_ids"
+                    if support_ok:
+                        for sb_id in rec.support_sb_ids:
+                            ok_sb, why_sb = _is_sb_live_canonical(
+                                sb_id,
+                                store,
+                                as_of_ep=as_of_ep,
+                                span_timestamps=span_timestamps,
+                            )
+                            if not ok_sb:
+                                support_ok = False
+                                fail_why = why_sb or f"stale_support:{sb_id}"
+                                break
+                    if not support_ok:
+                        conn.execute(
+                            "UPDATE inspiration_materials "
+                            "SET status = 'INVALIDATED_BY_SUPPORT', "
+                            "    reserved_wake_id = NULL, reserved_at = NULL "
+                            "WHERE material_id = ? AND status = 'RESERVED';",
+                            (mat_id,),
+                        )
+                        return _finish(
+                            {
+                                "consumed": False,
+                                "valid": False,
+                                "invalidated_by_support": True,
+                                "material_id": None,
+                                "rejected_material_id": mat_id,
+                                "status": "INVALIDATED_BY_SUPPORT",
+                                "reason": fail_why,
+                            }
+                        )
+                if verify_only:
+                    return _finish(
+                        {
+                            "consumed": True,
+                            "valid": True,
+                            "invalidated_by_support": False,
+                            "material_id": mat_id,
+                            "rejected_material_id": None,
+                            "status": "RESERVED",
+                            "reason": "",
+                        }
+                    )
+                conn.execute(
+                    "UPDATE inspiration_materials "
+                    "SET status = 'CONSUMED', reserved_at = NULL, consumed_at = ? "
+                    "WHERE material_id = ? AND status = 'RESERVED';",
+                    (now_iso, mat_id),
+                )
+                return _finish(
+                    {
+                        "consumed": True,
+                        "valid": True,
+                        "invalidated_by_support": False,
+                        "material_id": mat_id,
+                        "rejected_material_id": None,
+                        "status": "CONSUMED",
+                        "reason": "",
+                    }
+                )
+            if st == "CONSUMED":
+                return _finish(
+                    {
+                        "consumed": True,
+                        "valid": True,
+                        "invalidated_by_support": False,
+                        "material_id": mat_id,
+                        "rejected_material_id": None,
+                        "status": "CONSUMED",
+                        "reason": "already_consumed",
+                    }
+                )
+            if st == "INVALIDATED_BY_SUPPORT":
+                return _finish(
+                    {
+                        "consumed": False,
+                        "valid": False,
+                        "invalidated_by_support": True,
+                        "material_id": None,
+                        "rejected_material_id": mat_id,
+                        "status": "INVALIDATED_BY_SUPPORT",
+                        "reason": "already_invalidated_by_support",
+                    }
+                )
+            return _finish(
+                {
+                    "consumed": False,
+                    "valid": False,
+                    "invalidated_by_support": False,
+                    "material_id": None,
+                    "rejected_material_id": mat_id,
+                    "status": st,
+                    "reason": f"status_{st.lower()}",
+                }
+            )
+
+    def release_for_wake(self, wake_id: str) -> str | None:
+        """Release a ``RESERVED`` lease owned by ``wake_id`` back to ``PENDING``."""
+        if not isinstance(wake_id, str) or not wake_id.strip():
+            raise ValueError("wake_id must be a nonempty string")
+        clean_wake = wake_id.strip()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT material_id FROM inspiration_materials "
+                "WHERE reserved_wake_id = ? AND status = 'RESERVED' LIMIT 1;",
+                (clean_wake,),
+            ).fetchone()
+            if row is None:
+                return None
+            mat_id = str(row["material_id"])
+            conn.execute(
+                "UPDATE inspiration_materials "
+                "SET status = 'PENDING', reserved_wake_id = NULL, reserved_at = NULL "
+                "WHERE material_id = ? AND status = 'RESERVED';",
+                (mat_id,),
+            )
+            return mat_id
+
+    def _get_meta_sb_id_set(self, meta_key: str) -> set[str]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT meta_value FROM inspiration_meta WHERE meta_key = ?;",
+                (meta_key,),
+            ).fetchone()
+            if row is None or not row["meta_value"]:
+                return set()
+            try:
+                parsed = json.loads(str(row["meta_value"]))
+            except json.JSONDecodeError:
+                return set()
+            return {str(x) for x in parsed} if isinstance(parsed, list) else set()
+
+    def _set_meta_sb_id_set(
+        self,
+        meta_key: str,
+        sb_ids: Sequence[str],
+        *,
+        now: str | datetime | None = None,
+    ) -> None:
+        clean = sorted({str(x).strip() for x in sb_ids if str(x).strip()})
+        now_iso = _iso_utc(_utc_now(now))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO inspiration_meta(meta_key, meta_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(meta_key) DO UPDATE SET
+                    meta_value = excluded.meta_value,
+                    updated_at = excluded.updated_at;
+                """,
+                (meta_key, json.dumps(clean, ensure_ascii=False), now_iso),
+            )
+
+    def get_discovery_watermark_sb_ids(self) -> set[str]:
+        """Return the set of active SB global_ids already scanned by sleep inspiration discovery."""
+        return self._get_meta_sb_id_set("discovery_active_sb_ids_json")
+
+    def set_discovery_watermark_sb_ids(
+        self,
+        sb_ids: Sequence[str],
+        *,
+        now: str | datetime | None = None,
+    ) -> None:
+        """Persist the latest scanned active SB watermark without touching canonical tables."""
+        self._set_meta_sb_id_set("discovery_active_sb_ids_json", sb_ids, now=now)
+
+    def get_stretch_consolidation_watermark_sb_ids(self) -> set[str]:
+        """Return the set of active SB global_ids already consolidated for stretch links."""
+        return self._get_meta_sb_id_set("stretch_consolidation_active_sb_ids_json")
+
+    def set_stretch_consolidation_watermark_sb_ids(
+        self,
+        sb_ids: Sequence[str],
+        *,
+        now: str | datetime | None = None,
+    ) -> None:
+        """Persist the latest active SB watermark scanned by sleep stretch consolidation."""
+        self._set_meta_sb_id_set("stretch_consolidation_active_sb_ids_json", sb_ids, now=now)
+
+    def record_rejection(self, rej: RejectedInspiration) -> None:
+        now_s = rej.rejected_at or _iso_utc(_utc_now())
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rejected_inspirations(
+                    pair_sig, trigger_kind, root_anchors_json,
+                    dismissed_material_id, reason, rejected_at
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    rej.pair_sig,
+                    rej.trigger_kind,
+                    json.dumps(list(rej.root_anchors), ensure_ascii=False),
+                    rej.dismissed_material_id,
+                    rej.reason,
+                    now_s,
+                ),
+            )
+
+    def load_rejected_sigs(self) -> set[str]:
+        with closing(self._connect()) as conn:
+            return {
+                str(r["pair_sig"])
+                for r in conn.execute("SELECT pair_sig FROM rejected_inspirations;").fetchall()
+            }
+
+    def load_active_or_consumed_sigs(self) -> set[str]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT pair_sig FROM inspiration_materials "
+                "WHERE status IN ('PENDING', 'RESERVED', 'CONSUMED', 'DISMISSED');"
+            ).fetchall()
+            return {str(r["pair_sig"]) for r in rows}
+
+    def load_rejected_stretch_pair_shas(self) -> set[str]:
+        """Read ``rejected_stretch_pairs`` if present in the same derived SQLite DB."""
+        with closing(self._connect()) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rejected_stretch_pairs';"
+            ).fetchone()
+            if exists is None:
+                return set()
+            return {
+                str(r["pair_sha256"])
+                for r in conn.execute("SELECT pair_sha256 FROM rejected_stretch_pairs;").fetchall()
+            }
+
+
+# ---------------------------------------------------------------------------
+# Support Liveness Helpers & Task 1.1: Four Deterministic Hard Gates (0 LLM)
+# ---------------------------------------------------------------------------
+
+
+def _is_sb_live_canonical(
+    sb_id: str,
+    store: TrueSpanStore,
+    *,
+    as_of_ep: float | None = None,
+    span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
+) -> tuple[bool, str]:
+    """Check H1 for a single supporting SB: active, unsealed, not superseded, ``known_at <= as_of``."""
+    blk = store.block_by_id.get(sb_id)
+    if blk is None:
+        return False, f"missing_sb:{sb_id}"
+    if blk.lifecycle != "active":
+        return False, f"non_active_lifecycle:{sb_id}:{blk.lifecycle}"
+    if getattr(blk, "is_sealed", 0):
+        return False, f"sealed_sb:{sb_id}"
+    if blk.spans and any(sid in store.sealed_span_ids for sid in blk.spans):
+        return False, f"sealed_span_in_sb:{sb_id}"
+    if blk.forgets and ("SELF" in blk.forgets or sb_id in blk.forgets):
+        return False, f"self_forgotten_sb:{sb_id}"
+
+    _, _, known_at = _resolve_sb_timestamps(store, blk, span_timestamps)
+    if as_of_ep is not None:
+        k_ep = _parse_epoch(known_at)
+        if k_ep is not None and k_ep > as_of_ep + 1e-6:
+            return False, f"future_sb:{sb_id}:{known_at}"
+        for sid in blk.spans:
+            sp = store.span_by_id.get(sid)
+            if sp is not None and sp.timestamp:
+                sp_ep = _parse_epoch(sp.timestamp)
+                if sp_ep is not None and sp_ep > as_of_ep + 1e-6:
+                    return False, f"future_span:{sid}"
+
+    # Check updated_by (must have NO visible active successor under as_of)
+    for succ_id in blk.updated_by:
+        succ = store.block_by_id.get(succ_id)
+        if succ is None or succ.lifecycle != "active":
+            continue
+        if succ.spans and any(sid in store.sealed_span_ids for sid in succ.spans):
+            continue
+        if as_of_ep is not None:
+            _, _, succ_known = _resolve_sb_timestamps(store, succ, span_timestamps)
+            succ_ep = _parse_epoch(succ_known)
+            if succ_ep is not None and succ_ep > as_of_ep + 1e-6:
+                continue
+        return False, f"superseded_by:{sb_id}->{succ_id}"
+
+    return True, ""
+
+
 def _has_dual_live_contradicts(
     sb_ids: Sequence[str],
     store: TrueSpanStore,
@@ -398,9 +1252,6 @@ def check_inspiration_hard_gates(
     existing_pool_sigs: set[str] | None = None,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     _graph_cache: tuple[dict[str, set[str]], dict[str, int]] | None = None,
-    epistemic_store: Any | None = None,
-    metabolism_store: Any | None = None,
-    now: str | datetime | None = None,
 ) -> HardGateResult:
     """Apply all four zero-LLM deterministic hard admission gates (H1-H4) in strict order."""
     as_of_ep = _parse_epoch(as_of)
@@ -431,56 +1282,83 @@ def check_inspiration_hard_gates(
 
     # ---- H1: Live Canonical Support ----
     if not candidate.support_sb_ids:
-        return HardGateResult(passed=False, failed_gate="H1", reason="empty_support_sb_ids", pair_sig=pair_sig, root_anchors=root_anchors)
+        return HardGateResult(
+            passed=False,
+            failed_gate="H1",
+            reason="empty_support_sb_ids",
+            pair_sig=pair_sig,
+            root_anchors=root_anchors,
+        )
     for st in candidate.stretches:
         if as_of_ep is not None and st.known_at:
             st_ep = _parse_epoch(st.known_at)
             if st_ep is not None and st_ep > as_of_ep + 1e-6:
-                return HardGateResult(passed=False, failed_gate="H1", reason=f"future_stretch:{st.stretch_id}:{st.known_at}", pair_sig=pair_sig, root_anchors=root_anchors)
+                return HardGateResult(
+                    passed=False,
+                    failed_gate="H1",
+                    reason=f"future_stretch:{st.stretch_id}:{st.known_at}",
+                    pair_sig=pair_sig,
+                    root_anchors=root_anchors,
+                )
     if as_of_ep is not None and candidate.metadata.get("derived_known_at"):
         dk_ep = _parse_epoch(str(candidate.metadata["derived_known_at"]))
         if dk_ep is not None and dk_ep > as_of_ep + 1e-6:
-            return HardGateResult(passed=False, failed_gate="H1", reason=f"future_derived_link:{candidate.metadata['derived_known_at']}", pair_sig=pair_sig, root_anchors=root_anchors)
+            return HardGateResult(
+                passed=False,
+                failed_gate="H1",
+                reason=f"future_derived_link:{candidate.metadata['derived_known_at']}",
+                pair_sig=pair_sig,
+                root_anchors=root_anchors,
+            )
 
     sessions_seen: list[str] = []
     for sb_id in candidate.support_sb_ids:
-        ok, why = _is_sb_live_canonical(sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
+        ok, why = _is_sb_live_canonical(
+            sb_id, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
+        )
         if not ok:
-            if epistemic_store is not None:
-                from .epistemic_classifier import refine_h1_retraction_reason
-                why = refine_h1_retraction_reason(sb_id, why, store, epistemic_store, as_of=as_of)
-            return HardGateResult(passed=False, failed_gate="H1", reason=why, pair_sig=pair_sig, root_anchors=root_anchors)
+            return HardGateResult(
+                passed=False,
+                failed_gate="H1",
+                reason=why,
+                pair_sig=pair_sig,
+                root_anchors=root_anchors,
+            )
         blk = store.block_by_id[sb_id]
         if blk.session_id and blk.session_id not in sessions_seen:
             sessions_seen.append(blk.session_id)
 
-    if metabolism_store is not None:
-        blocked_prov = metabolism_store.load_unverified_provisional_ids(as_of=as_of)
-        bad_prov = next((g for g in candidate.support_sb_ids if g in blocked_prov), "")
-        if bad_prov:
-            return HardGateResult(passed=False, failed_gate="H1", reason=f"provisional_subagent_support:{bad_prov}", pair_sig=pair_sig, root_anchors=root_anchors)
-
     distinct_sessions = tuple(sessions_seen)
 
     # ---- H2: Non-Trivial Tension Gate ----
-    has_live_conflict = _has_dual_live_contradicts(candidate.support_sb_ids, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
+    has_live_conflict = _has_dual_live_contradicts(
+        candidate.support_sb_ids, store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
+    )
     if not has_live_conflict:
         if not candidate.stretches:
-            return HardGateResult(passed=False, failed_gate="H2", reason="missing_process_stretches", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+            return HardGateResult(
+                passed=False,
+                failed_gate="H2",
+                reason="missing_process_stretches",
+                pair_sig=pair_sig,
+                distinct_sessions=distinct_sessions,
+                root_anchors=root_anchors,
+            )
         for st in candidate.stretches:
             arch = (st.arc_type or "NONE").strip().upper()
             is_open_frontier = not st.is_closed
-            if (
-                not is_open_frontier
-                and epistemic_store is not None
-                and candidate.trigger_kind == TRIGGER_PREFIX_HAZARD
-                and st is candidate.stretches[0]
-            ):
-                from .epistemic_classifier import is_stretch_bright_open_target
-                is_open_frontier = is_stretch_bright_open_target(st, store, epistemic_store, now=now, as_of=as_of)
             if not is_open_frontier and not st.is_process_bearing:
-                return HardGateResult(passed=False, failed_gate="H2", reason=f"not_process_bearing:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+                return HardGateResult(
+                    passed=False,
+                    failed_gate="H2",
+                    reason=f"not_process_bearing:{st.stretch_id}",
+                    pair_sig=pair_sig,
+                    distinct_sessions=distinct_sessions,
+                    root_anchors=root_anchors,
+                )
             if arch in _TRIVIAL_ARCHETYPES:
+                # Allow open frontier S_cur in PREFIX_HAZARD_CHECK only if it explicitly carries
+                # unresolved rupture/tension text (never ROUTINE_LINEAR!).
                 if (
                     candidate.trigger_kind == TRIGGER_PREFIX_HAZARD
                     and is_open_frontier
@@ -488,42 +1366,87 @@ def check_inspiration_hard_gates(
                     and (
                         bool(st.slot_rupture.strip())
                         or bool(_UNRESOLVED_TENSION_CUE_RE.search(st.stretch_summary or ""))
-                        or any(bool(_UNRESOLVED_TENSION_CUE_RE.search(store.block_by_id[m].text)) for m in st.member_sb_ids if m in store.block_by_id)
+                        or any(
+                            bool(
+                                _UNRESOLVED_TENSION_CUE_RE.search(
+                                    store.block_by_id[m].text
+                                )
+                            )
+                            for m in st.member_sb_ids
+                            if m in store.block_by_id
+                        )
                     )
                 ):
                     continue
-                return HardGateResult(passed=False, failed_gate="H2", reason=f"trivial_archetype:{st.stretch_id}:{arch or 'NONE'}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
-            has_r_or_t = bool(st.slot_rupture.strip()) or bool(st.slot_operator.strip()) or bool(st.slot_diagnosis.strip()) or is_open_frontier
+                return HardGateResult(
+                    passed=False,
+                    failed_gate="H2",
+                    reason=f"trivial_archetype:{st.stretch_id}:{arch or 'NONE'}",
+                    pair_sig=pair_sig,
+                    distinct_sessions=distinct_sessions,
+                    root_anchors=root_anchors,
+                )
+            has_r_or_t = (
+                bool(st.slot_rupture.strip())
+                or bool(st.slot_operator.strip())
+                or bool(st.slot_diagnosis.strip())
+                or is_open_frontier
+            )
             if not has_r_or_t:
-                return HardGateResult(passed=False, failed_gate="H2", reason=f"missing_rupture_or_tension_slot:{st.stretch_id}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
-
-    if epistemic_store is not None:
-        from .epistemic_classifier import check_candidate_epistemic_gate
-        ep_ok, ep_gate, ep_reason = check_candidate_epistemic_gate(candidate, store, epistemic_store, now=now, as_of=as_of)
-        if not ep_ok:
-            return HardGateResult(passed=False, failed_gate=ep_gate, reason=ep_reason, pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+                return HardGateResult(
+                    passed=False,
+                    failed_gate="H2",
+                    reason=f"missing_rupture_or_tension_slot:{st.stretch_id}",
+                    pair_sig=pair_sig,
+                    distinct_sessions=distinct_sessions,
+                    root_anchors=root_anchors,
+                )
 
     # ---- H3: Cross-Session Independence ----
     min_sessions = 3 if candidate.trigger_kind == TRIGGER_SURFACE3_RECURRENCE else 2
     if len(distinct_sessions) < min_sessions:
-        return HardGateResult(passed=False, failed_gate="H3", reason=f"insufficient_sessions:{len(distinct_sessions)}<{min_sessions}", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
-    if candidate.trigger_kind in (TRIGGER_PREFIX_HAZARD, TRIGGER_CROSS_DOMAIN) and len(candidate.stretches) >= 2:
-        sess_a = {store.block_by_id[m].session_id for m in candidate.stretches[0].member_sb_ids if m in store.block_by_id and store.block_by_id[m].session_id}
+        return HardGateResult(
+            passed=False,
+            failed_gate="H3",
+            reason=f"insufficient_sessions:{len(distinct_sessions)}<{min_sessions}",
+            pair_sig=pair_sig,
+            distinct_sessions=distinct_sessions,
+            root_anchors=root_anchors,
+        )
+    if (
+        candidate.trigger_kind in (TRIGGER_PREFIX_HAZARD, TRIGGER_CROSS_DOMAIN)
+        and len(candidate.stretches) >= 2
+    ):
+        sess_a = {
+            store.block_by_id[m].session_id
+            for m in candidate.stretches[0].member_sb_ids
+            if m in store.block_by_id and store.block_by_id[m].session_id
+        }
         sess_b = {
             store.block_by_id[m].session_id
             for m in candidate.stretches[1].member_sb_ids
             if m in store.block_by_id and store.block_by_id[m].session_id
         }
         if not sess_a or not sess_b or not sess_a.isdisjoint(sess_b):
-            return HardGateResult(passed=False, failed_gate="H3", reason="overlapping_pair_sessions", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
-    from .memory_metabolism import check_pathb_metabolism_and_closure_gates
-    cl_ok, cl_gate, cl_reason = check_pathb_metabolism_and_closure_gates(candidate, store, metabolism_store=None, as_of=as_of)
-    if not cl_ok:
-        return HardGateResult(passed=False, failed_gate=cl_gate, reason=cl_reason, pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+            return HardGateResult(
+                passed=False,
+                failed_gate="H3",
+                reason="overlapping_pair_sessions",
+                pair_sig=pair_sig,
+                distinct_sessions=distinct_sessions,
+                root_anchors=root_anchors,
+            )
 
     # ---- H4: Drift-Resistant Root-Signature Blocklist & Idempotent Dedup ----
     if not pair_sig:
-        return HardGateResult(passed=False, failed_gate="H4", reason="empty_pair_sig", pair_sig=pair_sig, distinct_sessions=distinct_sessions, root_anchors=root_anchors)
+        return HardGateResult(
+            passed=False,
+            failed_gate="H4",
+            reason="empty_pair_sig",
+            pair_sig=pair_sig,
+            distinct_sessions=distinct_sessions,
+            root_anchors=root_anchors,
+        )
     if rejected_sigs and pair_sig in rejected_sigs:
         return HardGateResult(
             passed=False,
@@ -580,7 +1503,6 @@ def settle_inspiration_feedback(
     store: TrueSpanStore | SQLiteTrueSpanRepository | None = None,
     root_anchors: Sequence[str] | None = None,
     now: str | datetime | None = None,
-    allowed_sb_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Settle user/host feedback on an inspiration material without mutating canonical spans/sbs.
 
@@ -603,12 +1525,10 @@ def settle_inspiration_feedback(
         "DISMISSED": "DISMISSED",
         "REJECTED": "DISMISSED",
         "REJECTED_RELATION": "DISMISSED",
-        "REJECTED_DERIVATION": "DISMISSED",
         "INVALIDATED": "INVALIDATED_BY_SUPPORT",
         "INVALIDATED_BY_SUPPORT": "INVALIDATED_BY_SUPPORT",
         "FACT_NEGATED": "INVALIDATED_BY_SUPPORT",
     }
-    narrow_only = norm == "REJECTED_DERIVATION"
     target_status = alias_map.get(norm)
     if target_status is None:
         raise ValueError(f"Unsupported inspiration settlement outcome: {outcome!r}")
@@ -622,16 +1542,6 @@ def settle_inspiration_feedback(
             "dismissed": False,
             "rejected_recorded": False,
         }
-    if allowed_sb_ids is not None:
-        allowed_set = set(allowed_sb_ids)
-        if not rec.support_sb_ids or not all(sb in allowed_set for sb in rec.support_sb_ids):
-            return {
-                "found": False,
-                "material_id": material_id,
-                "status": None,
-                "dismissed": False,
-                "rejected_recorded": False,
-            }
 
     if target_status == "DISMISSED":
         if rec.status not in ("PENDING", "RESERVED", "CONSUMED", "DISMISSED"):
@@ -646,35 +1556,33 @@ def settle_inspiration_feedback(
 
     inspiration_store.update_status(material_id, target_status, now=now)
     rejected_recorded = False
-    derivation_rejection_id: str | None = None
     if target_status == "DISMISSED":
-        derivation_rejection_id = inspiration_store.record_derivation_rejection(
-            rec.trigger_kind,
-            rec.content,
-            rec.support_sb_ids,
-            reason=reason.strip() or ("narrow_derivation_rejected" if narrow_only else "user_dismissed_relation"),
-            now=now,
-        )
-        if not narrow_only:
-            anchors: tuple[str, ...]
-            if root_anchors is not None:
-                anchors = tuple(sorted({str(a).strip() for a in root_anchors if str(a).strip()}))
-            elif store is not None and rec.support_sb_ids:
-                g_cache = _build_predecessor_graph(store)
-                anchors = tuple(
-                    sorted({canonical_lineage_root(sid, store, _graph_cache=g_cache) for sid in rec.support_sb_ids})
-                )
-            else:
-                anchors = rec.support_sb_ids
-            inspiration_store.record_rejection(
-                RejectedInspiration(
-                    pair_sig=rec.pair_sig, trigger_kind=rec.trigger_kind,
-                    root_anchors=anchors, dismissed_material_id=rec.material_id,
-                    reason=reason.strip() or "user_dismissed_relation",
-                    rejected_at=_iso_utc(_utc_now(now)),
+        anchors: tuple[str, ...]
+        if root_anchors is not None:
+            anchors = tuple(sorted({str(a).strip() for a in root_anchors if str(a).strip()}))
+        elif store is not None and rec.support_sb_ids:
+            g_cache = _build_predecessor_graph(store)
+            anchors = tuple(
+                sorted(
+                    {
+                        canonical_lineage_root(sid, store, _graph_cache=g_cache)
+                        for sid in rec.support_sb_ids
+                    }
                 )
             )
-            rejected_recorded = True
+        else:
+            anchors = rec.support_sb_ids
+        inspiration_store.record_rejection(
+            RejectedInspiration(
+                pair_sig=rec.pair_sig,
+                trigger_kind=rec.trigger_kind,
+                root_anchors=anchors,
+                dismissed_material_id=rec.material_id,
+                reason=reason.strip() or "user_dismissed_relation",
+                rejected_at=_iso_utc(_utc_now(now)),
+            )
+        )
+        rejected_recorded = True
 
     return {
         "found": True,
@@ -683,7 +1591,6 @@ def settle_inspiration_feedback(
         "status": target_status,
         "dismissed": target_status == "DISMISSED",
         "rejected_recorded": rejected_recorded,
-        "derivation_rejection_id": derivation_rejection_id,
     }
 
 
@@ -807,9 +1714,6 @@ def _discover_prefix_hazard_candidates(
     as_of_ep: float | None,
     recency_window_days: float = 21.0,
     min_rupture_cos: float = 0.40,
-    epistemic_store: Any | None = None,
-    now: str | datetime | None = None,
-    as_of: str | None = None,
 ) -> list[InspirationCandidate]:
     """Trigger 1: ``PREFIX_HAZARD_CHECK`` (``P_cur -> R_cur => O_hist?``)."""
     if len(stretches) < 2:
@@ -828,16 +1732,11 @@ def _discover_prefix_hazard_candidates(
     cur_indices: list[int] = []
     hist_indices: list[int] = []
 
-    if epistemic_store is not None:
-        from .epistemic_classifier import is_stretch_bright_open_target
     for idx, st in enumerate(stretches):
         arch = (st.arc_type or "NONE").strip().upper()
         if arch == "ROUTINE_LINEAR":
             continue
-        is_open = (not st.is_closed) or (
-            epistemic_store is not None
-            and is_stretch_bright_open_target(st, store, epistemic_store, now=now, as_of=as_of)
-        )
+        is_open = not st.is_closed
         has_tension_text = bool(
             _UNRESOLVED_TENSION_CUE_RE.search(st.slot_operator or "")
             or _UNRESOLVED_TENSION_CUE_RE.search(st.slot_rupture or "")
@@ -847,8 +1746,7 @@ def _discover_prefix_hazard_candidates(
         is_recent = (st_epochs[idx] >= recency_floor and st_epochs[idx] > 0.0) or (idx in recent_tail_set)
 
         if is_open or (is_recent and (has_tension_text or has_live_conf or arch not in _TRIVIAL_ARCHETYPES)):
-            eff_rup = _stretch_effective_rupture_text(st, store)
-            if eff_rup and not (st.slot_rupture.strip() and is_degenerate_structure_slot(st.slot_rupture)):
+            if bool(_stretch_effective_rupture_text(st, store)):
                 cur_indices.append(idx)
 
         if (
@@ -856,7 +1754,6 @@ def _discover_prefix_hazard_candidates(
             and st.is_process_bearing
             and arch not in _TRIVIAL_ARCHETYPES
             and not is_deterministic_fallback_card(st)
-            and not has_degenerate_structure_card(st)
             and bool(st.slot_rupture.strip())
             and bool(st.slot_operator.strip())
         ):
@@ -870,13 +1767,10 @@ def _discover_prefix_hazard_candidates(
     pos_of = {idx: pos for pos, idx in enumerate(all_idx)}
     rup_texts = [_stretch_effective_rupture_text(stretches[i], store) for i in all_idx]
 
-    rup_scale = 1.0
     if encode_fn is not None and rup_texts:
         alpha = min(1.0, max(0.0, (len(all_idx) - 8) / 16.0))
         v_rup = _normalize_center_rows(encode_fn(rup_texts), shrink_alpha=alpha)
         rup_sim = (v_rup @ v_rup.T).astype(np.float32)
-        if alpha >= 0.5:
-            rup_scale = _adaptive_disp_scale(rup_sim, list(range(len(all_idx))))
     else:
         # Lexical fallback when encode_fn is omitted
         toks = [set(tokenize_mixed(t)) for t in rup_texts]
@@ -911,7 +1805,7 @@ def _discover_prefix_hazard_candidates(
                 continue
             rc = float(rup_sim[pos_of[ci], pos_of[hi]])
             tag_ov = len(sc_tags & set(sh.operator_tags))
-            eff_min = ((min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos) * rup_scale
+            eff_min = (min_rupture_cos - 0.10) if tag_ov > 0 else min_rupture_cos
             if rc < eff_min:
                 continue
             open_bonus = 0.20 if not sc.is_closed else 0.0
@@ -961,39 +1855,26 @@ def _discover_cross_domain_bridge_candidates(
     stretch_links: Sequence[StretchLink],
     *,
     project_forest: ProjectTreeForest | None,
-    min_analogy_conf: float = 0.72,
-    min_bridge_conf: float = 0.75,
-    min_bridge_gap_hours: float = 48.0,
-    include_same_domain_bridges: bool = False,
+    min_analogy_conf: float = 0.82,
+    min_bridge_conf: float = 0.80,
 ) -> list[InspirationCandidate]:
-    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (verified cross-domain ``SURFACE2_ANALOGY``; same-domain bridges opt-in)."""
+    """Trigger 2: ``CROSS_DOMAIN_BRIDGE`` (high-confidence ``SURFACE2_ANALOGY`` or delayed root-cause bridge)."""
     st_by_id = {s.stretch_id: s for s in stretches}
-    enforce_gap = len(stretches) >= 8 and min_bridge_gap_hours > 0.0
     candidates: list[InspirationCandidate] = []
     for lk in stretch_links:
-        sa, sb = st_by_id.get(lk.stretch_a_id), st_by_id.get(lk.stretch_b_id)
+        sa = st_by_id.get(lk.stretch_a_id)
+        sb = st_by_id.get(lk.stretch_b_id)
         if sa is None or sb is None:
-            continue
-        if (
-            is_deterministic_fallback_card(sa)
-            or is_deterministic_fallback_card(sb)
-            or has_degenerate_structure_card(sa)
-            or has_degenerate_structure_card(sb)
-        ):
             continue
         if lk.link_kind == "SURFACE2_ANALOGY":
             if lk.confidence < min_analogy_conf:
                 continue
-        elif lk.link_kind == "CROSS_SESSION_BRIDGE" and include_same_domain_bridges:
+        elif lk.link_kind == "CROSS_SESSION_BRIDGE":
             if lk.confidence < min_bridge_conf:
                 continue
-            if enforce_gap:
-                ea = _parse_epoch(sa.occurred_end or sa.known_at) or 0.0
-                eb = _parse_epoch(sb.occurred_end or sb.known_at) or 0.0
-                if ea > 0.0 and eb > 0.0 and abs(ea - eb) < min_bridge_gap_hours * 3600.0:
-                    continue
         else:
             continue
+
         support_ids = tuple(dict.fromkeys([*sa.member_sb_ids, *sb.member_sb_ids]))
         trees = tuple(
             dict.fromkeys(
@@ -1003,83 +1884,25 @@ def _discover_cross_domain_bridge_candidates(
         priority = float(lk.confidence) + (0.08 if lk.link_kind == "SURFACE2_ANALOGY" else 0.05)
         candidates.append(
             InspirationCandidate(
-                trigger_kind=TRIGGER_CROSS_DOMAIN, support_sb_ids=support_ids, stretches=(sa, sb),
-                anchor_tree_ids=trees, priority_score=round(priority, 4),
+                trigger_kind=TRIGGER_CROSS_DOMAIN,
+                support_sb_ids=support_ids,
+                stretches=(sa, sb),
+                anchor_tree_ids=trees,
+                priority_score=round(priority, 4),
                 stretch_pair_sha256=compute_pair_sha256(sa.stretch_sha256, sb.stretch_sha256),
                 metadata={
-                    "link_id": lk.link_id, "link_kind": lk.link_kind, "confidence": float(lk.confidence),
-                    "rationale": lk.rationale, "slot_alignment": dict(lk.slot_alignment),
+                    "link_id": lk.link_id,
+                    "link_kind": lk.link_kind,
+                    "confidence": float(lk.confidence),
+                    "rationale": lk.rationale,
+                    "slot_alignment": dict(lk.slot_alignment),
                     "derived_known_at": lk.derived_known_at,
                 },
             )
         )
+
     candidates.sort(key=lambda c: (-c.priority_score, c.metadata.get("link_id", "")))
     return candidates
-
-
-def _compute_slot_sim_matrix(
-    stretches: Sequence[Stretch],
-    encode_fn: Callable[[list[str]], np.ndarray] | None,
-) -> tuple[np.ndarray, bool]:
-    """Compute pairwise structural slot similarity matrix and whether centering was applied."""
-    texts = [f"{s.slot_rupture.strip()} {s.slot_operator.strip()}".strip() for s in stretches]
-    if encode_fn is not None and texts:
-        alpha = min(1.0, max(0.0, (len(texts) - 8) / 16.0))
-        vecs = _normalize_center_rows(encode_fn(texts), shrink_alpha=alpha)
-        return (vecs @ vecs.T).astype(np.float32), alpha >= 0.5
-    toks = [set(tokenize_mixed(t)) for t in texts]
-    n = len(texts)
-    sim = np.zeros((n, n), dtype=np.float32)
-    for a in range(n):
-        for b in range(n):
-            if toks[a] and toks[b]:
-                sim[a, b] = len(toks[a] & toks[b]) / math.sqrt(len(toks[a]) * len(toks[b]))
-    return sim, False
-
-
-def _pick_coherent_cohort(
-    ordered: Sequence[Stretch],
-    st_epochs: Mapping[str, float],
-    idx_of: Mapping[str, int],
-    sim_mat: np.ndarray,
-    *,
-    is_tree_group: bool,
-    centered: bool,
-    ref_ep: float,
-    recency_floor: float,
-    disp_scale: float = 1.0,
-) -> tuple[list[Stretch], float, int] | None:
-    """Select a semantically coherent >=3-session sub-cohort instead of coarse global mega-buckets."""
-    base_min = (0.20 if centered else 0.30) if is_tree_group else (0.38 if centered else 0.45)
-    min_sim = base_min * (disp_scale if centered else 1.0)
-    seeds = [s for s in reversed(ordered) if ref_ep <= 0.0 or st_epochs[s.stretch_id] <= 0.0 or st_epochs[s.stretch_id] >= recency_floor]
-    best: tuple[float, list[Stretch], int] | None = None
-    for seed in seeds[:6]:
-        si = idx_of[seed.stretch_id]
-        nbrs = [m for m in ordered if m.stretch_id == seed.stretch_id or float(sim_mat[si, idx_of[m.stretch_id]]) >= min_sim]
-        sess_all = {sid for m in nbrs for sid in m.session_ids if sid}
-        if len(sess_all) < 3:
-            continue
-        picked: list[Stretch] = []
-        used_sess: set[str] = set()
-        for m in nbrs:
-            ms = set(m.session_ids)
-            if ms - used_sess:
-                picked.append(m)
-                used_sess.update(ms)
-            if len(picked) >= 3:
-                break
-        if seed not in picked:
-            picked.append(seed)
-        if len(picked) < 3:
-            continue
-        pairs = [float(sim_mat[idx_of[picked[a].stretch_id], idx_of[picked[b].stretch_id]]) for a in range(len(picked)) for b in range(a + 1, len(picked))]
-        mean_sim = sum(pairs) / max(len(pairs), 1)
-        if mean_sim < min_sim:
-            continue
-        if best is None or mean_sim > best[0]:
-            best = (mean_sim, picked, len(sess_all))
-    return (best[1], best[0], best[2]) if best is not None else None
 
 
 def _discover_recurrence_upgrade_candidates(
@@ -1089,77 +1912,115 @@ def _discover_recurrence_upgrade_candidates(
     project_forest: ProjectTreeForest | None,
     as_of_ep: float | None,
     recency_window_days: float = 21.0,
-    encode_fn: Callable[[list[str]], np.ndarray] | None = None,
 ) -> list[InspirationCandidate]:
-    """Trigger 3: ``SURFACE3_RECURRENCE_UPGRADE`` (>= 3 coherent sessions in same tree or (arc, mech))."""
-    non_routine = [
-        st for st in stretches
-        if (st.arc_type or "NONE").strip().upper() not in _TRIVIAL_ARCHETYPES
-        and st.is_process_bearing
-        and not is_deterministic_fallback_card(st)
-        and not has_degenerate_structure_card(st)
-        and bool(st.slot_rupture.strip())
-        and bool(st.slot_operator.strip())
-    ]
+    """Trigger 3: ``SURFACE3_RECURRENCE_UPGRADE`` (>= 3 independent sessions in same tree or (arc, mech))."""
+    non_routine: list[Stretch] = []
+    for st in stretches:
+        arch = (st.arc_type or "NONE").strip().upper()
+        if arch in _TRIVIAL_ARCHETYPES:
+            continue
+        if not st.is_process_bearing:
+            continue
+        if is_deterministic_fallback_card(st):
+            continue
+        if not (st.slot_rupture.strip() or st.slot_operator.strip()):
+            continue
+        non_routine.append(st)
+
     if len(non_routine) < 3:
         return []
-    st_epochs = {st.stretch_id: (_parse_epoch(st.known_at) or _parse_epoch(st.occurred_end) or 0.0) for st in non_routine}
+
+    st_epochs = {
+        st.stretch_id: (_parse_epoch(st.known_at) or _parse_epoch(st.occurred_end) or 0.0)
+        for st in non_routine
+    }
     ref_ep = as_of_ep if as_of_ep is not None else max(st_epochs.values(), default=0.0)
     recency_floor = ref_ep - recency_window_days * 86400.0 if ref_ep > 0.0 else 0.0
-    sim_mat, centered = _compute_slot_sim_matrix(non_routine, encode_fn)
-    disp_scale = _adaptive_disp_scale(sim_mat, list(range(len(non_routine)))) if centered else 1.0
-    idx_of = {st.stretch_id: i for i, st in enumerate(non_routine)}
-    tree_ids = {t.tree_id for t in project_forest.trees} if project_forest is not None else set()
 
+    # Group by (tree_id, primary_mech_tag) and by (arc_type, primary_mech_tag)
     groups: dict[tuple[str, str], list[Stretch]] = defaultdict(list)
     for st in non_routine:
         mech_tag = st.operator_tags[0] if st.operator_tags else st.arc_type
-        for tid in _stretch_anchor_trees(st, project_forest):
+        trees = _stretch_anchor_trees(st, project_forest)
+        for tid in trees:
             groups[(tid, mech_tag)].append(st)
         groups[(st.arc_type, mech_tag)].append(st)
 
     candidates: list[InspirationCandidate] = []
     seen_member_sets: set[tuple[str, ...]] = set()
+
     for (group_key, mech_tag), members in sorted(groups.items()):
+        # Order chronologically
         ordered = sorted(members, key=lambda s: (st_epochs[s.stretch_id], s.stretch_id))
-        is_tree_group = group_key in tree_ids
-        picked_res = _pick_coherent_cohort(
-            ordered, st_epochs, idx_of, sim_mat, is_tree_group=is_tree_group,
-            centered=centered, ref_ep=ref_ep, recency_floor=recency_floor, disp_scale=disp_scale,
-        )
-        if picked_res is None:
+        sess_set: set[str] = set()
+        for s in ordered:
+            for mid in s.member_sb_ids:
+                blk = store.block_by_id.get(mid)
+                if blk is not None and blk.session_id:
+                    sess_set.add(blk.session_id)
+        if len(sess_set) < 3:
             continue
-        picked, mean_sim, coh_sessions = picked_res
+
+        latest_ep = max(st_epochs[s.stretch_id] for s in ordered)
+        if ref_ep > 0.0 and latest_ep > 0.0 and latest_ep < recency_floor:
+            continue
+
+        # Select representative stretches (earliest 2 distinct sessions + latest distinct session, up to 5)
+        picked: list[Stretch] = []
+        picked_sessions: set[str] = set()
+        for s in ordered:
+            s_sess = set(s.session_ids)
+            if s_sess - picked_sessions:
+                picked.append(s)
+                picked_sessions.update(s_sess)
+            if len(picked) >= 3:
+                break
+        if ordered[-1] not in picked:
+            picked.append(ordered[-1])
+        if len(picked) < 3:
+            for s in ordered:
+                if s not in picked:
+                    picked.append(s)
+                if len(picked) >= 3:
+                    break
+
         mkey = tuple(sorted(s.stretch_id for s in picked))
         if mkey in seen_member_sets:
             continue
         seen_member_sets.add(mkey)
+
         support_ids = tuple(dict.fromkeys(mid for s in picked for mid in s.member_sb_ids))
-        anchor_trees = [group_key] if is_tree_group else []
+        anchor_trees: list[str] = []
+        if project_forest is not None and any(t.tree_id == group_key for t in project_forest.trees):
+            anchor_trees.append(group_key)
         for s in picked:
             for tid in _stretch_anchor_trees(s, project_forest):
                 if tid not in anchor_trees:
                     anchor_trees.append(tid)
-        priority = 0.55 + 0.30 * max(0.0, min(1.0, mean_sim)) + (0.05 if is_tree_group else 0.0)
+
+        is_tree_group = group_key in anchor_trees
+        priority = 0.78 + 0.04 * min(len(sess_set), 6) + (0.06 if is_tree_group else 0.0)
         candidates.append(
             InspirationCandidate(
-                trigger_kind=TRIGGER_SURFACE3_RECURRENCE, support_sb_ids=support_ids,
-                stretches=tuple(picked), anchor_tree_ids=tuple(anchor_trees),
-                tree_id_or_archetype=group_key, primary_mech_tag=mech_tag, priority_score=round(priority, 4),
+                trigger_kind=TRIGGER_SURFACE3_RECURRENCE,
+                support_sb_ids=support_ids,
+                stretches=tuple(picked),
+                anchor_tree_ids=tuple(anchor_trees),
+                tree_id_or_archetype=group_key,
+                primary_mech_tag=mech_tag,
+                priority_score=round(priority, 4),
                 metadata={
-                    "group_key": group_key, "primary_mech_tag": mech_tag,
-                    "distinct_session_count": coh_sessions, "total_group_stretches": len(ordered),
-                    "coherent_mean_sim": round(mean_sim, 4), "is_tree_group": is_tree_group,
+                    "group_key": group_key,
+                    "primary_mech_tag": mech_tag,
+                    "distinct_session_count": len(sess_set),
+                    "total_group_stretches": len(ordered),
+                    "is_tree_group": is_tree_group,
                 },
             )
         )
+
     candidates.sort(key=lambda c: (-c.priority_score, c.tree_id_or_archetype, c.primary_mech_tag))
     return candidates
-
-
-def _clip_prompt_text(text: str, limit: int = 240) -> str:
-    s = " ".join((text or "").split())
-    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
 
 
 def _build_interpreter_prompt(
@@ -1167,20 +2028,21 @@ def _build_interpreter_prompt(
     *,
     store: TrueSpanStore,
 ) -> tuple[str, int]:
-    """Build egress-scrubbed bounded interpreter prompt for a candidate batch."""
+    """Build egress-scrubbed interpreter prompt for a bounded candidate batch.
+
+    Returns ``(scrubbed_prompt, leak_count_after_scrub)``.
+    """
     lines = [
         "你是慢路径主动灵感解释器。请基于以下通过四道硬门禁的结构候选，为每条候选判断是否有足够信息量生成可证伪、非空洞的主动探讨提示。",
         "",
         "## 严格输出规范（宁缺毋滥）",
-        "1. 若候选仅为泛泛的常规流程、同项目顺延续做或缺乏具体可核查抓手，必须判 `REJECT`；若观察到真实结构呼应但当前证据尚不足以下语义定论，判 `UNKNOWN`（不拉黑，待新证据重评）；严禁把未证实落地的改动或草稿写成既成事实。",
-        "2. **反事实增量铁律**：做严格反事实核对——若删去历史段（或段 A），当前段（或段 B）自身已包含全部核查步骤与结论（零净增量“事后诸葛亮”），必须判 `REJECT`。",
-        "3. **具体靶点铁律**：严禁输出无具体落脚点的泛泛清单（如“排查其余入口/其他模块”）；若两段均已彻底结案且无明确在研载体或未闭合风险，必须判 `REJECT`。",
-        "4. `PREFIX_HAZARD_CHECK`：仅当历史段 `O_hist` 提供了当前前沿 `P_cur -> R_cur` 尚未想到的增量核查抓手时，写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
-        "5. `CROSS_DOMAIN_BRIDGE`：仅针对仍存在在研延伸或未闭合风险的跨领域结构同构给出 1 句具体对照核查。",
-        "6. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
-        "7. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
+        "1. 若候选仅为泛泛的常规流程或缺乏具体可核查抓手，必须判 `REJECT`。",
+        "2. `PREFIX_HAZARD_CHECK`：基于历史段 `O_hist / T_hist` 针对当前前沿 `P_cur -> R_cur` 写 1-2 句**可证伪核查建议**（严禁断言未发生事实）。",
+        "3. `CROSS_DOMAIN_BRIDGE`：简明点出跨项目结构同构或延迟根因合龙点，给出 1 句探讨性对照核查。",
+        "4. `SURFACE3_RECURRENCE_UPGRADE`：指出同类机制在多场独立会话中反复复现，建议从局部补丁升级为公共守卫或契约重构。",
+        "5. 每条 `content` 控制在 45-95 字以内，探讨口吻，严禁出现内部编号（如 N12/S34/M1.0/SL_xxx/pir_xxx）或分数数值。",
         "",
-        '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"UNKNOWN"|"REJECT","content":"...","reason":"1句依据"}]`',
+        '仅输出严格 JSON 数组：`[{"cand_id":"C1","verdict":"ACCEPT"|"REJECT","content":"...","reason":"1句依据"}]`',
         "",
         "## 候选包",
     ]
@@ -1188,24 +2050,38 @@ def _build_interpreter_prompt(
         lines.append(f"### {cid} | trigger_kind={cand.trigger_kind}")
         if cand.trigger_kind == TRIGGER_PREFIX_HAZARD and len(cand.stretches) >= 2:
             sc, sh = cand.stretches[0], cand.stretches[1]
-            lines.extend([
-                f"[当前前沿段] 摘要: {_clip_prompt_text(sc.stretch_summary or _stretch_effective_rupture_text(sc, store))}",
-                f"  预期P: {_clip_prompt_text(sc.slot_expectation, 140)} | 偏差R: {_clip_prompt_text(sc.slot_rupture, 140)} | 现处置: {_clip_prompt_text(sc.slot_operator, 140)}",
-                f"[历史已收口段] 摘要: {_clip_prompt_text(sh.stretch_summary)}",
-                f"  预期P: {_clip_prompt_text(sh.slot_expectation, 140)} | 偏差R: {_clip_prompt_text(sh.slot_rupture, 140)} | 诊断: {_clip_prompt_text(sh.slot_diagnosis, 140)} | 处置O: {_clip_prompt_text(sh.slot_operator, 140)}",
-            ])
+            lines.extend(
+                [
+                    f"[当前前沿段] 摘要: {sc.stretch_summary or _stretch_effective_rupture_text(sc, store)}",
+                    f"  预期P: {sc.slot_expectation} | 偏差R: {sc.slot_rupture} | 现处置: {sc.slot_operator}",
+                    f"[历史已收口段] 摘要: {sh.stretch_summary}",
+                    f"  预期P: {sh.slot_expectation} | 偏差R: {sh.slot_rupture} | 诊断: {sh.slot_diagnosis} | 处置O: {sh.slot_operator}",
+                ]
+            )
         elif cand.trigger_kind == TRIGGER_CROSS_DOMAIN and len(cand.stretches) >= 2:
             sa, sb = cand.stretches[0], cand.stretches[1]
-            lines.extend([
-                f"[关联类型] {cand.metadata.get('link_kind', '')} | 依据: {_clip_prompt_text(str(cand.metadata.get('rationale', '')), 180)}",
-                f"[段A] 摘要: {_clip_prompt_text(sa.stretch_summary)} | R: {_clip_prompt_text(sa.slot_rupture, 140)} | O: {_clip_prompt_text(sa.slot_operator, 140)}",
-                f"[段B] 摘要: {_clip_prompt_text(sb.stretch_summary)} | R: {_clip_prompt_text(sb.slot_rupture, 140)} | O: {_clip_prompt_text(sb.slot_operator, 140)}",
-            ])
+            lines.extend(
+                [
+                    f"[关联类型] {cand.metadata.get('link_kind', '')} | 依据: {cand.metadata.get('rationale', '')}",
+                    f"[段A] 摘要: {sa.stretch_summary} | R: {sa.slot_rupture} | O: {sa.slot_operator}",
+                    f"[段B] 摘要: {sb.stretch_summary} | R: {sb.slot_rupture} | O: {sb.slot_operator}",
+                ]
+            )
         else:
-            lines.append(f"[复现同群] group={cand.tree_id_or_archetype} | mech={cand.primary_mech_tag} | sessions={cand.metadata.get('distinct_session_count', 0)}")
+            lines.append(
+                f"[复现同群] group={cand.tree_id_or_archetype} | mech={cand.primary_mech_tag} | "
+                f"sessions={cand.metadata.get('distinct_session_count', 0)}"
+            )
             for idx, st in enumerate(cand.stretches[:4], start=1):
-                lines.append(f"  [复现实例{idx}] 摘要: {_clip_prompt_text(st.stretch_summary, 200)} | R: {_clip_prompt_text(st.slot_rupture, 120)} | O: {_clip_prompt_text(st.slot_operator, 120)}")
-    scrubbed = redact_pii_text(redact_secrets(scrub_egress_text("\n".join(lines), trust_zone="cloud", redact_credentials=True, redact_pii=True)))
+                lines.append(
+                    f"  [复现实例{idx}] 摘要: {st.stretch_summary} | R: {st.slot_rupture} | O: {st.slot_operator}"
+                )
+
+    raw_prompt = "\n".join(lines)
+    scrubbed = scrub_egress_text(
+        raw_prompt, trust_zone="cloud", redact_credentials=True, redact_pii=True
+    )
+    scrubbed = redact_pii_text(redact_secrets(scrubbed))
     leaks = int(contains_secret(scrubbed)) + len(extract_pii_matches(scrubbed))
     return scrubbed, leaks
 
@@ -1298,16 +2174,13 @@ def discover_sleep_inspirations(
     ttl_days: int = DEFAULT_INSPIRATION_TTL_DAYS,
     recency_window_days: float = 21.0,
     min_rupture_cos: float = 0.40,
-    min_analogy_conf: float = 0.72,
-    min_bridge_conf: float = 0.75,
-    include_same_domain_bridges: bool = False,
+    min_analogy_conf: float = 0.82,
+    min_bridge_conf: float = 0.80,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
     revalidation_lock: threading.RLock | threading.Lock | None = None,
     live_store_fn: Callable[[], TrueSpanStore] | None = None,
     skip_initial_revalidation: bool = False,
     allow_deterministic_offline_accept: bool = False,
-    epistemic_store: Any | None = None,
-    metabolism_store: Any | None = None,
 ) -> dict[str, Any]:
     """Slow-path sleep/idle inspiration discovery pipeline (0 LLM on query path, 0 writes to spans/sbs).
 
@@ -1391,31 +2264,29 @@ def discover_sleep_inspirations(
         or (_parse_epoch(lk.derived_known_at) or 0.0) <= as_of_ep + 1e-6
     ]
 
-    # 3. Run layered deterministic structural triggers (DAYDREAM=short-window active frontier; DREAM=full)
-    layered_daydream = mode_norm == "DAYDREAM" and epistemic_store is not None
-    eff_recency = min(float(recency_window_days), 14.0) if layered_daydream else float(recency_window_days)
+    # 3. Run the 3 deterministic structural triggers (0 LLM)
     cands_prefix = _discover_prefix_hazard_candidates(
-        store, visible_stretches, encode_fn,
-        project_forest=project_forest, as_of_ep=as_of_ep,
-        recency_window_days=eff_recency, min_rupture_cos=min_rupture_cos,
-        epistemic_store=epistemic_store, now=now_iso, as_of=as_of,
+        store,
+        visible_stretches,
+        encode_fn,
+        project_forest=project_forest,
+        as_of_ep=as_of_ep,
+        recency_window_days=recency_window_days,
+        min_rupture_cos=min_rupture_cos,
     )
-    cands_cross = (
-        []
-        if layered_daydream
-        else _discover_cross_domain_bridge_candidates(
-            visible_stretches, visible_links, project_forest=project_forest,
-            min_analogy_conf=min_analogy_conf, min_bridge_conf=min_bridge_conf,
-            include_same_domain_bridges=include_same_domain_bridges,
-        )
+    cands_cross = _discover_cross_domain_bridge_candidates(
+        visible_stretches,
+        visible_links,
+        project_forest=project_forest,
+        min_analogy_conf=min_analogy_conf,
+        min_bridge_conf=min_bridge_conf,
     )
-    cands_recur = (
-        []
-        if layered_daydream
-        else _discover_recurrence_upgrade_candidates(
-            store, visible_stretches, project_forest=project_forest,
-            as_of_ep=as_of_ep, recency_window_days=recency_window_days, encode_fn=encode_fn,
-        )
+    cands_recur = _discover_recurrence_upgrade_candidates(
+        store,
+        visible_stretches,
+        project_forest=project_forest,
+        as_of_ep=as_of_ep,
+        recency_window_days=recency_window_days,
     )
     raw_candidates = [*cands_cross, *cands_prefix, *cands_recur]
 
@@ -1434,9 +2305,14 @@ def discover_sleep_inspirations(
     for cand in raw_candidates:
         # Check H1-H3 first (passing empty blocklists) so we get deterministic frontier before H4
         res_h13 = check_inspiration_hard_gates(
-            cand, store, as_of=as_of, rejected_sigs=None, rejected_stretch_pair_shas=None,
-            existing_pool_sigs=None, span_timestamps=span_timestamps, _graph_cache=graph_cache,
-            epistemic_store=epistemic_store, metabolism_store=metabolism_store, now=now_iso,
+            cand,
+            store,
+            as_of=as_of,
+            rejected_sigs=None,
+            rejected_stretch_pair_shas=None,
+            existing_pool_sigs=None,
+            span_timestamps=span_timestamps,
+            _graph_cache=graph_cache,
         )
         if not res_h13.passed:
             assert res_h13.failed_gate is not None
@@ -1463,10 +2339,14 @@ def discover_sleep_inspirations(
     to_submit: list[tuple[InspirationCandidate, HardGateResult]] = []
     for cand, _ in frontier:
         res_full = check_inspiration_hard_gates(
-            cand, store, as_of=as_of, rejected_sigs=rejected_sigs,
-            rejected_stretch_pair_shas=rejected_stretch_shas, existing_pool_sigs=existing_pool_sigs,
-            span_timestamps=span_timestamps, _graph_cache=graph_cache,
-            epistemic_store=epistemic_store, metabolism_store=metabolism_store, now=now_iso,
+            cand,
+            store,
+            as_of=as_of,
+            rejected_sigs=rejected_sigs,
+            rejected_stretch_pair_shas=rejected_stretch_shas,
+            existing_pool_sigs=existing_pool_sigs,
+            span_timestamps=span_timestamps,
+            _graph_cache=graph_cache,
         )
         if not res_full.passed:
             assert res_full.failed_gate is not None
@@ -1501,7 +2381,6 @@ def discover_sleep_inspirations(
     llm_calls = 0
     llm_accepted = 0
     llm_rejected = 0
-    llm_unknown = 0
     egress_scrub_leaks = 0
     tombstone_refs = 0
     stale_support_dropped = 0
@@ -1552,7 +2431,7 @@ def discover_sleep_inspirations(
             batch_items = []
 
         def _commit_interpreted_batch() -> None:
-            nonlocal llm_accepted, llm_rejected, llm_unknown, tombstone_refs, stale_support_dropped
+            nonlocal llm_accepted, llm_rejected, tombstone_refs, stale_support_dropped
             nonlocal omitted_candidates
             commit_store = live_store_fn() if live_store_fn is not None else store
             live_rejected_sigs = (
@@ -1572,10 +2451,6 @@ def discover_sleep_inspirations(
                 verdict_info = parsed_by_cid[cid]
                 verdict = verdict_info["verdict"]
                 raw_content = verdict_info["content"]
-                if verdict == "UNKNOWN":
-                    # LCE F12 Semantic UNKNOWN: pattern observed, insufficient certainty -> skip without blacklisting
-                    llm_unknown += 1
-                    continue
                 if verdict != "ACCEPT" or not raw_content:
                     llm_rejected += 1
                     inspiration_store.record_rejection(
@@ -1601,20 +2476,15 @@ def discover_sleep_inspirations(
 
                 # Optimistic live H1 support revalidation before persisting any material
                 stale_why = ""
-                live_blocked_prov = metabolism_store.load_unverified_provisional_ids(as_of=as_of) if metabolism_store is not None else set()
                 if not cand.support_sb_ids:
                     stale_why = "empty_support_sb_ids"
                 else:
                     for sb_id in cand.support_sb_ids:
-                        ok_sb, why_sb = _is_sb_live_canonical(sb_id, commit_store, as_of_ep=as_of_ep, span_timestamps=span_timestamps)
+                        ok_sb, why_sb = _is_sb_live_canonical(
+                            sb_id, commit_store, as_of_ep=as_of_ep, span_timestamps=span_timestamps
+                        )
                         if not ok_sb:
                             stale_why = why_sb or f"stale_support:{sb_id}"
-                            break
-                        if sb_id in live_blocked_prov:
-                            stale_why = f"provisional_subagent_support:{sb_id}"
-                            break
-                        if epistemic_store is not None and epistemic_store.is_retracted_by_correction(sb_id, as_of=as_of, store=commit_store)[0]:
-                            stale_why = f"retracted_by_correction:{sb_id}"
                             break
                 if stale_why:
                     stale_support_dropped += 1
@@ -1634,12 +2504,9 @@ def discover_sleep_inspirations(
                     continue
 
                 clean_content = sanitize_inspiration_content(raw_content)
-                if inspiration_store.is_derivation_rejected(
-                    cand.trigger_kind, clean_content, cand.support_sb_ids
-                ):
-                    blocked_counts["H4"] += 1
-                    continue
-                mat_id = "insp_" + hashlib.sha256(f"{gate.pair_sig}:{now_iso}".encode()).hexdigest()[:12]
+                mat_id = "insp_" + hashlib.sha256(
+                    f"{gate.pair_sig}:{now_iso}".encode()
+                ).hexdigest()[:12]
                 rec = InspirationRecord(
                     material_id=mat_id,
                     pair_sig=gate.pair_sig,
@@ -1694,7 +2561,6 @@ def discover_sleep_inspirations(
             "skipped_no_llm": skipped_no_llm,
             "llm_calls": llm_calls,
             "llm_accepted": llm_accepted,
-            "llm_unknown": llm_unknown,
             "llm_rejected": llm_rejected,
             "omitted_candidates": omitted_candidates,
             "stale_support_dropped": stale_support_dropped,
@@ -1727,7 +2593,6 @@ def select_preturn_inspiration_piggyback(
     as_of: str | None = None,
     now: str | datetime | None = None,
     span_timestamps: Mapping[str, Mapping[str, str]] | None = None,
-    allowed_sb_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
 ) -> tuple[InspirationMaterial | None, dict[str, Any]]:
     """Relevance-gated pre-turn selector returning AT MOST 1 ``InspirationMaterial`` (or ``None``).
 
@@ -1739,33 +2604,18 @@ def select_preturn_inspiration_piggyback(
          small-corpus lexical+cosine guard only when ``n_active < 24``).
     4. Returns ``(None, telemetry)`` on small talk or unrelated turns (0 topic hijacking).
     """
-    allowed_set = set(allowed_sb_ids) if allowed_sb_ids is not None else None
-    if allowed_set is None:
-        reval = revalidate_pending_inspirations(
-            inspiration_store,
-            store,
-            now=now or as_of,
-            as_of=as_of,
-            span_timestamps=span_timestamps,
-        )
-    else:
-        with inspiration_store._tx() as conn:
-            reval = inspiration_store._revalidate_in_tx(
-                conn,
-                store=store,
-                now_ep=_utc_now(now or as_of).timestamp(),
-                as_of_ep=_parse_epoch(as_of),
-                span_timestamps=span_timestamps,
-                allowed_sb_ids=allowed_set,
-            )
+    reval = revalidate_pending_inspirations(
+        inspiration_store,
+        store,
+        now=now or as_of,
+        as_of=as_of,
+        span_timestamps=span_timestamps,
+    )
     clean_q = (query or "").strip()
     if not clean_q:
         return None, {"selected": False, "reason": "empty_query", "revalidation": reval}
 
-    pending_recs = inspiration_store.list_materials(
-        statuses=("PENDING",),
-        allowed_sb_ids=allowed_set,
-    )
+    pending_recs = inspiration_store.list_materials(statuses=("PENDING",))
     if not pending_recs:
         return None, {"selected": False, "reason": "no_pending_materials", "revalidation": reval}
 
@@ -1780,10 +2630,6 @@ def select_preturn_inspiration_piggyback(
 
     if readout is not None and len(store.blocks) > 0:
         valid_mask = readout.active_sb_mask.copy()
-        if allowed_set is not None:
-            for bi, b in enumerate(store.blocks):
-                if b.global_id not in allowed_set:
-                    valid_mask[bi] = 0.0
         if as_of_ep is not None:
             for bi, b in enumerate(store.blocks):
                 if valid_mask[bi] <= 0:

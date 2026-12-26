@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,18 @@ from mr_mem.memory.contracts import MemoryLifecycle
 from mr_mem.memory.product import ThreadStatus
 from mr_mem.memory.retrieval import MemoryRetrievalQuery, RetrievedMemoryCandidate
 from mr_mem.memory.source import SourceRef
-from tests.conftest import FakeClock as _FakeClock
+
+
+class _FakeClock:
+    def __init__(self, start: datetime) -> None:
+        self.current = start
+
+    def now(self) -> datetime:
+        return self.current
+
+    def advance(self, seconds: int) -> datetime:
+        self.current = self.current + timedelta(seconds=seconds)
+        return self.current
 
 
 class _InMemoryAuthorizer:

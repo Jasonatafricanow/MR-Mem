@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,16 +20,9 @@ from mr_mem_aml.__main__ import main as cli_main
 from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig, tenant_data_dir
 from mr_mem_aml.runtime import MemoryRuntime
-from mr_mem_aml.server import RuntimeHost
+from mr_mem_aml.server import RuntimeHost, build_server
 from mr_mem_aml.source_store import AmlSourceStore, user_scope
 from mr_mem_aml.telemetry import collect_structural_telemetry
-from tests.conftest import (
-    FakeClock as _FixedClock,
-)
-from tests.conftest import (
-    http_req,
-    start_runtime_server,
-)
 
 _NEW = re.compile(r"\nNEW[:：]\n")
 _SBS = re.compile(r"\nSBS[:：]\n")
@@ -81,15 +77,31 @@ def _running_server(config: RuntimeConfig):
         lambda: MemoryRuntime(config, compiler=SemanticCompiler(_OfflineCompiler())),
         config=config,
     )
-    server, thread, port = start_runtime_server(host, config)
+    server = build_server(config, host)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
 
     def get(route: str) -> tuple[int, dict]:
-        return http_req(port, "GET", route, timeout=10)
+        req = urllib.request.Request(base + route, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.load(resp)
 
     def post(
         route: str, payload: dict, *, headers: dict[str, str] | None = None
     ) -> tuple[int, dict]:
-        return http_req(port, "POST", route, payload, headers, timeout=10)
+        req_headers = {"Content-Type": "application/json", **(headers or {})}
+        req = urllib.request.Request(
+            base + route,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=req_headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
 
     try:
         yield get, post
@@ -98,6 +110,14 @@ def _running_server(config: RuntimeConfig):
         thread.join(timeout=5)
         server.server_close()
         host.close()
+
+
+class _FixedClock:
+    def __init__(self, dt: datetime) -> None:
+        self._dt = dt
+
+    def now(self) -> datetime:
+        return self._dt
 
 
 def _commit_sb(

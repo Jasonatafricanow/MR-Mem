@@ -1,14 +1,56 @@
-"""Gen-2 `Line -> Stretch` Cognitive Projection, Dynamic-Banned 4-Slot Cards & Sleep Pairwise Linking.
+"""Gen-2 `Line -> Stretch` Cognitive Projection, Dynamic-Banned 4-Slot Cards & Sleep Pairwise Linking (`exp/v43`).
 
-1. Deterministic graph stretch cutting (`build_stretches_from_store`) over active `after`/`updates`
-   edges with strict bitemporal `known_at` bounds and `OPEN_FRONTIER` / `Unit-Stretch` preservation.
-2. Three incremental derived SQLite WAL tables (`stretches`, `stretch_links`, `rejected_stretch_pairs`).
-3. Dual-track Stage-D card extraction (LLM or explicit opt-in zero-skeleton `offline_structural=True`)
-   and bounded 2-hop anti-percolation pairwise linking (`SURFACE2_ANALOGY` & `CROSS_SESSION_BRIDGE`).
+Gen-1 (`mr_mem_aml`, `10-31` Stretch & `11-08` Precision Layered Readout) -> Gen-2 Mapping
+==========================================================================================
+(Full audit with line citations in `docs/EXP_V43_STRETCH_NOTES.md`.)
+
+1. **Deterministic Graph Stretch Cutting (`build_stretches_from_store`)** replaces Gen-1's
+   window-time LLM stretch splitter (`compiler.py:922`, `moves.py:2293`):
+   - Pre-folds pure state-revision chains (`updates`) onto their active visible terminal SB
+     while retaining `revises_sb_ids` provenance (preventing 3 parameter tweaks from becoming
+     a fake 3-step reasoning chain).
+   - Cuts on the transitively-reduced active `after` (+ optional high-confidence same-domain
+     Stage D time-cone) DAG whenever `out_degree > 1` or `in_degree > 1`, yielding maximal
+     unbranched chains `[head_sb_id .. tail_sb_id]` (`len >= 2`) with zero arbitrary char caps.
+   - Preserves Gen-1's morning/evening terminator (`is_closed=False` for `OPEN_FRONTIER` /
+     unfinished session tails -> never prematurely summarized) and Gen-1's standalone rule
+     (`Unit-Stretch`, `len == 1`, directly reuses `SB.text` with 0 summary LLM calls; static
+     `standing=True` or non-process short facts get `is_process_bearing=False`).
+   - Enforces strict bitemporal bounds (`occurred_start=min(occ)`, `occurred_end=max(occ)`,
+     `known_at=max(member.known_at)`): under any `as_of`, stretches with `known_at > as_of`
+     hide their summaries and fall back to visible prefix SBs (`0` future synthesis leak).
+
+2. **Three Incremental Derived SQLite WAL Tables (`SQLiteStretchStore`)** leave all existing
+   `v4.1.1` tables in `storage_sqlite.py` untouched (`0` schema diff):
+   - `stretches`: idempotently keyed by `stretch_sha256 UNIQUE`.
+   - `stretch_links`: verified `SURFACE2_ANALOGY` & `CROSS_SESSION_BRIDGE` edges with
+     `derived_known_at = max(A.known_at, B.known_at)`.
+   - `rejected_stretch_pairs`: permanent unique rejection ledger (`pair_sha256 PRIMARY KEY`)
+     preventing re-submission of rejected pairs across incremental sleep cycles.
+
+3. **Dual-Artifact Slow-Path Extraction + Deep-Sleep Pairwise Verification**:
+   - Closed multi-SB stretches receive a frozen 1-2 sentence `stretch_summary`; all
+     `is_process_bearing=True` closed stretches receive a `StretchStructureCard` (`arc_type`,
+     `operator_tags`, and 4 pure relational slots `slot_expectation / slot_rupture /
+     slot_diagnosis / slot_operator`).
+   - `lint_structure_card` uses corpus `SaturatedBM25` to auto-extract each stretch's own
+     high-IDF self-anchor entities (`idf >= 5.5` on large corpora, code paths, numbers/dates,
+     facets) with zero hardcoded benchmark vocabularies, enforcing orthogonality to `V_matter`.
+   - `consolidate_sleep_stretches` runs millisecond dual-slot pre-screening (`slot_rupture`
+     AND `slot_operator` simultaneously above threshold, capped at `<= 45` pairs total) before
+     side-by-side batch LLM verification (5-10 pairs/batch, pre-scrubbed via `scrub_egress_text`).
+
+4. **Gen-1 `11-08` Precision Layered Readout** (`line_read.py:2491, 3498, 3524`):
+   - Direct focal SBs (`base_set`, `updated_by` terminals, `contradicts` pairs, `Surface-3`
+     hits, `Open Tail`, and `stretch_links` targets) expand `1:1` bound spans.
+   - Non-focal 1-2 hop DAG / Stage D context steps render via their visible closed
+     `[Stretch S_k | N_head..N_tail]: stretch_summary` + single-line `SB.text`, locally
+     expanding only high-salience sub-spans (`z_sp`) or historical ancestor deref hits.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -17,32 +59,22 @@ import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from mr_mem_aml.redaction import scrub_egress_text
-from mr_mem_aml.truespan._utils import (
-    extract_json_array as _extract_json_array,
-)
-from mr_mem_aml.truespan._utils import (
-    sha256_text as _sha256_text,
-)
-from mr_mem_aml.truespan._utils import (
-    utc_now_iso as _utc_now_iso,
-)
 from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
 from mr_mem_aml.truespan.engine import (
     SaturatedBM25,
     StoredSB,
     TrueSpanStore,
-    compute_whitened_null_z,
     tokenize_mixed,
 )
-from mr_mem_aml.truespan.storage_sqlite import open_wal_sqlite, sqlite_write_tx
 
 ARC_TYPES: tuple[str, ...] = (
     "ROUTINE_LINEAR",
@@ -72,35 +104,285 @@ OPERATOR_TAGS: tuple[str, ...] = (
 # Never banned by the dynamic self-anchor linter even on tiny corpora (N < 30).
 _ABSTRACT_ROLE_ALLOWLIST: frozenset[str] = frozenset(
     {
-        "主链", "链路", "表层", "探针", "代理", "信号", "真实", "状态", "守卫", "门禁",
-        "下游", "上游", "消费", "回执", "审计", "对照", "外部", "内部", "独立", "异构",
-        "同源", "约束", "刚性", "硬约", "边界", "前提", "使能", "条件", "外推", "跨层",
-        "重算", "回滚", "裁剪", "静默", "丢弃", "漏报", "拦截", "误判", "失真", "盲区",
-        "假阳", "假阴", "偏离", "背离", "失效", "证伪", "反例", "假设", "预期", "现实",
-        "规则", "机制", "算子", "策略", "阈值", "截断", "放宽", "收紧", "补发", "兜底",
-        "备份", "隔离", "耦合", "级联", "放大", "漂移", "陈旧", "延迟", "竞争", "冲突",
-        "权衡", "局部", "全局", "长期", "短期", "常态", "极端", "异常", "故障", "恢复",
-        "韧性", "根因", "排查", "诊断", "修补", "修复", "核验", "校验", "验证", "监测",
-        "监控", "触发", "覆盖", "依赖", "系统", "流程", "逻辑", "因果", "目标", "组件",
-        "对象", "环节", "实体", "变量", "模型", "框架", "接口", "封装", "抽象", "底座",
-        "证据", "结果", "过程", "输出", "输入", "数据", "记录", "参数", "配置", "能力",
-        "效率", "成本", "风险", "稳定", "一致", "变更", "迁移", "同步", "异步", "重试",
-        "超时", "限流", "队列", "缓存", "任务", "节点", "路径", "结构", "层次", "维度",
-        "行为", "动作", "判断", "决策", "方案", "执行", "反馈", "闭环", "保护", "容错",
-        "降级", "切换", "通道", "双轨", "对账", "复盘", "纠偏", "保留", "删去", "省略",
-        "忽略", "掩盖", "暴露", "揭穿", "锁定", "落地", "建立", "引入", "剥离", "替换",
-        "升级", "重构", "调整", "优化", "增强", "下降", "上升", "恶化", "改善", "导致",
-        "引发", "造成", "避免", "防止", "确保", "确认", "发现", "查明", "识别", "定位",
-        "区分", "分离", "切分", "合并", "叠加", "累积", "扩散", "传播", "吞没", "阻断",
-        "绕过", "穿透", "对齐", "匹配", "不匹", "缺失", "不足", "过高", "过严", "过宽",
-        "过松", "隐性", "显性", "单一", "多重", "跨期", "动态", "静态", "直接", "间接",
-        "强制", "默认", "自动", "人工", "主动", "被动", "真实状态", "表层探针", "守卫门禁",
-        "下游消费端", "独立回执", "主链路", "目标组件", "目标对象", "业务实体", "后台",
-        "进程", "时间", "窗口", "分段", "重播", "增设", "核对", "过滤", "补报", "误报",
-        "漏推", "频控", "落盘", "批次", "转移", "核心", "辅助", "等价", "映射", "防重",
-        "写入", "读取", "调度", "守护", "存活", "健康", "检查", "告警", "指标", "日志",
-        "索引", "缓冲", "周期", "频率", "吞吐", "容量", "配额", "预算", "开销", "体积",
-        "精度", "召回", "纯度",
+        "主链",
+        "链路",
+        "表层",
+        "探针",
+        "代理",
+        "信号",
+        "真实",
+        "状态",
+        "守卫",
+        "门禁",
+        "下游",
+        "上游",
+        "消费",
+        "回执",
+        "审计",
+        "对照",
+        "外部",
+        "内部",
+        "独立",
+        "异构",
+        "同源",
+        "约束",
+        "刚性",
+        "硬约",
+        "边界",
+        "前提",
+        "使能",
+        "条件",
+        "外推",
+        "跨层",
+        "重算",
+        "回滚",
+        "裁剪",
+        "静默",
+        "丢弃",
+        "漏报",
+        "拦截",
+        "误判",
+        "失真",
+        "盲区",
+        "假阳",
+        "假阴",
+        "偏离",
+        "背离",
+        "失效",
+        "证伪",
+        "反例",
+        "假设",
+        "预期",
+        "现实",
+        "规则",
+        "机制",
+        "算子",
+        "策略",
+        "阈值",
+        "截断",
+        "放宽",
+        "收紧",
+        "补发",
+        "兜底",
+        "备份",
+        "隔离",
+        "耦合",
+        "级联",
+        "放大",
+        "漂移",
+        "陈旧",
+        "延迟",
+        "竞争",
+        "冲突",
+        "权衡",
+        "局部",
+        "全局",
+        "长期",
+        "短期",
+        "常态",
+        "极端",
+        "异常",
+        "故障",
+        "恢复",
+        "韧性",
+        "根因",
+        "排查",
+        "诊断",
+        "修补",
+        "修复",
+        "核验",
+        "校验",
+        "验证",
+        "监测",
+        "监控",
+        "触发",
+        "覆盖",
+        "依赖",
+        "系统",
+        "流程",
+        "逻辑",
+        "因果",
+        "目标",
+        "组件",
+        "对象",
+        "环节",
+        "实体",
+        "变量",
+        "模型",
+        "框架",
+        "接口",
+        "封装",
+        "抽象",
+        "底座",
+        "证据",
+        "结果",
+        "过程",
+        "输出",
+        "输入",
+        "数据",
+        "记录",
+        "参数",
+        "配置",
+        "能力",
+        "效率",
+        "成本",
+        "风险",
+        "稳定",
+        "一致",
+        "变更",
+        "迁移",
+        "同步",
+        "异步",
+        "重试",
+        "超时",
+        "限流",
+        "队列",
+        "缓存",
+        "任务",
+        "节点",
+        "路径",
+        "结构",
+        "层次",
+        "维度",
+        "行为",
+        "动作",
+        "判断",
+        "决策",
+        "方案",
+        "执行",
+        "反馈",
+        "闭环",
+        "保护",
+        "容错",
+        "降级",
+        "切换",
+        "通道",
+        "双轨",
+        "对账",
+        "复盘",
+        "纠偏",
+        "保留",
+        "删去",
+        "省略",
+        "忽略",
+        "掩盖",
+        "暴露",
+        "揭穿",
+        "锁定",
+        "落地",
+        "建立",
+        "引入",
+        "剥离",
+        "替换",
+        "升级",
+        "重构",
+        "调整",
+        "优化",
+        "增强",
+        "下降",
+        "上升",
+        "恶化",
+        "改善",
+        "导致",
+        "引发",
+        "造成",
+        "避免",
+        "防止",
+        "确保",
+        "确认",
+        "发现",
+        "查明",
+        "识别",
+        "定位",
+        "区分",
+        "分离",
+        "切分",
+        "合并",
+        "叠加",
+        "累积",
+        "扩散",
+        "传播",
+        "吞没",
+        "阻断",
+        "绕过",
+        "穿透",
+        "对齐",
+        "匹配",
+        "不匹",
+        "缺失",
+        "不足",
+        "过高",
+        "过严",
+        "过宽",
+        "过松",
+        "隐性",
+        "显性",
+        "单一",
+        "多重",
+        "跨期",
+        "动态",
+        "静态",
+        "直接",
+        "间接",
+        "强制",
+        "默认",
+        "自动",
+        "人工",
+        "主动",
+        "被动",
+        "真实状态",
+        "表层探针",
+        "守卫门禁",
+        "下游消费端",
+        "独立回执",
+        "主链路",
+        "目标组件",
+        "目标对象",
+        "业务实体",
+        "后台",
+        "进程",
+        "时间",
+        "窗口",
+        "分段",
+        "重播",
+        "增设",
+        "核对",
+        "过滤",
+        "补报",
+        "误报",
+        "漏推",
+        "频控",
+        "落盘",
+        "批次",
+        "转移",
+        "核心",
+        "辅助",
+        "等价",
+        "映射",
+        "防重",
+        "写入",
+        "读取",
+        "调度",
+        "守护",
+        "存活",
+        "健康",
+        "检查",
+        "告警",
+        "指标",
+        "日志",
+        "索引",
+        "缓冲",
+        "周期",
+        "频率",
+        "吞吐",
+        "容量",
+        "配额",
+        "预算",
+        "开销",
+        "体积",
+        "精度",
+        "召回",
+        "纯度",
     }
 )
 
@@ -242,6 +524,14 @@ _CROSS_EXPERIENCE_INTENT_RE = re.compile(
 )
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _parse_iso_epoch(ts: str | None) -> float:
     dt = parse_iso_utc(ts)
     return dt.timestamp() if dt is not None else 0.0
@@ -267,11 +557,6 @@ def compute_pair_sha256(sha_a: str, sha_b: str) -> str:
     return _sha256_text(f"{lo}|{hi}")
 
 
-def has_cross_experience_intent(query: str) -> bool:
-    """Generic linguistic detector for cross-experience / structural-pattern comparison queries (0 domain words)."""
-    return bool(_CROSS_EXPERIENCE_INTENT_RE.search(query or ""))
-
-
 @dataclass
 class Stretch:
     stretch_id: str
@@ -293,10 +578,6 @@ class Stretch:
     occurred_start: str = ""
     occurred_end: str = ""
     known_at: str = ""
-
-    @property
-    def is_unit_stretch(self) -> bool:
-        return len(self.member_sb_ids) == 1
 
     @property
     def is_eligible_for_linking(self) -> bool:
@@ -685,19 +966,8 @@ def build_stretches_from_store(
             summary = ""
         else:
             blk0 = vis_by_id[ch[0]]
-            # LCE F11 Temporal UNKNOWN boundary: blocks with no timestamp and no explicit causal
-            # ordering remain ordinary reference units (never longitudinal trajectory claims).
-            temporal_unknown = (
-                not any(occ_starts)
-                and not any(knowns)
-                and not blk0.after
-                and not blk0.updates
-                and not revises_all
-            )
-            is_process = (
-                False
-                if temporal_unknown
-                else _is_unit_stretch_process_bearing(blk0, revises_all, visible_ids=vis_ids)
+            is_process = _is_unit_stretch_process_bearing(
+                blk0, revises_all, visible_ids=vis_ids
             )
             summary = blk0.text
 
@@ -809,35 +1079,39 @@ class SQLiteStretchStore:
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        return open_wal_sqlite(self.db_path)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
-        with sqlite_write_tx(self._connect, self._write_lock) as conn:
-            yield conn
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, closing(self._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                yield conn
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
 
     def init_schema(self) -> None:
-        with self._tx() as conn:
+        with self._write_tx() as conn:
             for stmt in self.DDL_STATEMENTS:
                 conn.execute(stmt)
 
-    def clear_derived_tables(self, *, keep_rejected: bool = True) -> None:
-        """Clear rebuildable derived projection tables (optionally keeping permanent rejection ledger)."""
-        with self._tx() as conn:
-            conn.execute("DELETE FROM stretch_links;")
-            conn.execute("DELETE FROM stretches;")
-            if not keep_rejected:
-                conn.execute("DELETE FROM rejected_stretch_pairs;")
-
     def upsert_stretches(self, stretches: Sequence[Stretch], *, replace_all: bool = False) -> None:
-        with self._tx() as conn:
+        with self._write_tx() as conn:
             if replace_all:
                 conn.execute("DELETE FROM stretch_links;")
                 conn.execute("DELETE FROM stretches;")
             for st in stretches:
                 if not replace_all:
-                    # Avoid dual-UNIQUE collision when a mutated stretch keeps the same stretch_id
-                    # with a new stretch_sha256 (or vice versa) across incremental sleep() rounds.
                     conn.execute(
                         "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
                         (st.stretch_id, st.stretch_sha256),
@@ -896,8 +1170,7 @@ class SQLiteStretchStore:
 
     def load_stretches(self, *, as_of: str | None = None) -> list[Stretch]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM stretches ORDER BY rowid ASC;").fetchall()
             out: list[Stretch] = []
             for r in rows:
@@ -928,13 +1201,11 @@ class SQLiteStretchStore:
                     )
                 )
             return out
-        finally:
-            conn.close()
 
     def upsert_stretch_links(self, links: Sequence[StretchLink]) -> None:
         if not links:
             return
-        with self._tx() as conn:
+        with self._write_tx() as conn:
             for lk in links:
                 conn.execute(
                     """
@@ -963,8 +1234,7 @@ class SQLiteStretchStore:
 
     def load_stretch_links(self, *, as_of: str | None = None) -> list[StretchLink]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM stretch_links ORDER BY rowid ASC;").fetchall()
             out: list[StretchLink] = []
             for r in rows:
@@ -984,14 +1254,12 @@ class SQLiteStretchStore:
                     )
                 )
             return out
-        finally:
-            conn.close()
 
     def record_rejected_pairs(self, pairs: Sequence[RejectedStretchPair]) -> None:
         if not pairs:
             return
         now = _utc_now_iso()
-        with self._tx() as conn:
+        with self._write_tx() as conn:
             for p in pairs:
                 conn.execute(
                     """
@@ -1009,33 +1277,11 @@ class SQLiteStretchStore:
                 )
 
     def load_rejected_pair_shas(self) -> set[str]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             return {
                 str(r["pair_sha256"])
                 for r in conn.execute("SELECT pair_sha256 FROM rejected_stretch_pairs;").fetchall()
             }
-        finally:
-            conn.close()
-
-    def load_rejected_pairs(self) -> list[RejectedStretchPair]:
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM rejected_stretch_pairs ORDER BY checked_at ASC, pair_sha256 ASC;"
-            ).fetchall()
-            return [
-                RejectedStretchPair(
-                    pair_sha256=str(r["pair_sha256"]),
-                    stretch_a_sha256=str(r["stretch_a_sha256"]),
-                    stretch_b_sha256=str(r["stretch_b_sha256"]),
-                    reject_reason=str(r["reject_reason"]),
-                    checked_at=str(r["checked_at"]),
-                )
-                for r in rows
-            ]
-        finally:
-            conn.close()
 
 
 # ==============================================================================
@@ -1348,7 +1594,6 @@ def build_stretch_extraction_prompt(
         "   - `slot_operator`：最终落地的结构性修补算子或边界重算规约。",
         "   - **绝对脱域禁词铁律**：四个槽位中只允许使用抽象角色变量（如“主链路、表层探针、真实状态、守卫门禁、下游消费端、独立回执、外部对照、刚性约束、使能前提、跨层外推、异构备份、目标组件、业务对象”），**严禁出现任何具体业务名词、领域实体、文件名/代码标识符、数字或日期**，尤其严禁出现每段列出的 `forbidden_terms`！",
         "   - **反套话铁律**：严禁对不同经历段复用相同的固定模板句式（如反复套用同一开头或结尾），每段的四槽位必须精准刻画该段独有的因果失真与修补机制。",
-        "   - **事实保真与禁止脑补铁律**：`slot_diagnosis` 与 `slot_operator` 必须严格忠实于输入步骤中**已实际发生、已验证或已落地执行**的排查与修补，严禁把未证实的请求、半途中断的测试或理想化口号脑补成“已落地门禁/已收口”；若全段尚无明确闭环或仅停留在待验证提问，必须标为 `ROUTINE_LINEAR`，或在 `slot_operator` 如实写明“尚未闭环、停留在待验证阶段”。",
         "",
         '仅输出严格 JSON 数组：`[{"stretch_id":"S1","stretch_summary":"...","arc_type":"...","operator_tags":["..."],"slot_expectation":"...","slot_rupture":"...","slot_diagnosis":"...","slot_operator":"..."}]`',
         "",
@@ -1372,6 +1617,22 @@ def build_stretch_extraction_prompt(
         if retry_feedback and sid in retry_feedback:
             lines.append(f"  [上次违规，务必改写为纯抽象角色变量]: {'; '.join(retry_feedback[sid][:6])}")
     return "\n".join(lines)
+
+
+def _extract_json_array(raw: str) -> list[dict[str, Any]]:
+    s = (raw or "").strip()
+    if "```" in s:
+        m = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", s, re.DOTALL)
+        if m:
+            s = m.group(1)
+    lo, hi = s.find("["), s.rfind("]")
+    if lo == -1 or hi <= lo:
+        return []
+    try:
+        arr = json.loads(s[lo : hi + 1])
+        return [x for x in arr if isinstance(x, dict)] if isinstance(arr, list) else []
+    except json.JSONDecodeError:
+        return []
 
 
 def parse_stretch_extraction_response(
@@ -1479,154 +1740,6 @@ def _deterministic_fallback_card(
     return sanitize_structure_card(card, banned_terms)
 
 
-_SB_HEADER_OR_ROLE_RE = re.compile(
-    r"\[(?:常驻规则|事件记录|状态更新)[^\]\n]{0,80}\]|(?:用户|助手|系统)\s*[:：]"
-)
-_OFFLINE_OPERATOR_RULES: tuple[tuple[str, str], ...] = (
-    ("SILENT_DROP", r"(?:静默|无报错|看似正常|漏报|吞掉|未触发|空返回|未发出|没收到|漏写|断更)"),
-    ("PROXY_STATE_DIVERGENCE", r"(?:表层|假活|假阳|误判|错位|背离|混计|同名|不等于|并非真实|遮蔽|幻觉)"),
-    ("THRESHOLD_CLIPPING", r"(?:截断|上限|硬编码|越界|过滤|一刀切|样本过少|饱和|封顶)"),
-    ("RESOURCE_CONTENTION", r"(?:过热|打满|强杀|死锁|跨线程|配额|耗尽|限流|显存|带宽|瓶颈|单点故障)"),
-    ("STATE_STALENESS", r"(?:滞后|停留在|未同步|未清理|残留|陈旧|版本冲突|漂移|不同步|未更新)"),
-    ("UNCONDITIONAL_EXTRAPOLATION", r"(?:外推|泛化失真|高估|堆砌|盲目|超前假设|未经验证|局部样本|假定)"),
-    ("INDEPENDENT_RECEIPT_AUDIT", r"(?:复审|独立|门禁|审计|拦截|对账|回执|未获授权|只读|阻断)"),
-    ("ROLLBACK_PRUNING", r"(?:回退|回滚|撤回|停用|暂停|删除|精简|收敛|隔离|放弃)"),
-    ("CORRELATED_FAILURE_DOMAIN", r"(?:共用|连带|宿主级|继承|全局共享|同源|一并|牵连)"),
-    ("ASYMMETRIC_GUARD", r"(?:过严|误伤|白名单|空表|越界拦截|拒绝|只拦)"),
-    ("CASCADE_AMPLIFICATION", r"(?:复利|放大|连环|死循环|反复重启|雪崩)"),
-)
-
-
-def _match_offline_operators(joined: str) -> tuple[list[str], str] | None:
-    """Rank all 11 domain-agnostic operator rules by distinct hit count and assign arc_type."""
-    scored: list[tuple[int, int, str]] = []
-    for r_idx, (tag, pat) in enumerate(_OFFLINE_OPERATOR_RULES):
-        distinct_hits = {m.group(0) for m in re.finditer(pat, joined)}
-        if distinct_hits:
-            scored.append((len(distinct_hits), -r_idx, tag))
-    if not scored:
-        return None
-    scored.sort(reverse=True)
-    matched_ops = [r[2] for r in scored[:2]]
-    if "SILENT_DROP" in matched_ops or "PROXY_STATE_DIVERGENCE" in matched_ops:
-        arc = "SILENT_BLINDSPOT"
-    elif "ASYMMETRIC_GUARD" in matched_ops:
-        arc = "OVER_STRICT_GUARD"
-    elif "THRESHOLD_CLIPPING" in matched_ops or "RESOURCE_CONTENTION" in matched_ops:
-        arc = "LOCAL_GAIN_GLOBAL_LOSS"
-    elif re.search(r"证伪|推翻|反证|并非|误报|其实不是", joined):
-        arc = "ASSUMPTION_FALSIFIED"
-    else:
-        arc = "DRIFTED_CHAIN"
-    return matched_ops, arc
-
-
-_PLACEHOLDER_TOKENS: tuple[str, ...] = ("定量阈值", "目标组件", "目标对象")
-_DEGENERATE_SHELL_RE = re.compile(
-    r"(?:```|(?:^|\s)#{1,6}\s|\|[\s:-]{2,}\||\[[^\]]{1,60}\]\(|\]\([^\)]*$|"
-    r"</?mr_mem_[a-z_]+|TEST\s+RESULTS|\bYou are\s)",
-    re.IGNORECASE,
-)
-
-
-def is_degenerate_structure_slot(text: str) -> bool:
-    """True if a 4-slot string is markdown/shell noise or placeholder-saturated boilerplate."""
-    s = (text or "").strip()
-    if not s or _DEGENERATE_SHELL_RE.search(s):
-        return True
-    ph_hits = sum(s.count(tok) for tok in _PLACEHOLDER_TOKENS)
-    if ph_hits >= 3:
-        return True
-    if ph_hits >= 1:
-        rem = s
-        for tok in _PLACEHOLDER_TOKENS:
-            rem = rem.replace(tok, "")
-        rem_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", rem))
-        if (ph_hits >= 2 and rem_chars < 6) or rem_chars < 4:
-            return True
-    return False
-
-
-def has_degenerate_structure_card(st: Stretch) -> bool:
-    """True if a process-bearing stretch holds placeholder-saturated or shell-noise core slots."""
-    return is_degenerate_structure_slot(st.slot_rupture) or is_degenerate_structure_slot(
-        st.slot_operator
-    )
-
-
-def _offline_structural_card(
-    store: TrueSpanStore,
-    st: Stretch,
-    banned_terms: Sequence[str],
-) -> StretchStructureCard:
-    """Domain-agnostic zero-LLM 4-slot structural extractor with zero template skeletons."""
-    member_texts = [
-        store.block_by_id[mid].text for mid in st.member_sb_ids if mid in store.block_by_id
-    ]
-    if not member_texts or not st.is_process_bearing:
-        return _deterministic_fallback_card(store, st, banned_terms)
-    clean_texts = [
-        t
-        for t in (
-            re.sub(r"\s+", " ", _SB_HEADER_OR_ROLE_RE.sub(" ", raw)).strip()
-            for raw in member_texts
-        )
-        if t
-    ]
-    joined = " ".join(clean_texts)
-    if not joined or not _CJK_PROCESS_CUE_RE.search(joined):
-        return _deterministic_fallback_card(store, st, banned_terms)
-    matched = _match_offline_operators(joined)
-    clauses = [
-        c.strip()
-        for c in re.split(r"[。；;！!？?\n|]+", joined)
-        if len(c.strip()) >= 12 and not _DEGENERATE_SHELL_RE.search(c.strip())
-    ]
-    if matched is None or len(clauses) < 2:
-        return _deterministic_fallback_card(store, st, banned_terms)
-    matched_ops, arc = matched
-    summary = st.stretch_summary or (
-        member_texts[0] if len(member_texts) == 1 else f"{member_texts[0]} → {member_texts[-1]}"
-    )
-    exp_c = clauses[0][:96]
-    rup_c = next(
-        (c[:96] for c in clauses if re.search(r"(?:但|却|结果|导致|报错|失败|漏|误|冲突|阻塞|卡在|缺失|反证|超时|异常)", c)),
-        clauses[1][:96],
-    )
-    dia_c = next(
-        (c[:96] for c in clauses if re.search(r"(?:排查|核查|实测|复审|发现|根因|真因|对比|验证|定位|查明|查清|原因|核对|测试)", c) and c[:96] != exp_c),
-        clauses[min(len(clauses) - 1, max(1, len(clauses) // 2))][:96],
-    )
-    op_c = next(
-        (c[:96] for c in reversed(clauses) if re.search(r"(?:改为|修复|确立|保留|暂停|回退|采用|定为|隔离|补齐|原则|切回|收口)", c) and c[:96] != rup_c),
-        clauses[-1][:96],
-    )
-    if not rup_c or not op_c or rup_c == op_c:
-        return _deterministic_fallback_card(store, st, banned_terms)
-    clean_card = sanitize_structure_card(
-        StretchStructureCard(
-            stretch_id=st.stretch_id,
-            stretch_summary=summary,
-            arc_type=arc,
-            operator_tags=matched_ops,
-            slot_expectation=exp_c,
-            slot_rupture=rup_c,
-            slot_diagnosis=dia_c,
-            slot_operator=op_c,
-        ),
-        banned_terms,
-    )
-    if (
-        lint_structure_card(clean_card, banned_terms)
-        or len(clean_card.slot_rupture.strip()) < 10
-        or len(clean_card.slot_operator.strip()) < 10
-        or is_degenerate_structure_slot(clean_card.slot_rupture)
-        or is_degenerate_structure_slot(clean_card.slot_operator)
-    ):
-        return _deterministic_fallback_card(store, st, banned_terms)
-    return clean_card
-
-
 def extract_stretch_cards(
     store: TrueSpanStore,
     stretches: list[Stretch],
@@ -1637,7 +1750,6 @@ def extract_stretch_cards(
     max_workers: int = 1,
     idf_threshold: float = 5.5,
     max_lint_retries: int = 1,
-    offline_structural: bool = False,
 ) -> dict[str, Any]:
     """Extract frozen dual artifacts (`stretch_summary` + dynamic-banned 4-slot `StretchStructureCard`) in place.
 
@@ -1655,7 +1767,7 @@ def extract_stretch_cards(
         needs_sum = len(st.member_sb_ids) >= 2 and not st.stretch_summary.strip()
         needs_card = st.is_process_bearing and (
             not st.arc_type.strip()
-            or ((llm_fn is not None or offline_structural) and is_deterministic_fallback_card(st))
+            or (llm_fn is not None and is_deterministic_fallback_card(st))
         )
         if needs_sum or needs_card:
             todo.append(st)
@@ -1678,9 +1790,8 @@ def extract_stretch_cards(
     st_by_id = {st.stretch_id: st for st in todo}
 
     if llm_fn is None:
-        card_fn = _offline_structural_card if offline_structural else _deterministic_fallback_card
         for st in todo:
-            card = card_fn(store, st, banned_by_sid[st.stretch_id])
+            card = _deterministic_fallback_card(store, st, banned_by_sid[st.stretch_id])
             if len(st.member_sb_ids) >= 2 and card.stretch_summary:
                 st.stretch_summary = card.stretch_summary
             if st.is_process_bearing:
@@ -1802,19 +1913,6 @@ def extract_stretch_cards(
 # ==============================================================================
 
 
-def _adaptive_disp_scale(sim_mat: np.ndarray, idx: Sequence[int], ref_std: float = 0.14) -> float:
-    """Scale raw cosine thresholds proportionally for low-dispersion sparse/n-gram encoders.
-
-    Dense semantic encoders (off-diagonal std >= 0.14) and small test pools (< 10) keep 1.0.
-    """
-    if len(idx) < 10:
-        return 1.0
-    sub = sim_mat[np.ix_(idx, idx)]
-    iu = np.triu_indices(len(idx), k=1)
-    sd = float(np.std(sub[iu]))
-    return max(0.25, min(1.0, sd / ref_std)) if sd > 1e-6 else 1.0
-
-
 def _center_and_normalize(
     vecs: np.ndarray,
     *,
@@ -1829,6 +1927,38 @@ def _center_and_normalize(
         v = v - float(shrink_alpha) * mu
     norms = np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-8)
     return (v / norms).astype(np.float32)
+
+
+def _build_dag_components(store: TrueSpanStore) -> dict[str, int]:
+    """Connected components over existing `after` and `updates` edges for O(1) disconnect check."""
+    parent = {b.global_id: b.global_id for b in store.blocks if b.lifecycle == "active"}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        if a in parent and b in parent:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+    for b in store.blocks:
+        if b.lifecycle != "active":
+            continue
+        for nb in b.after + b.updates:
+            union(b.global_id, nb)
+
+    comp_map: dict[str, int] = {}
+    root_ids: dict[str, int] = {}
+    for gid in parent:
+        r = find(gid)
+        if r not in root_ids:
+            root_ids[r] = len(root_ids)
+        comp_map[gid] = root_ids[r]
+    return comp_map
 
 
 def _build_stretch_rare_idf_weights(
@@ -1898,7 +2028,6 @@ def prescreen_stretch_pairs(
     max_bridge_pairs: int = 18,
     max_total_pairs: int = 50,
     max_per_stretch: int = 5,
-    min_bridge_gap_hours: float = 48.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """v4.3.1 Dual-Lane Vector-First Pre-Screening (0 LLM calls, strictly `<= 50` pairs budget).
 
@@ -1950,11 +2079,10 @@ def prescreen_stretch_pairs(
         shrink_alpha=1.0 if eff_matter_mean is not None else 0.0,
     )
 
-    # Shrinkage-stabilized slot centering over REAL (non-fallback, non-degenerate) cards so
-    # boilerplate or placeholder-saturated cards cannot hijack the centroid or flood Lane 1/2.
+    # Shrinkage-stabilized slot centering over REAL (non-fallback) cards so legacy placeholder
+    # boilerplate cards cannot hijack the 4-slot centroid or flood Lane 1 with cos=1.0 clones.
     is_fallback = [is_deterministic_fallback_card(s) for s in eligible]
-    is_degenerate = [is_fallback[i] or has_degenerate_structure_card(s) for i, s in enumerate(eligible)]
-    real_idx = [i for i, deg in enumerate(is_degenerate) if not deg]
+    real_idx = [i for i, fb in enumerate(is_fallback) if not fb]
     n_slot_base = len(real_idx) if len(real_idx) >= 2 else n_elig
     slot_alpha = min(1.0, max(0.0, (n_slot_base - 10) / 20.0))
     raw_exp = encode_fn([s.slot_expectation for s in eligible])
@@ -2006,41 +2134,19 @@ def prescreen_stretch_pairs(
     op_to_exp_sim = (v_op_sh @ v_exp_sh.T).astype(np.float32)
 
     # Respect caller negative overrides (e.g. unit tests forcing submission), else smooth floor
-    # calibrated to encoder dispersion so sparse n-gram encoders do not suffer 0-recall blackout
-    # on clean non-template semantic cards while dense neural encoders keep exact 1.0 thresholds.
-    scale_r = _adaptive_disp_scale(rup_sim, real_idx) if slot_alpha >= 0.5 else 1.0
-    scale_o = _adaptive_disp_scale(op_sim, real_idx) if slot_alpha >= 0.5 else 1.0
-    scale_m = _adaptive_disp_scale(m_sim, real_idx) if slot_alpha >= 0.5 else 1.0
-    scale_iso = min(scale_r, scale_o)
-    eff_matter_max = matter_analogy_max_cos * scale_m
-    eff_bridge_cont_min = 0.25 * scale_m
-    eff_bridge_mc_min = 0.45 * scale_m
     if rupture_min_cos < 0.0 or operator_min_cos < 0.0:
         eff_an_rup = rupture_min_cos
         eff_an_op = operator_min_cos
         eff_iso_floor = min(rupture_min_cos, operator_min_cos)
     else:
-        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * (rupture_min_cos * scale_r)
-        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * (operator_min_cos * scale_o)
-        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * (0.22 * scale_iso)
+        eff_an_rup = (1.0 - slot_alpha) * 0.45 + slot_alpha * rupture_min_cos
+        eff_an_op = (1.0 - slot_alpha) * 0.45 + slot_alpha * operator_min_cos
+        eff_iso_floor = (1.0 - slot_alpha) * 0.55 + slot_alpha * 0.22
 
-    # Bounded 2-hop local causal neighborhood over `after + updates` (prevents O(N) global
-    # giant-component percolation across multi-month stores while still blocking 1- and 2-hop chains).
-    undir_adj: dict[str, set[str]] = defaultdict(set)
-    for _b in store.blocks:
-        if _b.lifecycle != "active":
-            continue
-        for _nb in _b.after + _b.updates:
-            if _nb in store.block_by_id and store.block_by_id[_nb].lifecycle == "active":
-                undir_adj[_b.global_id].add(_nb)
-                undir_adj[_nb].add(_b.global_id)
-    stretch_members = [
-        {mid for mid in (*s.member_sb_ids, *s.revises_sb_ids) if mid in store.block_by_id}
+    dag_comp = _build_dag_components(store)
+    stretch_comps = [
+        {dag_comp[mid] for mid in (*s.member_sb_ids, *s.revises_sb_ids) if mid in dag_comp}
         for s in eligible
-    ]
-    stretch_nb1 = [
-        set(mset) | {nb for mid in mset for nb in undir_adj.get(mid, ())}
-        for mset in stretch_members
     ]
     stretch_sess = [set(s.session_ids) for s in eligible]
     stretch_ws_prefixes = [
@@ -2101,7 +2207,7 @@ def prescreen_stretch_pairs(
         ti = stretch_time_key[i]
         for j in range(i + 1, n_elig):
             sj = eligible[j]
-            dag_disconnected = stretch_nb1[i].isdisjoint(stretch_nb1[j])
+            dag_disconnected = stretch_comps[i].isdisjoint(stretch_comps[j])
             if not dag_disconnected:
                 continue
 
@@ -2131,8 +2237,7 @@ def prescreen_stretch_pairs(
                 and not stretch_ws_prefixes[i].isdisjoint(stretch_ws_prefixes[j])
             )
 
-            is_same_domain = (mc >= eff_matter_max) or (scale_m < 0.7 and idf_ov >= 0.10)
-            if not is_same_domain and not is_degenerate[i] and not is_degenerate[j]:
+            if mc < matter_analogy_max_cos and not is_fallback[i] and not is_fallback[j]:
                 # Suppress same-project/same-day incident echoes in SURFACE2_ANALOGY so genuinely
                 # cross-domain structural isomorphisms win the top frontier slots.
                 if time_gap_sec < 7200.0 and (same_ws or idf_ov >= 0.08):
@@ -2142,18 +2247,13 @@ def prescreen_stretch_pairs(
                     filtered_analogy_same_domain += 1
                     continue
 
-                eff_mech_bonus = (0.06 * scale_iso) if slot_alpha >= 0.5 else 0.35
                 score_iso = max(
                     min(rc, oc),
-                    0.45 * rc + 0.55 * oc + eff_mech_bonus * mech_overlap,
+                    0.35 * rc + 0.65 * oc + 0.35 * mech_overlap,
                 )
-                # On centered multi-session stores (slot_alpha >= 0.5), require BOTH rupture & operator
-                # to clear floor and cap tag tie-breaker so cross-rule dual-slot analogies compete fairly.
-                slot_ok = (
-                    (rc >= eff_an_rup and oc >= eff_an_op)
-                    if slot_alpha >= 0.5
-                    else ((oc >= eff_an_op) if mech_overlap > 0.0 else (rc >= eff_an_rup and oc >= eff_an_op))
-                )
+                # Guard: without shared canonical operator tag, BOTH rupture & operator must clear floor;
+                # with shared canonical operator tag, operator must clear floor (cross-arc rupture allowed).
+                slot_ok = (oc >= eff_an_op) if mech_overlap > 0.0 else (rc >= eff_an_rup and oc >= eff_an_op)
                 if slot_ok and score_iso >= eff_iso_floor:
                     domain_factor = 1.0
                     if n_elig >= 8 and idf_ov > 0.08:
@@ -2173,21 +2273,10 @@ def prescreen_stretch_pairs(
                             "diagnosis_cos": round(dc, 4),
                             "idf_overlap": round(idf_ov, 4),
                             "tag_overlap": tag_ov,
-                            "score": round(domain_factor * (score_iso + 0.02 * scale_iso * max(0, tag_ov - 1)), 4),
+                            "score": round(domain_factor * (score_iso + 0.02 * max(0, tag_ov - 1)), 4),
                         }
                     )
-            elif (
-                is_same_domain
-                and mc <= matter_bridge_max_cos
-                and not is_fallback[i]
-                and not is_fallback[j]
-            ):
-                if (
-                    n_elig >= 8
-                    and min_bridge_gap_hours > 0.0
-                    and time_gap_sec < min_bridge_gap_hours * 3600.0
-                ):
-                    continue
+            elif mc <= matter_bridge_max_cos:
                 if ti <= tj:
                     early_idx, late_idx = i, j
                 else:
@@ -2197,7 +2286,7 @@ def prescreen_stretch_pairs(
                     float(rup_sim[early_idx, late_idx]),
                     float(m_sim[early_idx, late_idx]),
                 )
-                if cont_sim >= eff_bridge_cont_min and (idf_ov >= 0.05 or mc >= eff_bridge_mc_min):
+                if cont_sim >= 0.25 and (idf_ov >= 0.05 or mc >= 0.45):
                     # Skip near-verbatim duplicate recaps (e.g. adjacent wake-* status clones)
                     # and gently discount high-overlap recaps so genuine multi-day evolutions win.
                     if mc >= 0.94:
@@ -2290,10 +2379,10 @@ def build_pairwise_verification_prompt(batch_pairs: Sequence[dict[str, Any]]) ->
         "## 裁决标准（宁缺毋滥）",
         "1. 当 `candidate_kind = SURFACE2_ANALOGY`（跨域结构同构）：",
         "   - 仅当 A 与 B 属于**不同具体事项/领域**，且两者在“预期与表层探针如何掩盖真相（Expectation + Rupture）”以及“如何核验并落地结构修补（Diagnosis + Operator）”上存在**清晰、非平庸的因果关系同构**时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，或某侧槽位疑为脑补未落地口号而与摘要事实不符，必须判 `REJECT`。",
+        "   - 若只是泛泛的“都修了 bug / 都调了参数 / 都做了排查优化”而缺乏可逐槽对齐的深层失真与修补机制同构，必须判 `REJECT`。",
         "2. 当 `candidate_kind = CROSS_SESSION_BRIDGE`（同域跨场断链桥接）：",
-        "   - 仅当 A 与 B 跨越不同会话且存在明确的多日延迟根因合龙、同类缺陷复发回溯或跨阶段架构演化因果链（而非隔日顺延推进常规工单）时，判 `ACCEPT`（confidence >= 0.72）。",
-        "   - 若只是同属一个技术栈、常规隔日续做或并非同一具体根因链的延续，必须判 `REJECT`。",
+        "   - 仅当 A 与 B 跨越不同会话且确实在**连续推进、排查、回滚或演化同一个底层系统/问题/标的**（属于同一条长期演进脉络却缺失显式连边）时，判 `ACCEPT`（confidence >= 0.72）。",
+        "   - 若只是同属一个大技术栈或泛行业话题、但并非同一具体问题的因果延续，必须判 `REJECT`。",
         "",
         '仅输出严格 JSON 数组：`[{"pair_id":"P1","verdict":"ACCEPT"|"REJECT","confidence":0.88,"slot_alignment":{"expectation":"...","rupture":"...","diagnosis":"...","operator":"..."},"rationale":"1句简明依据"}]`',
         "",
@@ -2427,30 +2516,18 @@ def consolidate_sleep_stretches(
                 for cand in candidates:
                     sa: Stretch = cand["stretch_a"]
                     sb: Stretch = cand["stretch_b"]
-                    ok = (
-                        cand["link_kind"] == "SURFACE2_ANALOGY"
-                        and cand["rupture_cos"] >= 0.27
-                        and cand["operator_cos"] >= 0.27
-                        and cand.get("score", 0.0) >= 0.31
-                    ) or (
-                        cand["link_kind"] == "CROSS_SESSION_BRIDGE"
-                        and cand.get("score", 0.0) >= 0.38
-                        and (cand.get("idf_overlap", 0.0) >= 0.16 or cand.get("matter_cos", 0.0) >= 0.58)
-                    )
+                    ok = cand["rupture_cos"] >= 0.45 and cand["operator_cos"] >= 0.45
                     if ok:
                         dk = _max_iso([sa.known_at, sb.known_at])
-                        raw_conf = (
-                            0.5 * (cand["rupture_cos"] + cand["operator_cos"])
-                            if cand["link_kind"] == "SURFACE2_ANALOGY"
-                            else float(cand.get("score", 0.0))
-                        )
                         new_links.append(
                             StretchLink(
                                 link_id=f"SL_{cand['pair_sha256'][:12]}",
                                 stretch_a_id=sa.stretch_id,
                                 stretch_b_id=sb.stretch_id,
                                 link_kind=cand["link_kind"],
-                                confidence=round(min(0.99, max(0.0, raw_conf)), 4),
+                                confidence=round(
+                                    min(0.99, 0.5 * (cand["rupture_cos"] + cand["operator_cos"])), 4
+                                ),
                                 slot_alignment={
                                     "rupture_cos": cand["rupture_cos"],
                                     "operator_cos": cand["operator_cos"],
@@ -2550,219 +2627,3 @@ def consolidate_sleep_stretches(
         "pre_screen_stats": pre_stats,
     }
 
-
-# ==============================================================================
-# Phase 3: Zero-LLM Query-Time Stretch & Structured-Link Index
-# ==============================================================================
-
-
-class StretchQueryIndex:
-    """Zero-LLM query-time index over `Stretch` projections and verified `StretchLink` edges.
-
-    Provides:
-    - O(1) `sb_id -> Stretch` lookup (including folded `revises_sb_ids`).
-    - Strict `as_of` bitemporal visibility checks (`stretch.known_at <= as_of`, `link.derived_known_at <= as_of`).
-    - Precomputed centered 4-slot vectors + `SaturatedBM25` for zero-LLM sparse cold-start /
-      cross-experience query matching (`score_query_slots`).
-    - 1-hop `CROSS_SESSION_BRIDGE` & `SURFACE2_ANALOGY` adjacency traversal.
-    """
-
-    def __init__(
-        self,
-        store: TrueSpanStore,
-        stretches: Sequence[Stretch],
-        links: Sequence[StretchLink],
-        encode_fn: Callable[[list[str]], np.ndarray],
-    ) -> None:
-        self.store = store
-        self.stretches: list[Stretch] = list(stretches)
-        self.links: list[StretchLink] = list(links)
-        self.encode_fn = encode_fn
-
-        self.stretch_by_id: dict[str, Stretch] = {s.stretch_id: s for s in self.stretches}
-        self.stretch_idx_by_id: dict[str, int] = {
-            s.stretch_id: i for i, s in enumerate(self.stretches)
-        }
-        self.stretch_known_ep: np.ndarray = np.array(
-            [_parse_iso_epoch(s.known_at) for s in self.stretches], dtype=np.float64
-        )
-        self.link_known_ep: list[float] = [_parse_iso_epoch(lk.derived_known_at) for lk in self.links]
-
-        self.id_to_bi: dict[str, int] = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-        self.sb_id_to_stretch_id: dict[str, str] = {}
-        self.bi_to_stretch_id: dict[int, str] = {}
-        self.stretch_member_bis: dict[str, list[int]] = {}
-        for s in self.stretches:
-            m_bis = [self.id_to_bi[mid] for mid in s.member_sb_ids if mid in self.id_to_bi]
-            self.stretch_member_bis[s.stretch_id] = m_bis
-            for mid in s.member_sb_ids:
-                self.sb_id_to_stretch_id[mid] = s.stretch_id
-                if mid in self.id_to_bi:
-                    self.bi_to_stretch_id[self.id_to_bi[mid]] = s.stretch_id
-            for rid in s.revises_sb_ids:
-                self.sb_id_to_stretch_id.setdefault(rid, s.stretch_id)
-                if rid in self.id_to_bi:
-                    self.bi_to_stretch_id.setdefault(self.id_to_bi[rid], s.stretch_id)
-
-        # Build link adjacency by kind
-        self.bridge_adj: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        self.analogy_adj: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        for li, lk in enumerate(self.links):
-            if lk.stretch_a_id not in self.stretch_by_id or lk.stretch_b_id not in self.stretch_by_id:
-                continue
-            if lk.link_kind == "CROSS_SESSION_BRIDGE":
-                self.bridge_adj[lk.stretch_a_id].append((lk.stretch_b_id, li))
-                self.bridge_adj[lk.stretch_b_id].append((lk.stretch_a_id, li))
-            elif lk.link_kind == "SURFACE2_ANALOGY":
-                self.analogy_adj[lk.stretch_a_id].append((lk.stretch_b_id, li))
-                self.analogy_adj[lk.stretch_b_id].append((lk.stretch_a_id, li))
-
-        # Precompute 4-slot centered vectors + BM25 over non-routine closed stretches
-        self.slot_eligible_sidxs: list[int] = [
-            i for i, s in enumerate(self.stretches) if s.is_eligible_for_linking
-        ]
-        n_el = len(self.slot_eligible_sidxs)
-        self._slot_alpha = min(1.0, max(0.0, (n_el - 10) / 20.0))
-        if n_el > 0:
-            rup_txts = [self.stretches[i].slot_rupture for i in self.slot_eligible_sidxs]
-            op_txts = [self.stretches[i].slot_operator for i in self.slot_eligible_sidxs]
-            comb_txts = [self.stretches[i].combined_slots_text() for i in self.slot_eligible_sidxs]
-
-            raw_rup = encode_fn(rup_txts).astype(np.float32, copy=False)
-            raw_op = encode_fn(op_txts).astype(np.float32, copy=False)
-            raw_comb = encode_fn(comb_txts).astype(np.float32, copy=False)
-
-            self._rup_mean = np.mean(raw_rup, axis=0, keepdims=True).astype(np.float32)
-            self._op_mean = np.mean(raw_op, axis=0, keepdims=True).astype(np.float32)
-            self._comb_mean = np.mean(raw_comb, axis=0, keepdims=True).astype(np.float32)
-
-            self.v_rup_iso = _center_and_normalize(
-                raw_rup, mean_vec=self._rup_mean, shrink_alpha=self._slot_alpha
-            )
-            self.v_op_iso = _center_and_normalize(
-                raw_op, mean_vec=self._op_mean, shrink_alpha=self._slot_alpha
-            )
-            self.v_comb_iso = _center_and_normalize(
-                raw_comb, mean_vec=self._comb_mean, shrink_alpha=self._slot_alpha
-            )
-            self.bm_slots = SaturatedBM25(comb_txts, k_sat=6.0, max_df_ratio=0.35)
-        else:
-            self._rup_mean = np.zeros((1, 1), dtype=np.float32)
-            self._op_mean = np.zeros((1, 1), dtype=np.float32)
-            self._comb_mean = np.zeros((1, 1), dtype=np.float32)
-            self.v_rup_iso = np.zeros((0, 1), dtype=np.float32)
-            self.v_op_iso = np.zeros((0, 1), dtype=np.float32)
-            self.v_comb_iso = np.zeros((0, 1), dtype=np.float32)
-            self.bm_slots = SaturatedBM25([])
-
-    def is_stretch_summary_visible(
-        self,
-        stretch_id: str,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> bool:
-        """True iff Stretch is closed, strictly known at `as_of`, and has zero `forgets`-sealed members."""
-        st = self.stretch_by_id.get(stretch_id)
-        if st is None or not st.is_closed:
-            return False
-        sidx = self.stretch_idx_by_id[stretch_id]
-        if as_of_ep is not None and self.stretch_known_ep[sidx] > as_of_ep + 1e-6:
-            return False
-        m_bis = self.stretch_member_bis.get(stretch_id, ())
-        if not m_bis:
-            return False
-        for bi in m_bis:
-            blk = self.store.blocks[bi]
-            if blk.lifecycle != "active" or blk.forgets:
-                return False
-            if sb_full_vis is not None and float(sb_full_vis[bi]) <= 0.0:
-                return False
-        return True
-
-    def is_link_visible(
-        self,
-        link_idx: int,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> bool:
-        lk = self.links[link_idx]
-        if as_of_ep is not None and self.link_known_ep[link_idx] > as_of_ep + 1e-6:
-            return False
-        return self.is_stretch_summary_visible(
-            lk.stretch_a_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-        ) and self.is_stretch_summary_visible(
-            lk.stretch_b_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-        )
-
-    def score_query_slots(
-        self,
-        core_q: str,
-        q_raw: np.ndarray,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> list[tuple[str, float, float, float]]:
-        """Score a query against visible non-routine Stretches' 4-slot relational skeletons (0 LLM calls).
-
-        Returns sorted list of `(stretch_id, z_fused, z_rupture, z_operator)`.
-        """
-        n_el = len(self.slot_eligible_sidxs)
-        if n_el == 0:
-            return []
-
-        valid_mask = np.array(
-            [
-                1.0
-                if self.is_stretch_summary_visible(
-                    self.stretches[sidx].stretch_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-                )
-                else 0.0
-                for sidx in self.slot_eligible_sidxs
-            ],
-            dtype=np.float32,
-        )
-        if float(np.sum(valid_mask)) <= 0:
-            return []
-
-        def _proj(q: np.ndarray, mu: np.ndarray) -> np.ndarray:
-            if q.shape[0] == mu.shape[1] and self._slot_alpha > 0.0:
-                qc = q - self._slot_alpha * mu[0]
-                return (qc / (float(np.linalg.norm(qc)) + 1e-12)).astype(np.float32)
-            nrm = float(np.linalg.norm(q))
-            return (q / (nrm + 1e-12)).astype(np.float32)
-
-        q_rup = _proj(q_raw, self._rup_mean)
-        q_op = _proj(q_raw, self._op_mean)
-        q_comb = _proj(q_raw, self._comb_mean)
-
-        c_rup = (self.v_rup_iso @ q_rup).astype(np.float32)
-        c_op = (self.v_op_iso @ q_op).astype(np.float32)
-        c_comb = (self.v_comb_iso @ q_comb).astype(np.float32)
-        b_comb = self.bm_slots.raw_score(core_q)
-
-        # Robust Z-score over slot pool (when pool >= 8), else raw cosine scaling
-        if float(np.sum(valid_mask)) >= 8:
-            z_comb = compute_whitened_null_z(c_comb, b_comb, valid_mask, w_c=0.75, w_b=0.25, b_floor=3.0)
-            z_rup = compute_whitened_null_z(c_rup, np.zeros_like(c_rup), valid_mask, w_c=1.0, w_b=0.0)
-            z_op = compute_whitened_null_z(c_op, np.zeros_like(c_op), valid_mask, w_c=1.0, w_b=0.0)
-            z_fused = (0.50 * z_comb + 0.25 * z_rup + 0.25 * z_op).astype(np.float32)
-        else:
-            z_rup = (c_rup * 6.0).astype(np.float32)
-            z_op = (c_op * 6.0).astype(np.float32)
-            z_fused = ((0.50 * c_comb + 0.25 * c_rup + 0.25 * c_op) * 6.0).astype(np.float32)
-
-        results: list[tuple[str, float, float, float]] = []
-        for idx, sidx in enumerate(self.slot_eligible_sidxs):
-            if valid_mask[idx] > 0:
-                results.append(
-                    (
-                        self.stretches[sidx].stretch_id,
-                        float(z_fused[idx]),
-                        float(z_rup[idx]),
-                        float(z_op[idx]),
-                    )
-                )
-        results.sort(key=lambda x: (-x[1], x[0]))
-        return results

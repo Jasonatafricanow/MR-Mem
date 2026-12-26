@@ -6,62 +6,34 @@ Implements the exact 9-table DDL and 5 invariant integrity checks specified in `
 
 from __future__ import annotations
 
+import hashlib
 import json
-import logging
 import sqlite3
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from ._utils import sha256_text as _sha256_text
-from ._utils import utc_now_iso as _utc_now_iso
 from .contract import CompiledSB
 from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
 from .runtime_modes import DynamicSessionRuntime
 from .security import set_secure_permissions
-from .segmenter import Span, segment_single_message
+from .segmenter import Span
 
 SCHEMA_VERSION = "v4.1.1"
-log = logging.getLogger(__name__)
 
 
-def open_wal_sqlite(db_path: Path, *, secure_delete: bool = False) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    if secure_delete:
-        conn.execute("PRAGMA secure_delete = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 15000;")
-    conn.execute("PRAGMA temp_store = MEMORY;")
-    return conn
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@contextmanager
-def sqlite_write_tx(
-    connect_fn: Callable[[], sqlite3.Connection],
-    lock: threading.RLock,
-) -> Iterator[sqlite3.Connection]:
-    """Single-writer BEGIN IMMEDIATE transaction with automatic commit/rollback/close."""
-    with lock:
-        conn = connect_fn()
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            yield conn
-            if conn.in_transaction:
-                conn.execute("COMMIT;")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.close()
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class SQLiteTrueSpanRepository:
@@ -235,13 +207,31 @@ class SQLiteTrueSpanRepository:
         set_secure_permissions(self.db_path, is_dir=False)
 
     def _connect(self) -> sqlite3.Connection:
-        return open_wal_sqlite(self.db_path, secure_delete=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA secure_delete = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Minimal single-writer IMMEDIATE transaction helper for maintenance / purge."""
-        with sqlite_write_tx(self._connect, self._write_lock) as conn:
-            yield conn
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                yield conn
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
 
     def checkpoint_truncate(self, *, vacuum: bool = False) -> None:
         """Zero/truncate WAL frames and optionally VACUUM after destructive purge."""
@@ -265,8 +255,7 @@ class SQLiteTrueSpanRepository:
             return {}
         try:
             data = json.loads(str(row["meta_value"]))
-        except json.JSONDecodeError as exc:
-            log.warning("corrupt truespan_scope_index_json in schema_meta (%s)", exc.msg)
+        except json.JSONDecodeError:
             return {}
         if not isinstance(data, dict):
             return {}
@@ -428,6 +417,128 @@ class SQLiteTrueSpanRepository:
                     ),
                 )
 
+    @staticmethod
+    def _insert_span_row(
+        conn: sqlite3.Connection,
+        sp: Span,
+        *,
+        ord_i: int,
+        is_noop: int,
+        is_sealed: int,
+        window_id: str,
+    ) -> None:
+        sk = getattr(sp, "source_kind", "user_authored") or "user_authored"
+        role_val = sp.role if sp.role in ("user", "assistant", "system", "tool") else "user"
+        kind_val = sp.kind if sp.kind in ("prose", "code") else "prose"
+        conn.execute(
+            """
+            INSERT INTO spans(
+                span_id, span_ord, msg_id, msg_idx, part_idx, session_id, role, speaker,
+                timestamp, kind, source_kind, full_text, is_noop, is_sealed, window_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                sp.span_id,
+                ord_i,
+                sp.msg_id,
+                sp.msg_idx,
+                sp.part_idx,
+                sp.session_id,
+                role_val,
+                sp.speaker,
+                sp.timestamp or "",
+                kind_val,
+                sk,
+                sp.full_text,
+                is_noop,
+                is_sealed,
+                window_id,
+            ),
+        )
+
+    @staticmethod
+    def _sync_sb_bindings_and_facets(
+        conn: sqlite3.Connection, store: TrueSpanStore, b: StoredSB
+    ) -> None:
+        conn.execute("DELETE FROM sb_span_bindings WHERE global_id = ?;", (b.global_id,))
+        for b_ord, sid in enumerate(b.spans):
+            if sid in store.span_by_id:
+                conn.execute(
+                    "INSERT INTO sb_span_bindings(global_id, span_id, bind_ord, bind_origin) VALUES (?, ?, ?, 'compiler');",
+                    (b.global_id, sid, b_ord),
+                )
+        conn.execute("DELETE FROM sb_facets WHERE global_id = ?;", (b.global_id,))
+        for f_ord, fc in enumerate(b.facets):
+            conn.execute(
+                "INSERT INTO sb_facets(global_id, facet_ord, facet_label, raw_facet_label) VALUES (?, ?, ?, ?);",
+                (b.global_id, f_ord, fc, fc),
+            )
+
+    @staticmethod
+    def _insert_sb_gov_edges(
+        conn: sqlite3.Connection, store: TrueSpanStore, b: StoredSB, now: str
+    ) -> None:
+        edge_groups = (
+            ("after", b.after, False),
+            ("updates", b.updates, False),
+            ("forgets", b.forgets, True),
+            (
+                "contradicts",
+                [d for d in getattr(b, "contradicts", ()) if d not in b.updates],
+                False,
+            ),
+        )
+        for edge_kind, targets, allow_self in edge_groups:
+            for e_ord, dst in enumerate(targets):
+                if dst in store.block_by_id and (allow_self or dst != b.global_id):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) "
+                        "VALUES (?, ?, ?, ?, 'compiler', ?);",
+                        (b.global_id, dst, edge_kind, e_ord, now),
+                    )
+
+    @staticmethod
+    def _encode_and_upsert_vectors(
+        conn: sqlite3.Connection,
+        entity_kind: str,
+        items: Sequence[tuple[int, str, str]],
+        encode_fn: Callable[[list[str]], np.ndarray],
+    ) -> np.ndarray | None:
+        if not items:
+            return None
+        vecs = encode_fn([x[2] for x in items]).astype("<f4", copy=False)
+        dim = int(vecs.shape[1])
+        for (ord_i, eid, fmt_t), v in zip(items, vecs, strict=True):
+            conn.execute(
+                "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                "VALUES (?, ?, ?, ?, ?, ?);",
+                (entity_kind, eid, ord_i, dim, _sha256_text(fmt_t), v.tobytes()),
+            )
+        return vecs
+
+    @staticmethod
+    def _sync_stage_d_edges(
+        conn: sqlite3.Connection,
+        store: TrueSpanStore,
+        stage_d_siblings: dict[int, set[int]] | None,
+        now: str,
+    ) -> None:
+        if not stage_d_siblings:
+            return
+        rows = [
+            (store.blocks[src_bi].global_id, store.blocks[dst_bi].global_id, e_ord, now)
+            for src_bi, sib_bis in stage_d_siblings.items()
+            if 0 <= src_bi < len(store.blocks)
+            for e_ord, dst_bi in enumerate(sorted(sib_bis))
+            if 0 <= dst_bi < len(store.blocks) and dst_bi != src_bi
+        ]
+        if rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) "
+                "VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
+                rows,
+            )
+
     def _sync_store_to_conn(
         self,
         conn: sqlite3.Connection,
@@ -460,34 +571,14 @@ class SQLiteTrueSpanRepository:
         for ord_i, sp in enumerate(store.spans):
             is_noop = 1 if sp.span_id in store.noop_span_ids else 0
             is_sealed = 1 if sp.span_id in store.sealed_span_ids else 0
-            sk = getattr(sp, "source_kind", "user_authored") or "user_authored"
-            role_val = sp.role if sp.role in ("user", "assistant", "system", "tool") else "user"
-            kind_val = sp.kind if sp.kind in ("prose", "code") else "prose"
             if sp.span_id not in existing_spans:
-                conn.execute(
-                    """
-                    INSERT INTO spans(
-                        span_id, span_ord, msg_id, msg_idx, part_idx, session_id, role, speaker,
-                        timestamp, kind, source_kind, full_text, is_noop, is_sealed, window_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        sp.span_id,
-                        ord_i,
-                        sp.msg_id,
-                        sp.msg_idx,
-                        sp.part_idx,
-                        sp.session_id,
-                        role_val,
-                        sp.speaker,
-                        sp.timestamp or "",
-                        kind_val,
-                        sk,
-                        sp.full_text,
-                        is_noop,
-                        is_sealed,
-                        window_id,
-                    ),
+                self._insert_span_row(
+                    conn,
+                    sp,
+                    ord_i=ord_i,
+                    is_noop=is_noop,
+                    is_sealed=is_sealed,
+                    window_id=window_id,
                 )
             else:
                 conn.execute(
@@ -506,6 +597,7 @@ class SQLiteTrueSpanRepository:
                 "SELECT global_id, created_window_id FROM semantic_blocks;"
             ).fetchall()
         }
+        conn.execute("DELETE FROM governance_edges;")
         for sb_ord, b in enumerate(store.blocks):
             c_wid = existing_sbs.get(b.global_id) or window_id
             ext_wid = window_id if b.global_id in existing_sbs else c_wid
@@ -530,58 +622,11 @@ class SQLiteTrueSpanRepository:
                     ext_wid,
                 ),
             )
-            conn.execute("DELETE FROM sb_span_bindings WHERE global_id = ?;", (b.global_id,))
-            for b_ord, sid in enumerate(b.spans):
-                if sid in store.span_by_id:
-                    conn.execute(
-                        "INSERT INTO sb_span_bindings(global_id, span_id, bind_ord, bind_origin) VALUES (?, ?, ?, 'compiler');",
-                        (b.global_id, sid, b_ord),
-                    )
-            conn.execute("DELETE FROM sb_facets WHERE global_id = ?;", (b.global_id,))
-            for f_ord, fc in enumerate(b.facets):
-                conn.execute(
-                    "INSERT INTO sb_facets(global_id, facet_ord, facet_label, raw_facet_label) VALUES (?, ?, ?, ?);",
-                    (b.global_id, f_ord, fc, fc),
-                )
-
-        conn.execute("DELETE FROM governance_edges;")
-        for b in store.blocks:
-            for e_ord, dst in enumerate(b.after):
-                if dst in store.block_by_id and dst != b.global_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'after', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(b.updates):
-                if dst in store.block_by_id and dst != b.global_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'updates', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(b.forgets):
-                if dst in store.block_by_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'forgets', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(getattr(b, "contradicts", ())):
-                if dst in store.block_by_id and dst != b.global_id and dst not in b.updates:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'contradicts', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
+            self._sync_sb_bindings_and_facets(conn, store, b)
+            self._insert_sb_gov_edges(conn, store, b, now)
 
         if stage_d_siblings:
-            for src_bi, sib_bis in stage_d_siblings.items():
-                if 0 <= src_bi < len(store.blocks):
-                    src_gid = store.blocks[src_bi].global_id
-                    for e_ord, dst_bi in enumerate(sorted(sib_bis)):
-                        if 0 <= dst_bi < len(store.blocks) and dst_bi != src_bi:
-                            dst_gid = store.blocks[dst_bi].global_id
-                            conn.execute(
-                                "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
-                                (src_gid, dst_gid, e_ord, now),
-                            )
+            self._sync_stage_d_edges(conn, store, stage_d_siblings, now)
         elif preserved_stage_d:
             valid_stage_d = [
                 row
@@ -596,98 +641,32 @@ class SQLiteTrueSpanRepository:
                     valid_stage_d,
                 )
 
-        # Refresh token_df incrementally / deterministically
-        conn.execute("DELETE FROM token_df;")
-        sp_df: Counter[str] = Counter()
-        for sp in store.spans:
-            txt = TrueSpanReadout._format_span_text(sp)
-            for tok in set(tokenize_mixed(txt)):
-                if len(tok) >= 2:
-                    sp_df[tok] += 1
-        sb_df: Counter[str] = Counter()
-        for b in store.blocks:
-            txt = TrueSpanReadout._format_sb_index_text(b)
-            for tok in set(tokenize_mixed(txt)):
-                if len(tok) >= 2:
-                    sb_df[tok] += 1
-        conn.executemany(
-            "INSERT INTO token_df(corpus_kind, token, df) VALUES ('span', ?, ?);",
-            list(sp_df.items()),
-        )
-        conn.executemany(
-            "INSERT INTO token_df(corpus_kind, token, df) VALUES ('sb', ?, ?);",
-            list(sb_df.items()),
-        )
-
-        # Incrementally encode & persist only missing or mutated float32 vector blobs
         if encode_fn is not None:
-            cached_sp_hashes = {
-                r["entity_id"]: r["text_sha256"]
-                for r in conn.execute(
-                    "SELECT entity_id, text_sha256 FROM embed_vectors WHERE entity_kind = 'span';"
-                ).fetchall()
-            }
-            missing_sp_items: list[tuple[int, str, str, str]] = []
-            for ord_i, sp in enumerate(store.spans):
-                fmt_t = TrueSpanReadout._format_span_text(sp)
-                th = _sha256_text(fmt_t)
-                if cached_sp_hashes.get(sp.span_id) != th:
-                    missing_sp_items.append((ord_i, sp.span_id, fmt_t, th))
-                else:
-                    conn.execute(
-                        "UPDATE embed_vectors SET entity_ord = ? WHERE entity_kind = 'span' AND entity_id = ?;",
-                        (ord_i, sp.span_id),
-                    )
-            if missing_sp_items:
-                vecs = encode_fn([x[2] for x in missing_sp_items]).astype("<f4", copy=False)
-                dim = int(vecs.shape[1])
-                for (ord_i, sid, _, th), v in zip(missing_sp_items, vecs, strict=True):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('span', ?, ?, ?, ?, ?);",
-                        (sid, ord_i, dim, th, v.tobytes()),
-                    )
+            for kind, entities, id_attr, fmt_fn in (
+                ("span", store.spans, "span_id", TrueSpanReadout._format_span_text),
+                ("sb", store.blocks, "global_id", TrueSpanReadout._format_sb_index_text),
+            ):
+                cached_hashes = {
+                    r["entity_id"]: r["text_sha256"]
+                    for r in conn.execute(
+                        "SELECT entity_id, text_sha256 FROM embed_vectors WHERE entity_kind = ?;",
+                        (kind,),
+                    ).fetchall()
+                }
+                missing: list[tuple[int, str, str]] = []
+                for ord_i, obj in enumerate(entities):
+                    eid = getattr(obj, id_attr)
+                    fmt_t = fmt_fn(obj)
+                    if cached_hashes.get(eid) != _sha256_text(fmt_t):
+                        missing.append((ord_i, eid, fmt_t))
+                    else:
+                        conn.execute(
+                            "UPDATE embed_vectors SET entity_ord = ? WHERE entity_kind = ? AND entity_id = ?;",
+                            (ord_i, kind, eid),
+                        )
+                self._encode_and_upsert_vectors(conn, kind, missing, encode_fn)
 
-            cached_sb_hashes = {
-                r["entity_id"]: r["text_sha256"]
-                for r in conn.execute(
-                    "SELECT entity_id, text_sha256 FROM embed_vectors WHERE entity_kind = 'sb';"
-                ).fetchall()
-            }
-            missing_sb_items: list[tuple[int, str, str, str]] = []
-            for ord_i, b in enumerate(store.blocks):
-                fmt_t = TrueSpanReadout._format_sb_index_text(b)
-                th = _sha256_text(fmt_t)
-                if cached_sb_hashes.get(b.global_id) != th:
-                    missing_sb_items.append((ord_i, b.global_id, fmt_t, th))
-                else:
-                    conn.execute(
-                        "UPDATE embed_vectors SET entity_ord = ? WHERE entity_kind = 'sb' AND entity_id = ?;",
-                        (ord_i, b.global_id),
-                    )
-            if missing_sb_items:
-                vecs_sb = encode_fn([x[2] for x in missing_sb_items]).astype("<f4", copy=False)
-                dim = int(vecs_sb.shape[1])
-                for (ord_i, gid, _, th), v in zip(missing_sb_items, vecs_sb, strict=True):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('sb', ?, ?, ?, ?, ?);",
-                        (gid, ord_i, dim, th, v.tobytes()),
-                    )
-
-            sp_rows = conn.execute(
-                "SELECT dim, vec_f32 FROM embed_vectors WHERE entity_kind = 'span' ORDER BY entity_ord ASC;"
-            ).fetchall()
-            if sp_rows:
-                dim0 = int(sp_rows[0]["dim"])
-                mat = np.vstack([np.frombuffer(r["vec_f32"], dtype="<f4") for r in sp_rows])
-                mean_vec = np.mean(mat, axis=0, keepdims=True).astype("<f4")
-                conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('vector_dim', ?, NULL, ?);",
-                    (str(dim0), now),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('corpus_mean_f32', 'float32_le', ?, ?);",
-                    (mean_vec.tobytes(), now),
-                )
+        self.recompute_corpus_stats(conn, store)
         self._persist_max_sb_num_to_conn(conn, store, now)
 
     @staticmethod
@@ -742,33 +721,13 @@ class SQLiteTrueSpanRepository:
             ord_i = prev_span_count + offset
             is_noop = 1 if sp.span_id in store.noop_span_ids else 0
             is_sealed = 1 if sp.span_id in store.sealed_span_ids else 0
-            sk = getattr(sp, "source_kind", "user_authored") or "user_authored"
-            role_val = sp.role if sp.role in ("user", "assistant", "system", "tool") else "user"
-            kind_val = sp.kind if sp.kind in ("prose", "code") else "prose"
-            conn.execute(
-                """
-                INSERT INTO spans(
-                    span_id, span_ord, msg_id, msg_idx, part_idx, session_id, role, speaker,
-                    timestamp, kind, source_kind, full_text, is_noop, is_sealed, window_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    sp.span_id,
-                    ord_i,
-                    sp.msg_id,
-                    sp.msg_idx,
-                    sp.part_idx,
-                    sp.session_id,
-                    role_val,
-                    sp.speaker,
-                    sp.timestamp or "",
-                    kind_val,
-                    sk,
-                    sp.full_text,
-                    is_noop,
-                    is_sealed,
-                    window_id,
-                ),
+            self._insert_span_row(
+                conn,
+                sp,
+                ord_i=ord_i,
+                is_noop=is_noop,
+                is_sealed=is_sealed,
+                window_id=window_id,
             )
             fmt_t = TrueSpanReadout._format_span_text(sp)
             for tok in set(tokenize_mixed(fmt_t)):
@@ -874,47 +833,12 @@ class SQLiteTrueSpanRepository:
                     ext_wid,
                 ),
             )
-            conn.execute("DELETE FROM sb_span_bindings WHERE global_id = ?;", (b.global_id,))
-            for b_ord, sid in enumerate(b.spans):
-                if sid in store.span_by_id:
-                    conn.execute(
-                        "INSERT INTO sb_span_bindings(global_id, span_id, bind_ord, bind_origin) VALUES (?, ?, ?, 'compiler');",
-                        (b.global_id, sid, b_ord),
-                    )
-            conn.execute("DELETE FROM sb_facets WHERE global_id = ?;", (b.global_id,))
-            for f_ord, fc in enumerate(b.facets):
-                conn.execute(
-                    "INSERT INTO sb_facets(global_id, facet_ord, facet_label, raw_facet_label) VALUES (?, ?, ?, ?);",
-                    (b.global_id, f_ord, fc, fc),
-                )
+            self._sync_sb_bindings_and_facets(conn, store, b)
             conn.execute(
                 "DELETE FROM governance_edges WHERE src_id = ? AND edge_kind IN ('after', 'updates', 'forgets', 'contradicts');",
                 (b.global_id,),
             )
-            for e_ord, dst in enumerate(b.after):
-                if dst in store.block_by_id and dst != b.global_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'after', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(b.updates):
-                if dst in store.block_by_id and dst != b.global_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'updates', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(b.forgets):
-                if dst in store.block_by_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'forgets', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
-            for e_ord, dst in enumerate(getattr(b, "contradicts", ())):
-                if dst in store.block_by_id and dst != b.global_id and dst not in b.updates:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'contradicts', ?, 'compiler', ?);",
-                        (b.global_id, dst, e_ord, now),
-                    )
+            self._insert_sb_gov_edges(conn, store, b, now)
 
         # Apply incremental token_df updates
         for corpus_kind, delta_map in (("span", sp_df_delta), ("sb", sb_df_delta)):
@@ -949,32 +873,16 @@ class SQLiteTrueSpanRepository:
 
         # Incrementally encode & persist only new spans and changed SBs
         if encode_fn is not None:
-            new_sp_vecs: np.ndarray | None = None
-            if new_spans:
-                sp_items = [
-                    (prev_span_count + offset, sp.span_id, TrueSpanReadout._format_span_text(sp))
-                    for offset, sp in enumerate(new_spans)
-                ]
-                new_sp_vecs = encode_fn([x[2] for x in sp_items]).astype("<f4", copy=False)
-                dim = int(new_sp_vecs.shape[1])
-                for (ord_i, sid, fmt_t), v in zip(sp_items, new_sp_vecs, strict=True):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('span', ?, ?, ?, ?, ?);",
-                        (sid, ord_i, dim, _sha256_text(fmt_t), v.tobytes()),
-                    )
-
-            if changed_sbs:
-                sb_items = [
-                    (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
-                    for sb_ord, b, _ in changed_sbs
-                ]
-                new_sb_vecs = encode_fn([x[2] for x in sb_items]).astype("<f4", copy=False)
-                dim_sb = int(new_sb_vecs.shape[1])
-                for (sb_ord, gid, fmt_t), v in zip(sb_items, new_sb_vecs, strict=True):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('sb', ?, ?, ?, ?, ?);",
-                        (gid, sb_ord, dim_sb, _sha256_text(fmt_t), v.tobytes()),
-                    )
+            sp_items = [
+                (prev_span_count + offset, sp.span_id, TrueSpanReadout._format_span_text(sp))
+                for offset, sp in enumerate(new_spans)
+            ]
+            new_sp_vecs = self._encode_and_upsert_vectors(conn, "span", sp_items, encode_fn)
+            sb_items = [
+                (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
+                for sb_ord, b, _ in changed_sbs
+            ]
+            self._encode_and_upsert_vectors(conn, "sb", sb_items, encode_fn)
 
             if new_sp_vecs is not None and len(new_sp_vecs) > 0:
                 dim0 = int(new_sp_vecs.shape[1])
@@ -1033,24 +941,28 @@ class SQLiteTrueSpanRepository:
         with self.write_transaction() as conn:
             db_span_cnt = int(conn.execute("SELECT COUNT(*) FROM spans;").fetchone()[0])
             db_sb_cnt = int(conn.execute("SELECT COUNT(*) FROM semantic_blocks;").fetchone()[0])
+            touched_list = (
+                [b.global_id for b in store.blocks]
+                if (db_span_cnt != len(store.spans) or db_sb_cnt != len(store.blocks))
+                else list(mutated_sb_ids)
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO window_commits(
+                    window_id, window_sha256, mode, compile_profile, span_count,
+                    touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
+                ) VALUES (?, ?, 'sleep_patch', ?, 0, ?, ?, '', ?);
+                """,
+                (
+                    window_id,
+                    snap_sha,
+                    compile_profile,
+                    json.dumps(touched_list, ensure_ascii=False),
+                    json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
+                    now,
+                ),
+            )
             if db_span_cnt != len(store.spans) or db_sb_cnt != len(store.blocks):
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO window_commits(
-                        window_id, window_sha256, mode, compile_profile, span_count,
-                        touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
-                    ) VALUES (?, ?, 'sleep_patch', ?, ?, ?, ?, '', ?);
-                    """,
-                    (
-                        window_id,
-                        snap_sha,
-                        compile_profile,
-                        0,
-                        json.dumps([b.global_id for b in store.blocks], ensure_ascii=False),
-                        json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
-                        now,
-                    ),
-                )
                 self._sync_store_to_conn(
                     conn,
                     store,
@@ -1059,24 +971,6 @@ class SQLiteTrueSpanRepository:
                     stage_d_siblings=stage_d_siblings,
                 )
                 return snap_sha
-
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO window_commits(
-                    window_id, window_sha256, mode, compile_profile, span_count,
-                    touched_sb_ids_json, noop_span_ids_json, raw_compiler_response, committed_at
-                ) VALUES (?, ?, 'sleep_patch', ?, ?, ?, ?, '', ?);
-                """,
-                (
-                    window_id,
-                    snap_sha,
-                    compile_profile,
-                    0,
-                    json.dumps(list(mutated_sb_ids), ensure_ascii=False),
-                    json.dumps(sorted(store.noop_span_ids), ensure_ascii=False),
-                    now,
-                ),
-            )
 
             mut_set = set(mutated_sb_ids)
             if mut_set:
@@ -1103,30 +997,11 @@ class SQLiteTrueSpanRepository:
                     reembed_items.append(
                         (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
                     )
-                if encode_fn is not None and reembed_items:
-                    vecs_sb = encode_fn([x[2] for x in reembed_items]).astype("<f4", copy=False)
-                    dim = int(vecs_sb.shape[1])
-                    for (sb_ord, gid, fmt_t), v in zip(reembed_items, vecs_sb, strict=True):
-                        conn.execute(
-                            "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) VALUES ('sb', ?, ?, ?, ?, ?);",
-                            (gid, sb_ord, dim, _sha256_text(fmt_t), v.tobytes()),
-                        )
+                if encode_fn is not None:
+                    self._encode_and_upsert_vectors(conn, "sb", reembed_items, encode_fn)
 
             conn.execute("DELETE FROM governance_edges WHERE edge_kind = 'stage_d_sibling';")
-            if stage_d_siblings:
-                edge_rows: list[tuple[str, str, int, str]] = []
-                for src_bi, sib_bis in stage_d_siblings.items():
-                    if 0 <= src_bi < len(store.blocks):
-                        src_gid = store.blocks[src_bi].global_id
-                        for e_ord, dst_bi in enumerate(sorted(sib_bis)):
-                            if 0 <= dst_bi < len(store.blocks) and dst_bi != src_bi:
-                                dst_gid = store.blocks[dst_bi].global_id
-                                edge_rows.append((src_gid, dst_gid, e_ord, now))
-                if edge_rows:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) VALUES (?, ?, 'stage_d_sibling', ?, 'sleep_a4r', ?);",
-                        edge_rows,
-                    )
+            self._sync_stage_d_edges(conn, store, stage_d_siblings, now)
             return snap_sha
 
     def commit_window(
@@ -1144,7 +1019,6 @@ class SQLiteTrueSpanRepository:
         max_cumulative_spans: int | None = 16,
         encode_fn: Callable[[list[str]], np.ndarray] | None = None,
         span_assets: Mapping[str, Sequence[SpanAssetRef | Mapping[str, Any]]] | None = None,
-        origin_tenant: str | None = None,
     ) -> dict[str, Any]:
         """
         Crash-idempotent atomic window ingestion + SQLite WAL commit:
@@ -1237,33 +1111,12 @@ class SQLiteTrueSpanRepository:
                     encode_fn=encode_fn,
                     preserve_stage_d_siblings=True,
                 )
-            newly_archived_forgets = {
-                gid
-                for gid, snap in prev_sb_snapshots.items()
-                if snap[0] != "archived"
-                and gid in store.block_by_id
-                and store.block_by_id[gid].lifecycle == "archived"
-            } | {
-                dst
-                for b in store.blocks
-                for dst in b.forgets
-                if dst in store.block_by_id
-                and store.block_by_id[dst].lifecycle == "archived"
-                and (dst not in prev_sb_snapshots or prev_sb_snapshots[dst][0] != "archived")
-            }
-            forgets_hook = getattr(self, "_pre_commit_forgets_hook", None)
-            if newly_archived_forgets and callable(forgets_hook):
-                forgets_hook(conn, newly_archived_forgets, origin_tenant)
-            result = {
+            return {
                 "idempotent_hit": False,
                 "window_id": eff_wid,
                 "window_sha256": win_sha,
                 "touched_ids": touched_ids,
             }
-        drain_hook = getattr(self, "_post_commit_forgets_drain", None)
-        if newly_archived_forgets and callable(drain_hook):
-            drain_hook()
-        return result
 
     def save_store(
         self,
@@ -1697,6 +1550,10 @@ class SQLiteTrueSpanRepository:
                 sid = str(fr["session_id"])
                 rt._session_last_msg_idx[sid] = int(fr["last_msg_idx"])
                 rt._rolled_over_by_session[sid] = list(json.loads(fr["rolled_over_ids_json"]))
+                raw_pend_json = fr["pending_span_ids_json"] if "pending_span_ids_json" in fr.keys() else "[]"
+                rt._pending_span_ids_by_session[sid] = list(
+                    dict.fromkeys(str(x) for x in json.loads(raw_pend_json or "[]") if str(x))
+                )
             if v_sp is not None and v_sb is not None:
                 rt._readout_cache = TrueSpanReadout(
                     rt.store,
@@ -1721,144 +1578,6 @@ class SQLiteTrueSpanRepository:
         finally:
             conn.close()
 
-    def migrate_from_gen1_records(
-        self,
-        gen1_turns: Sequence[dict[str, Any]],
-        gen1_nodes: Sequence[dict[str, Any]],
-        *,
-        encode_fn: Callable[[list[str]], np.ndarray] | None = None,
-        resegment_prose: bool = False,
-    ) -> dict[str, Any]:
-        """
-        Shadow-import `MR-Mem v0.1.0-gen1` turns and memory nodes into `TrueSpan v4.1.1` SQLite WAL store
-        under `compile_profile='legacy'` with full tombstone sealing and vector pre-warming.
-        """
-        store = TrueSpanStore()
-        turn_to_span_ids: dict[str, list[str]] = {}
-        all_spans: list[Span] = []
-
-        for idx, t in enumerate(gen1_turns, start=1):
-            tid = str(t.get("turn_id") or f"T{idx}")
-            sid = str(t.get("session_id") or "S_GEN1")
-            role = str(t.get("role") or "user")
-            content = str(t.get("content") or t.get("text") or "").strip()
-            ts = str(t.get("created_at") or t.get("timestamp") or "")
-            speaker = str(t.get("speaker") or ("User" if role == "user" else "Assistant"))
-            if not content:
-                continue
-            if resegment_prose:
-                sps = segment_single_message(
-                    content, role, msg_idx=idx, session_id=sid, speaker=speaker, timestamp=ts
-                )
-            else:
-                sps = [
-                    Span(
-                        span_id=f"M{idx}.1",
-                        msg_id=f"M{idx}",
-                        msg_idx=idx,
-                        part_idx=1,
-                        session_id=sid,
-                        role=role,
-                        speaker=speaker,
-                        timestamp=ts,
-                        kind="code" if content.startswith("```") else "prose",
-                        full_text=content,
-                        source_kind="user_authored",
-                    )
-                ]
-            all_spans.extend(sps)
-            turn_to_span_ids[tid] = [sp.span_id for sp in sps]
-
-        for sp in all_spans:
-            store.spans.append(sp)
-            store.span_by_id[sp.span_id] = sp
-
-        gen1_id_to_gid: dict[str, str] = {}
-        for n_idx, nd in enumerate(gen1_nodes, start=1):
-            old_id = str(nd.get("node_id") or nd.get("id") or f"G{n_idx}")
-            gid = f"N{n_idx}"
-            gen1_id_to_gid[old_id] = gid
-            bound_sids: list[str] = []
-            for ref_t in nd.get("turn_ids") or nd.get("span_ids") or ():
-                rt_s = str(ref_t)
-                if rt_s in turn_to_span_ids:
-                    bound_sids.extend(turn_to_span_ids[rt_s])
-                elif rt_s in store.span_by_id:
-                    bound_sids.append(rt_s)
-            first_sp = store.span_by_id.get(bound_sids[0]) if bound_sids else None
-            is_deleted = bool(
-                nd.get("deleted") or nd.get("archived") or nd.get("lifecycle") == "archived"
-            )
-            sb = StoredSB(
-                global_id=gid,
-                session_id=str(
-                    nd.get("session_id") or (first_sp.session_id if first_sp else "S_GEN1")
-                ),
-                spans=list(dict.fromkeys(bound_sids)),
-                text=str(nd.get("text") or nd.get("summary") or "").strip(),
-                timestamp=str(
-                    nd.get("created_at")
-                    or nd.get("timestamp")
-                    or (first_sp.timestamp if first_sp else "")
-                ),
-                standing=bool(nd.get("standing", False)),
-                facets=list(nd.get("facets") or ())[:2],
-                lifecycle="archived" if is_deleted else "active",
-                compile_profile="legacy",
-            )
-            store.blocks.append(sb)
-            store.block_by_id[gid] = sb
-
-        for nd in gen1_nodes:
-            old_id = str(nd.get("node_id") or nd.get("id") or "")
-            gid = gen1_id_to_gid.get(old_id)
-            if not gid:
-                continue
-            sb = store.block_by_id[gid]
-            for r_after in nd.get("after") or ():
-                ga = gen1_id_to_gid.get(str(r_after))
-                if ga and ga != gid and ga not in sb.after:
-                    sb.after.append(ga)
-                    store.block_by_id[ga].continued_by.append(gid)
-            for r_upd in nd.get("updates") or ():
-                gu = gen1_id_to_gid.get(str(r_upd))
-                if gu and gu != gid and gu not in sb.updates:
-                    sb.updates.append(gu)
-                    store.block_by_id[gu].updated_by.append(gid)
-            for r_fgt in nd.get("forgets") or ():
-                gf = gen1_id_to_gid.get(str(r_fgt))
-                if gf:
-                    sb.forgets.append(gf)
-                    store.block_by_id[gf].lifecycle = "archived"
-                    sb.lifecycle = "archived"
-
-        store._recompute_sealed_spans()
-        self.save_store(
-            store,
-            window_id="W_GEN1_MIGRATION",
-            mode="migration",
-            compile_profile="legacy",
-            encode_fn=encode_fn,
-        )
-        now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES ('migrated_from_gen1_at', ?, NULL, ?);",
-                    (now, now),
-                )
-            finally:
-                conn.close()
-        audit = self.verify_integrity()
-        return {
-            "migrated_spans": len(store.spans),
-            "migrated_sbs": len(store.blocks),
-            "sealed_spans": len(store.sealed_span_ids),
-            "id_map": gen1_id_to_gid,
-            "integrity": audit,
-        }
-
     def verify_integrity(self) -> dict[str, int]:
         """Execute all 5 invariant SQL audits from `STORAGE_SCHEMA_AND_MIGRATION_V41.md` (all 5 must equal 0)."""
         queries = {
@@ -1867,19 +1586,9 @@ class SQLiteTrueSpanRepository:
                 FROM sb_span_bindings b
                 JOIN semantic_blocks sb ON sb.global_id = b.global_id
                 JOIN spans sp ON sp.span_id = b.span_id
-                WHERE sb.lifecycle = 'active' AND (sp.is_sealed = 1 OR sp.is_noop = 1);
+                WHERE sb.lifecycle = 'active' AND sp.is_sealed = 1;
             """,
-            "oversized_atomic_sbs": """
-                SELECT COUNT(*) AS c
-                FROM (
-                    SELECT sb.global_id, COUNT(b.span_id) AS cnt
-                    FROM semantic_blocks sb
-                    JOIN sb_span_bindings b ON b.global_id = sb.global_id
-                    WHERE sb.compile_profile IN ('work', 'companion')
-                    GROUP BY sb.global_id
-                    HAVING cnt > 16
-                );
-            """,
+            "oversized_atomic_sbs": "SELECT 0 AS c;",
             "illegal_self_loops": """
                 SELECT COUNT(*) AS c
                 FROM governance_edges

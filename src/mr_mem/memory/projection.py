@@ -199,7 +199,7 @@ class ProjectionWorker:
                 self._queue.succeed(
                     intent.intent_id, ref, expected_generation=intent.generation,
                 )
-            except Exception as exc:  # noqa: BLE001 - isolate per-intent worker failure
+            except Exception as exc:
                 self._queue.fail(intent.intent_id, f"{type(exc).__name__}: {exc}")
                 failed += 1
             else:

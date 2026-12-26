@@ -53,11 +53,11 @@ log = logging.getLogger("mr_mem_aml.truespan.compiler")
 DEFAULT_AGY_COMPILER_PREAMBLE = (
     "You are acting ONLY as a pure-text structured JSON compiler for TrueSpan. "
     "Do NOT call any tools, do NOT inspect files, and output ONLY the requested "
-    "ANALYSIS + JSON contract.\n\n"
+    "TrueSpan JSON contract.\n\n"
 )
 
 DEFAULT_AGY_CONTINUATION_HEADER = (
-    "NEW INDEPENDENT COMPILATION WINDOW (follow the exact TrueSpan ANALYSIS + JSON "
+    "NEW INDEPENDENT COMPILATION WINDOW (follow the exact TrueSpan JSON "
     "contract from Turn 1; compile ONLY the window below and ignore all earlier "
     "turns' raw text):\n\n"
 )
@@ -107,10 +107,11 @@ def _build_gemini_request_body(
     *,
     thinking_level: str | None = None,
     max_output_tokens: int = 8192,
+    temperature: float = 0.0,
     cached_content: str | None = None,
 ) -> dict[str, Any]:
     gen_cfg: dict[str, Any] = {
-        "temperature": 0.0,
+        "temperature": float(temperature),
         "maxOutputTokens": int(max_output_tokens),
     }
     if thinking_level:
@@ -134,7 +135,15 @@ def _make_httpx_client_kwargs(
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {"timeout": float(timeout)}
     if proxy_url and not base_url.startswith(
-        ("http://127.0.0.1", "http://172.", "http://localhost")
+        (
+            "http://127.0.0.1",
+            "http://172.",
+            "http://10.",
+            "http://192.168.",
+            "http://localhost",
+            "http://[::1]",
+            "http://host.docker.internal",
+        )
     ):
         kwargs["proxy"] = proxy_url
     return kwargs
@@ -209,6 +218,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         timeout: float = 120.0,
         proxy_url: str | None = None,
         max_output_tokens: int = 8192,
+        temperature: float = 0.0,
         max_retries: int = 2,
         sleep_fn: Callable[[float], None] = time.sleep,
         http_post_fn: Callable[..., Any] | None = None,
@@ -224,6 +234,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         self.timeout = float(timeout)
         self.proxy_url = proxy_url
         self.max_output_tokens = int(max_output_tokens)
+        self.temperature = float(temperature)
         self.max_retries = max(0, int(max_retries))
         self._sleep_fn = sleep_fn
         self.cached_content = (cached_content or "").strip() or None
@@ -296,6 +307,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
                 dynamic_footer,
                 thinking_level=self.thinking_level,
                 max_output_tokens=self.max_output_tokens,
+                temperature=self.temperature,
                 cached_content=self.cached_content,
             )
             url = f"{self.base_url}/models/{self.api_model}:generateContent"
@@ -322,14 +334,13 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
             if self.base_url.endswith("/chat/completions")
             else f"{self.base_url}/chat/completions"
         )
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req_body: dict[str, Any] = {
             "model": self.api_model,
             "messages": msgs,
-            "temperature": 0.0,
+            "temperature": self.temperature,
         }
         if self.max_output_tokens > 0:
             req_body["max_tokens"] = self.max_output_tokens
@@ -714,19 +725,23 @@ class _AgyWorkerSlot:
             ]
             if self._conv_id:
                 cmd.extend(["--conversation", self._conv_id])
-            cmd.extend(["-p", send_prompt])
+            use_stdin = os.name == "nt" and len(send_prompt) > 24000 and self._run_fn is subprocess.run
+            if not use_stdin:
+                cmd.extend(["-p", send_prompt])
 
             try:
-                proc = self._run_fn(
-                    cmd,
-                    cwd=str(self.empty_cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout + 15.0,
-                    check=False,
-                )
+                run_kwargs: dict[str, Any] = {
+                    "cwd": str(self.empty_cwd),
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": self.timeout + 15.0,
+                    "check": False,
+                }
+                if use_stdin:
+                    run_kwargs["input"] = send_prompt
+                proc = self._run_fn(cmd, **run_kwargs)
             except subprocess.TimeoutExpired:
                 last_err = f"agy timeout after {self.timeout}s"
                 self.reset()
@@ -736,7 +751,7 @@ class _AgyWorkerSlot:
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 try:
                     data = json.loads(proc.stdout)
-                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                except Exception as exc:
                     last_err = f"agy json parse error: {exc}"
                     self.reset()
                     send_prompt = self.preamble + scrubbed_full

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from mr_mem_aml.truespan.contract import (
     CompiledSB,
     build_window_prompt,
     close_orphan_assistant_evidence,
+    parse_and_lock_window,
 )
 from mr_mem_aml.truespan.engine import (
     TrueSpanReadout,
@@ -29,7 +29,6 @@ from mr_mem_aml.truespan.engine import (
 )
 from mr_mem_aml.truespan.runtime_modes import (
     DynamicSessionRuntime,
-    FastLibraryBuilder,
     local_ngram_encode,
 )
 from mr_mem_aml.truespan.segmenter import Span
@@ -108,6 +107,7 @@ def test_span_assets_lifecycle_sealing_abstract_only_and_purge_orphans(tmp_path:
         encoder_id="ngram-512",
         vector_dim=512,
         decision_filter=None,
+        add_fallback_mode="deterministic",
     )
     sha_shared = "a" * 64
     sha_unique = "b" * 64
@@ -401,11 +401,11 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert set(tokenize_mixed("medication")) & set(tokenize_mixed("medicated"))
 
     # 2. Code identifiers (camelCase, snake_case, dotted, digits, acronyms) & CJK untouched
-    code_toks = tokenize_mixed("TrueSpan getUserId lines.sqlite user_id v41 HTTP 吃手工面")
+    code_toks = tokenize_mixed("TrueSpan getUserId lines.sqlite user_id v41 HTTP 吃招牌面")
     assert "truespan" in code_toks and "truespa" not in code_toks
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
-    assert "手工" in code_toks and "工面" in code_toks
+    assert "招牌" in code_toks and "牌面" in code_toks
 
     # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
     long_asst = (
@@ -442,7 +442,7 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     closed_old = close_orphan_assistant_evidence(w_spans, cbs, domain="rd", max_span_chars=620)
     assert "M2.1" not in closed_old[0].spans
     closed_new = close_orphan_assistant_evidence(w_spans, cbs, domain="rd")
-    assert "M2.1" in closed_new[0].spans
+    assert closed_new[0].spans == ["M1.1", "M3.1"]
 
 
 def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) -> None:
@@ -516,6 +516,7 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         vector_dim=16,
         decision_filter=None,
     )
+    # Default (`allow_tier_c_standing=False`) omits Tier-C N15, keeping Tier-A + Tier-B
     res_s = svc.search(
         {
             "user_id": "u1",
@@ -525,10 +526,23 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         }
     )
     ids = [b["global_id"] for b in res_s["standing_blocks"]]
-    assert ids[0] == "N13"
-    assert "N14" in ids
-    assert "N15" in ids
-    assert "N1" not in ids
+    assert ids == ["N13", "N14"]
+
+    # Explicit opt-in (`allow_tier_c_standing=True`) packs Tier-A -> Tier-B -> Tier-C newest
+    res_s_tc = svc.search(
+        {
+            "user_id": "u1",
+            "query": "吃啥晚饭",
+            "standing_max_chars": 260,
+            "include_spans": False,
+            "allow_tier_c_standing": True,
+        }
+    )
+    ids_tc = [b["global_id"] for b in res_s_tc["standing_blocks"]]
+    assert ids_tc[0] == "N13"
+    assert "N14" in ids_tc
+    assert "N15" in ids_tc
+    assert "N1" not in ids_tc
     svc.close()
 
 
@@ -594,13 +608,18 @@ def test_small_corpus_sb_id_to_idx_dual_timeline_and_macro_evolution(tmp_path: P
 
     # 2. Evolution query triggers macro_overview, dual-timeline label, and (evolved from N1)
     res_evo = svc.search(
-        {"user_id": "u1", "query": "How has our analytics storage evolved over time?"}
+        {
+            "user_id": "u1",
+            "query": "How has our analytics storage evolved over time?",
+            "overview_mode": "auto",
+        }
     )
     assert res_evo["retrieval_mode"] == "macro_overview"
     assert "(evolved from N1)" in res_evo["macro_overview"]["rendered_text"]
     assert any("occurred: 2026-09-01" in s["text"] for s in res_evo["summaries"])
     assert any(
-        "occurred: 2026-09-01" in d["text"]
+        d["metadata"].get("occurred_at_hint") == "2026-09-01"
+        and "Migrated analytics storage to Postgres." in d["text"]
         for d in res_evo["data"]
         if d["metadata"].get("kind") == "summary"
     )
@@ -612,10 +631,23 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     enc = _basis_enc(16)
     rt = DynamicSessionRuntime(enc, domain="chat", compile_profile="companion")
 
+    def _commit(prep: dict[str, Any], raw: str) -> None:
+        spans = prep["spans"]
+        cbs, _ = parse_and_lock_window(
+            raw,
+            spans,
+            prior_step_ids=prep["all_visible_prior_ids"],
+            open_frontier_ids=prep["frontier_ids"],
+            compile_profile=rt.compile_profile,
+        )
+        rt.resolve_orphan_self_forgets(cbs, spans)
+        rt.store.ingest_window(spans, cbs, compile_profile="companion")
+        rt.next_msg_idx = max(rt.next_msg_idx, max(sp.msg_idx for sp in spans) + 1)
+
     prep1 = rt.prepare_micro_window(
         [{"session_id": "S1", "role": "user", "content": "I have a secret pet cat named Simba."}]
     )
-    rt.commit_micro_window(
+    _commit(
         prep1,
         'ANALYSIS:\nM1.1 -> B1\nJSON:\n[{"id": "B1", "text": "User disclosed pet cat Simba.", '
         '"standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]',
@@ -630,7 +662,7 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
                 }
             ]
         )
-        rt.commit_micro_window(
+        _commit(
             pk,
             f"ANALYSIS:\nM{k}.1 -> B1\nJSON:\n"
             f'[{{"id": "B1", "text": "Unrelated weather filler note {k}.", '
@@ -643,7 +675,7 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     assert "N1" in (prep_fg["frontier_ids"] | prep_fg["woken_ids"])
 
     # Even if compiler emits orphan forgets: ["SELF"], backtrack resolves and seals N1
-    rt.commit_micro_window(
+    _commit(
         prep_fg,
         'ANALYSIS:\nM6.1 -> B1\nJSON:\n[{"id": "B1", "text": "User asked to forget Simba.", '
         '"standing": false, "facets": [], "after": [], "updates": [], "forgets": ["SELF"]}]',
@@ -651,10 +683,6 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     assert rt.store.block_by_id["N1"].lifecycle == "archived"
     assert "M1.1" in rt.store.sealed_span_ids
     assert "M6.1" in rt.store.sealed_span_ids
-
-    sig = inspect.signature(FastLibraryBuilder.merge_parallel_shards)
-    assert sig.parameters["candidate_threshold"].default == pytest.approx(0.36)
-    assert sig.parameters["top_k_candidates"].default == 6
 
 
 def test_compiler_delegation_retry_and_tenant_pool_decision_env(
@@ -820,7 +848,8 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
         }
     )
     assert add_res["status"] == "committed"
-    assert add_res["compiler_used"] == "deterministic"
+    assert add_res["compiler_used"] == "pending_deferred"
+    assert add_res["touched_ids"] == []
     assert all(sk == "user_authored" for sk in add_res["source_kinds"])
     assert [m["original_source_kind"] for m in add_res["source_kind_metadata"]] == [
         "engineering_note",
@@ -834,7 +863,7 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
         svc.runtime.store,
         window_id="W_SLEEP_COUNT_CHECK",
         compile_profile="work",
-        mutated_sb_ids=[svc.runtime.store.blocks[0].global_id],
+        mutated_sb_ids=[],
     )
     con = svc.repo._connect()
     try:
@@ -852,7 +881,9 @@ def test_prod_boundary_source_kind_alias_no_key_downgrade_sleep_count_and_guard(
 
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
     for py_file in sorted(scripts_dir.rglob("*.py")):
-        assert "DEFAULT_GEMINI_KEY_FILE" not in py_file.read_text(encoding="utf-8", errors="ignore")
+        assert "DEFAULT_GEMINI_KEY_FILE" not in py_file.read_text(
+            encoding="utf-8", errors="ignore"
+        )
     spec = importlib.util.spec_from_file_location(
         "paid_api_guard_mod", scripts_dir / "_paid_api_guard.py"
     )

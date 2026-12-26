@@ -7,7 +7,6 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 
 from mr_mem_aml.truespan.compiler_backends import (
@@ -17,7 +16,6 @@ from mr_mem_aml.truespan.compiler_backends import (
     StatelessAPICompilerBackend,
     build_compiler_backend,
 )
-from mr_mem_aml.truespan.runtime_modes import FastLibraryBuilder
 from mr_mem_aml.truespan.service import _make_online_compiler
 
 
@@ -236,66 +234,3 @@ def test_factory_and_service_make_online_compiler_support_both_tracks(tmp_path: 
     assert isinstance(fn_a2, GeminiBatchCompilerBackend)
     assert model_a2 == "gemini-4-neon-low"
     assert fn_a2.batch_size == 128
-
-
-def test_cold_start_bulk_compiler_uses_compile_batch_fn_and_falls_back_on_repair() -> None:
-    messages = [
-        {
-            "session_id": "S1",
-            "role": "user",
-            "text": "我们决定先把编译器改成双轨后端，支持 Batch API 和 AGY 订阅并行。",
-            "timestamp": "2026-12-17T10:00:00Z",
-        },
-        {
-            "session_id": "S1",
-            "role": "assistant",
-            "text": "收到，双轨后端与编译层算法解耦，可以先独立落地并通过单测验收。",
-            "timestamp": "2026-12-17T10:01:00Z",
-        },
-        {
-            "session_id": "S2",
-            "role": "user",
-            "text": "第二段会话确认保留本地断点去重，避免重复编译。",
-            "timestamp": "2026-12-17T11:00:00Z",
-        },
-    ]
-
-    batch_calls: list[int] = []
-    single_calls: list[str] = []
-
-    def fake_batch(prompts: list[str]) -> list[str]:
-        batch_calls.append(len(prompts))
-        # Valid TrueSpan output for shard 0; invalid for shard 1 to trigger repair fallback.
-        valid_s1 = (
-            "ANALYSIS:\n"
-            "M1.1 -> B1\n"
-            "M2.1 -> B1\n"
-            'JSON:\n[{"id": "B1", '
-            '"text": "确立双轨编译器后端架构并决定与编译层算法解耦先行落地验收", '
-            '"spans": ["M1.1", "M2.1"], "facets": ["架构决策"], "standing": true}]'
-        )
-        return [valid_s1] + ["INVALID_NON_JSON_OUTPUT"] * (len(prompts) - 1)
-
-    def fake_single(prompt: str) -> str:
-        single_calls.append(prompt)
-        return (
-            "ANALYSIS:\n"
-            "M3.1 -> B1\n"
-            'JSON:\n[{"id": "B1", "text": "确认离线批量编译保留本地断点去重以避免重复执行", '
-            '"spans": ["M3.1"], "facets": ["工程约束"], "standing": false}]'
-        )
-
-    def fake_encode(texts: list[str]) -> np.ndarray:
-        return np.ones((len(texts), 8), dtype=np.float32)
-
-    res = FastLibraryBuilder.run_coldstart_pipeline(
-        messages,
-        compile_llm_fn=fake_single,
-        compile_batch_fn=fake_batch,
-        encode_fn=fake_encode,
-        default_profile="work",
-        isolate_sessions=True,
-    )
-    assert batch_calls == [2]  # Both shards sent in 1 batch call
-    assert len(single_calls) == 1  # Only shard 1 fell back to single-call repair
-    assert len(res["store"].blocks) == 2

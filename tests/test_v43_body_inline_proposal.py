@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
+import threading
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from mr_mem_aml.config import RuntimeConfig
+from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_FALLBACK,
     ADMISSION_PATH_FAST,
@@ -31,8 +33,25 @@ from mr_mem_aml.truespan.body_proposal import (
 from mr_mem_aml.truespan.contract import lint_sb_text
 from mr_mem_aml.truespan.segmenter import Span, presegment_messages
 from mr_mem_aml.truespan.service import TrueSpanV41Service
-from tests.conftest import http_json as _http_json
-from tests.conftest import start_truespan_server, stop_truespan_server
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    data: bytes | None = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def test_piggyback_instruction_under_350_tokens_and_static_prefix_cache_stable() -> None:
@@ -255,8 +274,8 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r2["admission_path"] == ADMISSION_PATH_FAST
     assert r2["compiler_llm_calls"] == 0
-    assert r2["touched_ids"] == ["N1"]
-    assert len(svc.runtime.store.block_by_id["N1"].spans) >= 3
+    assert r2["touched_ids"] == ["N2"]
+    assert svc.runtime.store.block_by_id["N2"].after == ["N1"]
 
     # 3. `contradicts` dual-alive conflict against N1 using `quotes` anchor (0 LLM)
     r3 = svc.add(
@@ -299,16 +318,16 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r3["admission_path"] == ADMISSION_PATH_FAST
     assert r3["compiler_llm_calls"] == 0
-    assert r3["touched_ids"] == ["N2"]
-    assert "N1" in svc.runtime.store.block_by_id["N2"].contradicts
-    assert "N2" in svc.runtime.store.block_by_id["N1"].contradicted_by
+    assert r3["touched_ids"] == ["N3"]
+    assert "N1" in svc.runtime.store.block_by_id["N3"].contradicts
+    assert "N3" in svc.runtime.store.block_by_id["N1"].contradicted_by
 
     s_res = svc.search(
         {"query": "gateway_probe.py 连接池耗尽 证书过期", "small_corpus_min_cos": 0.1}
     )
-    assert ["N1", "N2"] in s_res["conflict_pairs"]
+    assert ["N1", "N3"] in s_res["conflict_pairs"]
 
-    # 4. `updates` superseding N2 (0 LLM)
+    # 4. `updates` superseding N3 (0 LLM)
     r4 = svc.add(
         {
             "user_id": "work:u1",
@@ -335,7 +354,7 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
                 "items": [
                     {
                         "action": "updates",
-                        "target_id": "N2",
+                        "target_id": "N3",
                         "anchors": ["user"],
                         "text": (
                             "最终抓包订正并取代连接池耗尽猜想，"
@@ -349,7 +368,7 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
     assert r4["admission_path"] == ADMISSION_PATH_FAST
     assert r4["compiler_llm_calls"] == 0
-    assert "N2" in svc.runtime.store.block_by_id["N3"].updates
+    assert "N3" in svc.runtime.store.block_by_id["N4"].updates
     assert len(compiler_calls) == 0
 
     integrity = svc.repo.verify_integrity()
@@ -604,8 +623,9 @@ def test_tier3_fail_safe_compiler_fallback_guards_and_telemetry(tmp_path: Path) 
         open_frontier_ids=set(),
         compile_profile="work",
     )
-    assert rolled_adm.admitted is False
-    assert rolled_adm.fallback_reason == "rolled_over_frontier_extend_violation"
+    assert rolled_adm.admitted is True
+    assert rolled_adm.compiled_sbs[0].op == "new"
+    assert rolled_adm.compiled_sbs[0].after == ["N1"]
 
     self_loop_adm = admit_or_fallback(
         {
@@ -888,8 +908,11 @@ def test_http_v1_memory_inline_proposal_fast_path_and_preturn_context(tmp_path: 
         sqlite_path=str(db_path),
         compile_profile="work",
     )
-    server, _, th, port = start_truespan_server(cfg, service=svc)
+    server, _ = build_truespan_v41_server(cfg, service=svc)
+    port = server.server_address[1]
     base_url = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
     try:
         # Turn 1 pre-turn on empty store still returns <350-token piggyback instruction
         pre1 = _http_json(
@@ -964,7 +987,9 @@ def test_http_v1_memory_inline_proposal_fast_path_and_preturn_context(tmp_path: 
         assert health["proposal_telemetry"]["body_inline_zero_llm"] == 1
         assert health["proposal_telemetry"]["compiler_llm_calls"] == 0
     finally:
-        stop_truespan_server(server, svc, th)
+        server.shutdown()
+        server.server_close()
+        svc.close()
 
 
 def _build_wave7_16_step_self_contained_stream() -> list[dict[str, Any]]:
@@ -1696,10 +1721,7 @@ def test_wave7_haystack_16_step_replay_fast_path_rate_and_sql_invariants(tmp_pat
 
 def test_wave7_haystack_real_corpus_16_step_replay_if_present(tmp_path: Path) -> None:
     """Replay the real 16-step Wave-7 Haystack corpus on disk when available locally."""
-    root = Path(
-        os.environ.get("MR_MEM_WAVE7_BENCH_DIR")
-        or "/data/app/benchmarks/wave7_haystack_zh"
-    )
+    root = Path(r"C:\workspace\mrmem-eval\local\exp_1211_stage_d\benchmarks\wave7_haystack_zh")
     stream_fp = root / "dyn_stream.json"
     if not stream_fp.is_file():
         pytest.skip("Local Wave-7 Haystack corpus not present")

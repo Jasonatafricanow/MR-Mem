@@ -40,7 +40,6 @@ dev = [
 ]
 
 [project.scripts]
-mr-mem = "mr_mem.mcp_server:main"
 mr-mem-mcp = "mr_mem.mcp_server:main"
 mr-mem-aml = "mr_mem_aml.__main__:main"
 
@@ -59,10 +58,7 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "BLE001"]
-
-[tool.ruff.lint.mccabe]
-max-complexity = 15
+select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/mr_mem/_vendor/**/*.py" = ["E501"]

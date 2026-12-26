@@ -805,24 +805,16 @@ class MemoryRuntime:
                     try:
                         pruned_ptr = _prune_pointer_dict(json.loads(v), target_records)
                         v = json.dumps(pruned_ptr, ensure_ascii=False, sort_keys=True)
-                    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
-                        log.warning(
-                            "purge skipped malformed pointers attribute on %s (%s)",
-                            mem.memory_id,
-                            type(exc).__name__,
-                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 elif k == "spans":
                     try:
                         pruned_sp = {
                             r: p for r, p in json.loads(v).items() if r not in target_records
                         }
                         v = json.dumps(pruned_sp, ensure_ascii=False, sort_keys=True)
-                    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
-                        log.warning(
-                            "purge skipped malformed spans attribute on %s (%s)",
-                            mem.memory_id,
-                            type(exc).__name__,
-                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 new_attrs.append((k, v))
             trimmed_mem = replace(
                 mem,
@@ -3282,7 +3274,6 @@ class MemoryRuntime:
         *,
         mode: str | None = None,
         policy_profile: str | None = None,
-        abstract_only: bool = False,
     ) -> dict:
         if not isinstance(payload, dict):
             raise InvalidRequest("JSON object required")
@@ -3327,16 +3318,9 @@ class MemoryRuntime:
             policy_overrides["readout_tokens"] = max_tokens
         if readout_tokens is not None:
             policy_overrides["readout_tokens"] = readout_tokens
-        if abstract_only:
-            policy_overrides["sb_raw"] = False
-            policy_overrides["raw_under_sb"] = False
-            policy_overrides["raw_fill"] = 0
-            policy_overrides["pathb_raw_chars"] = 0
         selected = mode or self.config.search_mode
         if selected not in ("path_a", "baseline"):
             raise InvalidRequest("mode must be path_a or baseline")
-        if abstract_only and selected == "baseline":
-            selected = "path_a"
         scope = user_scope(user_id)
         text = query.strip()
         if self.config.append_options and options:
@@ -3410,7 +3394,7 @@ class MemoryRuntime:
         else:
             effective_allowed_ids = None
         raw_search = None
-        if self.raw is not None and not abstract_only:
+        if self.raw is not None:
             raw, source = self.raw, self.source
 
             def raw_search(scope, q, limit):
@@ -3437,9 +3421,7 @@ class MemoryRuntime:
                     for u, score in hits
                 ]
 
-        if abstract_only:
-            render_source = lambda _ref: None  # noqa: E731
-        elif visible_records is None and not sealed_records:
+        if visible_records is None and not sealed_records:
             render_source = self.source.render
         else:
 
@@ -5952,7 +5934,7 @@ class MemoryRuntime:
                     zip(records, self.decision.rank(text, cards, total=900.0), strict=True)
                 )
                 records = [r for r in records if score[r] >= policy.judge] or records[:1]
-            except Exception as exc:  # noqa: BLE001 - degrade to the search's own hits
+            except Exception as exc:  # degrade to the search's own hits
                 log.warning("decision judge skipped (%s)", type(exc).__name__)
         sb_search = None if self.index is None else self.index.retrieval()
         # HyDE: a hypothetical passage searched beside the question

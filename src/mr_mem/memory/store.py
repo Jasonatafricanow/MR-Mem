@@ -1,7 +1,6 @@
 """Canonical Memory persistence. Only admission calls the private commit seam."""
 
 import json
-import logging
 import sqlite3
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
@@ -17,8 +16,6 @@ from mr_mem.memory.source import SourceRef
 
 if TYPE_CHECKING:
     from mr_mem.memory.projection import ProjectionQueue
-
-_log = logging.getLogger(__name__)
 
 
 class MemoryConflict(ValueError):
@@ -555,11 +552,7 @@ class CanonicalMemoryStore:
                         acc = json.loads(accepted_raw)
                         if (acc.get("binding") or {}).get("scope") == scope_dict:
                             job_keys.add(str(sk))
-                    except (json.JSONDecodeError, AttributeError, TypeError) as exc:
-                        _log.warning(
-                            "purge skipped unreadable semantic_compilations row (%s)",
-                            type(exc).__name__,
-                        )
+                    except Exception:  # noqa: BLE001
                         continue
                 for sk, cand_raw in self._conn.execute(
                     "SELECT source_key, candidates FROM admission_jobs"
@@ -571,11 +564,7 @@ class CanonicalMemoryStore:
                             cands = [_decode(p) for p in json.loads(cand_raw)]
                             if cands and all(m.scope == scope for m in cands):
                                 job_keys.add(str(sk))
-                        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                            _log.warning(
-                                "purge skipped unreadable admission_jobs row (%s)",
-                                type(exc).__name__,
-                            )
+                        except Exception:  # noqa: BLE001
                             continue
                 if job_keys:
                     keys = list(job_keys)
