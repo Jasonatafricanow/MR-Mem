@@ -11,8 +11,8 @@ from tests.test_lce_path_a import NOW, SCOPE, T0, Host, admit, service, track
 
 pytest.importorskip("lce")
 
-from mr_mem.integrations.lce_path_a import LcePathA  # noqa: E402
 from mr_mem.integrations.path_a_read import PathAReader, ReadPolicy  # noqa: E402
+from tests._lce_path_a_harness import LcePathA  # noqa: E402
 
 
 class Env:

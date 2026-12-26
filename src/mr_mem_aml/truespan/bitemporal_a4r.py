@@ -17,7 +17,6 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 
 import numpy as np
 
@@ -57,10 +56,6 @@ class BitemporalBlock:
     standing: bool = False
 
     @property
-    def effective_state_id(self) -> str:
-        return self.state_id or f"{self.block_id}@v1"
-
-    @property
     def effective_derived_known_at(self) -> str:
         return self.derived_known_at or self.known_at
 
@@ -91,56 +86,6 @@ class AuthorityProfile:
             and self.derivation_stability >= min_stability
             and self.contradiction_pressure <= max_contradiction
         )
-
-    def dominates(self, other: AuthorityProfile) -> bool:
-        ge_all = (
-            self.independent_support >= other.independent_support
-            and self.reciprocal_support >= other.reciprocal_support
-            and self.context_support >= other.context_support
-            and self.derivation_stability >= other.derivation_stability
-            and self.contradiction_pressure <= other.contradiction_pressure
-        )
-        strict_one = (
-            self.independent_support > other.independent_support
-            or self.reciprocal_support > other.reciprocal_support
-            or self.context_support > other.context_support
-            or self.derivation_stability > other.derivation_stability
-            or self.contradiction_pressure < other.contradiction_pressure
-        )
-        return ge_all and strict_one
-
-
-def pareto_admit_and_converge(
-    candidates: Sequence[tuple[str, AuthorityProfile]],
-    *,
-    min_independent: int = 2,
-    min_reciprocal: int = 1,
-    min_context: int = 1,
-    min_stability: int = 1,
-) -> dict[str, Any]:
-    eligible = [
-        (cid, prof)
-        for cid, prof in candidates
-        if prof.meets_floors(
-            min_independent=min_independent,
-            min_reciprocal=min_reciprocal,
-            min_context=min_context,
-            min_stability=min_stability,
-        )
-    ]
-    if not eligible:
-        return {"status": "UNRESOLVED", "winner": None, "undominated": []}
-    undominated: list[tuple[str, AuthorityProfile]] = []
-    for cid_a, prof_a in eligible:
-        if not any(prof_b.dominates(prof_a) for cid_b, prof_b in eligible if cid_b != cid_a):
-            undominated.append((cid_a, prof_a))
-    if len(undominated) == 1:
-        return {
-            "status": "CONVERGED",
-            "winner": undominated[0][0],
-            "undominated": [undominated[0][0]],
-        }
-    return {"status": "UNRESOLVED", "winner": None, "undominated": [c for c, _ in undominated]}
 
 
 @dataclass(frozen=True)

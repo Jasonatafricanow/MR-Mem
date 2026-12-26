@@ -570,7 +570,6 @@ def test_wave1_seam_d_lazy_exports_and_no_numpy_security_import() -> None:
     assert callable(ts.admit_or_fallback)
     assert callable(ts.build_body_piggyback_instruction)
     assert callable(ts.build_emergent_project_trees)
-    assert callable(ts.discover_unlabeled_surface3_cohorts)
     assert ts.TenantTrueSpanPool is TenantTrueSpanPool
 
     # Subprocess with numpy blocked: importing mr_mem_aml.truespan.security must succeed

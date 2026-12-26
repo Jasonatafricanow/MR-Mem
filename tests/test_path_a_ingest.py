@@ -9,13 +9,13 @@ from tests.test_lce_path_a import NOW, SCOPE, Host, admit
 
 pytest.importorskip("lce")
 
-from mr_mem.integrations.lce_path_a import LcePathA  # noqa: E402
 from mr_mem.integrations.path_a_ingest import (  # noqa: E402
     BlockSignals,
     CommitSignal,
     ThreadSignal,
     apply_block_signals,
 )
+from tests._lce_path_a_harness import LcePathA  # noqa: E402
 
 
 @pytest.fixture

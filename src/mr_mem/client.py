@@ -317,37 +317,6 @@ class MrMemClient:
             raise MrMemUnavailable(f"unexpected /add receipt: {receipt!r}")
         return receipt
 
-    def add_turn(
-        self,
-        user_message: str,
-        assistant_message: str,
-        *,
-        session_id: str = "default",
-        turn_id: str | None = None,
-        occurred_at: int | float | datetime | str | None = None,
-        user_id: str | None = None,
-        compile_profile: str | None = None,
-    ) -> dict[str, Any]:
-        if occurred_at is None:
-            ts_ms: int | None = int(datetime.now(UTC).timestamp() * 1000)
-        else:
-            try:
-                ts_ms = normalize_timestamp_ms(occurred_at)
-            except ValueError as exc:
-                raise MrMemValidationError(f"occurred_at: {exc}") from exc
-        m_user: dict[str, Any] = {"role": "user", "content": user_message}
-        m_asst: dict[str, Any] = {"role": "assistant", "content": assistant_message}
-        if ts_ms is not None:
-            m_user["timestamp"] = ts_ms
-            m_asst["timestamp"] = ts_ms
-        return self.add(
-            messages=[m_user, m_asst],
-            session_id=session_id,
-            request_id=turn_id,
-            user_id=user_id,
-            compile_profile=compile_profile,
-        )
-
     def search(
         self,
         query: str,

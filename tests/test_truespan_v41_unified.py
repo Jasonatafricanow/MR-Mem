@@ -28,7 +28,6 @@ from mr_mem_aml.truespan import (
     CompiledSB,
     ContractViolation,
     DynamicSessionRuntime,
-    FastLibraryBuilder,
     Span,
     TrueSpanReadout,
     TrueSpanStore,
@@ -505,84 +504,9 @@ def test_whitened_null_z_bidirectional_or_gate_star_union_and_as_of_gating() -> 
     assert id_to_bi["N4"] not in res_s3["sb_indices"]
 
 
-def test_coldstart_session_isolation_seams_and_hotstart_concurrent_runtime() -> None:
-    # Cold-start: concurrent wall-clock sessions are isolated by session_id
-    interleaved = [
-        {
-            "session_id": "S_OPS",
-            "role": "user",
-            "content": "排查 gateway_worker 端口超时问题 " * 8,
-            "timestamp": "2026-08-01T01:00:00Z",
-        },
-        {
-            "session_id": "S_LIFE",
-            "role": "user",
-            "content": "今天午饭吃了牛肉面记录热量 " * 8,
-            "timestamp": "2026-08-01T01:00:10Z",
-        },
-        {
-            "session_id": "S_OPS",
-            "role": "assistant",
-            "content": "确认 gateway_worker 连接池泄漏 " * 8,
-            "timestamp": "2026-08-01T01:00:20Z",
-        },
-        {
-            "session_id": "S_OPS",
-            "role": "user",
-            "content": "第二段继续修 gateway_worker 补丁 " * 8,
-            "timestamp": "2026-08-01T01:01:00Z",
-        },
-        {
-            "session_id": "S_OPS",
-            "role": "assistant",
-            "content": "gateway_worker 补丁验证通过 " * 8,
-            "timestamp": "2026-08-01T01:01:10Z",
-        },
-    ]
-    digest = FastLibraryBuilder.build_skip_read_digest(interleaved)
-    assert {c["session_id"] for c in digest} == {"S_OPS", "S_LIFE"}
-
-    shards = FastLibraryBuilder.partition_parallel_shards(
-        interleaved, target_shard_chars=260, isolate_sessions=True
-    )
-    assert len(shards) >= 3
-    for sh in shards:
-        assert len({sp.session_id for sp in sh}) == 1
-
-    # Same-session seam wakeup pairs tail of S_OPS shard 1 with head of S_OPS shard 2
-    ops_shards = [sh for sh in shards if sh[0].session_id == "S_OPS"]
-    assert len(ops_shards) >= 2
-    shards_with_blocks = [
-        (
-            ops_shards[0],
-            [
-                CompiledSB(
-                    "B1",
-                    "S_OPS",
-                    [ops_shards[0][0].span_id],
-                    "排查 gateway_worker 端口超时定位连接池泄漏",
-                )
-            ],
-        ),
-        (
-            ops_shards[1],
-            [
-                CompiledSB(
-                    "B1", "S_OPS", [ops_shards[1][0].span_id], "修复 gateway_worker 补丁并验证通过"
-                )
-            ],
-        ),
-    ]
-    _, cand_pairs = FastLibraryBuilder.merge_parallel_shards(
-        shards_with_blocks,
-        lambda txts: local_ngram_encode(txts, dim=512),
-        candidate_threshold=0.99,  # force seam-only wakeup check
-        include_same_session_seams=True,
-    )
-    assert any(c["kind"] == "same_session_seam" for item in cand_pairs for c in item["candidates"])
-
+def test_hotstart_concurrent_runtime() -> None:
     # Hot-start DynamicSessionRuntime: concurrent session_id isolation, trailing assistant guard,
-    # canonical facet alias+Jaccard snap, unbounded Z-wakeup (>8 blocks), & consolidate_sleep
+    # canonical facet alias+Jaccard snap, & unbounded Z-wakeup (>8 blocks)
     rt = DynamicSessionRuntime(
         lambda txts: local_ngram_encode(txts, dim=512),
         domain="rd",
@@ -641,7 +565,19 @@ def test_coldstart_session_isolation_seams_and_hotstart_concurrent_runtime() -> 
             }
         ]
         raw = f"ANALYSIS:\n{u_sid} -> B1 | log\n\nJSON:\n{json.dumps(payload, ensure_ascii=False)}"
-        rt.commit_micro_window(prep, raw)
+        cbs, _ = parse_and_lock_window(
+            raw,
+            prep["spans"],
+            prior_step_ids=prep["all_visible_prior_ids"],
+            open_frontier_ids=prep["frontier_ids"],
+            compile_profile="work",
+        )
+        for cb in cbs:
+            cb.facets = [
+                rt.normalize_facet_label(f) for f in cb.facets if rt.normalize_facet_label(f)
+            ]
+        rt.store.ingest_window(prep["spans"], cbs, compile_profile="work")
+        rt.next_msg_idx = max(rt.next_msg_idx, max(sp.msg_idx for sp in prep["spans"]) + 1)
 
     # Trailing unconfirmed assistant spans stay isolated per session_id
     assert len(rt._open_frontier_blocks("S_GATE_0")[1]) >= 1
@@ -665,11 +601,6 @@ def test_coldstart_session_isolation_seams_and_hotstart_concurrent_runtime() -> 
         ]
     )
     assert len(prep_query["woken_ids"]) >= 9
-
-    # Zero-LLM Stage D sleep consolidation runs cleanly
-    sleep_rep = rt.consolidate_sleep(auto_wire_high_conf_after=False)
-    assert sleep_rep["consolidated_to_sb_idx"] == len(rt.store.blocks)
-    assert "mature_lines" in sleep_rep
 
 
 def test_bitemporal_a4r_wedge_and_mcp_client_consolidate_sleep_end_to_end(

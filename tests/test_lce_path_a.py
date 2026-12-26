@@ -12,7 +12,7 @@ from tests.test_native_semantics import SCOPE
 
 pytest.importorskip("lce")
 
-from mr_mem.integrations.lce_path_a import LcePathA, thread_region  # noqa: E402
+from tests._lce_path_a_harness import LcePathA, thread_region  # noqa: E402
 
 T0 = datetime(2026, 8, 1, tzinfo=UTC)
 

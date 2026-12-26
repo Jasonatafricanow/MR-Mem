@@ -57,8 +57,9 @@ import re
 import sqlite3
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,7 +73,6 @@ from mr_mem_aml.truespan.engine import (
     SaturatedBM25,
     StoredSB,
     TrueSpanStore,
-    compute_whitened_null_z,
     tokenize_mixed,
 )
 
@@ -557,11 +557,6 @@ def compute_pair_sha256(sha_a: str, sha_b: str) -> str:
     return _sha256_text(f"{lo}|{hi}")
 
 
-def has_cross_experience_intent(query: str) -> bool:
-    """Generic linguistic detector for cross-experience / structural-pattern comparison queries (0 domain words)."""
-    return bool(_CROSS_EXPERIENCE_INTENT_RE.search(query or ""))
-
-
 @dataclass
 class Stretch:
     stretch_id: str
@@ -583,10 +578,6 @@ class Stretch:
     occurred_start: str = ""
     occurred_end: str = ""
     known_at: str = ""
-
-    @property
-    def is_unit_stretch(self) -> bool:
-        return len(self.member_sb_ids) == 1
 
     @property
     def is_eligible_for_linking(self) -> bool:
@@ -1097,115 +1088,89 @@ class SQLiteStretchStore:
         conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
 
-    def init_schema(self) -> None:
-        with self._write_lock:
-            conn = self._connect()
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
-                for stmt in self.DDL_STATEMENTS:
-                    conn.execute(stmt)
+                yield conn
                 conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
-            finally:
-                conn.close()
 
-    def clear_derived_tables(self, *, keep_rejected: bool = True) -> None:
-        """Clear rebuildable derived projection tables (optionally keeping permanent rejection ledger)."""
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute("DELETE FROM stretch_links;")
-                conn.execute("DELETE FROM stretches;")
-                if not keep_rejected:
-                    conn.execute("DELETE FROM rejected_stretch_pairs;")
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+    def init_schema(self) -> None:
+        with self._write_tx() as conn:
+            for stmt in self.DDL_STATEMENTS:
+                conn.execute(stmt)
 
     def upsert_stretches(self, stretches: Sequence[Stretch], *, replace_all: bool = False) -> None:
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                if replace_all:
-                    conn.execute("DELETE FROM stretch_links;")
-                    conn.execute("DELETE FROM stretches;")
-                for st in stretches:
-                    if not replace_all:
-                        # Avoid dual-UNIQUE collision when a mutated stretch keeps the same stretch_id
-                        # with a new stretch_sha256 (or vice versa) across incremental sleep() rounds.
-                        conn.execute(
-                            "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
-                            (st.stretch_id, st.stretch_sha256),
-                        )
+        with self._write_tx() as conn:
+            if replace_all:
+                conn.execute("DELETE FROM stretch_links;")
+                conn.execute("DELETE FROM stretches;")
+            for st in stretches:
+                if not replace_all:
                     conn.execute(
-                        """
-                        INSERT INTO stretches(
-                            stretch_id, stretch_sha256, head_sb_id, tail_sb_id,
-                            member_sb_ids_json, revises_sb_ids_json, session_ids_json,
-                            is_closed, is_process_bearing, stretch_summary, arc_type,
-                            operator_tags_json, slot_expectation, slot_rupture,
-                            slot_diagnosis, slot_operator, occurred_start, occurred_end, known_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(stretch_sha256) DO UPDATE SET
-                            stretch_id = excluded.stretch_id,
-                            head_sb_id = excluded.head_sb_id,
-                            tail_sb_id = excluded.tail_sb_id,
-                            member_sb_ids_json = excluded.member_sb_ids_json,
-                            revises_sb_ids_json = excluded.revises_sb_ids_json,
-                            session_ids_json = excluded.session_ids_json,
-                            is_closed = excluded.is_closed,
-                            is_process_bearing = excluded.is_process_bearing,
-                            stretch_summary = excluded.stretch_summary,
-                            arc_type = excluded.arc_type,
-                            operator_tags_json = excluded.operator_tags_json,
-                            slot_expectation = excluded.slot_expectation,
-                            slot_rupture = excluded.slot_rupture,
-                            slot_diagnosis = excluded.slot_diagnosis,
-                            slot_operator = excluded.slot_operator,
-                            occurred_start = excluded.occurred_start,
-                            occurred_end = excluded.occurred_end,
-                            known_at = excluded.known_at;
-                        """,
-                        (
-                            st.stretch_id,
-                            st.stretch_sha256,
-                            st.head_sb_id,
-                            st.tail_sb_id,
-                            json.dumps(st.member_sb_ids, ensure_ascii=False),
-                            json.dumps(st.revises_sb_ids, ensure_ascii=False),
-                            json.dumps(st.session_ids, ensure_ascii=False),
-                            1 if st.is_closed else 0,
-                            1 if st.is_process_bearing else 0,
-                            st.stretch_summary,
-                            st.arc_type,
-                            json.dumps(st.operator_tags, ensure_ascii=False),
-                            st.slot_expectation,
-                            st.slot_rupture,
-                            st.slot_diagnosis,
-                            st.slot_operator,
-                            st.occurred_start,
-                            st.occurred_end,
-                            st.known_at,
-                        ),
+                        "DELETE FROM stretches WHERE stretch_id = ? AND stretch_sha256 <> ?;",
+                        (st.stretch_id, st.stretch_sha256),
                     )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+                conn.execute(
+                    """
+                    INSERT INTO stretches(
+                        stretch_id, stretch_sha256, head_sb_id, tail_sb_id,
+                        member_sb_ids_json, revises_sb_ids_json, session_ids_json,
+                        is_closed, is_process_bearing, stretch_summary, arc_type,
+                        operator_tags_json, slot_expectation, slot_rupture,
+                        slot_diagnosis, slot_operator, occurred_start, occurred_end, known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(stretch_sha256) DO UPDATE SET
+                        stretch_id = excluded.stretch_id,
+                        head_sb_id = excluded.head_sb_id,
+                        tail_sb_id = excluded.tail_sb_id,
+                        member_sb_ids_json = excluded.member_sb_ids_json,
+                        revises_sb_ids_json = excluded.revises_sb_ids_json,
+                        session_ids_json = excluded.session_ids_json,
+                        is_closed = excluded.is_closed,
+                        is_process_bearing = excluded.is_process_bearing,
+                        stretch_summary = excluded.stretch_summary,
+                        arc_type = excluded.arc_type,
+                        operator_tags_json = excluded.operator_tags_json,
+                        slot_expectation = excluded.slot_expectation,
+                        slot_rupture = excluded.slot_rupture,
+                        slot_diagnosis = excluded.slot_diagnosis,
+                        slot_operator = excluded.slot_operator,
+                        occurred_start = excluded.occurred_start,
+                        occurred_end = excluded.occurred_end,
+                        known_at = excluded.known_at;
+                    """,
+                    (
+                        st.stretch_id,
+                        st.stretch_sha256,
+                        st.head_sb_id,
+                        st.tail_sb_id,
+                        json.dumps(st.member_sb_ids, ensure_ascii=False),
+                        json.dumps(st.revises_sb_ids, ensure_ascii=False),
+                        json.dumps(st.session_ids, ensure_ascii=False),
+                        1 if st.is_closed else 0,
+                        1 if st.is_process_bearing else 0,
+                        st.stretch_summary,
+                        st.arc_type,
+                        json.dumps(st.operator_tags, ensure_ascii=False),
+                        st.slot_expectation,
+                        st.slot_rupture,
+                        st.slot_diagnosis,
+                        st.slot_operator,
+                        st.occurred_start,
+                        st.occurred_end,
+                        st.known_at,
+                    ),
+                )
 
     def load_stretches(self, *, as_of: str | None = None) -> list[Stretch]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM stretches ORDER BY rowid ASC;").fetchall()
             out: list[Stretch] = []
             for r in rows:
@@ -1236,52 +1201,40 @@ class SQLiteStretchStore:
                     )
                 )
             return out
-        finally:
-            conn.close()
 
     def upsert_stretch_links(self, links: Sequence[StretchLink]) -> None:
         if not links:
             return
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for lk in links:
-                    conn.execute(
-                        """
-                        INSERT INTO stretch_links(
-                            link_id, stretch_a_id, stretch_b_id, link_kind,
-                            confidence, slot_alignment_json, rationale, derived_known_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(stretch_a_id, stretch_b_id, link_kind) DO UPDATE SET
-                            link_id = excluded.link_id,
-                            confidence = excluded.confidence,
-                            slot_alignment_json = excluded.slot_alignment_json,
-                            rationale = excluded.rationale,
-                            derived_known_at = excluded.derived_known_at;
-                        """,
-                        (
-                            lk.link_id,
-                            lk.stretch_a_id,
-                            lk.stretch_b_id,
-                            lk.link_kind,
-                            float(lk.confidence),
-                            json.dumps(lk.slot_alignment, ensure_ascii=False),
-                            lk.rationale,
-                            lk.derived_known_at,
-                        ),
-                    )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            for lk in links:
+                conn.execute(
+                    """
+                    INSERT INTO stretch_links(
+                        link_id, stretch_a_id, stretch_b_id, link_kind,
+                        confidence, slot_alignment_json, rationale, derived_known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(stretch_a_id, stretch_b_id, link_kind) DO UPDATE SET
+                        link_id = excluded.link_id,
+                        confidence = excluded.confidence,
+                        slot_alignment_json = excluded.slot_alignment_json,
+                        rationale = excluded.rationale,
+                        derived_known_at = excluded.derived_known_at;
+                    """,
+                    (
+                        lk.link_id,
+                        lk.stretch_a_id,
+                        lk.stretch_b_id,
+                        lk.link_kind,
+                        float(lk.confidence),
+                        json.dumps(lk.slot_alignment, ensure_ascii=False),
+                        lk.rationale,
+                        lk.derived_known_at,
+                    ),
+                )
 
     def load_stretch_links(self, *, as_of: str | None = None) -> list[StretchLink]:
         as_ep = _parse_iso_epoch(as_of) if as_of else None
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM stretch_links ORDER BY rowid ASC;").fetchall()
             out: list[StretchLink] = []
             for r in rows:
@@ -1301,67 +1254,34 @@ class SQLiteStretchStore:
                     )
                 )
             return out
-        finally:
-            conn.close()
 
     def record_rejected_pairs(self, pairs: Sequence[RejectedStretchPair]) -> None:
         if not pairs:
             return
         now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                for p in pairs:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO rejected_stretch_pairs(
-                            pair_sha256, stretch_a_sha256, stretch_b_sha256, reject_reason, checked_at
-                        ) VALUES (?, ?, ?, ?, ?);
-                        """,
-                        (
-                            p.pair_sha256,
-                            p.stretch_a_sha256,
-                            p.stretch_b_sha256,
-                            p.reject_reason,
-                            p.checked_at or now,
-                        ),
-                    )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            for p in pairs:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO rejected_stretch_pairs(
+                        pair_sha256, stretch_a_sha256, stretch_b_sha256, reject_reason, checked_at
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (
+                        p.pair_sha256,
+                        p.stretch_a_sha256,
+                        p.stretch_b_sha256,
+                        p.reject_reason,
+                        p.checked_at or now,
+                    ),
+                )
 
     def load_rejected_pair_shas(self) -> set[str]:
-        conn = self._connect()
-        try:
+        with closing(self._connect()) as conn:
             return {
                 str(r["pair_sha256"])
                 for r in conn.execute("SELECT pair_sha256 FROM rejected_stretch_pairs;").fetchall()
             }
-        finally:
-            conn.close()
-
-    def load_rejected_pairs(self) -> list[RejectedStretchPair]:
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM rejected_stretch_pairs ORDER BY checked_at ASC, pair_sha256 ASC;"
-            ).fetchall()
-            return [
-                RejectedStretchPair(
-                    pair_sha256=str(r["pair_sha256"]),
-                    stretch_a_sha256=str(r["stretch_a_sha256"]),
-                    stretch_b_sha256=str(r["stretch_b_sha256"]),
-                    reject_reason=str(r["reject_reason"]),
-                    checked_at=str(r["checked_at"]),
-                )
-                for r in rows
-            ]
-        finally:
-            conn.close()
 
 
 # ==============================================================================
@@ -2707,219 +2627,3 @@ def consolidate_sleep_stretches(
         "pre_screen_stats": pre_stats,
     }
 
-
-# ==============================================================================
-# Phase 3: Zero-LLM Query-Time Stretch & Structured-Link Index
-# ==============================================================================
-
-
-class StretchQueryIndex:
-    """Zero-LLM query-time index over `Stretch` projections and verified `StretchLink` edges.
-
-    Provides:
-    - O(1) `sb_id -> Stretch` lookup (including folded `revises_sb_ids`).
-    - Strict `as_of` bitemporal visibility checks (`stretch.known_at <= as_of`, `link.derived_known_at <= as_of`).
-    - Precomputed centered 4-slot vectors + `SaturatedBM25` for zero-LLM sparse cold-start /
-      cross-experience query matching (`score_query_slots`).
-    - 1-hop `CROSS_SESSION_BRIDGE` & `SURFACE2_ANALOGY` adjacency traversal.
-    """
-
-    def __init__(
-        self,
-        store: TrueSpanStore,
-        stretches: Sequence[Stretch],
-        links: Sequence[StretchLink],
-        encode_fn: Callable[[list[str]], np.ndarray],
-    ) -> None:
-        self.store = store
-        self.stretches: list[Stretch] = list(stretches)
-        self.links: list[StretchLink] = list(links)
-        self.encode_fn = encode_fn
-
-        self.stretch_by_id: dict[str, Stretch] = {s.stretch_id: s for s in self.stretches}
-        self.stretch_idx_by_id: dict[str, int] = {
-            s.stretch_id: i for i, s in enumerate(self.stretches)
-        }
-        self.stretch_known_ep: np.ndarray = np.array(
-            [_parse_iso_epoch(s.known_at) for s in self.stretches], dtype=np.float64
-        )
-        self.link_known_ep: list[float] = [_parse_iso_epoch(lk.derived_known_at) for lk in self.links]
-
-        self.id_to_bi: dict[str, int] = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-        self.sb_id_to_stretch_id: dict[str, str] = {}
-        self.bi_to_stretch_id: dict[int, str] = {}
-        self.stretch_member_bis: dict[str, list[int]] = {}
-        for s in self.stretches:
-            m_bis = [self.id_to_bi[mid] for mid in s.member_sb_ids if mid in self.id_to_bi]
-            self.stretch_member_bis[s.stretch_id] = m_bis
-            for mid in s.member_sb_ids:
-                self.sb_id_to_stretch_id[mid] = s.stretch_id
-                if mid in self.id_to_bi:
-                    self.bi_to_stretch_id[self.id_to_bi[mid]] = s.stretch_id
-            for rid in s.revises_sb_ids:
-                self.sb_id_to_stretch_id.setdefault(rid, s.stretch_id)
-                if rid in self.id_to_bi:
-                    self.bi_to_stretch_id.setdefault(self.id_to_bi[rid], s.stretch_id)
-
-        # Build link adjacency by kind
-        self.bridge_adj: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        self.analogy_adj: dict[str, list[tuple[str, int]]] = defaultdict(list)
-        for li, lk in enumerate(self.links):
-            if lk.stretch_a_id not in self.stretch_by_id or lk.stretch_b_id not in self.stretch_by_id:
-                continue
-            if lk.link_kind == "CROSS_SESSION_BRIDGE":
-                self.bridge_adj[lk.stretch_a_id].append((lk.stretch_b_id, li))
-                self.bridge_adj[lk.stretch_b_id].append((lk.stretch_a_id, li))
-            elif lk.link_kind == "SURFACE2_ANALOGY":
-                self.analogy_adj[lk.stretch_a_id].append((lk.stretch_b_id, li))
-                self.analogy_adj[lk.stretch_b_id].append((lk.stretch_a_id, li))
-
-        # Precompute 4-slot centered vectors + BM25 over non-routine closed stretches
-        self.slot_eligible_sidxs: list[int] = [
-            i for i, s in enumerate(self.stretches) if s.is_eligible_for_linking
-        ]
-        n_el = len(self.slot_eligible_sidxs)
-        self._slot_alpha = min(1.0, max(0.0, (n_el - 10) / 20.0))
-        if n_el > 0:
-            rup_txts = [self.stretches[i].slot_rupture for i in self.slot_eligible_sidxs]
-            op_txts = [self.stretches[i].slot_operator for i in self.slot_eligible_sidxs]
-            comb_txts = [self.stretches[i].combined_slots_text() for i in self.slot_eligible_sidxs]
-
-            raw_rup = encode_fn(rup_txts).astype(np.float32, copy=False)
-            raw_op = encode_fn(op_txts).astype(np.float32, copy=False)
-            raw_comb = encode_fn(comb_txts).astype(np.float32, copy=False)
-
-            self._rup_mean = np.mean(raw_rup, axis=0, keepdims=True).astype(np.float32)
-            self._op_mean = np.mean(raw_op, axis=0, keepdims=True).astype(np.float32)
-            self._comb_mean = np.mean(raw_comb, axis=0, keepdims=True).astype(np.float32)
-
-            self.v_rup_iso = _center_and_normalize(
-                raw_rup, mean_vec=self._rup_mean, shrink_alpha=self._slot_alpha
-            )
-            self.v_op_iso = _center_and_normalize(
-                raw_op, mean_vec=self._op_mean, shrink_alpha=self._slot_alpha
-            )
-            self.v_comb_iso = _center_and_normalize(
-                raw_comb, mean_vec=self._comb_mean, shrink_alpha=self._slot_alpha
-            )
-            self.bm_slots = SaturatedBM25(comb_txts, k_sat=6.0, max_df_ratio=0.35)
-        else:
-            self._rup_mean = np.zeros((1, 1), dtype=np.float32)
-            self._op_mean = np.zeros((1, 1), dtype=np.float32)
-            self._comb_mean = np.zeros((1, 1), dtype=np.float32)
-            self.v_rup_iso = np.zeros((0, 1), dtype=np.float32)
-            self.v_op_iso = np.zeros((0, 1), dtype=np.float32)
-            self.v_comb_iso = np.zeros((0, 1), dtype=np.float32)
-            self.bm_slots = SaturatedBM25([])
-
-    def is_stretch_summary_visible(
-        self,
-        stretch_id: str,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> bool:
-        """True iff Stretch is closed, strictly known at `as_of`, and has zero `forgets`-sealed members."""
-        st = self.stretch_by_id.get(stretch_id)
-        if st is None or not st.is_closed:
-            return False
-        sidx = self.stretch_idx_by_id[stretch_id]
-        if as_of_ep is not None and self.stretch_known_ep[sidx] > as_of_ep + 1e-6:
-            return False
-        m_bis = self.stretch_member_bis.get(stretch_id, ())
-        if not m_bis:
-            return False
-        for bi in m_bis:
-            blk = self.store.blocks[bi]
-            if blk.lifecycle != "active" or blk.forgets:
-                return False
-            if sb_full_vis is not None and float(sb_full_vis[bi]) <= 0.0:
-                return False
-        return True
-
-    def is_link_visible(
-        self,
-        link_idx: int,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> bool:
-        lk = self.links[link_idx]
-        if as_of_ep is not None and self.link_known_ep[link_idx] > as_of_ep + 1e-6:
-            return False
-        return self.is_stretch_summary_visible(
-            lk.stretch_a_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-        ) and self.is_stretch_summary_visible(
-            lk.stretch_b_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-        )
-
-    def score_query_slots(
-        self,
-        core_q: str,
-        q_raw: np.ndarray,
-        *,
-        as_of_ep: float | None = None,
-        sb_full_vis: np.ndarray | None = None,
-    ) -> list[tuple[str, float, float, float]]:
-        """Score a query against visible non-routine Stretches' 4-slot relational skeletons (0 LLM calls).
-
-        Returns sorted list of `(stretch_id, z_fused, z_rupture, z_operator)`.
-        """
-        n_el = len(self.slot_eligible_sidxs)
-        if n_el == 0:
-            return []
-
-        valid_mask = np.array(
-            [
-                1.0
-                if self.is_stretch_summary_visible(
-                    self.stretches[sidx].stretch_id, as_of_ep=as_of_ep, sb_full_vis=sb_full_vis
-                )
-                else 0.0
-                for sidx in self.slot_eligible_sidxs
-            ],
-            dtype=np.float32,
-        )
-        if float(np.sum(valid_mask)) <= 0:
-            return []
-
-        def _proj(q: np.ndarray, mu: np.ndarray) -> np.ndarray:
-            if q.shape[0] == mu.shape[1] and self._slot_alpha > 0.0:
-                qc = q - self._slot_alpha * mu[0]
-                return (qc / (float(np.linalg.norm(qc)) + 1e-12)).astype(np.float32)
-            nrm = float(np.linalg.norm(q))
-            return (q / (nrm + 1e-12)).astype(np.float32)
-
-        q_rup = _proj(q_raw, self._rup_mean)
-        q_op = _proj(q_raw, self._op_mean)
-        q_comb = _proj(q_raw, self._comb_mean)
-
-        c_rup = (self.v_rup_iso @ q_rup).astype(np.float32)
-        c_op = (self.v_op_iso @ q_op).astype(np.float32)
-        c_comb = (self.v_comb_iso @ q_comb).astype(np.float32)
-        b_comb = self.bm_slots.raw_score(core_q)
-
-        # Robust Z-score over slot pool (when pool >= 8), else raw cosine scaling
-        if float(np.sum(valid_mask)) >= 8:
-            z_comb = compute_whitened_null_z(c_comb, b_comb, valid_mask, w_c=0.75, w_b=0.25, b_floor=3.0)
-            z_rup = compute_whitened_null_z(c_rup, np.zeros_like(c_rup), valid_mask, w_c=1.0, w_b=0.0)
-            z_op = compute_whitened_null_z(c_op, np.zeros_like(c_op), valid_mask, w_c=1.0, w_b=0.0)
-            z_fused = (0.50 * z_comb + 0.25 * z_rup + 0.25 * z_op).astype(np.float32)
-        else:
-            z_rup = (c_rup * 6.0).astype(np.float32)
-            z_op = (c_op * 6.0).astype(np.float32)
-            z_fused = ((0.50 * c_comb + 0.25 * c_rup + 0.25 * c_op) * 6.0).astype(np.float32)
-
-        results: list[tuple[str, float, float, float]] = []
-        for idx, sidx in enumerate(self.slot_eligible_sidxs):
-            if valid_mask[idx] > 0:
-                results.append(
-                    (
-                        self.stretches[sidx].stretch_id,
-                        float(z_fused[idx]),
-                        float(z_rup[idx]),
-                        float(z_op[idx]),
-                    )
-                )
-        results.sort(key=lambda x: (-x[1], x[0]))
-        return results

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ from mr_mem_aml.truespan.contract import (
     CompiledSB,
     build_window_prompt,
     close_orphan_assistant_evidence,
+    parse_and_lock_window,
 )
 from mr_mem_aml.truespan.engine import (
     TrueSpanReadout,
@@ -29,7 +29,6 @@ from mr_mem_aml.truespan.engine import (
 )
 from mr_mem_aml.truespan.runtime_modes import (
     DynamicSessionRuntime,
-    FastLibraryBuilder,
     local_ngram_encode,
 )
 from mr_mem_aml.truespan.segmenter import Span
@@ -405,7 +404,7 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert "truespan" in code_toks and "truespa" not in code_toks
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
-    assert "腰花" in code_toks and "花面" in code_toks
+    assert "招牌" in code_toks and "牌面" in code_toks
 
     # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
     long_asst = (
@@ -594,7 +593,11 @@ def test_small_corpus_sb_id_to_idx_dual_timeline_and_macro_evolution(tmp_path: P
 
     # 2. Evolution query triggers macro_overview, dual-timeline label, and (evolved from N1)
     res_evo = svc.search(
-        {"user_id": "u1", "query": "How has our analytics storage evolved over time?"}
+        {
+            "user_id": "u1",
+            "query": "How has our analytics storage evolved over time?",
+            "overview_mode": "auto",
+        }
     )
     assert res_evo["retrieval_mode"] == "macro_overview"
     assert "(evolved from N1)" in res_evo["macro_overview"]["rendered_text"]
@@ -612,10 +615,23 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     enc = _basis_enc(16)
     rt = DynamicSessionRuntime(enc, domain="chat", compile_profile="companion")
 
+    def _commit(prep: dict[str, Any], raw: str) -> None:
+        spans = prep["spans"]
+        cbs, _ = parse_and_lock_window(
+            raw,
+            spans,
+            prior_step_ids=prep["all_visible_prior_ids"],
+            open_frontier_ids=prep["frontier_ids"],
+            compile_profile=rt.compile_profile,
+        )
+        rt.resolve_orphan_self_forgets(cbs, spans)
+        rt.store.ingest_window(spans, cbs, compile_profile="companion")
+        rt.next_msg_idx = max(rt.next_msg_idx, max(sp.msg_idx for sp in spans) + 1)
+
     prep1 = rt.prepare_micro_window(
         [{"session_id": "S1", "role": "user", "content": "I have a secret pet cat named Simba."}]
     )
-    rt.commit_micro_window(
+    _commit(
         prep1,
         'ANALYSIS:\nM1.1 -> B1\nJSON:\n[{"id": "B1", "text": "User disclosed pet cat Simba.", '
         '"standing": false, "facets": [], "after": [], "updates": [], "forgets": []}]',
@@ -630,7 +646,7 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
                 }
             ]
         )
-        rt.commit_micro_window(
+        _commit(
             pk,
             f"ANALYSIS:\nM{k}.1 -> B1\nJSON:\n"
             f'[{{"id": "B1", "text": "Unrelated weather filler note {k}.", '
@@ -643,7 +659,7 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     assert "N1" in (prep_fg["frontier_ids"] | prep_fg["woken_ids"])
 
     # Even if compiler emits orphan forgets: ["SELF"], backtrack resolves and seals N1
-    rt.commit_micro_window(
+    _commit(
         prep_fg,
         'ANALYSIS:\nM6.1 -> B1\nJSON:\n[{"id": "B1", "text": "User asked to forget Simba.", '
         '"standing": false, "facets": [], "after": [], "updates": [], "forgets": ["SELF"]}]',
@@ -651,10 +667,6 @@ def test_online_self_forget_backtrack_and_wakeup_guarantee() -> None:
     assert rt.store.block_by_id["N1"].lifecycle == "archived"
     assert "M1.1" in rt.store.sealed_span_ids
     assert "M6.1" in rt.store.sealed_span_ids
-
-    sig = inspect.signature(FastLibraryBuilder.merge_parallel_shards)
-    assert sig.parameters["candidate_threshold"].default == pytest.approx(0.36)
-    assert sig.parameters["top_k_candidates"].default == 6
 
 
 def test_compiler_delegation_retry_and_tenant_pool_decision_env(

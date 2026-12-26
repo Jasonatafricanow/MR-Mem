@@ -59,20 +59,10 @@ from mr_mem_aml.truespan.engine import (
     normalize_span_asset,
     tokenize_mixed,
 )
-from mr_mem_aml.truespan.inspiration_trigger import (
-    SQLiteInspirationStore,
-    _is_sb_live_canonical,
-    discover_sleep_inspirations,
-    revalidate_pending_inspirations,
-    select_preturn_inspiration_piggyback,
-    settle_inspiration_feedback,
-)
-from mr_mem_aml.truespan.project_tree import build_emergent_project_trees
 from mr_mem_aml.truespan.purge import purge_truespan_store
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.security import (
     AuditLedger,
-    ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
     match_scope,
@@ -86,7 +76,6 @@ from mr_mem_aml.truespan.security import (
 )
 from mr_mem_aml.truespan.segmenter import VALID_SOURCE_KINDS, Span, presegment_messages
 from mr_mem_aml.truespan.storage_sqlite import SCHEMA_VERSION, SQLiteTrueSpanRepository
-from mr_mem_aml.truespan.stretch import build_stretches_from_store
 from mr_mem_aml.truespan.tenant_pool import extract_tenant_id
 
 log = logging.getLogger(__name__)
@@ -223,40 +212,6 @@ _STANDING_FORMAT_DIRECTIVE_RE = re.compile(
     r"plain\s+language|formal\s+tone|casual\s+tone|tl;dr|tldr)\b"
     r"|(?:(?:回复|回答|输出|表达|写作|沟通|交互)(?:时|一律|必须|请|要|格式|风格|语气|口吻|规范)"
     r"|(?:分点|要点列表|表格形式|纯中文|纯英文|双语对照|先给结论|先说结论|直接给结论|不客套|禁(?:止|用)表情|格式要求|输出规范)))",
-    re.IGNORECASE,
-)
-
-_MACRO_OVERVIEW_QUERY_RE = re.compile(
-    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of|synthesize|synthesise)\s+"
-    r"(?:the\s+|our\s+|my\s+|all\s+|key\s+|main\s+|major\s+)?(?:entire|whole|full|complete|overall|all|everything|"
-    r"conversation|conversations|discussion|discussions|history|chat|chats|sessions|"
-    r"events|topics|projects|milestones|story|journey|points|themes|developments|progress|interactions|exchanges)|"
-    r"(?:summarize|summary|overview|recap|synthesize|synthesise)\b.{0,65}\b(?:so\s+far|over\s+time|"
-    r"across\s+(?:our|all|the)\s+(?:sessions|conversations|chats|discussions)|"
-    r"from\s+(?:our|all|previous|past)\s+(?:sessions|conversations|chats|discussions)|"
-    r"we(?:'ve|\s+have)?\s+(?:discussed|talked\s+about|covered)|"
-    r"all\s+(?:the\s+)?(?:sessions|conversations|chats|events|topics|projects|discussions))|"
-    r"(?:overall|full|complete|entire|comprehensive|global)\s+(?:summary|overview|recap|timeline)|"
-    r"(?:how\s+(?:has|have|did)\s+.{0,45}\s+(?:evolved|changed|progressed|developed|shifted)\s+(?:over\s+time|across|since|from))|"
-    r"(?:evolution|progression|trajectory|timeline|chronology|history)\s+of\b|"
-    r"(?:trace|track|walk\s+(?:me\s+)?through|review)\s+(?:the\s+|our\s+|my\s+)?(?:evolution|progression|timeline|history|changes?|journey|arc|themes?|topics?)|"
-    r"(?:all|every|major|main|key|recurring)\s+(?:themes?|topics?|subjects?|interests?|projects?|areas?|patterns?)\s+(?:we(?:'ve|\s+have)?\s+|discussed|covered|talked\s+about|across|from|in\s+(?:our|the)\s+(?:chats?|conversations?|sessions?))|"
-    r"(?:what|which)\s+(?:topics?|themes?|projects?|events?)\s+(?:have\s+we|did\s+we)\s+(?:discussed|talked\s+about|covered|worked\s+on)|"
-    r"chronolog\w*|"
-    r"in\s+(?:what|which|the|correct|proper|chronological|temporal)\s+order|"
-    r"order\s+in\s+which|order\s+of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|"
-    r"order\s+(?:the\s+|all\s+|these\s+|those\s+|following\s+)(?:events|items|milestones|activities|occurrences|steps|actions|following)|"
-    r"(?:what|which|correct|exact|proper)\s+order|"
-    r"(?:arrange|sort|rank|put|place|list)\s+.{0,55}\s+(?:in\s+(?:chronological\s+|temporal\s+|correct\s+)?order|chronologically|by\s+(?:time|date)|from\s+(?:earliest|first|oldest)\s+to\s+(?:latest|last|newest))|"
-    r"sequence\s+of|earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
-    r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
-    r"in\s+order\s+from|"
-    r"list\s+all\s+(?:the\s+)?(?:events|topics|projects|milestones))\b"
-    r"|(?:(?:全部|整体|全程|所有|完整|全局|跨会话|多轮|一路|从头到尾|从早到晚).{0,10}(?:总结|梳理|复盘|回顾|概览|脉络|归纳|发生|聊过|主题|演变|演进|历程|盘点|排序)"
-    r"|(?:总结|梳理|复盘|回顾|概览|列出|盘点|汇总|归纳).{0,10}(?:全部|所有|整体|全程|完整|主要|核心|今天所有|至今|目前为止|这些天|这段时间)"
-    r"|(?:演变|演进|变化)(?:过程|脉络|历程|轨迹|盘点|梳理)"
-    r"|(?:按时间|依时间|时间先后|按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
-    r"|(?:先发生|后发生|谁先谁后|哪个先发生|全局概览|全程复盘|整体梳理|脉络梳理)))",
     re.IGNORECASE,
 )
 
@@ -665,7 +620,7 @@ def _make_cloud_embedding_encoder(
                         continue
                     if exc.code not in (429, 500, 502, 503, 504):
                         raise RuntimeError(last_err) from exc
-                except Exception as exc:  # noqa: BLE001
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
                     last_err = f"{type(exc).__name__}: {sanitize_log_text(str(exc), limit=200)}"
                 import time as _time
 
@@ -748,11 +703,6 @@ def _resolve_encoder(
     return (lambda texts: local_ngram_encode(texts, dim=512)), "local-ngram-512", 512
 
 
-def _default_encoder(env: Mapping[str, str] | None = None) -> Callable[[list[str]], np.ndarray]:
-    fn, _, _ = _resolve_encoder(env)
-    return fn
-
-
 def _split_prompt_for_egress(
     prompt: str,
     *,
@@ -787,7 +737,7 @@ def _build_single_sleep_llm(
     *,
     prefix: str,
 ) -> tuple[Callable[[str], str] | None, str | None]:
-    """Build a single sleep Phase 2 LLM callable from env vars sharing ``prefix``."""
+    """Build a single sleep Phase 2 LLM callable via StatelessAPICompilerBackend / build_compiler_backend."""
     model_spec = (src.get(f"{prefix}MODEL") or "").strip()
     if not model_spec:
         return None, None
@@ -795,8 +745,6 @@ def _build_single_sleep_llm(
     raw_provider = (src.get(f"{prefix}PROVIDER") or "").strip().lower()
     base_url_raw = (src.get(f"{prefix}URL") or "").strip().rstrip("/")
     if raw_provider in {"agy_sub", "agy", "agy_cli"}:
-        from .compiler_backends import build_compiler_backend
-
         mapped_env = dict(src)
         mapped_env["MR_MEM_TRUESPAN_COMPILER_PROVIDER"] = raw_provider
         mapped_env["MR_MEM_TRUESPAN_COMPILER_MODEL"] = model_spec
@@ -808,14 +756,7 @@ def _build_single_sleep_llm(
             mapped_env["MR_MEM_TRUESPAN_COMPILER_TIMEOUT"] = raw_to
         return build_compiler_backend(mapped_env)
 
-    if not raw_provider:
-        if base_url_raw:
-            provider = "openai"
-        elif model_spec.lower().startswith("gemini"):
-            provider = "gemini"
-        else:
-            provider = "openai"
-    elif raw_provider in {
+    openai_aliases = {
         "openai",
         "openai_compatible",
         "deepseek",
@@ -823,189 +764,90 @@ def _build_single_sleep_llm(
         "openrouter",
         "siliconflow",
         "local",
-    }:
-        provider = "openai"
-    elif raw_provider == "gemini":
-        provider = "gemini"
+    }
+    if not raw_provider:
+        provider = (
+            "openai"
+            if (base_url_raw or not model_spec.lower().startswith("gemini"))
+            else "gemini"
+        )
+    elif raw_provider in openai_aliases or raw_provider == "gemini":
+        provider = "gemini" if raw_provider == "gemini" else "openai"
     else:
         raise ValueError(f"Unsupported {prefix}PROVIDER: {raw_provider!r}")
 
     key_env_name = (src.get(f"{prefix}API_KEY_ENV") or "").strip()
-    api_key = (
-        (src.get(f"{prefix}API_KEY") or "").strip()
-        or (src.get(key_env_name, "").strip() if key_env_name else "")
+    api_key = (src.get(f"{prefix}API_KEY") or "").strip() or (
+        src.get(key_env_name, "").strip() if key_env_name else ""
     )
-    scrub_flag = parse_env_bool(
-        src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS"),
-        default=True,
-        name="MR_MEM_TRUESPAN_SCRUB_EGRESS",
-    )
-    redact_pii = parse_env_bool(
-        src.get("MR_MEM_TRUESPAN_REDACT_PII"),
-        default=True,
-        name="MR_MEM_TRUESPAN_REDACT_PII",
-    )
-    trust_zone = (
-        (src.get(f"{prefix}TRUST_ZONE") or "").strip().lower()
-        or (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TRUST_ZONE") or "").strip().lower()
-        or (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower()
-        or None
-    )
-    timeout = float(
-        (
-            src.get(f"{prefix}TIMEOUT")
-            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT")
-            or "120"
-        ).strip()
-    )
-    temperature = float(
-        (
-            src.get(f"{prefix}TEMPERATURE")
-            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TEMPERATURE")
-            or "0.0"
-        ).strip()
-    )
-    max_tokens = int(
-        (
-            src.get(f"{prefix}MAX_TOKENS")
-            or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS")
-            or "8192"
-        ).strip()
-    )
-    proxy_url = (
-        (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
-        or (src.get("HTTPS_PROXY") or "").strip()
-        or (src.get("https_proxy") or "").strip()
-        or None
-    )
-
-    if provider == "gemini":
-        if not api_key:
-            raise ValueError(
-                f"{prefix}MODEL is set for gemini, but sleep LLM API key is missing "
-                f"(set {prefix}API_KEY or {prefix}API_KEY_ENV)"
-            )
-        base_url = base_url_raw or "https://generativelanguage.googleapis.com/v1beta"
-        api_model, thinking_level = _parse_gemini_model_and_thinking(model_spec)
-        explicit_thinking = (
-            (src.get(f"{prefix}THINKING_LEVEL") or "").strip().upper()
-            or (src.get("MR_MEM_TRUESPAN_SLEEP_THINKING_LEVEL") or "").strip().upper()
-        )
-        if explicit_thinking:
-            thinking_level = explicit_thinking
-
-        def _sleep_gemini(prompt: str) -> str:
-            import httpx
-
-            static_prefix, dynamic_footer = _split_prompt_for_egress(
-                prompt,
-                scrub_egress=scrub_flag,
-                redact_pii=redact_pii,
-                base_url=base_url,
-                trust_zone=trust_zone,
-            )
-            gen_cfg: dict[str, Any] = {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-            }
-            if thinking_level:
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
-            body: dict[str, Any] = {
-                "contents": [{"role": "user", "parts": [{"text": dynamic_footer}]}],
-                "generationConfig": gen_cfg,
-            }
-            if static_prefix:
-                body["systemInstruction"] = {"parts": [{"text": static_prefix}]}
-            url = f"{base_url}/models/{api_model}:generateContent"
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            }
-            client_kwargs: dict[str, Any] = {"timeout": timeout}
-            if proxy_url and not _is_local_http_url(base_url):
-                client_kwargs["proxy"] = proxy_url
-            with httpx.Client(**client_kwargs) as client:
-                resp = client.post(url, headers=headers, json=body)
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"Sleep Gemini LLM HTTP {resp.status_code}: "
-                        f"{sanitize_log_text(resp.text, limit=300)}"
-                    )
-                data = resp.json()
-            parts = (
-                (data.get("candidates") or [{}])[0]
-                .get("content", {})
-                .get("parts", [])
-            )
-            out_chunks = [
-                str(p["text"])
-                for p in parts
-                if isinstance(p, dict) and "text" in p and not p.get("thought")
-            ]
-            if not out_chunks:
-                raise RuntimeError("Sleep Gemini LLM returned empty text")
-            return "".join(out_chunks)
-
-        return _sleep_gemini, model_spec
-
-    if not base_url_raw:
+    if provider == "gemini" and not api_key:
         raise ValueError(
-            f"{prefix}URL is required for OpenAI-compatible sleep LLM provider"
-        )
-    if not api_key and (key_env_name or not _is_local_http_url(base_url_raw)):
-        raise ValueError(
-            f"{prefix}MODEL is set, but sleep LLM API key is missing "
+            f"{prefix}MODEL is set for gemini, but sleep LLM API key is missing "
             f"(set {prefix}API_KEY or {prefix}API_KEY_ENV)"
         )
-
-    def _sleep_openai(prompt: str) -> str:
-        import httpx
-
-        static_prefix, dynamic_footer = _split_prompt_for_egress(
-            prompt,
-            scrub_egress=scrub_flag,
-            redact_pii=redact_pii,
-            base_url=base_url_raw,
-            trust_zone=trust_zone,
-        )
-        msgs: list[dict[str, str]] = []
-        if static_prefix:
-            msgs.append({"role": "system", "content": static_prefix})
-        msgs.append({"role": "user", "content": dynamic_footer})
-        url = (
-            base_url_raw
-            if base_url_raw.endswith("/chat/completions")
-            else f"{base_url_raw}/chat/completions"
-        )
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        client_kwargs: dict[str, Any] = {"timeout": timeout}
-        if proxy_url and not _is_local_http_url(base_url_raw):
-            client_kwargs["proxy"] = proxy_url
-        with httpx.Client(**client_kwargs) as client:
-            resp = client.post(
-                url,
-                headers=headers,
-                json={
-                    "model": model_spec,
-                    "messages": msgs,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                },
+    if provider == "openai":
+        if not base_url_raw:
+            raise ValueError(f"{prefix}URL is required for OpenAI-compatible sleep LLM provider")
+        if not api_key and (key_env_name or not _is_local_http_url(base_url_raw)):
+            raise ValueError(
+                f"{prefix}MODEL is set, but sleep LLM API key is missing "
+                f"(set {prefix}API_KEY or {prefix}API_KEY_ENV)"
             )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    f"Sleep OpenAI LLM HTTP {resp.status_code}: "
-                    f"{sanitize_log_text(resp.text, limit=300)}"
-                )
-            data = resp.json()
-        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        if not str(content).strip():
-            raise RuntimeError("Sleep OpenAI LLM returned empty content")
-        return str(content)
 
-    return _sleep_openai, model_spec
+    from .compiler_backends import StatelessAPICompilerBackend
+
+    backend = StatelessAPICompilerBackend(
+        provider=provider,
+        model_spec=model_spec,
+        api_key=api_key,
+        base_url=base_url_raw or None,
+        thinking_level=(
+            (src.get(f"{prefix}THINKING_LEVEL") or "").strip().upper()
+            or (src.get("MR_MEM_TRUESPAN_SLEEP_THINKING_LEVEL") or "").strip().upper()
+            or None
+        ),
+        scrub_egress=parse_env_bool(
+            src.get("MR_MEM_TRUESPAN_SCRUB_EGRESS"),
+            default=True,
+            name="MR_MEM_TRUESPAN_SCRUB_EGRESS",
+        ),
+        redact_pii=parse_env_bool(
+            src.get("MR_MEM_TRUESPAN_REDACT_PII"),
+            default=True,
+            name="MR_MEM_TRUESPAN_REDACT_PII",
+        ),
+        trust_zone=(
+            (src.get(f"{prefix}TRUST_ZONE") or "").strip().lower()
+            or (src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TRUST_ZONE") or "").strip().lower()
+            or (src.get("MR_MEM_COMPILER_TRUST_ZONE") or "").strip().lower()
+            or None
+        ),
+        timeout=float(
+            (src.get(f"{prefix}TIMEOUT") or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TIMEOUT") or "120").strip()
+        ),
+        temperature=float(
+            (
+                src.get(f"{prefix}TEMPERATURE")
+                or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_TEMPERATURE")
+                or "0.0"
+            ).strip()
+        ),
+        max_output_tokens=int(
+            (
+                src.get(f"{prefix}MAX_TOKENS")
+                or src.get("MR_MEM_TRUESPAN_SLEEP_LLM_MAX_TOKENS")
+                or "8192"
+            ).strip()
+        ),
+        proxy_url=(
+            (src.get("MR_MEM_TRUESPAN_PROXY_URL") or "").strip()
+            or (src.get("HTTPS_PROXY") or "").strip()
+            or (src.get("https_proxy") or "").strip()
+            or None
+        ),
+        max_retries=0,
+    )
+    return backend, model_spec
 
 
 def _make_sleep_llm(
@@ -1274,12 +1116,20 @@ class TrueSpanV41Service:
             "compiler_llm_calls": 0,
             "fallback_reasons": {},
         }
-        self._inspiration_store: SQLiteInspirationStore | None = None
+        self._sidecar: Any | None = None
         self._deferred_compile_queue: Any | None = None
         self._in_flight_max_msg_idx: int = 0
         self._closed: bool = False
         self._span_dedup_index: dict[tuple[str, str, str], str] = {}
         self._span_dedup_index_sig: tuple[int, str, str] | None = None
+
+    def _get_sidecar(self) -> Any:
+        with self._state_lock:
+            if self._sidecar is None:
+                from mr_mem_aml.truespan.sidecar_coordinator import TrueSpanSidecarCoordinator
+
+                self._sidecar = TrueSpanSidecarCoordinator(self)
+            return self._sidecar
 
     def _invalidate_span_dedup_index_locked(self) -> None:
         self._span_dedup_index.clear()
@@ -1316,12 +1166,9 @@ class TrueSpanV41Service:
             spans[-1].span_id if spans else "",
         )
 
-    def get_inspiration_store(self) -> SQLiteInspirationStore:
-        """Lazily initialize derived SQLite inspiration pool & negative ledger on the same WAL DB."""
-        with self._state_lock:
-            if self._inspiration_store is None:
-                self._inspiration_store = SQLiteInspirationStore(self.sqlite_path)
-            return self._inspiration_store
+    def get_inspiration_store(self) -> Any:
+        """Lazily initialize derived SQLite inspiration pool & negative ledger via sidecar."""
+        return self._get_sidecar().get_inspiration_store()
 
     @staticmethod
     def _extract_inspiration_settlement_ids(
@@ -1726,35 +1573,6 @@ class TrueSpanV41Service:
         )
         return spans, compiled_sbs, noop_sids, raw_out, llm_calls
 
-    def _run_online_compiler(
-        self,
-        *,
-        messages: list[dict[str, Any]],
-        start_idx: int,
-        explicit_sk: dict[int, str],
-        doc_mode: str | None,
-        engine_profile: str,
-        eff_domain: str,
-    ) -> tuple[list[Span], list[CompiledSB], set[str], str, int]:
-        with self._state_lock:
-            self.runtime.compile_profile = engine_profile
-            self.runtime.domain = eff_domain
-            prep = self.runtime.prepare_micro_window(messages, doc_mode=doc_mode)
-            spans = list(prep["spans"])
-            if explicit_sk:
-                spans = [
-                    dc_replace(sp, source_kind=explicit_sk[sp.msg_idx - start_idx])
-                    if (sp.msg_idx - start_idx) in explicit_sk
-                    else sp
-                    for sp in spans
-                ]
-        return self._run_online_compiler_unlocked(
-            prep=prep,
-            spans=spans,
-            engine_profile=engine_profile,
-            eff_domain=eff_domain,
-        )
-
     def _record_fallback_reason(self, reason: str | None) -> None:
         if not reason:
             return
@@ -1779,10 +1597,6 @@ class TrueSpanV41Service:
                 round(zero_llm_hits / non_idem, 4) if non_idem > 0 else 0.0
             )
             return snap
-
-    def inline_proposal_telemetry(self) -> dict[str, Any]:
-        """Thread-safe structured ``telemetry.inline_proposal`` summary for ``GET /health``."""
-        return build_inline_proposal_telemetry(self.proposal_telemetry())
 
     def _build_turn_proposal_context_locked(
         self,
@@ -1869,39 +1683,12 @@ class TrueSpanV41Service:
 
         selected_insp: dict[str, str] | None = None
         if include_inspiration_piggyback:
-            insp_store = self.get_inspiration_store()
-            pending_recs = insp_store.list_materials(statuses=("PENDING",))
-            need_forest = any(bool(r.anchor_tree_ids) for r in pending_recs)
-            forest = None
-            matched_trees: list[str] = []
-            ro_for_insp = self.runtime.readout() if self.runtime.store.blocks else None
-            if need_forest and self.runtime.store.blocks and ro_for_insp is not None:
-                pre_vecs = {
-                    b.global_id: ro_for_insp.v_sbs[bi]
-                    for bi, b in enumerate(self.runtime.store.blocks)
-                    if bi < len(ro_for_insp.v_sbs)
-                }
-                forest = build_emergent_project_trees(
-                    self.runtime.store,
-                    self.encode_fn,
-                    precomputed_sb_vecs=pre_vecs,
-                )
-                for mid in matched_sb_ids:
-                    for tid in forest.sb_to_tree_ids.get(mid, ()):
-                        if tid not in matched_trees:
-                            matched_trees.append(tid)
-            mat, _ = select_preturn_inspiration_piggyback(
-                query.strip(),
-                inspiration_store=insp_store,
-                store=self.runtime.store,
-                readout=ro_for_insp,
-                project_forest=forest,
-                matched_tree_ids=matched_trees,
+            selected_insp = self._get_sidecar().select_inspiration_piggyback_locked(
+                query=query,
+                matched_sb_ids=matched_sb_ids,
                 query_sb_z_scores=query_sb_z_scores,
                 as_of=as_of,
             )
-            if mat is not None:
-                selected_insp = mat.to_dict()
 
         instruction = build_body_piggyback_instruction(
             engine_profile,
@@ -2152,32 +1939,9 @@ class TrueSpanV41Service:
                             )
                             insp_settlement: dict[str, Any] | None = None
                             if consumed_insp_ids or dismissed_insp_ids:
-                                insp_store = self.get_inspiration_store()
-                                dismissed_set = set(dismissed_insp_ids)
-                                settled_dismissed = [
-                                    settle_inspiration_feedback(
-                                        insp_store,
-                                        mid,
-                                        "DISMISSED",
-                                        reason="turn_proposal_dismissed",
-                                        store=self.runtime.store,
-                                    )
-                                    for mid in dismissed_insp_ids
-                                ]
-                                settled_consumed = [
-                                    settle_inspiration_feedback(
-                                        insp_store,
-                                        mid,
-                                        "CONSUMED",
-                                        reason="turn_proposal_consumed",
-                                    )
-                                    for mid in consumed_insp_ids
-                                    if mid not in dismissed_set
-                                ]
-                                insp_settlement = {
-                                    "consumed": settled_consumed,
-                                    "dismissed": settled_dismissed,
-                                }
+                                insp_settlement = self._get_sidecar().settle_turn_inspirations_locked(
+                                    consumed_insp_ids, dismissed_insp_ids
+                                )
                             skip_resp: dict[str, Any] = {
                                 "status": "duplicate_replayed",
                                 "idempotent_hit": True,
@@ -2403,35 +2167,9 @@ class TrueSpanV41Service:
                 )
                 insp_settlement: dict[str, Any] | None = None
                 if consumed_insp_ids or dismissed_insp_ids:
-                    insp_store = self.get_inspiration_store()
-                    dismissed_set = set(dismissed_insp_ids)
-                    settled_dismissed: list[dict[str, Any]] = []
-                    settled_consumed: list[dict[str, Any]] = []
-                    for mid in dismissed_insp_ids:
-                        settled_dismissed.append(
-                            settle_inspiration_feedback(
-                                insp_store,
-                                mid,
-                                "DISMISSED",
-                                reason="turn_proposal_dismissed",
-                                store=self.runtime.store,
-                            )
-                        )
-                    for mid in consumed_insp_ids:
-                        if mid in dismissed_set:
-                            continue
-                        settled_consumed.append(
-                            settle_inspiration_feedback(
-                                insp_store,
-                                mid,
-                                "CONSUMED",
-                                reason="turn_proposal_consumed",
-                            )
-                        )
-                    insp_settlement = {
-                        "consumed": settled_consumed,
-                        "dismissed": settled_dismissed,
-                    }
+                    insp_settlement = self._get_sidecar().settle_turn_inspirations_locked(
+                        consumed_insp_ids, dismissed_insp_ids
+                    )
 
                 resp: dict[str, Any] = {
                     "status": "committed",
@@ -2718,224 +2456,14 @@ class TrueSpanV41Service:
         max_chars: int = DEFAULT_MACRO_OVERVIEW_MAX_CHARS,
         include_evolved_history: bool = False,
     ) -> dict[str, Any] | None:
-        """Build a zero-LLM chronological ProjectTree + Stretch macro overview strictly within visible active SBs."""
-        store = self.runtime.store
-        ro = self.runtime.readout()
-        id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-
-        vis_bis = [
-            bi
-            for bi, b in enumerate(store.blocks)
-            if b.lifecycle == "active"
-            and not b.forgets
-            and bi < len(eff_sb_mask)
-            and eff_sb_mask[bi] > 0
-            and full_sb_vis[bi] > 0
-        ]
-        if not vis_bis:
-            return None
-        vis_ids = {store.blocks[bi].global_id for bi in vis_bis}
-
-        pre_vecs = {
-            store.blocks[bi].global_id: ro.v_sbs[bi]
-            for bi in vis_bis
-            if bi < len(ro.v_sbs)
-        }
-        effective_stretches: list[Any] = []
-        stored_links: list[Any] = []
-        try:
-            from mr_mem_aml.truespan.stretch import SQLiteStretchStore
-
-            live_built = build_stretches_from_store(store, as_of=as_of_raw)
-            if self.sqlite_path.exists():
-                s_repo = SQLiteStretchStore(self.sqlite_path)
-                stored_st = s_repo.load_stretches(as_of=as_of_raw)
-                stored_links = s_repo.load_stretch_links(as_of=as_of_raw)
-                by_members = {frozenset(s.member_sb_ids): s for s in stored_st if s.member_sb_ids}
-                effective_stretches = list(stored_st)
-                for lb in live_built:
-                    if lb.member_sb_ids and frozenset(lb.member_sb_ids) not in by_members:
-                        effective_stretches.append(lb)
-            else:
-                effective_stretches = list(live_built)
-        except Exception:
-            log.debug("stretch overlay load failed during macro overview", exc_info=True)
-            effective_stretches = []
-            stored_links = []
-
-        trees_out: list[dict[str, Any]] = []
-        try:
-            forest = build_emergent_project_trees(
-                store,
-                self.encode_fn,
-                precomputed_sb_vecs=pre_vecs,
-                stretches=effective_stretches or None,
-                stretch_links=stored_links or None,
-                as_of=as_of_raw,
-            )
-            for node in forest.trees[:12]:
-                node_vis = [gid for gid in node.active_sb_ids if gid in vis_ids]
-                if not node_vis:
-                    continue
-                trees_out.append(
-                    {
-                        "tree_id": node.tree_id,
-                        "label": node.root_signature or ", ".join(node.root_anchors[:4]),
-                        "sb_count": len(node_vis),
-                        "start_ts": node.start_ts,
-                        "end_ts": node.end_ts,
-                        "member_ids": node_vis[:12],
-                        "stretch_ids": list(node.stretch_ids),
-                        "bridge_link_ids": list(node.bridge_link_ids),
-                    }
-                )
-        except Exception:
-            log.debug("build_emergent_project_trees failed during macro overview", exc_info=True)
-            trees_out = []
-
-        stretches_out: list[dict[str, Any]] = []
-        try:
-            for st_rec in effective_stretches:
-                vis_members = [gid for gid in st_rec.member_sb_ids if gid in vis_ids]
-                if len(vis_members) < 2:
-                    continue
-                chain_texts = [
-                    store.block_by_id[gid].text
-                    for gid in vis_members
-                    if gid in store.block_by_id
-                ]
-                stretches_out.append(
-                    {
-                        "stretch_id": st_rec.stretch_id,
-                        "session_ids": list(st_rec.session_ids),
-                        "occurred_start": st_rec.occurred_start,
-                        "occurred_end": st_rec.occurred_end,
-                        "member_ids": vis_members,
-                        "summary": st_rec.stretch_summary or " -> ".join(chain_texts[:4]),
-                    }
-                )
-        except Exception:
-            log.debug("build_stretches_from_store failed during macro overview", exc_info=True)
-            stretches_out = []
-
-        # Chronological active SB milestone timeline (strictly respecting visibility)
-        def _sb_sort_key(bi: int) -> tuple[str, int]:
-            blk = store.blocks[bi]
-            return (str(blk.occurred_at_hint or blk.timestamp or ""), bi)
-
-        timeline_out: list[dict[str, Any]] = []
-        for bi in sorted(vis_bis, key=_sb_sort_key):
-            blk = store.blocks[bi]
-            active_updaters = [
-                uid
-                for uid in blk.updated_by
-                if uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0
-            ]
-            if active_updaters and not include_evolved_history:
-                continue
-            evolved_from: list[str] = []
-            if blk.updates:
-                queue_anc = list(blk.updates)
-                seen_anc: set[str] = {blk.global_id}
-                while queue_anc:
-                    anc_id = queue_anc.pop(0)
-                    if anc_id in seen_anc or anc_id not in id_to_bi:
-                        continue
-                    seen_anc.add(anc_id)
-                    abi = id_to_bi[anc_id]
-                    if abi < len(eff_sb_mask) and eff_sb_mask[abi] > 0:
-                        evolved_from.append(anc_id)
-                        queue_anc.extend(store.blocks[abi].updates)
-            ml_entry: dict[str, Any] = {
-                "global_id": blk.global_id,
-                "session_id": blk.session_id,
-                "timestamp": blk.occurred_at_hint or blk.timestamp,
-                "text": _format_bitemporal_text(blk.text, blk.timestamp, blk.occurred_at_hint),
-            }
-            if evolved_from:
-                ml_entry["evolved_from"] = evolved_from
-            if active_updaters:
-                ml_entry["superseded_by"] = active_updaters
-            timeline_out.append(ml_entry)
-
-        lines: list[str] = ["[Macro Memory Overview (Chronological Skeleton)]"]
-        used = len(lines[0])
-        # Reserve >=70% of max_chars for full chronological timeline coverage (earliest -> latest)
-        # so global summarization and event-ordering queries never truncate later sessions.
-        aux_budget = max(400, int(max_chars * 0.30))
-        if trees_out:
-            hdr = "Topic / Project Trees:"
-            lines.append(hdr)
-            used += len(hdr) + 1
-            for tr in trees_out[:8]:
-                ts_r = f" ({tr['start_ts']}..{tr['end_ts']})" if tr["start_ts"] or tr["end_ts"] else ""
-                row = f"- [{tr['tree_id']}]{ts_r} {tr['label']} ({tr['sb_count']} blocks)"
-                if used + len(row) + 1 > aux_budget:
-                    break
-                lines.append(row)
-                used += len(row) + 1
-
-        if stretches_out and used < aux_budget - 80:
-            hdr = "Evolution Stretches:"
-            lines.append(hdr)
-            used += len(hdr) + 1
-            for sr in stretches_out[:12]:
-                ts_r = f"[{sr['occurred_start']}..{sr['occurred_end']}] " if sr["occurred_start"] else ""
-                row = f"- {ts_r}{sr['summary']}"
-                if used + len(row) + 1 > aux_budget:
-                    break
-                lines.append(row)
-                used += len(row) + 1
-
-        if timeline_out and used < max_chars - 80:
-            hdr = "Chronological Timeline Milestones:"
-            lines.append(hdr)
-            used += len(hdr) + 1
-            rem_tl = max_chars - used
-            # Estimate total timeline length; if over budget, compress per-row text & stride evenly
-            # across the entire temporal span instead of dropping the tail.
-            raw_rows: list[str] = []
-            for ml in timeline_out:
-                ts_s = f"[{ml['timestamp']}] " if ml["timestamp"] else ""
-                sess_s = f"({ml['session_id']}) " if ml["session_id"] else ""
-                sup_s = (
-                    f"[{ml['global_id']}, superseded by {', '.join(ml['superseded_by'])}] "
-                    if ml.get("superseded_by")
-                    else ""
-                )
-                evo_s = (
-                    f" (evolved from {', '.join(ml['evolved_from'])})"
-                    if ml.get("evolved_from")
-                    else ""
-                )
-                raw_rows.append(f"- {ts_s}{sess_s}{sup_s}{ml['text']}{evo_s}")
-            total_tl_len = sum(len(r) + 1 for r in raw_rows)
-            if total_tl_len <= rem_tl:
-                for row in raw_rows:
-                    lines.append(row)
-                    used += len(row) + 1
-            else:
-                per_row_cap = max(64, (rem_tl // max(1, len(raw_rows))) - 2)
-                if per_row_cap < 64:
-                    step = max(1, len(raw_rows) // max(1, rem_tl // 68))
-                    chosen = raw_rows[::step]
-                    if chosen[-1] != raw_rows[-1]:
-                        chosen.append(raw_rows[-1])
-                else:
-                    chosen = raw_rows
-                for row in chosen:
-                    r_trim = row if len(row) <= per_row_cap else (row[: per_row_cap - 1].rstrip() + "…")
-                    if used + len(r_trim) + 1 > max_chars:
-                        break
-                    lines.append(r_trim)
-                    used += len(r_trim) + 1
-
-        return {
-            "trees": trees_out,
-            "stretches": stretches_out,
-            "timeline": timeline_out,
-            "rendered_text": "\n".join(lines),
-        }
+        return self._get_sidecar().build_macro_overview_locked(
+            eff_sb_mask=eff_sb_mask,
+            full_sb_vis=full_sb_vis,
+            as_of_raw=as_of_raw,
+            max_chars=max_chars,
+            include_evolved_history=include_evolved_history,
+            format_bitemporal_fn=_format_bitemporal_text,
+        )
 
     def search(
         self,
@@ -3037,7 +2565,7 @@ class TrueSpanV41Service:
         if not raw_inc_standing:
             standing_max_chars = 0
 
-        overview_mode = str(payload.get("overview_mode") or "auto").strip().lower()
+        overview_mode = str(payload.get("overview_mode") or "off").strip().lower()
         if overview_mode not in VALID_OVERVIEW_MODES:
             raise InvalidRequest(
                 f"Unsupported overview_mode {overview_mode!r}; expected one of {sorted(VALID_OVERVIEW_MODES)}"
@@ -3067,9 +2595,12 @@ class TrueSpanV41Service:
             preset_cfg["sup_deref_z"] = min(float(preset_cfg["sup_deref_z"]), 0.65)
 
         as_of_raw = payload.get("as_of")
+        occurred_before_raw = payload.get("occurred_before")
+        cutoff_raw = occurred_before_raw if occurred_before_raw is not None else as_of_raw
         as_of_ep: float | None = None
-        if as_of_raw is not None and str(as_of_raw).strip():
-            as_of_ep = _parse_iso_epoch(str(as_of_raw))
+        if cutoff_raw is not None and str(cutoff_raw).strip():
+            as_of_ep = _parse_iso_epoch(str(cutoff_raw))
+        include_stage_d = bool(payload.get("include_stage_d", False))
 
         include_proposal_ctx = (not is_abstract_only) and bool(
             payload.get("include_proposal_context") or payload.get("include_frontier")
@@ -3139,43 +2670,8 @@ class TrueSpanV41Service:
                 return empty_res
 
             ro = self.runtime.readout()
-            active_sb_mask: np.ndarray | None = None
-            visible_span_mask: np.ndarray | None = None
-            sb_full_visible_mask: np.ndarray | None = None
-
-            if as_of_ep is not None:
-                sp_vis = np.ones(len(store.spans), dtype=np.float32)
-                for idx, sp in enumerate(store.spans):
-                    ep = _parse_iso_epoch(sp.timestamp)
-                    if ep is not None and ep > as_of_ep + 1e-6:
-                        sp_vis[idx] = 0.0
-                visible_span_mask = sp_vis
-
-                sb_any = ro.active_sb_mask.copy()
-                sb_full = ro.active_sb_mask.copy()
-                for bi, b in enumerate(store.blocks):
-                    if b.lifecycle != "active":
-                        sb_any[bi] = 0.0
-                        sb_full[bi] = 0.0
-                        continue
-                    sp_eps = [
-                        ep
-                        for sid in b.spans
-                        if sid in store.span_by_id
-                        and (ep := _parse_iso_epoch(store.span_by_id[sid].timestamp)) is not None
-                    ]
-                    if not sp_eps:
-                        b_ep = _parse_iso_epoch(b.timestamp)
-                        if b_ep is not None and b_ep > as_of_ep + 1e-6:
-                            sb_any[bi] = 0.0
-                            sb_full[bi] = 0.0
-                    else:
-                        if min(sp_eps) > as_of_ep + 1e-6:
-                            sb_any[bi] = 0.0
-                        if max(sp_eps) > as_of_ep + 1e-6:
-                            sb_full[bi] = 0.0
-                active_sb_mask = sb_any
-                sb_full_visible_mask = sb_full
+            acl_sb_mask: np.ndarray | None = None
+            acl_sp_mask: np.ndarray | None = None
 
             scope_index: Mapping[str, Mapping[str, Any]] | None = None
             if req_scope is not None:
@@ -3189,40 +2685,62 @@ class TrueSpanV41Service:
                     rec_sc = (scope_index.get(sp.span_id) or {}).get("sc", "")
                     if not match_scope(rec_sc, (req_scope,)):
                         sc_sp_vis[idx] = 0.0
-                visible_span_mask = (
-                    sc_sp_vis if visible_span_mask is None else (visible_span_mask * sc_sp_vis)
-                )
+                acl_sp_vis = sc_sp_vis
+                acl_sp_mask = acl_sp_vis
 
                 sc_sb = ro.active_sb_mask.copy()
                 for bi, b in enumerate(store.blocks):
-                    if b.lifecycle != "active":
+                    if b.lifecycle != "active" or not b.spans:
                         sc_sb[bi] = 0.0
                         continue
-                    if not b.spans:
-                        sc_sb[bi] = 0.0
-                        continue
-                    matched_any = any(
+                    if not any(
                         match_scope((scope_index.get(sid) or {}).get("sc", ""), (req_scope,))
                         for sid in b.spans
-                    )
-                    if not matched_any:
+                    ):
                         sc_sb[bi] = 0.0
-                active_sb_mask = sc_sb if active_sb_mask is None else (active_sb_mask * sc_sb)
-                sb_full_visible_mask = (
-                    sc_sb if sb_full_visible_mask is None else (sb_full_visible_mask * sc_sb)
-                )
+                acl_sb_mask = sc_sb
 
-            eff_sb_mask = ro.active_sb_mask if active_sb_mask is None else active_sb_mask
-            eff_sp_mask = (
+            # Null-Z runs at known_at = now over the full active store (ONLY multi-tenant ACL masks enter Null-Z).
+            full_sb_mask = ro.active_sb_mask if acl_sb_mask is None else acl_sb_mask
+            full_sp_mask = (
                 ro.unsealed_span_mask
-                if visible_span_mask is None
-                else (ro.unsealed_span_mask * visible_span_mask)
+                if acl_sp_mask is None
+                else (ro.unsealed_span_mask * acl_sp_mask)
             )
-            eff_full_sb_vis = (
-                eff_sb_mask
-                if sb_full_visible_mask is None
-                else (eff_sb_mask * sb_full_visible_mask)
-            )
+            eff_sb_mask = full_sb_mask.copy()
+            eff_full_sb_vis = full_sb_mask.copy()
+            eff_sp_mask = full_sp_mask.copy()
+            if as_of_ep is not None:
+                for idx, sp in enumerate(store.spans):
+                    ep = _parse_iso_epoch(sp.timestamp)
+                    if ep is not None and ep > as_of_ep + 1e-6:
+                        eff_sp_mask[idx] = 0.0
+                for bi, b in enumerate(store.blocks):
+                    if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
+                        eff_sb_mask[bi] = 0.0
+                        eff_full_sb_vis[bi] = 0.0
+                        continue
+                    sp_eps = [
+                        ep
+                        for sid in b.spans
+                        if sid in store.span_by_id
+                        and (ep := _parse_iso_epoch(store.span_by_id[sid].timestamp)) is not None
+                    ]
+                    occ_ep = _parse_iso_epoch(b.occurred_at_hint) if b.occurred_at_hint else None
+                    if sp_eps:
+                        min_ep = min(occ_ep, min(sp_eps)) if occ_ep is not None else min(sp_eps)
+                        max_ep = min(occ_ep, max(sp_eps)) if occ_ep is not None else max(sp_eps)
+                        if min_ep > as_of_ep + 1e-6:
+                            eff_sb_mask[bi] = 0.0
+                        if max_ep > as_of_ep + 1e-6:
+                            eff_full_sb_vis[bi] = 0.0
+                    else:
+                        b_ep = occ_ep if occ_ep is not None else _parse_iso_epoch(b.timestamp)
+                        if b_ep is not None and b_ep > as_of_ep + 1e-6:
+                            eff_sb_mask[bi] = 0.0
+                            eff_full_sb_vis[bi] = 0.0
+
+            n_active_full = int(np.sum(full_sb_mask > 0))
             n_active_vis = int(np.sum(eff_sb_mask > 0))
 
             retrieval_mode = "standard"
@@ -3230,10 +2748,6 @@ class TrueSpanV41Service:
             macro_overview: dict[str, Any] | None = None
 
             if has_time_window:
-                # Episodic time-window replay: direct chronological readout of non-sealed spans
-                # within [time_from, min(time_to, as_of)], immune to Null-Z starvation.
-                # When include_noop=True, daily noop dialogue spans (is_sealed == 0) are included;
-                # is_sealed == 1 forgotten spans remain strictly physically sealed.
                 retrieval_mode = "time_window"
                 eff_to_ep: float | None = time_to_ep
                 if as_of_ep is not None:
@@ -3244,8 +2758,23 @@ class TrueSpanV41Service:
                         [0.0 if sp.span_id in store.sealed_span_ids else 1.0 for sp in store.spans],
                         dtype=np.float32,
                     )
-                    if visible_span_mask is not None:
-                        tw_sp_mask = tw_sp_mask * visible_span_mask
+                    if acl_sp_mask is not None:
+                        tw_sp_mask = tw_sp_mask * acl_sp_mask
+                    if as_of_ep is not None:
+                        tw_sp_mask = tw_sp_mask * (
+                            np.array(
+                                [
+                                    0.0
+                                    if (
+                                        (ep := _parse_iso_epoch(sp.timestamp)) is not None
+                                        and ep > as_of_ep + 1e-6
+                                    )
+                                    else 1.0
+                                    for sp in store.spans
+                                ],
+                                dtype=np.float32,
+                            )
+                        )
                 else:
                     tw_sp_mask = eff_sp_mask
 
@@ -3309,27 +2838,29 @@ class TrueSpanV41Service:
                     raw_fallback_z=preset_cfg["raw_fallback_z"],
                     dag_hop2_z=preset_cfg["dag_hop2_z"],
                     s3_struct_min_seeds=preset_cfg["s3_struct_min_seeds"],
-                    stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
+                    stage_d_siblings=(
+                        (self.runtime._cached_stage_d_siblings or None)
+                        if include_stage_d
+                        else None
+                    ),
                     stage_d_z=preset_cfg["stage_d_z"],
-                    active_sb_mask=active_sb_mask,
-                    visible_span_mask=visible_span_mask,
-                    sb_full_visible_mask=sb_full_visible_mask,
+                    active_sb_mask=acl_sb_mask,
+                    visible_span_mask=acl_sp_mask,
+                    sb_full_visible_mask=acl_sb_mask,
                 )
 
                 z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
-                conflict_notes = res.get("conflict_notes", {})
+                conflict_notes = dict(res.get("conflict_notes", {}))
                 raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
                 standing_woken_set = set(res.get("standing_woken_sb_indices", ()))
                 fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
                 visible_sb_indices = list(res["visible_note_sb_indices"])
                 selected_span_indices = list(res["span_indices"])
 
-                # Small-sample cold-start guard (< 24 active visible blocks where Median/MAD null saturates):
-                # Evaluate raw L2-normalized semantic cosine on active, non-sealed, as_of-visible blocks only.
                 if (
                     not visible_sb_indices
                     and not selected_span_indices
-                    and 0 < n_active_vis < 24
+                    and 0 < n_active_full < 24
                     and len(ro.v_sbs) == len(store.blocks)
                 ):
                     min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
@@ -3342,21 +2873,20 @@ class TrueSpanV41Service:
                     )
                     scored_small: list[tuple[float, int]] = []
                     for bi, b in enumerate(store.blocks):
-                        if eff_sb_mask[bi] <= 0 or b.lifecycle != "active":
+                        if full_sb_mask[bi] <= 0 or b.lifecycle != "active":
                             continue
-                        # Forward-fold superseded blocks if successor is visible
                         if b.updated_by and any(
                             succ in store.block_by_id
                             and store.block_by_id[succ].lifecycle == "active"
                             and (succ_idx := ro.sb_id_to_idx.get(succ)) is not None
-                            and eff_sb_mask[succ_idx] > 0
+                            and full_sb_mask[succ_idx] > 0
                             for succ in b.updated_by
                         ):
                             continue
                         best_c = float(sb_cos[bi])
                         for sid in b.spans:
                             si = ro.span_id_to_idx.get(sid)
-                            if si is not None and eff_sp_mask[si] > 0:
+                            if si is not None and full_sp_mask[si] > 0:
                                 best_c = max(best_c, float(sp_cos[si]))
                         if best_c >= min_cos:
                             scored_small.append((best_c, bi))
@@ -3366,23 +2896,22 @@ class TrueSpanV41Service:
                     for bi in visible_sb_indices:
                         for sid in store.blocks[bi].spans:
                             si = ro.span_id_to_idx.get(sid)
-                            if si is not None and eff_sp_mask[si] > 0 and si not in seen_sp:
+                            if si is not None and full_sp_mask[si] > 0 and si not in seen_sp:
                                 seen_sp.add(si)
                                 selected_span_indices.append(si)
                     selected_span_indices.sort()
 
-                # Small-corpus raw_fallback for unbound surviving spans (e.g. after contaminated SB retraction)
-                if not is_abstract_only and n_active_vis < 24 and len(ro.v_spans) == len(store.spans):
+                if not is_abstract_only and n_active_full < 24 and len(ro.v_spans) == len(store.spans):
                     all_active_bound = {
                         si
                         for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
-                        if eff_sb_mask[bi] > 0
+                        if full_sb_mask[bi] > 0
                         for si in sidxs
                     }
                     unbound_vis = [
                         si
                         for si in range(len(store.spans))
-                        if si not in all_active_bound and eff_sp_mask[si] > 0
+                        if si not in all_active_bound and full_sp_mask[si] > 0
                     ]
                     if unbound_vis:
                         min_cos = float(payload.get("small_corpus_min_cos") or 0.55)
@@ -3398,6 +2927,62 @@ class TrueSpanV41Service:
                                 raw_fb_set.add(si)
                                 sel_set.add(si)
                         selected_span_indices.sort()
+
+                # Post-Null-Z historical window projection (never alters Null-Z background statistics)
+                if as_of_ep is not None:
+                    projected_sbs: list[int] = []
+                    extra_sids: list[str] = []
+                    for bi in visible_sb_indices:
+                        if eff_sb_mask[bi] > 0 and eff_full_sb_vis[bi] > 0:
+                            if bi not in projected_sbs:
+                                projected_sbs.append(bi)
+                        else:
+                            q_anc = list(store.blocks[bi].updates)
+                            seen_anc = {store.blocks[bi].global_id}
+                            while q_anc:
+                                aid = q_anc.pop(0)
+                                if aid in seen_anc:
+                                    continue
+                                seen_anc.add(aid)
+                                abi = ro.sb_id_to_idx.get(aid)
+                                if abi is None:
+                                    continue
+                                if eff_sb_mask[abi] > 0 and eff_full_sb_vis[abi] > 0:
+                                    if abi not in projected_sbs:
+                                        projected_sbs.append(abi)
+                                        extra_sids.extend(store.blocks[abi].spans)
+                                else:
+                                    q_anc.extend(store.blocks[abi].updates)
+                    visible_sb_indices = projected_sbs
+                    standing_woken_set = {bi for bi in standing_woken_set if eff_sb_mask[bi] > 0}
+                    for sid in extra_sids:
+                        si_anc = ro.span_id_to_idx.get(sid)
+                        if (
+                            si_anc is not None
+                            and eff_sp_mask[si_anc] > 0
+                            and si_anc not in selected_span_indices
+                        ):
+                            selected_span_indices.append(si_anc)
+                    selected_span_indices = sorted(
+                        si for si in selected_span_indices if eff_sp_mask[si] > 0
+                    )
+                    raw_fb_set = {si for si in raw_fb_set if eff_sp_mask[si] > 0}
+                    vis_gid_allow = {
+                        store.blocks[bi].global_id
+                        for bi in range(len(store.blocks))
+                        if eff_sb_mask[bi] > 0 and eff_full_sb_vis[bi] > 0
+                    }
+                    conflict_notes = {
+                        bi: [p for p in peers if p in vis_gid_allow]
+                        for bi, peers in conflict_notes.items()
+                        if eff_sb_mask[bi] > 0
+                    }
+                    res = dict(res)
+                    res["conflict_pairs"] = [
+                        (a, b)
+                        for a, b in res.get("conflict_pairs", ())
+                        if a in vis_gid_allow and b in vis_gid_allow
+                    ]
 
             standing_blocks = self._collect_standing_blocks_locked(
                 eff_sb_mask=eff_sb_mask,
@@ -3418,20 +3003,15 @@ class TrueSpanV41Service:
                 if query.strip()
                 else []
             )
-            want_macro = (
-                overview_mode == "always"
-                or (
-                    overview_mode == "auto"
-                    and not has_time_window
-                    and bool(core_q_for_routing)
-                    and bool(_MACRO_OVERVIEW_QUERY_RE.search(core_q_for_routing))
-                )
-            )
-            if want_macro:
+            if overview_mode in ("always", "auto") and self._get_sidecar().should_build_macro_overview(
+                overview_mode=overview_mode,
+                has_time_window=has_time_window,
+                core_query=core_q_for_routing,
+            ):
                 macro_overview = self._build_macro_overview_locked(
                     eff_sb_mask=eff_sb_mask,
                     full_sb_vis=eff_full_sb_vis,
-                    as_of_raw=str(as_of_raw) if as_of_raw is not None else None,
+                    as_of_raw=str(cutoff_raw) if cutoff_raw is not None else None,
                     max_chars=overview_max_chars,
                     include_evolved_history=is_temporal_evolution,
                 )
@@ -3746,49 +3326,15 @@ class TrueSpanV41Service:
             self._invalidate_span_dedup_index_locked()
             return res
 
-    @staticmethod
-    def _enforce_inspiration_access(
-        payload: Mapping[str, Any],
-        *,
-        enforced_read_tier: str | None = None,
-    ) -> None:
-        if enforced_read_tier == "abstract_only" or bool(payload.get("disallow_raw_spans", False)):
-            raise ForbiddenRequest(
-                "forbidden: abstract_only / disallow_raw_spans cannot access inspirations"
-            )
-
     def reserve_inspiration(
         self,
         payload: Mapping[str, Any],
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/reserve: atomically lease 1 PENDING material for wake_id."""
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        wake_id = payload.get("wake_id")
-        if not isinstance(wake_id, str) or not wake_id.strip():
-            raise InvalidRequest("wake_id must be a nonempty string")
-        raw_ttl = payload.get("lease_ttl_minutes", 30)
-        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 1:
-            raise InvalidRequest("lease_ttl_minutes must be a positive integer")
-        now_val = payload.get("now")
-        as_of_raw = payload.get("as_of")
-        as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
-        with self._state_lock:
-            insp_store = self.get_inspiration_store()
-            mat = insp_store.reserve_next(
-                wake_id.strip(),
-                now=now_val,
-                lease_ttl_minutes=raw_ttl,
-                store=self.runtime.store,
-                as_of=as_of_str,
-            )
-            return {
-                "ok": True,
-                "material": mat.to_dict() if mat is not None else None,
-            }
+        return self._get_sidecar().reserve_inspiration(
+            payload, enforced_read_tier=enforced_read_tier
+        )
 
     def consume_inspiration(
         self,
@@ -3796,39 +3342,9 @@ class TrueSpanV41Service:
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/consume: atomically revalidate H1 support and consume RESERVED lease."""
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        wake_id = payload.get("wake_id")
-        if not isinstance(wake_id, str) or not wake_id.strip():
-            raise InvalidRequest("wake_id must be a nonempty string")
-        now_val = payload.get("now")
-        as_of_raw = payload.get("as_of")
-        as_of_str = str(as_of_raw).strip() if isinstance(as_of_raw, str) and as_of_raw.strip() else None
-        verify_only = bool(payload.get("verify_only", False))
-        with self._state_lock:
-            insp_store = self.get_inspiration_store()
-            detail = insp_store.consume_for_wake(
-                wake_id.strip(),
-                now=now_val,
-                store=self.runtime.store,
-                as_of=as_of_str,
-                verify_only=verify_only,
-                return_detail=True,
-            )
-            resp: dict[str, Any] = {
-                "ok": True,
-                "consumed": bool(detail["consumed"]),
-                "valid": bool(detail.get("valid", detail["consumed"])),
-                "invalidated_by_support": bool(detail["invalidated_by_support"]),
-                "material_id": detail["material_id"],
-                "status": detail["status"],
-                "reason": detail["reason"],
-            }
-            if detail.get("rejected_material_id"):
-                resp["rejected_material_id"] = detail["rejected_material_id"]
-            return resp
+        return self._get_sidecar().consume_inspiration(
+            payload, enforced_read_tier=enforced_read_tier
+        )
 
     def release_inspiration(
         self,
@@ -3836,20 +3352,9 @@ class TrueSpanV41Service:
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/release: return RESERVED lease back to PENDING."""
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        wake_id = payload.get("wake_id")
-        if not isinstance(wake_id, str) or not wake_id.strip():
-            raise InvalidRequest("wake_id must be a nonempty string")
-        with self._state_lock:
-            insp_store = self.get_inspiration_store()
-            mat_id = insp_store.release_for_wake(wake_id.strip())
-            return {
-                "ok": True,
-                "material_id": mat_id,
-            }
+        return self._get_sidecar().release_inspiration(
+            payload, enforced_read_tier=enforced_read_tier
+        )
 
     def dismiss_inspiration(
         self,
@@ -3857,36 +3362,9 @@ class TrueSpanV41Service:
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/inspirations/dismiss: dismiss PENDING/RESERVED/CONSUMED and record root sig."""
-        if not isinstance(payload, Mapping):
-            raise InvalidRequest("JSON object required")
-        self._enforce_inspiration_access(payload, enforced_read_tier=enforced_read_tier)
-        material_id = payload.get("material_id")
-        if not isinstance(material_id, str) or not material_id.strip():
-            raise InvalidRequest("material_id must be a nonempty string")
-        raw_reason = payload.get("reason")
-        reason = (
-            raw_reason.strip()
-            if isinstance(raw_reason, str) and raw_reason.strip()
-            else "user_dismissed"
+        return self._get_sidecar().dismiss_inspiration(
+            payload, enforced_read_tier=enforced_read_tier
         )
-        now_val = payload.get("now")
-        with self._state_lock:
-            insp_store = self.get_inspiration_store()
-            res = settle_inspiration_feedback(
-                insp_store,
-                material_id.strip(),
-                "DISMISSED",
-                reason=reason,
-                store=self.runtime.store,
-                now=now_val,
-            )
-            dismissed = bool(res.get("found") and res.get("dismissed"))
-            return {
-                "ok": True,
-                "dismissed": dismissed,
-                "pair_sig": str(res["pair_sig"]) if dismissed and res.get("pair_sig") else None,
-            }
 
     def _consolidate_phase1_unlocked(
         self,
@@ -3894,512 +3372,24 @@ class TrueSpanV41Service:
         as_of: str,
         auto_wire: bool = False,
     ) -> dict[str, Any]:
-        """Run deterministic Phase-1 Stage-D consolidation + WAL patch (caller holds `_sleep_lock`)."""
-        from collections import defaultdict
-
-        from mr_mem_aml.truespan.bitemporal_a4r import BitemporalA4RRuntime, BitemporalBlock
-        from mr_mem_aml.truespan.runtime_modes import _normalize_iso_timestamp
-
-        # Phase 1A: Brief read-only snapshot under _state_lock
-        with self._state_lock:
-            ro = self.runtime.readout() if self.runtime.store.blocks else None
-            store_snap = _snapshot_truespan_store(self.runtime.store)
-            last_cons_idx = int(self.runtime._last_consolidated_sb_idx)
-            cached_vec_by_text: dict[str, np.ndarray] = {}
-            if ro is not None and len(ro.v_sbs) == len(self.runtime.store.blocks):
-                for bi, b in enumerate(self.runtime.store.blocks):
-                    if b.text not in cached_vec_by_text:
-                        cached_vec_by_text[b.text] = ro.v_sbs[bi].copy()
-
-        # Phase 1B: Heavy BitemporalA4R trajectory computation outside _state_lock
-        b_blocks: list[BitemporalBlock] = []
-        off_diagonal_count = 0
-        for b in store_snap.blocks:
-            if b.lifecycle != "active":
-                continue
-            known_ts = _normalize_iso_timestamp(b.timestamp)
-            if b.occurred_at_hint:
-                occ_ts = _normalize_iso_timestamp(b.occurred_at_hint, fallback=known_ts)
-                if occ_ts != known_ts:
-                    off_diagonal_count += 1
-            else:
-                occ_ts = known_ts
-            b_blocks.append(
-                BitemporalBlock(
-                    block_id=b.global_id,
-                    text=b.text,
-                    domain="work",
-                    session_id=b.session_id,
-                    raw_span_ids=tuple(b.spans),
-                    occurred_start=occ_ts,
-                    occurred_end=occ_ts,
-                    known_at=known_ts,
-                    explicit_after=tuple(b.after),
-                    updates=tuple(b.updates),
-                    forgets=tuple(b.forgets),
-                    facets=tuple(b.facets),
-                    standing=b.standing,
-                )
-            )
-
-        mature_lines_ids: list[tuple[str, tuple[str, ...]]] = []
-        if len(b_blocks) >= 2:
-            def _cached_encode_matter(texts: list[str]) -> np.ndarray:
-                if not texts:
-                    return np.zeros((0, self.vector_dim), dtype=np.float32)
-                missing = [t for t in texts if t not in cached_vec_by_text]
-                if missing:
-                    enc = self.encode_fn(missing)
-                    for t, v in zip(missing, enc, strict=True):
-                        cached_vec_by_text[t] = v
-                return np.vstack([cached_vec_by_text[t] for t in texts]).astype(np.float32)
-
-            rt_a4r = BitemporalA4RRuntime(encode_matter_fn=_cached_encode_matter)
-            rt_a4r.add_blocks(b_blocks)
-            snap_a4r = rt_a4r.snapshot_at(as_of)
-            mature_lines_ids = [
-                (ln.line_id, tuple(ln.block_ids)) for ln in snap_a4r.mature_lines
-            ]
-
-        # Phase 1C: Brief commit under _state_lock (facets + Stage D siblings + WAL patch)
-        with self._state_lock:
-            store = self.runtime.store
-            facets_snapped = 0
-            mutated_sb_ids: list[str] = []
-            for b in store.blocks:
-                if b.lifecycle != "active" or not b.facets:
-                    continue
-                new_fcs: list[str] = []
-                changed_fc = False
-                for fc in b.facets:
-                    nf = self.runtime.normalize_facet_label(fc)
-                    if nf != fc:
-                        facets_snapped += 1
-                        changed_fc = True
-                    if nf and nf not in new_fcs:
-                        new_fcs.append(nf)
-                if changed_fc or new_fcs != b.facets:
-                    b.facets = new_fcs
-                    mutated_sb_ids.append(b.global_id)
-
-            id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
-            sibs: dict[int, set[int]] = defaultdict(set)
-            uncovered_drift_pairs: list[dict[str, Any]] = []
-            existing_edges = {
-                tuple(sorted((b.global_id, r)))
-                for b in store.blocks
-                for r in (b.after + b.updates + b.forgets + b.contradicts)
-            }
-            seen_pairs = set(existing_edges)
-            for line_id, block_ids in mature_lines_ids:
-                live_block_ids = [
-                    nid
-                    for nid in block_ids
-                    if nid in id_to_bi and store.blocks[id_to_bi[nid]].lifecycle == "active"
-                ]
-                bis = [id_to_bi[nid] for nid in live_block_ids]
-                for bi in bis:
-                    sibs[bi].update(bis)
-                    sibs[bi].discard(bi)
-                for idx_b in range(len(live_block_ids) - 1):
-                    u_id, v_id = live_block_ids[idx_b], live_block_ids[idx_b + 1]
-                    u_bi, v_bi = id_to_bi[u_id], id_to_bi[v_id]
-                    if max(u_bi, v_bi) < last_cons_idx:
-                        continue
-                    bu, bv = store.blocks[u_bi], store.blocks[v_bi]
-                    if bu.session_id == bv.session_id:
-                        continue
-                    key = tuple(sorted((u_id, v_id)))
-                    if key not in seen_pairs:
-                        seen_pairs.add(key)
-                        uncovered_drift_pairs.append(
-                            {
-                                "earlier_id": u_id,
-                                "earlier_session": bu.session_id,
-                                "earlier_text": bu.text,
-                                "later_id": v_id,
-                                "later_session": bv.session_id,
-                                "later_text": bv.text,
-                                "line_id": line_id,
-                            }
-                        )
-                        if (
-                            auto_wire
-                            and u_id not in bv.after
-                            and u_id not in bv.updates
-                        ):
-                            bv.after.append(u_id)
-                            if v_id not in bu.continued_by:
-                                bu.continued_by.append(v_id)
-                            if bv.global_id not in mutated_sb_ids:
-                                mutated_sb_ids.append(bv.global_id)
-
-            self.runtime._cached_stage_d_siblings = dict(sibs)
-            prev_idx = self.runtime._last_consolidated_sb_idx
-            self.runtime._last_consolidated_sb_idx = len(store.blocks)
-            if self.runtime._readout_cache is not None and mutated_sb_ids:
-                self.runtime._last_sync_telemetry = (
-                    self.runtime._readout_cache.sync_incremental()
-                )
-            consol = {
-                "consolidated_from_sb_idx": prev_idx,
-                "consolidated_to_sb_idx": self.runtime._last_consolidated_sb_idx,
-                "facets_snapped": facets_snapped,
-                "off_diagonal_bitemporal_blocks": off_diagonal_count,
-                "mature_lines": len(mature_lines_ids),
-                "uncovered_cross_session_drift_pairs": uncovered_drift_pairs,
-            }
-            self.repo.save_sleep_patch(
-                store,
-                window_id="W_SLEEP_CONSOLIDATE",
-                compile_profile=self.runtime.compile_profile or "companion",
-                mutated_sb_ids=mutated_sb_ids,
-                encode_fn=self.encode_fn,
-                stage_d_siblings=self.runtime._cached_stage_d_siblings or None,
-            )
-            self.repo.save_runtime_state(
-                self.runtime,
-                sync_store=False,
-                touched_sessions=(),
-            )
-            integrity = self.repo.verify_integrity()
-            healthy = all(v == 0 for v in integrity.values())
-            return {
-                "status": "ok" if healthy else "degraded",
-                "healthy": healthy,
-                "engine_mode": "truespan_v41",
-                "schema_version": SCHEMA_VERSION,
-                "sqlite_path": str(self.sqlite_path),
-                "integrity": integrity,
-                "consolidation": consol,
-                "store_stats": {
-                    "spans": len(store.spans),
-                    "blocks": len(store.blocks),
-                    "active_blocks": sum(1 for b in store.blocks if b.lifecycle == "active"),
-                    "sealed_spans": len(store.sealed_span_ids),
-                    "noop_spans": len(store.noop_span_ids),
-                },
-            }
+        return self._get_sidecar().consolidate_phase1_unlocked(
+            as_of=as_of,
+            auto_wire=auto_wire,
+            snapshot_store_fn=_snapshot_truespan_store,
+        )
 
     def sleep(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """POST /v1/memory/sleep & MCP memory_sleep: unlocked slow-path consolidation + optimistic revalidated WAL commit."""
-        req = payload if isinstance(payload, Mapping) else {}
-        explicit_as_of = req.get("as_of")
-        as_of = str(explicit_as_of or "2099-12-31T23:59:59Z").strip()
-        auto_wire = bool(req.get("auto_wire_high_conf_after", False))
-        discover_insp = bool(req.get("discover_inspirations", False))
-        insp_mode_raw = str(req.get("inspiration_mode") or "dream").strip().lower()
-        if discover_insp and insp_mode_raw not in ("daydream", "dream"):
-            raise InvalidRequest(
-                f"Unsupported inspiration_mode {insp_mode_raw!r}; expected 'daydream' or 'dream'"
-            )
-
-        # Serialize overlapping sleep() jobs via _sleep_lock without blocking search() or add().
-        with self._sleep_lock:
-            from mr_mem_aml.truespan.defer_compile import drain_deferred_compile as _drain_deferred
-
-            deferred_report = _drain_deferred(
-                self,
-                timeout=30.0,
-                allow_deterministic_fallback=True,
-            )
-            body = self._consolidate_phase1_unlocked(as_of=as_of, auto_wire=auto_wire)
-            body["deferred_compile"] = deferred_report
-
-            # Phase 2: Unlocked inspiration discovery + optimistic live H1 commit
-            if discover_insp:
-                body["inspiration_report"] = self._run_incremental_inspiration_discovery_unlocked(
-                    mode=insp_mode_raw,
-                    as_of=(
-                        str(explicit_as_of).strip()
-                        if isinstance(explicit_as_of, str) and explicit_as_of.strip()
-                        else None
-                    ),
-                    now=req.get("now"),
-                )
-            return body
+        return self._get_sidecar().sleep(
+            payload,
+            snapshot_store_fn=_snapshot_truespan_store,
+            parse_iso_epoch_fn=_parse_iso_epoch,
+        )
 
     def sleep_prepare(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """POST /v1/memory/sleep/prepare: agent-driven pull packet for sleep curation (0 LLM)."""
-        from mr_mem_aml.truespan.sleep_protocol import sleep_prepare as _sleep_prepare
-
-        return _sleep_prepare(self, payload)
+        return self._get_sidecar().sleep_prepare(payload)
 
     def sleep_commit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """POST /v1/memory/sleep/commit: validate & commit agent-curated sleep decisions."""
-        from mr_mem_aml.truespan.sleep_protocol import sleep_commit as _sleep_commit
-
-        return _sleep_commit(self, payload)
-
-    def _run_incremental_inspiration_discovery_unlocked(
-        self,
-        *,
-        mode: str,
-        as_of: str | None = None,
-        now: Any = None,
-    ) -> dict[str, Any]:
-        """Watermark-gated sleep inspiration discovery with unlocked LLM I/O and optimistic H1 commit."""
-        eff_now = now if now is not None else datetime.now(UTC)
-        as_of_ep = _parse_iso_epoch(as_of)
-
-        # Step 1: Brief read-only snapshot under _state_lock
-        with self._state_lock:
-            store_live = self.runtime.store
-            insp_store = self.get_inspiration_store()
-            active_sb_ids_snap = sorted(
-                b.global_id for b in store_live.blocks if b.lifecycle == "active"
-            )
-            prev_watermark = insp_store.get_discovery_watermark_sb_ids()
-            new_active_sbs = [gid for gid in active_sb_ids_snap if gid not in prev_watermark]
-            prev_stretch_wm = insp_store.get_stretch_consolidation_watermark_sb_ids()
-            need_stretch_consolidation = (
-                self.sleep_llm_fn is not None
-                and len(active_sb_ids_snap) >= 2
-                and any(gid not in prev_stretch_wm for gid in active_sb_ids_snap)
-            )
-            if not new_active_sbs and not need_stretch_consolidation:
-                revalidate_pending_inspirations(
-                    insp_store,
-                    store_live,
-                    now=eff_now,
-                    as_of=as_of,
-                )
-                pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
-                return {
-                    "mode": mode,
-                    "new_active_sbs": 0,
-                    "discovered_materials": 0,
-                    "pending_materials": pending_count,
-                    "stale_support_dropped": 0,
-                    "stale_stretches_dropped": 0,
-                    "stretch_links_created": 0,
-                    "stretch_pairs_rejected": 0,
-                    "stretch_pairs_sent_to_llm": 0,
-                    "stretch_llm_calls": 0,
-                    "skipped_no_llm": 0,
-                    "sleep_llm_configured": self.sleep_llm_fn is not None,
-                    "sleep_llm_model": self.sleep_llm_model,
-                }
-            store_snap = _snapshot_truespan_store(store_live)
-            pre_vecs: dict[str, np.ndarray] = {}
-            if store_live.blocks:
-                ro = self.runtime.readout()
-                pre_vecs = {
-                    b.global_id: ro.v_sbs[bi].copy()
-                    for bi, b in enumerate(store_live.blocks)
-                    if bi < len(ro.v_sbs)
-                }
-
-        # Step 2: Stretch extraction, link consolidation, ProjectTree discovery, and LLM calls unlocked
-        from mr_mem_aml.truespan.stretch import (
-            SQLiteStretchStore,
-            build_stretches_from_store,
-            consolidate_sleep_stretches,
-            extract_stretch_cards,
-            is_deterministic_fallback_card,
-        )
-
-        stretch_repo = SQLiteStretchStore(self.sqlite_path)
-        stored_stretches = stretch_repo.load_stretches()
-        stored_links = stretch_repo.load_stretch_links()
-        stored_rejected_shas = stretch_repo.load_rejected_pair_shas()
-        live_stored = [
-            st
-            for st in stored_stretches
-            if st.member_sb_ids
-            and all(
-                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
-                for mid in st.member_sb_ids
-            )
-        ]
-        covered_shas = {st.stretch_sha256 for st in stored_stretches}
-        covered_member_sets = {frozenset(st.member_sb_ids) for st in stored_stretches}
-
-        built = [
-            st
-            for st in build_stretches_from_store(store_snap, as_of=as_of)
-            if st.member_sb_ids
-            and all(
-                _is_sb_live_canonical(mid, store_snap, as_of_ep=as_of_ep)[0]
-                for mid in st.member_sb_ids
-            )
-        ]
-        fresh = [
-            st
-            for st in built
-            if st.stretch_sha256 not in covered_shas
-            and frozenset(st.member_sb_ids) not in covered_member_sets
-        ]
-        if fresh:
-            from mr_mem_aml.truespan.sleep_protocol import _allocate_noncolliding_stretch_ids
-
-            _allocate_noncolliding_stretch_ids(fresh, stored_stretches)
-            if self.sleep_llm_fn is not None:
-                try:
-                    extract_stretch_cards(store_snap, fresh, llm_fn=self.sleep_llm_fn)
-                except Exception as exc:  # noqa: BLE001 — fail-soft to deterministic cards
-                    log.warning(
-                        "sleep extract_stretch_cards LLM failed; falling back to deterministic: %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
-                    extract_stretch_cards(store_snap, fresh, llm_fn=None)
-            else:
-                extract_stretch_cards(store_snap, fresh, llm_fn=None)
-        upgraded_fallback: list[Any] = []
-        if self.sleep_llm_fn is not None:
-            fb_candidates = [
-                st for st in live_stored if st.is_closed and is_deterministic_fallback_card(st)
-            ][:36]
-            if fb_candidates:
-                try:
-                    extract_stretch_cards(store_snap, fb_candidates, llm_fn=self.sleep_llm_fn)
-                    upgraded_fallback = [
-                        st for st in fb_candidates if not is_deterministic_fallback_card(st)
-                    ]
-                except Exception as exc:  # noqa: BLE001 — fail-soft on legacy card upgrade
-                    log.warning(
-                        "sleep fallback-card re-extraction failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
-        effective_stretches = [*live_stored, *fresh] if fresh else live_stored
-
-        new_stretch_links = []
-        new_rejected_pairs = []
-        stretch_sent_to_llm = 0
-        stretch_llm_calls = 0
-        stretch_consol_ok = False
-        effective_links = list(stored_links)
-        if self.sleep_llm_fn is not None:
-            if len(effective_stretches) >= 2:
-                try:
-                    consol_res = consolidate_sleep_stretches(
-                        store_snap,
-                        effective_stretches,
-                        self.encode_fn,
-                        llm_fn=self.sleep_llm_fn,
-                        stretch_repo=None,
-                        existing_links=stored_links,
-                        rejected_pair_shas=stored_rejected_shas,
-                    )
-                    new_stretch_links = list(consol_res["new_links"])
-                    new_rejected_pairs = list(consol_res["new_rejected"])
-                    effective_links = list(consol_res["all_links"])
-                    stretch_sent_to_llm = int(consol_res["sent_to_llm_pairs"])
-                    stretch_llm_calls = int(consol_res["llm_calls"])
-                    stretch_consol_ok = True
-                except Exception as exc:  # noqa: BLE001 — fail-soft on sleep stretch consolidation
-                    log.warning(
-                        "sleep consolidate_sleep_stretches failed (fail-soft): %s",
-                        sanitize_log_text(str(exc), limit=200),
-                    )
-            else:
-                stretch_consol_ok = True
-
-        project_forest = None
-        if store_snap.blocks:
-            project_forest = build_emergent_project_trees(
-                store_snap,
-                self.encode_fn,
-                precomputed_sb_vecs=pre_vecs,
-                stretches=effective_stretches,
-                stretch_links=effective_links,
-                as_of=as_of,
-            )
-
-        disc = discover_sleep_inspirations(
-            store_snap,
-            effective_stretches,
-            inspiration_store=insp_store,
-            stretch_links=effective_links,
-            stretch_repo=stretch_repo,
-            project_forest=project_forest,
-            encode_fn=self.encode_fn,
-            llm_fn=self.sleep_llm_fn,
-            mode=mode.upper(),
-            as_of=as_of,
-            now=eff_now,
-            revalidation_lock=self._state_lock,
-            live_store_fn=lambda: self.runtime.store,
-            skip_initial_revalidation=True,
-        )
-
-        # Step 3: Optimistic H1 revalidation for fresh stretches + stretch links + pending sweep + watermarks
-        stale_stretches_dropped = 0
-        validated_new_links = []
-        validated_new_rejected = []
-        with self._state_lock:
-            live_store_now = self.runtime.store
-            live_valid_stretch_ids: set[str] = set()
-            live_valid_stretch_shas: set[str] = set()
-            for st in live_stored:
-                if st.member_sb_ids and all(
-                    _is_sb_live_canonical(mid, live_store_now, as_of_ep=as_of_ep)[0]
-                    for mid in st.member_sb_ids
-                ):
-                    live_valid_stretch_ids.add(st.stretch_id)
-                    live_valid_stretch_shas.add(st.stretch_sha256)
-            to_persist_stretches = [*fresh, *upgraded_fallback]
-            if to_persist_stretches:
-                validated_fresh = []
-                for st in to_persist_stretches:
-                    if st.member_sb_ids and all(
-                        _is_sb_live_canonical(mid, live_store_now, as_of_ep=as_of_ep)[0]
-                        for mid in st.member_sb_ids
-                    ):
-                        validated_fresh.append(st)
-                        live_valid_stretch_ids.add(st.stretch_id)
-                        live_valid_stretch_shas.add(st.stretch_sha256)
-                    else:
-                        stale_stretches_dropped += 1
-                if validated_fresh:
-                    stretch_repo.upsert_stretches(validated_fresh)
-            validated_new_links = [
-                lk
-                for lk in new_stretch_links
-                if lk.stretch_a_id in live_valid_stretch_ids
-                and lk.stretch_b_id in live_valid_stretch_ids
-            ]
-            if validated_new_links:
-                stretch_repo.upsert_stretch_links(validated_new_links)
-            validated_new_rejected = [
-                rp
-                for rp in new_rejected_pairs
-                if rp.stretch_a_sha256 in live_valid_stretch_shas
-                and rp.stretch_b_sha256 in live_valid_stretch_shas
-            ]
-            if validated_new_rejected:
-                stretch_repo.record_rejected_pairs(validated_new_rejected)
-            revalidate_pending_inspirations(
-                insp_store,
-                live_store_now,
-                now=eff_now,
-                as_of=as_of,
-            )
-            if self.sleep_llm_fn is not None:
-                insp_store.set_discovery_watermark_sb_ids(active_sb_ids_snap, now=eff_now)
-                if stretch_consol_ok:
-                    insp_store.set_stretch_consolidation_watermark_sb_ids(
-                        active_sb_ids_snap, now=eff_now
-                    )
-            pending_count = len(insp_store.list_materials(statuses=("PENDING",)))
-
-        funnel = disc.get("funnel") or {}
-        return {
-            "mode": mode,
-            "new_active_sbs": len(new_active_sbs),
-            "discovered_materials": len(disc["materials"]),
-            "pending_materials": pending_count,
-            "stale_support_dropped": int(funnel.get("stale_support_dropped", 0)),
-            "stale_stretches_dropped": stale_stretches_dropped,
-            "stretch_links_created": len(validated_new_links),
-            "stretch_links_total": len(stored_links) + len(validated_new_links),
-            "stretch_pairs_rejected": len(validated_new_rejected),
-            "stretch_pairs_sent_to_llm": stretch_sent_to_llm,
-            "stretch_llm_calls": stretch_llm_calls,
-            "skipped_no_llm": int(funnel.get("skipped_no_llm", 0)),
-            "sleep_llm_configured": self.sleep_llm_fn is not None,
-            "sleep_llm_model": self.sleep_llm_model,
-        }
+        return self._get_sidecar().sleep_commit(payload)
 
     def health(self) -> dict[str, Any]:
         with self._state_lock:
@@ -4495,383 +3485,9 @@ class TrueSpanV41Service:
         *,
         enforced_read_tier: str | None = None,
     ) -> dict[str, Any]:
-        """POST /v1/memory/export_timeline: zero-LLM, non-truncated read-only export of exact SBs,
-        raw spans, Stretch cognitive arcs (4-slot cards), StretchLinks, and fused ProjectTrees."""
-        if not isinstance(payload, Mapping):
-            raise ValueError("JSON object required")
-        user_id = str(payload.get("user_id") or "default").strip() or "default"
-        raw_sb_ids = payload.get("sb_ids")
-        if raw_sb_ids is not None and not isinstance(raw_sb_ids, (list, tuple)):
-            raise ValueError("sb_ids must be a list of SB identifiers")
-        req_sb_ids: list[str] = []
-        seen_req: set[str] = set()
-        for raw_gid in (raw_sb_ids or ()):
-            gid = str(raw_gid or "").strip().upper()
-            if gid and gid not in seen_req:
-                seen_req.add(gid)
-                req_sb_ids.append(gid)
-
-        tree_id_filter = str(payload.get("tree_id") or "").strip() or None
-        start_ts_raw = str(payload.get("start_ts") or "").strip() or None
-        end_ts_raw = str(payload.get("end_ts") or "").strip() or None
-        as_of_raw = str(payload.get("as_of") or "").strip() or None
-        include_spans = bool(payload.get("include_spans", True))
-        if enforced_read_tier == "abstract_only":
-            include_spans = False
-        include_stretches = bool(payload.get("include_stretches", True))
-        include_project_tree = bool(payload.get("include_project_tree", True))
-        try:
-            expand_hops = max(0, min(2, int(payload.get("expand_hops", 1))))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("expand_hops must be an integer 0..2") from exc
-        try:
-            max_blocks = max(1, min(2000, int(payload.get("max_blocks", 500))))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("max_blocks must be an integer 1..2000") from exc
-
-        from mr_mem_aml.redaction import scrub_egress_text
-        from mr_mem_aml.truespan.bitemporal_a4r import parse_iso_utc
-        from mr_mem_aml.truespan.stretch import SQLiteStretchStore, build_stretches_from_store
-
-        as_of_ep = parse_iso_utc(as_of_raw).timestamp() if (as_of_raw and parse_iso_utc(as_of_raw)) else None
-        start_ep = parse_iso_utc(start_ts_raw).timestamp() if (start_ts_raw and parse_iso_utc(start_ts_raw)) else None
-        end_ep = parse_iso_utc(end_ts_raw).timestamp() if (end_ts_raw and parse_iso_utc(end_ts_raw)) else None
-
-        def _sb_num(gid: str) -> int:
-            return int(gid[1:]) if len(gid) >= 2 and gid[0] in ("N", "n") and gid[1:].isdigit() else 10**9
-
-        def _ts_le_as_of(ts: str | None) -> bool:
-            if as_of_ep is None or not ts:
-                return True
-            dt = parse_iso_utc(ts)
-            return dt is None or dt.timestamp() <= as_of_ep + 1e-6
-
-        with self._state_lock:
-            store = self.runtime.store
-            vis_by_id: dict[str, Any] = {}
-            for blk in store.blocks:
-                if (
-                    blk.lifecycle != "active"
-                    or blk.forgets
-                    or _FORGET_DIRECTIVE_GUARD_RE.search(blk.text or "")
-                ):
-                    continue
-                if as_of_ep is not None:
-                    if blk.timestamp:
-                        if not _ts_le_as_of(blk.timestamp):
-                            continue
-                    else:
-                        if any(
-                            store.span_by_id[s].timestamp
-                            and not _ts_le_as_of(store.span_by_id[s].timestamp)
-                            for s in blk.spans
-                            if s in store.span_by_id
-                        ):
-                            continue
-                vis_by_id[blk.global_id] = blk
-
-            pre_vecs: dict[str, np.ndarray] = {}
-            if vis_by_id and (include_project_tree or tree_id_filter):
-                ro = self.runtime.readout()
-                for bi, blk in enumerate(store.blocks):
-                    if blk.global_id in vis_by_id and bi < len(ro.v_sbs):
-                        pre_vecs[blk.global_id] = ro.v_sbs[bi]
-
-            effective_stretches: list[Any] = []
-            visible_links: list[Any] = []
-            if vis_by_id and (include_stretches or include_project_tree or tree_id_filter or expand_hops > 0):
-                live_built = build_stretches_from_store(store, as_of=as_of_raw)
-                if self.sqlite_path.exists():
-                    s_repo = SQLiteStretchStore(self.sqlite_path)
-                    stored_st = s_repo.load_stretches(as_of=as_of_raw)
-                    visible_links = [
-                        lk
-                        for lk in s_repo.load_stretch_links(as_of=as_of_raw)
-                        if _ts_le_as_of(lk.derived_known_at)
-                    ]
-                    valid_stored = [
-                        st
-                        for st in stored_st
-                        if st.member_sb_ids
-                        and _ts_le_as_of(st.known_at)
-                        and any(mid in vis_by_id for mid in st.member_sb_ids)
-                    ]
-                    by_members = {frozenset(s.member_sb_ids): s for s in valid_stored}
-                    effective_stretches = list(valid_stored)
-                    for lb in live_built:
-                        if (
-                            lb.member_sb_ids
-                            and _ts_le_as_of(lb.known_at)
-                            and frozenset(lb.member_sb_ids) not in by_members
-                        ):
-                            effective_stretches.append(lb)
-                else:
-                    effective_stretches = [
-                        lb
-                        for lb in live_built
-                        if lb.member_sb_ids and _ts_le_as_of(lb.known_at)
-                    ]
-
-            forest = None
-            if vis_by_id and (include_project_tree or tree_id_filter):
-                forest = build_emergent_project_trees(
-                    store,
-                    self.encode_fn,
-                    precomputed_sb_vecs=pre_vecs,
-                    stretches=effective_stretches or None,
-                    stretch_links=visible_links or None,
-                    as_of=as_of_raw,
-                )
-
-            seed_ids: set[str] = set()
-            has_explicit_seed = bool(req_sb_ids or tree_id_filter)
-            for gid in req_sb_ids:
-                if gid in vis_by_id:
-                    seed_ids.add(gid)
-
-            if tree_id_filter and forest is not None:
-                def _find_node(nodes):
-                    for n in nodes:
-                        if n.tree_id == tree_id_filter:
-                            return n
-                        hit = _find_node(n.children)
-                        if hit is not None:
-                            return hit
-                    return None
-
-                matched_node = _find_node(forest.trees)
-                if matched_node is not None:
-                    for gid in matched_node.active_sb_ids:
-                        if gid in vis_by_id:
-                            seed_ids.add(gid)
-
-            if has_explicit_seed:
-                selected_ids = set(seed_ids)
-                stretch_by_id = {st.stretch_id: st for st in effective_stretches}
-                sb_to_stretches: dict[str, list[Any]] = {}
-                for st in effective_stretches:
-                    for mid in st.member_sb_ids:
-                        sb_to_stretches.setdefault(mid, []).append(st)
-
-                frontier = set(selected_ids)
-                for _ in range(expand_hops):
-                    nxt: set[str] = set()
-                    for gid in frontier:
-                        blk = vis_by_id.get(gid)
-                        if blk is None:
-                            continue
-                        for nb in (
-                            *blk.after,
-                            *blk.continued_by,
-                            *blk.updates,
-                            *blk.updated_by,
-                            *blk.contradicts,
-                            *blk.contradicted_by,
-                        ):
-                            if nb in vis_by_id and nb not in selected_ids:
-                                nxt.add(nb)
-                        for st in sb_to_stretches.get(gid, ()):
-                            for mid in (*st.member_sb_ids, *st.revises_sb_ids):
-                                if mid in vis_by_id and mid not in selected_ids:
-                                    nxt.add(mid)
-                    selected_ids.update(nxt)
-                    frontier = nxt
-
-                if expand_hops >= 1 and visible_links and stretch_by_id:
-                    touched_st_ids = {
-                        st.stretch_id
-                        for gid in selected_ids
-                        for st in sb_to_stretches.get(gid, ())
-                    }
-                    for lk in visible_links:
-                        if lk.link_kind != "CROSS_SESSION_BRIDGE":
-                            continue
-                        other_id = None
-                        if lk.stretch_a_id in touched_st_ids and lk.stretch_b_id not in touched_st_ids:
-                            other_id = lk.stretch_b_id
-                        elif lk.stretch_b_id in touched_st_ids and lk.stretch_a_id not in touched_st_ids:
-                            other_id = lk.stretch_a_id
-                        if other_id and other_id in stretch_by_id:
-                            for mid in stretch_by_id[other_id].member_sb_ids:
-                                if mid in vis_by_id:
-                                    selected_ids.add(mid)
-            else:
-                selected_ids = set(vis_by_id.keys())
-
-            # Optional occurred_at window filter
-            if start_ep is not None or end_ep is not None:
-                windowed: set[str] = set()
-                for gid in selected_ids:
-                    blk = vis_by_id[gid]
-                    occ_str = blk.occurred_at_hint or blk.timestamp
-                    dt = parse_iso_utc(occ_str) if occ_str else None
-                    if dt is None:
-                        windowed.add(gid)
-                        continue
-                    ep = dt.timestamp()
-                    if start_ep is not None and ep < start_ep:
-                        continue
-                    if end_ep is not None and ep > end_ep:
-                        continue
-                    windowed.add(gid)
-                selected_ids = windowed
-
-            ordered_gids = sorted(
-                selected_ids,
-                key=lambda g: (
-                    str(vis_by_id[g].occurred_at_hint or vis_by_id[g].timestamp or ""),
-                    _sb_num(g),
-                ),
-            )[:max_blocks]
-            ordered_set = set(ordered_gids)
-
-            redact_span_text = build_colocated_span_redactor(store) if include_spans else None
-            sealed_sids = store.sealed_span_ids
-            spans_by_out_id: dict[str, dict[str, Any]] = {}
-            spans_out: list[dict[str, Any]] = []
-            if include_spans and redact_span_text is not None:
-                seen_span_ids: set[str] = set()
-                for gid in ordered_gids:
-                    blk = vis_by_id[gid]
-                    for sid in blk.spans:
-                        if sid in seen_span_ids or sid in sealed_sids or sid not in store.span_by_id:
-                            continue
-                        seen_span_ids.add(sid)
-                        sp = store.span_by_id[sid]
-                        if as_of_ep is not None and sp.timestamp and not _ts_le_as_of(sp.timestamp):
-                            continue
-                        redacted_txt = (redact_span_text(sp) or "").strip()
-                        if not redacted_txt or _FORGET_DIRECTIVE_GUARD_RE.search(redacted_txt):
-                            continue
-                        clean_txt = scrub_egress_text(
-                            redacted_txt,
-                            trust_zone="cloud",
-                            redact_credentials=True,
-                            redact_pii=False,
-                        )
-                        sp_entry = {
-                            "span_id": sp.span_id,
-                            "msg_id": sp.msg_id,
-                            "session_id": sp.session_id,
-                            "role": sp.role,
-                            "speaker": sp.speaker,
-                            "timestamp": sp.timestamp,
-                            "source_kind": sp.source_kind,
-                            "full_text": clean_txt,
-                        }
-                        spans_by_out_id[sid] = sp_entry
-                        spans_out.append(sp_entry)
-
-            blocks_out: list[dict[str, Any]] = []
-            for gid in ordered_gids:
-                blk = vis_by_id[gid]
-                visible_blk_spans = (
-                    [sid for sid in blk.spans if sid in spans_by_out_id]
-                    if include_spans
-                    else [sid for sid in blk.spans if sid not in sealed_sids]
-                )
-                blocks_out.append(
-                    {
-                        "global_id": blk.global_id,
-                        "session_id": blk.session_id,
-                        "text": blk.text,
-                        "timestamp": blk.timestamp,
-                        "occurred_at_hint": blk.occurred_at_hint,
-                        "standing": bool(blk.standing),
-                        "facets": list(blk.facets),
-                        "spans": visible_blk_spans,
-                        "after": [x for x in blk.after if x in vis_by_id],
-                        "updates": [x for x in blk.updates if x in vis_by_id],
-                        "updated_by": [x for x in blk.updated_by if x in vis_by_id],
-                        "contradicts": [x for x in blk.contradicts if x in vis_by_id],
-                        "contradicted_by": [x for x in blk.contradicted_by if x in vis_by_id],
-                        "is_seed": gid in seed_ids,
-                    }
-                )
-
-            stretches_out: list[dict[str, Any]] = []
-            selected_stretch_ids: set[str] = set()
-            if include_stretches:
-                rel_stretches = [
-                    st
-                    for st in effective_stretches
-                    if any(mid in ordered_set for mid in st.member_sb_ids)
-                ]
-                rel_stretches.sort(
-                    key=lambda s: (s.occurred_start or "", s.occurred_end or "", s.stretch_id)
-                )
-                for st in rel_stretches:
-                    selected_stretch_ids.add(st.stretch_id)
-                    stretches_out.append(
-                        {
-                            "stretch_id": st.stretch_id,
-                            "head_sb_id": st.head_sb_id,
-                            "tail_sb_id": st.tail_sb_id,
-                            "member_sb_ids": [m for m in st.member_sb_ids if m in vis_by_id],
-                            "revises_sb_ids": [m for m in st.revises_sb_ids if m in vis_by_id],
-                            "session_ids": list(st.session_ids),
-                            "is_closed": bool(st.is_closed),
-                            "is_process_bearing": bool(st.is_process_bearing),
-                            "stretch_summary": st.stretch_summary,
-                            "arc_type": st.arc_type,
-                            "operator_tags": list(st.operator_tags),
-                            "slot_expectation": st.slot_expectation,
-                            "slot_rupture": st.slot_rupture,
-                            "slot_diagnosis": st.slot_diagnosis,
-                            "slot_operator": st.slot_operator,
-                            "occurred_start": st.occurred_start,
-                            "occurred_end": st.occurred_end,
-                            "known_at": st.known_at,
-                        }
-                    )
-
-            links_out: list[dict[str, Any]] = []
-            if include_stretches and selected_stretch_ids:
-                for lk in visible_links:
-                    if lk.stretch_a_id in selected_stretch_ids or lk.stretch_b_id in selected_stretch_ids:
-                        links_out.append(
-                            {
-                                "link_id": lk.link_id,
-                                "stretch_a_id": lk.stretch_a_id,
-                                "stretch_b_id": lk.stretch_b_id,
-                                "link_kind": lk.link_kind,
-                                "confidence": round(float(lk.confidence), 4),
-                                "slot_alignment": dict(lk.slot_alignment or {}),
-                                "rationale": lk.rationale,
-                                "derived_known_at": lk.derived_known_at,
-                            }
-                        )
-
-            trees_out: list[dict[str, Any]] = []
-            cross_tree_analogies_out: list[dict[str, Any]] = []
-            if include_project_tree and forest is not None:
-                matched_tids: set[str] = set()
-                for node in forest.trees:
-                    if tree_id_filter and node.tree_id != tree_id_filter and not any(
-                        c.tree_id == tree_id_filter for c in node.children
-                    ):
-                        continue
-                    if not has_explicit_seed or any(gid in ordered_set for gid in node.active_sb_ids):
-                        matched_tids.add(node.tree_id)
-                        trees_out.append(node.to_dict())
-                for an in forest.cross_tree_analogies:
-                    if not matched_tids or any(t in matched_tids for t in (*an["tree_a_ids"], *an["tree_b_ids"])):
-                        cross_tree_analogies_out.append(an)
-
-        return {
-            "engine_mode": "truespan_v41",
-            "user_id": user_id,
-            "as_of": as_of_raw,
-            "requested_sb_ids": req_sb_ids,
-            "matched_seed_count": len(seed_ids),
-            "blocks": blocks_out,
-            "spans": spans_out,
-            "stretches": stretches_out,
-            "stretch_links": links_out,
-            "project_trees": trees_out,
-            "cross_tree_analogies": cross_tree_analogies_out,
-            "read_tier": enforced_read_tier or "full",
-        }
+        return self._get_sidecar().export_timeline(
+            payload, enforced_read_tier=enforced_read_tier
+        )
 
     def drain_deferred_compile(
         self,

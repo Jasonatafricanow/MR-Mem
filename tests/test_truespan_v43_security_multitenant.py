@@ -1566,3 +1566,44 @@ def test_9_additional_purge_granularities_http_500_masking_and_stdlib_security(
     )
     assert proc.returncode == 0, f"stdlib-only import failed: {proc.stderr}"
 
+
+def test_session_search_requires_memory_read_for_wildcard_principal() -> None:
+    """Wildcard principals without memory.read are denied on session_search/consolidate_sleep."""
+    from mr_mem_aml.truespan.security import Principal, PrincipalAuthPolicy
+
+    policy = PrincipalAuthPolicy()
+    write_only = Principal(
+        principal_id="writer",
+        kind="legacy",
+        user_ids=("*",),
+        allowed_scopes=("*",),
+        capabilities=frozenset({"memory.write"}),
+    )
+    allowed, reason = policy.authorize(
+        write_only, route="/v1/memory/session_search", target_user_id="alice"
+    )
+    assert allowed is False
+    assert reason == "forbidden: scope or capability denied"
+
+    reader = Principal(
+        principal_id="reader",
+        kind="legacy",
+        user_ids=("*",),
+        allowed_scopes=("*",),
+        capabilities=frozenset({"memory.read"}),
+    )
+    allowed_ok, reason_ok = policy.authorize(
+        reader, route="/v1/memory/session_search", target_user_id="alice"
+    )
+    assert allowed_ok is True
+    assert reason_ok is None
+
+    for sleep_route in ("/consolidate_sleep", "/admin/consolidate_sleep"):
+        denied, deny_reason = policy.authorize(reader, route=sleep_route, target_user_id="alice")
+        assert denied is False
+        assert deny_reason == "forbidden: scope or capability denied"
+        ok_w, reason_w = policy.authorize(write_only, route=sleep_route, target_user_id="alice")
+        assert ok_w is True
+        assert reason_w is None
+
+

@@ -32,10 +32,10 @@ from typing import Any
 
 import numpy as np
 
-from .engine import StoredSB, TrueSpanReadout, TrueSpanStore
-from .segmenter import Span
-from .service import span_content_sha256, span_dedup_key
-from .storage_sqlite import SQLiteTrueSpanRepository
+from mr_mem_aml.truespan.engine import StoredSB, TrueSpanReadout, TrueSpanStore
+from mr_mem_aml.truespan.segmenter import Span
+from mr_mem_aml.truespan.service import span_content_sha256, span_dedup_key
+from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
 
 MIGRATION_LEDGER_META_KEY = "mrmem_vector_migration_ledger_json"
 

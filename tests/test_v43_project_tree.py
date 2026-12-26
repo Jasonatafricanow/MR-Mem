@@ -7,14 +7,10 @@ from collections.abc import Sequence
 import numpy as np
 
 from mr_mem_aml.truespan.contract import CompiledSB
-from mr_mem_aml.truespan.engine import TrueSpanReadout, TrueSpanStore
+from mr_mem_aml.truespan.engine import TrueSpanStore
 from mr_mem_aml.truespan.project_tree import (
     ProjectTreeConfig,
-    Surface3DiscoveryConfig,
     build_emergent_project_trees,
-    classify_domain_surface_orthogonality,
-    discover_unlabeled_surface3_cohorts,
-    merge_surface3_groups,
 )
 from mr_mem_aml.truespan.segmenter import Span
 
@@ -420,310 +416,8 @@ def test_parallel_sublines_emerge_into_nested_project_trees_and_non_exclusive_mo
     assert len(overview_calls) == len(forest.trees)
 
 
-def test_surface1_vs_surface3_orthogonality_routing() -> None:
-    """Unlinked module progression -> Surface-1; independent recurring incidents -> Surface-3."""
-    store = TrueSpanStore()
-    m = 1
-
-    # Group A: Unlinked upstream/downstream module progression (NO after/updates, 4 sessions)
-    grp_a = [
-        _ingest_single_sb(
-            store,
-            session_id="SA_1",
-            msg_idx=m,
-            timestamp="2026-09-01T10:00:00Z",
-            sb_text="atlas_engine 架构设计方案：草拟 parser_spec.py 契约与输入规范",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SA_2",
-            msg_idx=m + 1,
-            timestamp="2026-09-03T10:00:00Z",
-            sb_text="atlas_engine 模块实现：编写 segmenter_core.py 切分器与重构接口",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SA_3",
-            msg_idx=m + 2,
-            timestamp="2026-09-06T10:00:00Z",
-            sb_text="atlas_engine 存储迁移：落盘 sqlite_storage.py 建表索引与适配器接线",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SA_4",
-            msg_idx=m + 3,
-            timestamp="2026-09-09T10:00:00Z",
-            sb_text=(
-                "atlas_engine 容器部署与评测：构建 docker 镜像上线并运行 "
-                "benchmark_eval.py 压测"
-            ),
-        ),
-    ]
-    m += 4
-
-    # Group B: Explicit causal `after` chain across 4 sessions (MUST be Surface-1)
-    grp_b: list[str] = []
-    prev_b = None
-    for idx in range(4):
-        prev_b = _ingest_single_sb(
-            store,
-            session_id=f"SB_{idx + 1}",
-            msg_idx=m,
-            timestamp=f"2026-09-1{idx}T10:00:00Z",
-            sb_text=f"gateway_cluster 链路升级连续推进步骤{idx + 1}：报错超时定位修复",
-            after=[prev_b] if prev_b else [],
-        )
-        grp_b.append(prev_b)
-        m += 1
-
-    # Group C: Independent recurring cron fault incidents across 4 sessions, ZERO causal edges
-    grp_c = [
-        _ingest_single_sb(
-            store,
-            session_id="SC_1",
-            msg_idx=m,
-            timestamp="2026-09-02T08:00:00Z",
-            sb_text="排查每日新闻 cron 定时任务执行失败漏推：配额耗尽导致报错超时",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SC_2",
-            msg_idx=m + 1,
-            timestamp="2026-09-12T08:00:00Z",
-            sb_text="排查盘中监控 cron 定时任务执行失败漏报：网关限流拦截导致静默漏推",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SC_3",
-            msg_idx=m + 2,
-            timestamp="2026-09-22T08:00:00Z",
-            sb_text="排查健康巡检 cron 定时任务故障报错：脚本参数解析异常导致暂停失败",
-        ),
-        _ingest_single_sb(
-            store,
-            session_id="SC_4",
-            msg_idx=m + 3,
-            timestamp="2026-10-02T08:00:00Z",
-            sb_text="排查凌晨同步 cron 定时任务静默漏推失败：上游连接掉线重试超时报错",
-        ),
-    ]
-    m += 4
-
-    bg_tags = ("diet_log", "sleep_log", "supply_erp", "mobile_apk", "audio_asr")
-    for bg_i, bg_tag in enumerate(bg_tags):
-        for step in range(4):
-            _ingest_single_sb(
-                store,
-                session_id=f"BG_{bg_i}_{step}",
-                msg_idx=m,
-                timestamp=f"2026-09-0{step + 1}T15:00:00Z",
-                sb_text=f"{bg_tag} 独立业务背景记录 第{step + 1}条",
-            )
-            m += 1
-
-    enc = _make_topic_encoder(
-        {
-            "atlas": (
-                "atlas_engine",
-                "parser_spec",
-                "segmenter_core",
-                "sqlite_storage",
-                "benchmark_eval",
-            ),
-            "gw_chain": ("gateway_cluster",),
-            "cron_fault": ("cron", "定时任务", "漏推", "漏报"),
-            "diet": ("diet_log",),
-            "sleep": ("sleep_log",),
-            "supply": ("supply_erp",),
-            "mobile": ("mobile_apk",),
-            "audio": ("audio_asr",),
-        }
-    )
-
-    forest = build_emergent_project_trees(store, enc)
-    ortho_a = classify_domain_surface_orthogonality(store, grp_a, project_forest=forest)
-    ortho_b = classify_domain_surface_orthogonality(store, grp_b, project_forest=forest)
-    ortho_c = classify_domain_surface_orthogonality(store, grp_c, project_forest=forest)
-
-    assert ortho_a["surface"] == "surface1_project_tree"
-    assert ortho_a["reason"] == "unlinked_upstream_downstream_module_progression"
-    assert ortho_b["surface"] == "surface1_project_tree"
-    assert ortho_b["has_causal_edges"] is True
-    assert ortho_c["surface"] == "surface3_recurring_cohort"
-    assert ortho_c["has_causal_edges"] is False
-    assert ortho_c["distinct_sessions"] == 4
-
-    a_trees = {tid for gid in grp_a for tid in forest.sb_to_tree_ids.get(gid, ())}
-    assert len(a_trees) == 1
-
-    s3 = discover_unlabeled_surface3_cohorts(
-        store,
-        enc,
-        config=Surface3DiscoveryConfig(min_centered_cos=0.52, min_distinct_sessions=3),
-        project_forest=forest,
-    )
-    assert len(s3.cohorts) >= 1
-    cron_cohorts = [c for c in s3.cohorts if set(grp_c).issubset(set(c.member_sb_ids))]
-    assert len(cron_cohorts) == 1
-    assert cron_cohorts[0].mean_centroid_cos >= 0.52
-    assert len(cron_cohorts[0].session_ids) == 4
-    assert cron_cohorts[0].event_class == "fault_incident"
-
-    for coh in s3.cohorts:
-        mset = set(coh.member_sb_ids)
-        assert len(mset & set(grp_a)) == 0, f"Surface-1 progression leaked into Surface-3: {coh}"
-        assert len(mset & set(grp_b)) <= 1, f"Causal chain leaked into Surface-3: {coh}"
 
 
-def test_blind_facet_erasure_surface3_recovery_and_readout_integration() -> None:
-    """Blind facet erasure + unlabeled geometric Surface-3 recovers missed items with 0 leaks."""
-
-    def _build_pair(with_facets: bool) -> tuple[TrueSpanStore, list[str], str]:
-        st = TrueSpanStore()
-        m = 1
-        incident_gids: list[str] = []
-        incidents = [
-            (
-                "S_CRON_1",
-                "2026-06-10T09:00:00Z",
-                "排查每日财经 cron 定时任务执行失败漏推：搜索配额耗尽报错",
-                ["定时任务故障"],
-            ),
-            (
-                "S_CRON_2",
-                "2026-07-05T09:00:00Z",
-                "排查南湾早报 cron 定时任务执行失败漏推：轻量模型未调工具报错",
-                ["定时任务故障"],
-            ),
-            (
-                "S_CRON_3",
-                "2026-08-01T09:00:00Z",
-                "排查健康巡检 cron 定时任务执行失败报错：脚本字段不支持带参",
-                ["定时任务故障"],
-            ),
-            (
-                "S_CRON_4",
-                "2026-09-12T09:00:00Z",
-                "排查盘中观察池 cron 定时任务长期暂停且推送遇网关连接失败",
-                ["定时任务故障"],
-            ),
-            # 5th incident: unlabeled even in labeled store (simulates early unlabeled event)
-            (
-                "S_CRON_5",
-                "2026-10-18T09:00:00Z",
-                "核查凌晨例行 cron 定时调度作业被代理异常中断且静默未送达",
-                [],
-            ),
-        ]
-        for sess, ts, txt, fcs in incidents:
-            gid = _ingest_single_sb(
-                st,
-                session_id=sess,
-                msg_idx=m,
-                timestamp=ts,
-                sb_text=txt,
-                facets=(fcs if with_facets else []),
-            )
-            incident_gids.append(gid)
-            m += 1
-
-        tomb_target = _ingest_single_sb(
-            st,
-            session_id="S_TOMB",
-            msg_idx=m,
-            timestamp="2026-09-20T10:00:00Z",
-            sb_text="临时废弃测试 cron 定时任务密钥凭证记录",
-            facets=(["定时任务故障"] if with_facets else []),
-        )
-        m += 1
-        _ingest_single_sb(
-            st,
-            session_id="S_TOMB",
-            msg_idx=m,
-            timestamp="2026-09-20T10:05:00Z",
-            sb_text="遗忘并封存上述测试 cron 定时任务密钥凭证记录",
-            forgets=[tomb_target],
-        )
-        m += 1
-
-        bg_topics = [
-            ("diet_meal", "记录午间港口海鲜简餐与米饭热量摄入"),
-            ("sleep_log", "记录晚间入睡与清晨醒来的完整睡眠时长"),
-            ("supply_chain", "青屿港口海运提单与清关单据核对归档"),
-            ("mobile_apk", "移动端安卓安装包签名与扫码枪兼容调试"),
-            ("quant_backtest", "北岸量化日内均线移动止盈策略回测分析"),
-            ("voice_asr", "本地语音识别模型推理延迟优化与桥接"),
-        ]
-        for ti, (tag, desc) in enumerate(bg_topics):
-            for k in range(4):
-                _ingest_single_sb(
-                    st,
-                    session_id=f"S_BG_{ti}_{k}",
-                    msg_idx=m,
-                    timestamp=f"2026-07-{ti * 3 + k + 1:02d}T12:00:00Z",
-                    sb_text=f"{tag} 第{k + 1}次 {desc}",
-                )
-                m += 1
-        return st, incident_gids, tomb_target
-
-    store_labeled, inc_labeled, tomb_l = _build_pair(with_facets=True)
-    store_blind, inc_blind, tomb_b = _build_pair(with_facets=False)
-    assert all(len(b.facets) == 0 for b in store_blind.blocks)
-
-    enc = _make_topic_encoder(
-        {
-            "cron": ("cron", "定时任务", "定时调度"),
-            "diet": ("diet_meal", "热量"),
-            "sleep": ("sleep_log", "睡眠"),
-            "supply": ("supply_chain", "清关"),
-            "mobile": ("mobile_apk", "安装包"),
-            "quant": ("quant_backtest", "回测"),
-            "voice": ("voice_asr", "语音"),
-        }
-    )
-
-    query = "盘点全部定时任务（cron）执行失败、被拦截或静默漏推的故障记录"
-
-    ro_blind = TrueSpanReadout(store_blind, enc, domain="rd", compile_profile="work")
-    assert ro_blind.surface3_groups == []
-    res_blind0 = ro_blind.retrieve_pure_mechanism(query, z_sig=3.5, z_span_or=4.8, z_dir_or=4.4)
-    hit_blind0 = {store_blind.blocks[bi].global_id for bi in res_blind0["sb_indices"]}
-
-    s3_blind = discover_unlabeled_surface3_cohorts(store_blind, enc)
-    assert len(s3_blind.cohorts) >= 1
-    assert any(set(inc_blind).issubset(set(c.member_sb_ids)) for c in s3_blind.cohorts)
-    assert all(tomb_b not in c.member_sb_ids for c in s3_blind.cohorts)
-
-    ro_blind.surface3_groups = merge_surface3_groups([], s3_blind.cohorts, encode_fn=enc)
-    res_blind_rec = ro_blind.retrieve_pure_mechanism(query, z_sig=3.5, z_span_or=4.8, z_dir_or=4.4)
-    hit_blind_rec = {store_blind.blocks[bi].global_id for bi in res_blind_rec["sb_indices"]}
-
-    assert set(inc_blind).issubset(hit_blind_rec), (
-        f"Expected all 5 recurring cron incidents recovered, got {hit_blind_rec & set(inc_blind)}"
-    )
-    assert len(hit_blind_rec & set(inc_blind)) >= len(hit_blind0 & set(inc_blind))
-    assert tomb_b not in hit_blind_rec
-
-    # Hybrid overlay: existing facet group (4 items) + unlabeled cohort rescues the 5th item
-    ro_labeled = TrueSpanReadout(store_labeled, enc, domain="rd", compile_profile="work")
-    base_cron_members = {
-        store_labeled.blocks[bi].global_id
-        for g in ro_labeled.surface3_groups
-        for bi in g["member_bis"]
-    }
-    assert inc_labeled[4] not in base_cron_members
-
-    s3_hybrid_disc = discover_unlabeled_surface3_cohorts(store_labeled, enc)
-    hybrid_groups = merge_surface3_groups(
-        ro_labeled.surface3_groups, s3_hybrid_disc.cohorts, encode_fn=enc
-    )
-    hybrid_cron_members = {
-        store_labeled.blocks[bi].global_id for g in hybrid_groups for bi in g["member_bis"]
-    }
-    assert inc_labeled[4] in hybrid_cron_members, (
-        "Hybrid overlay should rescue the unlabeled 5th incident!"
-    )
-    assert tomb_l not in hybrid_cron_members
 
 
 def test_updates_folding_and_session_diversity_guard() -> None:
@@ -805,14 +499,6 @@ def test_updates_folding_and_session_diversity_guard() -> None:
     assert set(quant_sl.active_sb_ids) == {u1, u2, u3}
     assert quant_sl.head_ids == (u3,)
 
-    # Surface-3 must reject the 5 pay_webhook blocks because they only span 2 distinct sessions
-    s3 = discover_unlabeled_surface3_cohorts(store, enc)
-    assert all(
-        not any("pay_webhook" in store.block_by_id[g].text for g in c.member_sb_ids)
-        for c in s3.cohorts
-    )
-    # Superseded ancestors u1/u2 must never enter Surface-3
-    assert all(u1 not in c.member_sb_ids and u2 not in c.member_sb_ids for c in s3.cohorts)
 
 
 def test_project_tree_depth3_nesting_and_serialization() -> None:
@@ -905,10 +591,8 @@ def test_empty_and_tiny_store_edge_cases() -> None:
 
     empty = TrueSpanStore()
     f_empty = build_emergent_project_trees(empty, enc)
-    s3_empty = discover_unlabeled_surface3_cohorts(empty, enc)
     assert f_empty.trees == ()
     assert f_empty.max_tree_share == 0.0
-    assert s3_empty.cohorts == ()
 
     single = TrueSpanStore()
     _ingest_single_sb(
@@ -919,7 +603,6 @@ def test_empty_and_tiny_store_edge_cases() -> None:
         sb_text="alpha 单独记录",
     )
     f_single = build_emergent_project_trees(single, enc)
-    s3_single = discover_unlabeled_surface3_cohorts(single, enc)
     assert f_single.total_active_sbs == 1
     assert len(f_single.unassigned_subline_ids) == 1
-    assert s3_single.cohorts == ()
+

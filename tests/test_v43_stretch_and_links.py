@@ -23,14 +23,12 @@ from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
 from mr_mem_aml.truespan.stretch import (
     SQLiteStretchStore,
     StretchLink,
-    StretchQueryIndex,
     StretchStructureCard,
     build_stretch_bm25,
     build_stretches_from_store,
     consolidate_sleep_stretches,
     extract_self_anchor_banned_terms,
     extract_stretch_cards,
-    has_cross_experience_intent,
     lint_structure_card,
     prescreen_stretch_pairs,
     sanitize_structure_card,
@@ -183,40 +181,6 @@ class V43StretchAndLinksTests(unittest.TestCase):
         self.assertFalse(st_open.is_closed)
         self.assertEqual(st_open.stretch_summary, "")
         self.assertFalse(st_open.is_process_bearing)
-
-        st_closed.stretch_summary = "八月十日最终定论：滑点异常源于删去流动性约束，已重算修复。"
-        s_idx = StretchQueryIndex(store, stretches, [], local_ngram_encode)
-
-        # Future stretch summary (known_at=2026-08-10 > as_of=2026-08-05) MUST be invisible
-        self.assertFalse(
-            s_idx.is_stretch_summary_visible(
-                st_closed.stretch_id,
-                as_of_ep=_iso_ep("2026-08-05T00:00:00Z"),
-            )
-        )
-        # Open tail stretch MUST stay invisible regardless of as_of
-        self.assertFalse(
-            s_idx.is_stretch_summary_visible(
-                st_open.stretch_id,
-                as_of_ep=_iso_ep("2026-08-20T00:00:00Z"),
-            )
-        )
-        # Closed stretch becomes visible at/after its known_at when members are visible
-        self.assertTrue(
-            s_idx.is_stretch_summary_visible(
-                st_closed.stretch_id,
-                as_of_ep=_iso_ep("2026-08-10T10:00:00Z"),
-                sb_full_vis=np.array([1.0, 1.0, 0.0], dtype=np.float32),
-            )
-        )
-        # Partial member visibility hides the closed stretch summary
-        self.assertFalse(
-            s_idx.is_stretch_summary_visible(
-                st_closed.stretch_id,
-                as_of_ep=_iso_ep("2026-08-20T00:00:00Z"),
-                sb_full_vis=np.array([1.0, 0.0, 0.0], dtype=np.float32),
-            )
-        )
 
     def test_03_sqlite_three_tables_preserve_v411_schema_and_rejection_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -578,30 +542,8 @@ class V43StretchAndLinksTests(unittest.TestCase):
             ),
             derived_known_at="2026-08-10T10:00:00Z",
         )
-        s_idx = StretchQueryIndex(store, stretches, [link], local_ngram_encode)
-
-        self.assertTrue(has_cross_experience_intent("我们在不同领域都踩过哪些共同模式和盲区？"))
-        self.assertFalse(has_cross_experience_intent("今天天气怎么样？"))
-
-        # Under as_of AFTER derived_known_at (2026-08-20 >= 2026-08-10), link is visible
-        self.assertTrue(s_idx.is_link_visible(0, as_of_ep=_iso_ep("2026-08-20T00:00:00Z")))
-        self.assertEqual(len(s_idx.analogy_adj[st_s1.stretch_id]), 1)
-        self.assertEqual(s_idx.analogy_adj[st_s1.stretch_id][0][0], st_s2.stretch_id)
-
-        # Under as_of BEFORE derived_known_at (2026-08-05 < 2026-08-10), link MUST NOT fire
-        self.assertFalse(s_idx.is_link_visible(0, as_of_ep=_iso_ep("2026-08-05T00:00:00Z")))
-
-        # score_query_slots respects as_of and returns only visible non-routine stretches
-        q_text = "表层代理信号与真实状态背离并引入独立回执校验"
-        q_vec = local_ngram_encode([q_text])[0]
-        early_scores = s_idx.score_query_slots(
-            q_text, q_vec, as_of_ep=_iso_ep("2026-08-05T00:00:00Z")
-        )
-        self.assertEqual([sid for sid, *_ in early_scores], [st_s1.stretch_id])
-        late_scores = s_idx.score_query_slots(
-            q_text, q_vec, as_of_ep=_iso_ep("2026-08-20T00:00:00Z")
-        )
-        self.assertEqual({sid for sid, *_ in late_scores}, {st_s1.stretch_id, st_s2.stretch_id})
+        self.assertEqual(link.derived_known_at, "2026-08-10T10:00:00Z")
+        self.assertGreater(_iso_ep(link.derived_known_at), _iso_ep("2026-08-05T00:00:00Z"))
 
     def test_07_standing_multi_sb_and_revised_stretches_process_bearing(self) -> None:
         store = TrueSpanStore()

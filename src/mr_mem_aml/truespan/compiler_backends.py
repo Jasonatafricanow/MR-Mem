@@ -107,10 +107,11 @@ def _build_gemini_request_body(
     *,
     thinking_level: str | None = None,
     max_output_tokens: int = 8192,
+    temperature: float = 0.0,
     cached_content: str | None = None,
 ) -> dict[str, Any]:
     gen_cfg: dict[str, Any] = {
-        "temperature": 0.0,
+        "temperature": float(temperature),
         "maxOutputTokens": int(max_output_tokens),
     }
     if thinking_level:
@@ -134,7 +135,15 @@ def _make_httpx_client_kwargs(
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {"timeout": float(timeout)}
     if proxy_url and not base_url.startswith(
-        ("http://127.0.0.1", "http://172.", "http://localhost")
+        (
+            "http://127.0.0.1",
+            "http://172.",
+            "http://10.",
+            "http://192.168.",
+            "http://localhost",
+            "http://[::1]",
+            "http://host.docker.internal",
+        )
     ):
         kwargs["proxy"] = proxy_url
     return kwargs
@@ -209,6 +218,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         timeout: float = 120.0,
         proxy_url: str | None = None,
         max_output_tokens: int = 8192,
+        temperature: float = 0.0,
         max_retries: int = 2,
         sleep_fn: Callable[[float], None] = time.sleep,
         http_post_fn: Callable[..., Any] | None = None,
@@ -224,6 +234,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
         self.timeout = float(timeout)
         self.proxy_url = proxy_url
         self.max_output_tokens = int(max_output_tokens)
+        self.temperature = float(temperature)
         self.max_retries = max(0, int(max_retries))
         self._sleep_fn = sleep_fn
         self.cached_content = (cached_content or "").strip() or None
@@ -296,6 +307,7 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
                 dynamic_footer,
                 thinking_level=self.thinking_level,
                 max_output_tokens=self.max_output_tokens,
+                temperature=self.temperature,
                 cached_content=self.cached_content,
             )
             url = f"{self.base_url}/models/{self.api_model}:generateContent"
@@ -322,14 +334,13 @@ class StatelessAPICompilerBackend(_TelemetryMixin):
             if self.base_url.endswith("/chat/completions")
             else f"{self.base_url}/chat/completions"
         )
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req_body: dict[str, Any] = {
             "model": self.api_model,
             "messages": msgs,
-            "temperature": 0.0,
+            "temperature": self.temperature,
         }
         if self.max_output_tokens > 0:
             req_body["max_tokens"] = self.max_output_tokens

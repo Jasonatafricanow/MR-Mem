@@ -356,34 +356,16 @@ class _EmbeddedBackend:
         self.host.close()
 
 
-class _TrueSpanV41EmbeddedBackend:
-    """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
+class _TrueSpanV41BackendBase:
+    """Shared payload normalization for Embedded and Remote TrueSpan v4.1.1 MCP backends."""
 
-    mode = "truespan_v41_embedded"
+    compile_profile: str | None = None
 
-    def __init__(
-        self,
-        *,
-        sqlite_path: str | None = None,
-        data_dir: str | None = None,
-        compile_profile: str | None = None,
-        scope_compile_profiles: dict[str, str] | None = None,
-    ) -> None:
-        from mr_mem_aml.truespan.service import TrueSpanV41Service
+    def _exec_add(self, payload: dict[str, Any], *, defer_compile: bool) -> dict[str, Any]:
+        raise NotImplementedError
 
-        self.compiler_configured: bool | None = False
-        if sqlite_path:
-            self.service = TrueSpanV41Service(
-                sqlite_path=sqlite_path,
-                compile_profile=compile_profile or "legacy",
-                scope_compile_profiles=scope_compile_profiles,
-            )
-        else:
-            self.service = TrueSpanV41Service.from_env(
-                data_dir=data_dir,
-                compile_profile=compile_profile,
-                scope_compile_profiles=scope_compile_profiles,
-            )
+    def _exec_post(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
 
     def add(
         self,
@@ -397,6 +379,7 @@ class _TrueSpanV41EmbeddedBackend:
         window_sha256: str | None = None,
         defer_compile: bool = False,
     ) -> dict[str, Any]:
+        eff_prof = compile_profile if compile_profile is not None else self.compile_profile
         payload: dict[str, Any] = {
             "user_id": user_id,
             "session_id": session_id,
@@ -404,15 +387,15 @@ class _TrueSpanV41EmbeddedBackend:
         }
         if request_id is not None:
             payload["request_id"] = request_id
-        if compile_profile is not None:
-            payload["compile_profile"] = compile_profile
+        if eff_prof is not None:
+            payload["compile_profile"] = eff_prof
         if source_kind is not None:
             payload["source_kind"] = source_kind
         if window_sha256 is not None:
             payload["window_sha256"] = window_sha256
         if defer_compile:
             payload["defer_compile"] = True
-        return self.service.add(payload, defer_compile=bool(defer_compile))
+        return self._exec_add(payload, defer_compile=bool(defer_compile))
 
     def search(
         self,
@@ -431,6 +414,7 @@ class _TrueSpanV41EmbeddedBackend:
         include_standing: bool = True,
         standing_max_chars: int | None = None,
     ) -> dict[str, Any]:
+        del top_k
         payload: dict[str, Any] = {
             "user_id": user_id,
             "query": query,
@@ -439,28 +423,67 @@ class _TrueSpanV41EmbeddedBackend:
             "include_noop": include_noop,
             "include_standing": include_standing,
         }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        if time_from is not None:
-            payload["time_from"] = time_from
-        if time_to is not None:
-            payload["time_to"] = time_to
-        if filter_session_id is not None:
-            payload["filter_session_id"] = filter_session_id
-        if overview_mode is not None:
-            payload["overview_mode"] = overview_mode
-        if standing_max_chars is not None:
-            payload["standing_max_chars"] = standing_max_chars
-        return self.service.search(payload)
+        for key, val in (
+            ("as_of", as_of),
+            ("time_from", time_from),
+            ("time_to", time_to),
+            ("filter_session_id", filter_session_id),
+            ("overview_mode", overview_mode),
+            ("standing_max_chars", standing_max_chars),
+        ):
+            if val is not None:
+                payload[key] = val
+        return self._exec_post("search", payload)
 
     def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"user_id": user_id}
         if as_of is not None:
             payload["as_of"] = as_of
-        return self.service.sleep(payload)
+        return self._exec_post("sleep", payload)
 
     def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
         return self.sleep(user_id=user_id, as_of=as_of)
+
+    def session_search(self, **kwargs: Any) -> dict[str, Any]:
+        payload = {k: v for k, v in kwargs.items() if v is not None}
+        return self._exec_post("session_search", payload)
+
+
+class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
+    """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
+
+    mode = "truespan_v41_embedded"
+
+    def __init__(
+        self,
+        *,
+        sqlite_path: str | None = None,
+        data_dir: str | None = None,
+        compile_profile: str | None = None,
+        scope_compile_profiles: dict[str, str] | None = None,
+    ) -> None:
+        from mr_mem_aml.truespan.service import TrueSpanV41Service
+
+        self.compiler_configured: bool | None = False
+        self.compile_profile = None
+        if sqlite_path:
+            self.service = TrueSpanV41Service(
+                sqlite_path=sqlite_path,
+                compile_profile=compile_profile or "legacy",
+                scope_compile_profiles=scope_compile_profiles,
+            )
+        else:
+            self.service = TrueSpanV41Service.from_env(
+                data_dir=data_dir,
+                compile_profile=compile_profile,
+                scope_compile_profiles=scope_compile_profiles,
+            )
+
+    def _exec_add(self, payload: dict[str, Any], *, defer_compile: bool) -> dict[str, Any]:
+        return self.service.add(payload, defer_compile=defer_compile)
+
+    def _exec_post(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return getattr(self.service, op)(payload)
 
     def health(self) -> dict[str, Any]:
         return self.service.health()
@@ -468,12 +491,8 @@ class _TrueSpanV41EmbeddedBackend:
     def close(self) -> None:
         self.service.close()
 
-    def session_search(self, **kwargs: Any) -> dict[str, Any]:
-        payload = {k: v for k, v in kwargs.items() if v is not None}
-        return self.service.session_search(payload)
 
-
-class _TrueSpanV41RemoteBackend:
+class _TrueSpanV41RemoteBackend(_TrueSpanV41BackendBase):
     """Remote HTTP proxy targeting MR-Mem TrueSpan v4.1.1 (`/v1/memory/{add,search,sleep}`)."""
 
     mode = "truespan_v41_remote"
@@ -514,93 +533,18 @@ class _TrueSpanV41RemoteBackend:
         except urllib.error.URLError as exc:
             raise MrMemError(f"Request to {path} failed: {exc.reason}") from exc
 
-    def add(
-        self,
-        *,
-        user_id: str,
-        session_id: str,
-        messages: list[dict[str, Any]],
-        request_id: str | None = None,
-        compile_profile: str | None = None,
-        source_kind: str | None = None,
-        window_sha256: str | None = None,
-        defer_compile: bool = False,
-    ) -> dict[str, Any]:
-        eff_prof = compile_profile if compile_profile is not None else self.compile_profile
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": messages,
-        }
-        if request_id is not None:
-            payload["request_id"] = request_id
-        if eff_prof is not None:
-            payload["compile_profile"] = eff_prof
-        if source_kind is not None:
-            payload["source_kind"] = source_kind
-        if window_sha256 is not None:
-            payload["window_sha256"] = window_sha256
-        if defer_compile:
-            payload["defer_compile"] = True
+    def _exec_add(self, payload: dict[str, Any], *, defer_compile: bool) -> dict[str, Any]:
+        del defer_compile
         return self._req("POST", "/v1/memory/add", payload)
 
-    def search(
-        self,
-        *,
-        user_id: str,
-        query: str,
-        top_k: int = 8,
-        as_of: str | None = None,
-        preset: str = "v4.1_interactive",
-        include_spans: bool = True,
-        include_noop: bool = False,
-        time_from: str | None = None,
-        time_to: str | None = None,
-        filter_session_id: str | None = None,
-        overview_mode: str | None = None,
-        include_standing: bool = True,
-        standing_max_chars: int | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "query": query,
-            "preset": preset,
-            "include_spans": include_spans,
-            "include_noop": include_noop,
-            "include_standing": include_standing,
-        }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        if time_from is not None:
-            payload["time_from"] = time_from
-        if time_to is not None:
-            payload["time_to"] = time_to
-        if filter_session_id is not None:
-            payload["filter_session_id"] = filter_session_id
-        if overview_mode is not None:
-            payload["overview_mode"] = overview_mode
-        if standing_max_chars is not None:
-            payload["standing_max_chars"] = standing_max_chars
-        return self._req("POST", "/v1/memory/search", payload)
-
-    def sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"user_id": user_id}
-        if as_of is not None:
-            payload["as_of"] = as_of
-        return self._req("POST", "/v1/memory/sleep", payload)
-
-    def consolidate_sleep(self, *, user_id: str, as_of: str | None = None) -> dict[str, Any]:
-        return self.sleep(user_id=user_id, as_of=as_of)
+    def _exec_post(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._req("POST", f"/v1/memory/{op}", payload)
 
     def health(self) -> dict[str, Any]:
         return self._req("GET", "/health")
 
     def close(self) -> None:
         return None
-
-    def session_search(self, **kwargs: Any) -> dict[str, Any]:
-        payload = {k: v for k, v in kwargs.items() if v is not None}
-        return self._req("POST", "/v1/memory/session_search", payload)
 
 
 class MrMemMcpServer:
@@ -644,579 +588,467 @@ class MrMemMcpServer:
         return self.user_id
 
     def _tool_definitions(self) -> list[dict[str, Any]]:
-        def _with_user(props: dict[str, Any]) -> dict[str, Any]:
-            if self.allow_multi_user:
-                return {
+        def _tool_spec(
+            name: str,
+            description: str,
+            props: dict[str, Any] | None = None,
+            *,
+            read_only: bool = True,
+            destructive: bool = False,
+            idempotent: bool = True,
+            required: list[str] | None = None,
+            with_user: bool = True,
+        ) -> dict[str, Any]:
+            eff_props = dict(props or {})
+            if with_user and self.allow_multi_user:
+                eff_props = {
                     "user_id": {
                         "type": "string",
                         "description": f"Target tenant user_id (default: {self.user_id})",
                     },
-                    **props,
+                    **eff_props,
                 }
-            return props
+            schema: dict[str, Any] = {
+                "type": "object",
+                "properties": eff_props,
+                "additionalProperties": False,
+            }
+            if required is not None:
+                schema["required"] = required
+            return {
+                "name": name,
+                "description": description,
+                "annotations": {
+                    "readOnlyHint": read_only,
+                    "destructiveHint": destructive,
+                    "idempotentHint": idempotent,
+                    "openWorldHint": False,
+                },
+                "inputSchema": schema,
+            }
 
         if self._is_truespan_v41:
             return [
-                {
-                    "name": "memory_add",
-                    "description": (
+                _tool_spec(
+                    "memory_add",
+                    (
                         "Persist conversation turns or a single note into MR-Mem TrueSpan SQLite "
                         "WAL with scope-aware CompileProfile routing, source_kind tagging, and "
                         "idempotent window_sha256 deduplication. Supports defer_compile for "
                         "<50ms zero-LLM fast persistence immediately searchable via "
                         "memory_session_search."
                     ),
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": False,
-                        "idempotentHint": False,
-                        "openWorldHint": False,
+                    {
+                        "messages": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": (
+                                "Ordered list of {role, content, timestamp?, speaker?} "
+                                "turns to persist."
+                            ),
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Single-message text shortcut when omitting messages.",
+                        },
+                        "role": {
+                            "type": "string",
+                            "default": "user",
+                            "description": (
+                                "Speaker role for single-message shortcut (default: user)."
+                            ),
+                        },
+                        "timestamp": {
+                            "description": (
+                                "Optional Unix ms integer or timezone-aware ISO-8601 timestamp "
+                                "for the single-message shortcut."
+                            )
+                        },
+                        "speaker": {
+                            "type": "string",
+                            "description": "Optional named speaker label for multi-speaker chats.",
+                        },
+                        "session_id": {
+                            "type": "string",
+                            "default": "mcp",
+                            "description": (
+                                "Logical conversation/session identifier (default: mcp)."
+                            ),
+                        },
+                        "request_id": {
+                            "type": "string",
+                            "description": "Optional caller-supplied idempotency key.",
+                        },
+                        "window_sha256": {
+                            "type": "string",
+                            "description": (
+                                "Optional content digest for idempotent micro-window dedup."
+                            ),
+                        },
+                        "compile_profile": {
+                            "type": "string",
+                            "enum": ["work", "companion", "legacy"],
+                            "description": (
+                                "Optional compile profile override (work, companion, legacy)."
+                            ),
+                        },
+                        "source_kind": {
+                            "type": "string",
+                            "enum": [
+                                "user_authored",
+                                "pasted_external",
+                                "tool_log",
+                                "longform_essay",
+                            ],
+                            "description": (
+                                "Origin classification controlling span slicing and provenance."
+                            ),
+                        },
+                        "defer_compile": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Fast WAL span persistence (< 50ms, 0 LLM calls) with immediate "
+                                "session_search recall and deferred compile."
+                            ),
+                        },
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "messages": {
-                                    "type": "array",
-                                    "items": {"type": "object"},
-                                    "description": (
-                                        "Ordered list of {role, content, timestamp?, speaker?} "
-                                        "turns to persist."
-                                    ),
-                                },
-                                "content": {
-                                    "type": "string",
-                                    "description": (
-                                        "Single-message text shortcut when omitting messages."
-                                    ),
-                                },
-                                "role": {
-                                    "type": "string",
-                                    "default": "user",
-                                    "description": (
-                                        "Speaker role for single-message shortcut (default: user)."
-                                    ),
-                                },
-                                "timestamp": {
-                                    "description": (
-                                        "Optional Unix ms integer or timezone-aware ISO-8601 "
-                                        "timestamp for the single-message shortcut."
-                                    )
-                                },
-                                "speaker": {
-                                    "type": "string",
-                                    "description": (
-                                        "Optional named speaker label for multi-speaker chats."
-                                    ),
-                                },
-                                "session_id": {
-                                    "type": "string",
-                                    "default": "mcp",
-                                    "description": (
-                                        "Logical conversation/session identifier (default: mcp)."
-                                    ),
-                                },
-                                "request_id": {
-                                    "type": "string",
-                                    "description": "Optional caller-supplied idempotency key.",
-                                },
-                                "window_sha256": {
-                                    "type": "string",
-                                    "description": (
-                                        "Optional content digest for idempotent micro-window dedup."
-                                    ),
-                                },
-                                "compile_profile": {
-                                    "type": "string",
-                                    "enum": ["work", "companion", "legacy"],
-                                    "description": (
-                                        "Optional compile profile override "
-                                        "(work, companion, legacy)."
-                                    ),
-                                },
-                                "source_kind": {
-                                    "type": "string",
-                                    "enum": [
-                                        "user_authored",
-                                        "pasted_external",
-                                        "tool_log",
-                                        "longform_essay",
-                                    ],
-                                    "description": (
-                                        "Origin classification controlling span slicing "
-                                        "and provenance."
-                                    ),
-                                },
-                                "defer_compile": {
-                                    "type": "boolean",
-                                    "default": False,
-                                    "description": (
-                                        "Fast WAL span persistence (< 50ms, 0 LLM calls) with "
-                                        "immediate session_search recall and deferred compile."
-                                    ),
-                                },
-                            }
-                        ),
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "name": "memory_search",
-                    "description": (
+                    read_only=False,
+                    idempotent=False,
+                ),
+                _tool_spec(
+                    "memory_search",
+                    (
                         "Search MR-Mem TrueSpan long-term semantic memory with verbatim raw-span "
                         "grounding, whitened Null-Z scoring, standing preferences, bitemporal "
                         "as_of cutoffs, and episodic time-window replay."
                     ),
-                    "annotations": {
-                        "readOnlyHint": True,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
+                    {
+                        "query": {
+                            "type": "string",
+                            "description": (
+                                "Natural-language query (optional for time-window replay)."
+                            ),
+                        },
+                        "preset": {
+                            "type": "string",
+                            "enum": ["v4.1_benchmark", "v4.1_interactive"],
+                            "default": "v4.1_interactive",
+                            "description": (
+                                "Readout preset: v4.1_interactive (chat) or v4.1_benchmark (eval)."
+                            ),
+                        },
+                        "as_of": {
+                            "type": "string",
+                            "description": "Optional timezone-aware ISO-8601 bitemporal cutoff.",
+                        },
+                        "include_spans": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Return exact raw source spans alongside compiled blocks."
+                            ),
+                        },
+                        "include_noop": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Include uncompiled/no-op spans during replay.",
+                        },
+                        "time_from": {
+                            "type": "string",
+                            "description": "Optional inclusive ISO-8601 replay start.",
+                        },
+                        "time_to": {
+                            "type": "string",
+                            "description": "Optional inclusive ISO-8601 replay end.",
+                        },
+                        "filter_session_id": {
+                            "type": "string",
+                            "description": "Restrict results to a single session_id.",
+                        },
+                        "overview_mode": {
+                            "type": "string",
+                            "enum": ["auto", "always", "off"],
+                            "default": "off",
+                            "description": (
+                                "Whether to prepend a compact project/timeline overview."
+                            ),
+                        },
+                        "include_standing": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Include active standing user preferences slot.",
+                        },
+                        "standing_max_chars": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional character cap for the standing preferences slot."
+                            ),
+                        },
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "query": {
-                                    "type": "string",
-                                    "description": (
-                                        "Natural-language query (optional for time-window replay)."
-                                    ),
-                                },
-                                "preset": {
-                                    "type": "string",
-                                    "enum": ["v4.1_benchmark", "v4.1_interactive"],
-                                    "default": "v4.1_interactive",
-                                    "description": (
-                                        "Readout preset: v4.1_interactive (chat) "
-                                        "or v4.1_benchmark (eval)."
-                                    ),
-                                },
-                                "as_of": {
-                                    "type": "string",
-                                    "description": (
-                                        "Optional timezone-aware ISO-8601 bitemporal cutoff."
-                                    ),
-                                },
-                                "include_spans": {
-                                    "type": "boolean",
-                                    "default": True,
-                                    "description": (
-                                        "Return exact raw source spans alongside compiled blocks."
-                                    ),
-                                },
-                                "include_noop": {
-                                    "type": "boolean",
-                                    "default": False,
-                                    "description": "Include uncompiled/no-op spans during replay.",
-                                },
-                                "time_from": {
-                                    "type": "string",
-                                    "description": "Optional inclusive ISO-8601 replay start.",
-                                },
-                                "time_to": {
-                                    "type": "string",
-                                    "description": "Optional inclusive ISO-8601 replay end.",
-                                },
-                                "filter_session_id": {
-                                    "type": "string",
-                                    "description": "Restrict results to a single session_id.",
-                                },
-                                "overview_mode": {
-                                    "type": "string",
-                                    "enum": ["auto", "always", "off"],
-                                    "default": "auto",
-                                    "description": (
-                                        "Whether to prepend a compact project/timeline overview."
-                                    ),
-                                },
-                                "include_standing": {
-                                    "type": "boolean",
-                                    "default": True,
-                                    "description": "Include active standing user preferences slot.",
-                                },
-                                "standing_max_chars": {
-                                    "type": "integer",
-                                    "minimum": 0,
-                                    "description": (
-                                        "Optional character cap for the standing preferences slot."
-                                    ),
-                                },
-                            }
-                        ),
-                        "required": [],
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "name": "memory_sleep",
-                    "description": (
+                    required=[],
+                ),
+                _tool_spec(
+                    "memory_sleep",
+                    (
                         "Run zero-LLM consolidate_sleep(), persist SQLite WAL runtime state, "
                         "and execute all 5 SQL verify_integrity() checks."
                     ),
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
+                    {
+                        "as_of": {
+                            "type": "string",
+                            "description": (
+                                "Optional timezone-aware ISO-8601 consolidation timestamp."
+                            ),
+                        }
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "as_of": {
-                                    "type": "string",
-                                    "description": (
-                                        "Optional timezone-aware ISO-8601 consolidation timestamp."
-                                    ),
-                                }
-                            }
-                        ),
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "name": "memory_status",
-                    "description": (
+                    read_only=False,
+                ),
+                _tool_spec(
+                    "memory_status",
+                    (
                         "Inspect MR-Mem TrueSpan runtime mode (embedded or remote), active "
                         "tenant scope, SQLite WAL health, and compiler/decision gate telemetry."
                     ),
-                    "annotations": {
-                        "readOnlyHint": True,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
-                    },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "name": "memory_session_search",
-                    "description": (
+                    with_user=False,
+                ),
+                _tool_spec(
+                    "memory_session_search",
+                    (
                         "Zero-LLM literal, keyword, regex, time-window, or message-coordinate "
                         "search over unsealed raw session history (including uncompiled details "
                         "and recent turns) with adjacent Q&A context turns "
                         "(无需外部宿主另备本地会话搜索)."
                     ),
-                    "annotations": {
-                        "readOnlyHint": True,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
+                    {
+                        "query": {
+                            "type": "string",
+                            "default": "",
+                            "description": (
+                                "Substring, keyword, or regex pattern "
+                                "(empty allowed with time/recent filters)."
+                            ),
+                        },
+                        "match_mode": {
+                            "type": "string",
+                            "enum": ["hybrid", "literal", "regex"],
+                            "default": "hybrid",
+                            "description": (
+                                "Matching mode: hybrid (BM25 + literal), exact literal, or regex."
+                            ),
+                        },
+                        "session_id": {
+                            "type": "string",
+                            "description": "Restrict recall to a specific session_id.",
+                        },
+                        "time_from": {
+                            "type": "string",
+                            "description": "Optional inclusive ISO-8601 start timestamp.",
+                        },
+                        "time_to": {
+                            "type": "string",
+                            "description": "Optional inclusive ISO-8601 end timestamp.",
+                        },
+                        "msg_from": {
+                            "oneOf": [{"type": "string"}, {"type": "integer"}],
+                            "description": "Optional starting message coordinate or ID.",
+                        },
+                        "msg_to": {
+                            "oneOf": [{"type": "string"}, {"type": "integer"}],
+                            "description": "Optional ending message coordinate or ID.",
+                        },
+                        "recent_turns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": "Return the N most recent raw turns for latest context.",
+                        },
+                        "context_turns": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 3,
+                            "default": 1,
+                            "description": (
+                                "Adjacent turns to include before/after each match (0-3)."
+                            ),
+                        },
+                        "roles": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["user", "assistant", "system", "tool"],
+                            },
+                            "description": (
+                                "Optional speaker role filter (user, assistant, system, tool)."
+                            ),
+                        },
+                        "as_of": {
+                            "type": "string",
+                            "description": "Optional timezone-aware ISO-8601 bitemporal cutoff.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "default": 12,
+                            "description": (
+                                "Maximum matched context windows to return (default 12)."
+                            ),
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "minimum": 200,
+                            "maximum": 64000,
+                            "default": 8000,
+                            "description": (
+                                "Total character budget across returned windows (default 8000)."
+                            ),
+                        },
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "query": {
-                                    "type": "string",
-                                    "default": "",
-                                    "description": (
-                                        "Substring, keyword, or regex pattern "
-                                        "(empty allowed with time/recent filters)."
-                                    ),
-                                },
-                                "match_mode": {
-                                    "type": "string",
-                                    "enum": ["hybrid", "literal", "regex"],
-                                    "default": "hybrid",
-                                    "description": (
-                                        "Matching mode: hybrid (BM25 + literal), "
-                                        "exact literal, or regex."
-                                    ),
-                                },
-                                "session_id": {
-                                    "type": "string",
-                                    "description": "Restrict recall to a specific session_id.",
-                                },
-                                "time_from": {
-                                    "type": "string",
-                                    "description": "Optional inclusive ISO-8601 start timestamp.",
-                                },
-                                "time_to": {
-                                    "type": "string",
-                                    "description": "Optional inclusive ISO-8601 end timestamp.",
-                                },
-                                "msg_from": {
-                                    "oneOf": [{"type": "string"}, {"type": "integer"}],
-                                    "description": "Optional starting message coordinate or ID.",
-                                },
-                                "msg_to": {
-                                    "oneOf": [{"type": "string"}, {"type": "integer"}],
-                                    "description": "Optional ending message coordinate or ID.",
-                                },
-                                "recent_turns": {
-                                    "type": "integer",
-                                    "minimum": 1,
-                                    "maximum": 200,
-                                    "description": (
-                                        "Return the N most recent raw turns for latest context."
-                                    ),
-                                },
-                                "context_turns": {
-                                    "type": "integer",
-                                    "minimum": 0,
-                                    "maximum": 3,
-                                    "default": 1,
-                                    "description": (
-                                        "Adjacent turns to include before/after each match (0-3)."
-                                    ),
-                                },
-                                "roles": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string",
-                                        "enum": ["user", "assistant", "system", "tool"],
-                                    },
-                                    "description": (
-                                        "Optional speaker role filter "
-                                        "(user, assistant, system, tool)."
-                                    ),
-                                },
-                                "as_of": {
-                                    "type": "string",
-                                    "description": (
-                                        "Optional timezone-aware ISO-8601 bitemporal cutoff."
-                                    ),
-                                },
-                                "limit": {
-                                    "type": "integer",
-                                    "minimum": 1,
-                                    "maximum": 100,
-                                    "default": 12,
-                                    "description": (
-                                        "Maximum matched context windows to return (default 12)."
-                                    ),
-                                },
-                                "max_chars": {
-                                    "type": "integer",
-                                    "minimum": 200,
-                                    "maximum": 64000,
-                                    "default": 8000,
-                                    "description": (
-                                        "Total character budget across returned windows "
-                                        "(default 8000)."
-                                    ),
-                                },
-                            }
-                        ),
-                        "additionalProperties": False,
-                    },
-                },
+                ),
             ]
 
         tools: list[dict[str, Any]] = [
-            {
-                "name": "memory_search",
-                "description": (
+            _tool_spec(
+                "memory_search",
+                (
                     "Search MR-Mem long-term memory for a query using elastic Path A readout. "
                     "Reads latest frontier by default (as_of omitted) and filters empty meta."
                 ),
-                "annotations": {
-                    "readOnlyHint": True,
-                    "destructiveHint": False,
-                    "idempotentHint": True,
-                    "openWorldHint": False,
+                {
+                    "query": {"type": "string", "description": "Search query."},
+                    "top_k": {
+                        "type": "integer",
+                        "default": 8,
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum results to return (default 8).",
+                    },
+                    "as_of": {
+                        "type": "string",
+                        "description": (
+                            "Optional timezone-aware ISO-8601 bitemporal cutoff. "
+                            "Omit to read the latest frontier."
+                        ),
+                    },
                 },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": _with_user(
-                        {
-                            "query": {"type": "string", "description": "Search query."},
-                            "top_k": {
-                                "type": "integer",
-                                "default": 8,
-                                "minimum": 1,
-                                "maximum": 100,
-                                "description": "Maximum results to return (default 8).",
-                            },
-                            "as_of": {
-                                "type": "string",
-                                "description": (
-                                    "Optional timezone-aware ISO-8601 bitemporal cutoff. "
-                                    "Omit to read the latest frontier."
-                                ),
-                            },
-                        }
-                    ),
-                    "required": ["query"],
-                    "additionalProperties": False,
-                },
-            },
-            {
-                "name": "memory_add",
-                "description": (
+                required=["query"],
+            ),
+            _tool_spec(
+                "memory_add",
+                (
                     "Store new conversation messages or a single note in MR-Mem. "
                     "Accepts Unix ms or timezone-aware ISO-8601 timestamps."
                 ),
-                "annotations": {
-                    "readOnlyHint": False,
-                    "destructiveHint": False,
-                    "idempotentHint": False,
-                    "openWorldHint": False,
+                {
+                    "messages": {
+                        "type": "array",
+                        "description": "List of {role, content, timestamp?, speaker?}.",
+                        "items": {"type": "object"},
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Shortcut for adding a single message.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "default": "user",
+                        "description": "Role for single-message shortcut (default: user).",
+                    },
+                    "timestamp": {
+                        "description": "Optional Unix ms integer or timezone-aware ISO-8601 string."
+                    },
+                    "speaker": {"type": "string"},
+                    "session_id": {
+                        "type": "string",
+                        "default": "mcp",
+                        "description": "Session identifier (default: mcp).",
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Optional idempotency request_id.",
+                    },
+                    "compile_profile": {
+                        "type": "string",
+                        "enum": ["work", "companion", "legacy"],
+                        "description": (
+                            "Optional per-request compile profile override "
+                            "(work, companion, legacy)."
+                        ),
+                    },
                 },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": _with_user(
-                        {
-                            "messages": {
-                                "type": "array",
-                                "description": "List of {role, content, timestamp?, speaker?}.",
-                                "items": {"type": "object"},
-                            },
-                            "content": {
-                                "type": "string",
-                                "description": "Shortcut for adding a single message.",
-                            },
-                            "role": {
-                                "type": "string",
-                                "default": "user",
-                                "description": "Role for single-message shortcut (default: user).",
-                            },
-                            "timestamp": {
-                                "description": (
-                                    "Optional Unix ms integer or timezone-aware ISO-8601 string."
-                                )
-                            },
-                            "speaker": {"type": "string"},
-                            "session_id": {
-                                "type": "string",
-                                "default": "mcp",
-                                "description": "Session identifier (default: mcp).",
-                            },
-                            "request_id": {
-                                "type": "string",
-                                "description": "Optional idempotency request_id.",
-                            },
-                            "compile_profile": {
-                                "type": "string",
-                                "enum": ["work", "companion", "legacy"],
-                                "description": (
-                                    "Optional per-request compile profile override "
-                                    "(work, companion, legacy)."
-                                ),
-                            },
-                        }
-                    ),
-                    "additionalProperties": False,
-                },
-            },
-            {
-                "name": "memory_discover",
-                "description": (
+                read_only=False,
+                idempotent=False,
+            ),
+            _tool_spec(
+                "memory_discover",
+                (
                     "Orthogonal V_logic retrieval for troubleshooting, architecture, and "
                     "causal mechanism recall."
                 ),
-                "annotations": {
-                    "readOnlyHint": True,
-                    "destructiveHint": False,
-                    "idempotentHint": True,
-                    "openWorldHint": False,
+                {
+                    "query": {"type": "string", "description": "Discovery query."},
+                    "top_k": {
+                        "type": "integer",
+                        "default": 3,
+                        "minimum": 1,
+                        "maximum": 50,
+                    },
+                    "as_of": {
+                        "type": "string",
+                        "description": "Optional timezone-aware ISO-8601 cutoff.",
+                    },
                 },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": _with_user(
-                        {
-                            "query": {"type": "string", "description": "Discovery query."},
-                            "top_k": {
-                                "type": "integer",
-                                "default": 3,
-                                "minimum": 1,
-                                "maximum": 50,
-                            },
-                            "as_of": {
-                                "type": "string",
-                                "description": "Optional timezone-aware ISO-8601 cutoff.",
-                            },
-                        }
-                    ),
-                    "required": ["query"],
-                    "additionalProperties": False,
-                },
-            },
-            {
-                "name": "memory_status",
-                "description": "Inspect MR-Mem connection mode, tenant scope, and runtime health.",
-                "annotations": {
-                    "readOnlyHint": True,
-                    "destructiveHint": False,
-                    "idempotentHint": True,
-                    "openWorldHint": False,
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-            },
+                required=["query"],
+            ),
+            _tool_spec(
+                "memory_status",
+                "Inspect MR-Mem connection mode, tenant scope, and runtime health.",
+                with_user=False,
+            ),
         ]
 
         if self.enable_sleep_consolidation:
             tools.append(
-                {
-                    "name": "memory_consolidate_sleep",
-                    "description": (
+                _tool_spec(
+                    "memory_consolidate_sleep",
+                    (
                         "Run zero-LLM Stage D sleep consolidation (BitemporalA4RRuntime) "
                         "to refresh cross-session trajectory siblings and surface drift pairs."
                     ),
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
+                    {
+                        "as_of": {
+                            "type": "string",
+                            "description": "Optional timezone-aware ISO-8601 cutoff.",
+                        },
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "as_of": {
-                                    "type": "string",
-                                    "description": "Optional timezone-aware ISO-8601 cutoff.",
-                                },
-                            }
-                        ),
-                        "additionalProperties": False,
-                    },
-                }
+                    read_only=False,
+                )
             )
         if self.enable_purge:
             tools.append(
-                {
-                    "name": "memory_purge",
-                    "description": (
+                _tool_spec(
+                    "memory_purge",
+                    (
                         "Irreversible six-layer physical cascade purge by session_id, "
                         "record_ids, or entire user (requires confirm_entire_user=true)."
                     ),
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": True,
-                        "idempotentHint": True,
-                        "openWorldHint": False,
+                    {
+                        "session_id": {"type": "string"},
+                        "record_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "confirm_entire_user": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Must be true when purging all data for a user.",
+                        },
                     },
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": _with_user(
-                            {
-                                "session_id": {"type": "string"},
-                                "record_ids": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                },
-                                "confirm_entire_user": {
-                                    "type": "boolean",
-                                    "default": False,
-                                    "description": (
-                                        "Must be true when purging all data for a user."
-                                    ),
-                                },
-                            }
-                        ),
-                        "additionalProperties": False,
-                    },
-                }
+                    read_only=False,
+                    destructive=True,
+                )
             )
         return tools
 

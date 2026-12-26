@@ -41,7 +41,6 @@ from mr_mem_aml.truespan.decision_filter import (  # noqa: E402
     GeminiDecisionFilter,
 )
 from mr_mem_aml.truespan.engine import SimpleBM25, dewrap_query  # noqa: E402
-from mr_mem_aml.truespan.runtime_modes import FastLibraryBuilder  # noqa: E402
 from mr_mem_aml.truespan.segmenter import presegment_messages  # noqa: E402
 from mr_mem_aml.truespan.service import (  # noqa: E402
     TrueSpanV41Service,

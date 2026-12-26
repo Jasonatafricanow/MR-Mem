@@ -19,11 +19,6 @@ import pytest
 
 from mr_mem_aml.config import RuntimeConfig
 from mr_mem_aml.server import _Server, make_handler
-from mr_mem_aml.truespan.migration import (
-    cleanup_duplicate_spans,
-    migrate_mrmem_vector_to_truespan,
-    read_mrmem_vector_entries,
-)
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.security import PrincipalAuthPolicy
 from mr_mem_aml.truespan.service import (
@@ -36,6 +31,11 @@ from mr_mem_aml.truespan.service import (
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
 from mr_mem_aml.truespan.stretch import SQLiteStretchStore, Stretch, StretchLink
 from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
+from scripts._legacy_migration import (
+    cleanup_duplicate_spans,
+    migrate_mrmem_vector_to_truespan,
+    read_mrmem_vector_entries,
+)
 
 
 def _enc(texts: list[str]):

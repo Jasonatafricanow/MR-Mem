@@ -46,11 +46,7 @@ from mr_mem_aml.truespan import (  # noqa: E402
 from mr_mem_aml.truespan.project_tree import (  # noqa: E402
     ProjectTreeConfig,
     ProjectTreeForest,
-    Surface3DiscoveryConfig,
-    Surface3DiscoveryResult,
     build_emergent_project_trees,
-    discover_unlabeled_surface3_cohorts,
-    merge_surface3_groups,
 )
 
 DEFAULT_HANDOVER_WS = Path(
