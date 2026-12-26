@@ -13,9 +13,11 @@ from typing import Any
 
 import numpy as np
 
+from .colocated_redaction import _mask_span_text
 from .contract import (
     _COMMON_FORBIDDEN,
     _RD_EXTRA_FORBIDDEN,
+    FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
     en_light_stem,
     resolve_compile_profile,
@@ -47,6 +49,181 @@ def _span_has_stripped_quantitative_payload(sp: Span, domain: str) -> bool:
         return True
     pats = _COMMON_FORBIDDEN + (_RD_EXTRA_FORBIDDEN if domain == "rd" else [])
     return any(p.search(sp.full_text) for p, _ in pats)
+
+
+_CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?\n；;])")
+
+
+def build_forget_safe_span_accessor(
+    store: Any,
+    base_redactor: Callable[[Span], str],
+) -> tuple[frozenset[str], Callable[[Span], str]]:
+    """Structural readout guard for `forgets`-turn spans & dual-bound assistant confirmation echoes.
+
+    1. Extends co-located redaction to spans sharing the `forgets` directive turn itself (`cmd_blk`
+       + all forgotten target `tb` blocks), masking forgotten phrases even when `tb` lived in an
+       earlier session.
+    2. For `assistant` confirmation spans in a `forgets` turn (or dual-bound to an archived forget/
+       forgotten SB and an active sibling SB), strips forget-confirmation clauses (`FORGET_DIRECTIVE_GUARD_RE`
+       or zero-active-overlap echo clauses) and suppresses the span completely if no active-sibling
+       payload remains (`0` exam/benchmark stopwords, 100% structural).
+    """
+    cmd_blocks = [b for b in store.blocks if getattr(b, "forgets", ())]
+    if not cmd_blocks:
+        return frozenset(), base_redactor
+
+    cache_sig = (
+        len(store.blocks),
+        len(store.spans),
+        len(store.sealed_span_ids),
+        tuple((b.global_id, tuple(b.forgets)) for b in cmd_blocks),
+    )
+    cached_acc = getattr(store, "_forget_accessor_cache", None)
+    if cached_acc is not None and cached_acc[0] == cache_sig:
+        sup_cached, ov_cached = cached_acc[1], cached_acc[2]
+        if not ov_cached and not sup_cached:
+            return frozenset(), base_redactor
+        return (
+            sup_cached,
+            lambda sp: ov_cached[sp.span_id] if sp.span_id in ov_cached else base_redactor(sp),
+        )
+
+    active_by_span: dict[str, list[Any]] = {}
+    active_by_turn: dict[tuple[str, int], list[Any]] = {}
+    for blk in store.blocks:
+        if blk.lifecycle == "active":
+            for sid in blk.spans:
+                active_by_span.setdefault(sid, []).append(blk)
+                sp_a = store.span_by_id.get(sid)
+                if sp_a is not None:
+                    active_by_turn.setdefault((sp_a.session_id, sp_a.msg_idx), []).append(blk)
+
+    unsealed_by_turn: dict[tuple[str, int], list[Any]] = {}
+    for sp_u in store.spans:
+        if sp_u.span_id not in store.sealed_span_ids:
+            unsealed_by_turn.setdefault((sp_u.session_id, sp_u.msg_idx), []).append(sp_u)
+
+    archived_forget_sids: set[str] = set()
+    cmd_turns: set[tuple[str, int]] = set()
+    cluster_by_span: dict[str, list[Any]] = {}
+
+    for cmd_b in cmd_blocks:
+        cluster: list[Any] = [cmd_b]
+        for tid in getattr(cmd_b, "forgets", ()):
+            tb = store.block_by_id.get(tid)
+            if tb is not None and tb not in cluster:
+                cluster.append(tb)
+        c_sids: set[str] = set()
+        c_turns: set[tuple[str, int]] = set()
+        for fb in cluster:
+            for sid in fb.spans:
+                c_sids.add(sid)
+                archived_forget_sids.add(sid)
+                sp_r = store.span_by_id.get(sid)
+                if sp_r is not None:
+                    c_turns.add((sp_r.session_id, sp_r.msg_idx))
+                    if fb is cmd_b:
+                        cmd_turns.add((sp_r.session_id, sp_r.msg_idx))
+
+        cand_spans: dict[str, Any] = {}
+        for sid_c in c_sids:
+            if sid_c not in store.sealed_span_ids and sid_c in store.span_by_id:
+                cand_spans[sid_c] = store.span_by_id[sid_c]
+        for sess_c, midx_c in c_turns:
+            for sp_t in unsealed_by_turn.get((sess_c, midx_c), ()):
+                cand_spans[sp_t.span_id] = sp_t
+            for sp_t in unsealed_by_turn.get((sess_c, midx_c + 1), ()):
+                if sp_t.role == "assistant":
+                    cand_spans[sp_t.span_id] = sp_t
+            for sp_t in unsealed_by_turn.get((sess_c, midx_c - 1), ()):
+                if sp_t.role == "user":
+                    cand_spans[sp_t.span_id] = sp_t
+
+        for sp in cand_spans.values():
+            bucket = cluster_by_span.setdefault(sp.span_id, [])
+            for fb in cluster:
+                if fb not in bucket:
+                    bucket.append(fb)
+
+    if not cluster_by_span:
+        store._forget_accessor_cache = (cache_sig, frozenset(), {})
+        return frozenset(), base_redactor
+
+    overrides: dict[str, str] = {}
+    suppressed: set[str] = set()
+
+    for sid, fblocks in cluster_by_span.items():
+        sp = store.span_by_id.get(sid)
+        if sp is None:
+            continue
+        act_sibs = list(active_by_span.get(sid, ()))
+        if not act_sibs and sp.role == "assistant":
+            act_sibs = list(active_by_turn.get((sp.session_id, sp.msg_idx - 1), ()))
+        active_protected = "\n".join(
+            f"{ab.text} {' '.join(getattr(ab, 'facets', ()))}" for ab in act_sibs
+        )
+        f_parts: list[str] = []
+        for fb in fblocks:
+            if fb.text:
+                f_parts.append(fb.text)
+            for fsid in fb.spans:
+                if fsid in store.sealed_span_ids and fsid in store.span_by_id:
+                    f_parts.append(store.span_by_id[fsid].full_text)
+        forgotten_src = "\n".join(f_parts)
+        cur_txt = base_redactor(sp)
+        masked = (
+            _mask_span_text(cur_txt, forgotten_src, active_protected)
+            if forgotten_src
+            else cur_txt
+        )
+
+        is_forget_cmd_asst = sp.role == "assistant" and (
+            sp.span_id in archived_forget_sids
+            or (sp.session_id, sp.msg_idx) in cmd_turns
+            or (sp.session_id, sp.msg_idx - 1) in cmd_turns
+        )
+        if is_forget_cmd_asst:
+            act_toks = {
+                t
+                for t in tokenize_mixed(active_protected)
+                if len(t) >= 2 and not t.startswith("~")
+            }
+            kept_clauses: list[str] = []
+            for raw_cl in _CLAUSE_BOUNDARY_RE.split(masked):
+                cl = raw_cl.strip()
+                if not cl:
+                    continue
+                if FORGET_DIRECTIVE_GUARD_RE.search(cl):
+                    continue
+                cl_clean = cl.replace("[REDACTED]", " ")
+                cl_toks = {
+                    t for t in tokenize_mixed(cl_clean) if len(t) >= 2 and not t.startswith("~")
+                }
+                if "[REDACTED]" in cl and not (cl_toks & act_toks):
+                    continue
+                if act_toks and not (cl_toks & act_toks):
+                    continue
+                if not act_toks:
+                    continue
+                kept_clauses.append(cl)
+            if not kept_clauses:
+                suppressed.add(sid)
+                overrides[sid] = ""
+                continue
+            masked = " ".join(kept_clauses)
+
+        if masked != sp.full_text:
+            overrides[sid] = masked
+
+    sup_frozen = frozenset(suppressed)
+    store._forget_accessor_cache = (cache_sig, sup_frozen, dict(overrides))
+    if not overrides and not sup_frozen:
+        return frozenset(), base_redactor
+
+    return (
+        sup_frozen,
+        lambda sp: overrides[sp.span_id] if sp.span_id in overrides else base_redactor(sp),
+    )
 
 
 class SimpleBM25:
@@ -82,6 +259,9 @@ class SimpleBM25:
     def append_docs(self, new_docs: Sequence[str]) -> None:
         if not new_docs:
             return
+        prev_n = self.n
+        touched_words: set[str] = set()
+        new_dls: list[int] = []
         for d in new_docs:
             idx = self.n
             toks = tokenize_mixed(d)
@@ -89,16 +269,32 @@ class SimpleBM25:
             self.doc_tfs.append(tf)
             dl = sum(1 for t in toks if not t.startswith("~"))
             self.doc_lens.append(dl)
+            new_dls.append(dl)
             self._total_len += dl
             self.n += 1
             for w, freq in tf.items():
                 self.df[w] += 1
+                touched_words.add(w)
                 post = self._postings.get(w)
                 if post is None:
                     self._postings[w] = {idx: freq}
                 else:
                     post[idx] = freq
-        self._recompute_idf()
+        inc_count = getattr(self, "_inc_since_recompute", 0) + len(new_docs)
+        if prev_n >= 64 and len(new_docs) <= max(4, prev_n // 50) and inc_count < 32:
+            self._inc_since_recompute = inc_count
+            self.avgdl = self._total_len / max(self.n, 1)
+            eff_avgdl = max(self.avgdl, 1e-6)
+            k1, b = self.k1, self.b
+            for dl in new_dls:
+                self._denom_base.append(k1 * (1.0 - b + b * dl / eff_avgdl))
+            for w in touched_words:
+                freq = self.df.get(w, 0)
+                if freq > 0:
+                    self.idf[w] = math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
+        else:
+            self._inc_since_recompute = 0
+            self._recompute_idf()
 
     def replace_doc(self, idx: int, new_doc: str) -> None:
         old_tf = self.doc_tfs[idx]
@@ -228,6 +424,9 @@ class SaturatedBM25:
     def append_docs(self, new_docs: Sequence[str]) -> None:
         if not new_docs:
             return
+        prev_n = self.n
+        touched_words: set[str] = set()
+        new_dls: list[int] = []
         for d in new_docs:
             idx = self.n
             toks = [t for t in tokenize_mixed(d) if len(t) >= 2]
@@ -235,16 +434,35 @@ class SaturatedBM25:
             self.doc_tfs.append(tf)
             dl = sum(1 for t in toks if not t.startswith("~"))
             self.doc_lens.append(dl)
+            new_dls.append(dl)
             self._total_len += dl
             self.n += 1
             for w, freq in tf.items():
                 self.df[w] += 1
+                touched_words.add(w)
                 post = self._postings.get(w)
                 if post is None:
                     self._postings[w] = {idx: freq}
                 else:
                     post[idx] = freq
-        self._recompute_idf()
+        inc_count = getattr(self, "_inc_since_recompute", 0) + len(new_docs)
+        if prev_n >= 64 and len(new_docs) <= max(4, prev_n // 50) and inc_count < 32:
+            self._inc_since_recompute = inc_count
+            self.avgdl = self._total_len / max(self.n, 1)
+            eff_avgdl = max(self.avgdl, 1e-6)
+            k1, b = self.k1, self.b
+            for dl in new_dls:
+                self._denom_base.append(k1 * (1.0 - b + b * dl / eff_avgdl))
+            max_df = max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
+            for w in touched_words:
+                freq = self.df.get(w, 0)
+                if 0 < freq <= max_df:
+                    self.idf[w] = math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
+                else:
+                    self.idf.pop(w, None)
+        else:
+            self._inc_since_recompute = 0
+            self._recompute_idf()
 
     def replace_doc(self, idx: int, new_doc: str) -> None:
         old_tf = self.doc_tfs[idx]
@@ -369,6 +587,7 @@ def _compute_whitened_null_z_detailed(
     b_raw: np.ndarray,
     valid_mask: np.ndarray,
     *,
+    c_raw: np.ndarray | None = None,
     w_c: float = 0.60,
     w_b: float = 0.40,
     b_floor: float = 4.0,
@@ -377,7 +596,9 @@ def _compute_whitened_null_z_detailed(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Whitened corpus-null Z-score returning `(z_joint, zc_null, max_zb)`.
 
-    - Standardizes centered cosine `c_iso` with right-tail-immune `_robust_null_scale`.
+    - Standardizes centered cosine `c_iso` with right-tail-immune `_robust_null_scale`, and when
+      uncentered `c_raw` is provided, bounds positive semantic Z by `min(zc_iso, zc_raw)` so
+      out-of-distribution queries never trigger anti-mean (`+||mu||^2`) phantom spikes on outliers.
     - Smoothly gates lexical weight `w_b` by `alpha_b` in `[0, 1]` based on peak lexical Z (`max_zb`):
       when BM25 is all-zero or flat noise (`max_zb <= 0.25`), returns pure semantic `zc` directly
       without `0.40` dead-weight dilution or triple re-standardization compression; preserves full
@@ -394,6 +615,12 @@ def _compute_whitened_null_z_detailed(
     med_c = float(np.median(cv))
     scale_c = _robust_null_scale(cv, right_tail_ratio_trigger=1.15, min_ratio_to_mad=0.72)
     zc = (c_iso - med_c) / scale_c
+    if c_raw is not None and len(c_raw) == len(c_iso):
+        crv = c_raw[valid]
+        med_cr = float(np.median(crv))
+        scale_cr = _robust_null_scale(crv, right_tail_ratio_trigger=1.15, min_ratio_to_mad=0.72)
+        zc_raw = (c_raw - med_cr) / scale_cr
+        zc = np.where(zc > 0.0, np.minimum(zc, zc_raw), zc)
     zc_out = np.where(valid, zc, -999.0).astype(np.float32)
 
     bv = b_raw[valid]
@@ -1004,7 +1231,15 @@ class TrueSpanReadout:
         active_bound_sids = {
             sid for b in store.blocks if b.lifecycle == "active" for sid in b.spans
         }
+        any_bound_sids = {sid for b in store.blocks for sid in b.spans}
         noop_sids = getattr(store, "noop_span_ids", set())
+        max_compiled_msg_by_sess: dict[str, int] = {}
+        for sid_c in any_bound_sids | set(noop_sids):
+            sp_c = store.span_by_id.get(sid_c)
+            if sp_c is not None:
+                prev_m = max_compiled_msg_by_sess.get(sp_c.session_id, -1)
+                if sp_c.msg_idx > prev_m:
+                    max_compiled_msg_by_sess[sp_c.session_id] = sp_c.msg_idx
         self.admitted_span_mask = np.array(
             [
                 0.0
@@ -1021,6 +1256,27 @@ class TrueSpanReadout:
         self.unsealed_span_mask = np.array(
             [
                 0.0 if (sp.span_id in store.sealed_span_ids or sp.span_id in noop_sids) else 1.0
+                for sp in store.spans
+            ],
+            dtype=np.float32,
+        )
+        # True uncompiled hot-tail turns sit strictly after the last compiled `msg_idx` of their
+        # session (`sp.msg_idx > max_compiled_msg_by_sess[session_id]`). On tiny cold-start stores
+        # (`< 24` blocks), unbound unsealed user spans also remain eligible after SB retraction.
+        mature_store = len(store.blocks) >= 24
+        self.pending_span_mask = np.array(
+            [
+                1.0
+                if (
+                    sp.span_id not in store.sealed_span_ids
+                    and sp.span_id not in noop_sids
+                    and sp.span_id not in any_bound_sids
+                    and (
+                        sp.msg_idx > max_compiled_msg_by_sess.get(sp.session_id, -1)
+                        or (not mature_store and sp.role != "assistant")
+                    )
+                )
+                else 0.0
                 for sp in store.spans
             ],
             dtype=np.float32,
@@ -1175,7 +1431,49 @@ class TrueSpanReadout:
 
         sealed_changed = store.sealed_span_ids != getattr(self, "_synced_sealed_ids", set())
         if delta_sp > 0 or to_encode_sb_texts:
-            self._recompute_isotropic_projections()
+            iso_inc = getattr(self, "_iso_inc_count", 0) + max(delta_sp, 1)
+            if (
+                old_n_sp >= 64
+                and 0 <= delta_sp <= max(4, old_n_sp // 50)
+                and iso_inc < 64
+                and len(self.v_spans_iso) == old_n_sp
+                and self.corpus_mean_vec.shape[1] == self.v_spans.shape[1]
+            ):
+                self._iso_inc_count = iso_inc
+                if delta_sp > 0:
+                    tail_sp = self.v_spans[old_n_sp:]
+                    self.corpus_mean_vec = (
+                        (
+                            self.corpus_mean_vec.astype(np.float64) * float(old_n_sp)
+                            + np.sum(tail_sp.astype(np.float64), axis=0, keepdims=True)
+                        )
+                        / float(len(self.v_spans))
+                    ).astype(np.float32)
+                    sp_c_new = tail_sp - self.corpus_mean_vec
+                    sp_iso_new = (
+                        sp_c_new / (np.linalg.norm(sp_c_new, axis=1, keepdims=True) + 1e-12)
+                    ).astype(np.float32)
+                    self.v_spans_iso = np.vstack([self.v_spans_iso, sp_iso_new])
+                if to_encode_sb_texts and len(self.v_sbs) > 0:
+                    for bi_d in dirty_existing_bis:
+                        row_c = self.v_sbs[bi_d : bi_d + 1] - self.corpus_mean_vec
+                        self.v_sbs_iso[bi_d] = (
+                            row_c / (np.linalg.norm(row_c, axis=1, keepdims=True) + 1e-12)
+                        )[0].astype(np.float32)
+                    if delta_sb > 0:
+                        sb_tail = self.v_sbs[old_n_sb:]
+                        sb_c_new = sb_tail - self.corpus_mean_vec
+                        sb_iso_new = (
+                            sb_c_new / (np.linalg.norm(sb_c_new, axis=1, keepdims=True) + 1e-12)
+                        ).astype(np.float32)
+                        self.v_sbs_iso = (
+                            sb_iso_new
+                            if old_n_sb == 0
+                            else np.vstack([self.v_sbs_iso, sb_iso_new])
+                        )
+            else:
+                self._iso_inc_count = 0
+                self._recompute_isotropic_projections()
         self._refresh_masks_and_bindings(rebuild_surface3=False)
         return {
             "mode": "full_rebuild" if sealed_changed else "incremental",
@@ -1730,17 +2028,22 @@ class TrueSpanReadout:
         sup_deref_z: float | None = 1.8,
         raw_fallback_z: float | None = 5.3,
         dag_hop2_z: float | None = 2.1,
-        s3_struct_min_seeds: int | None = 3,
+        s3_struct_min_seeds: int | None = None,
         stage_d_siblings: dict[int, set[int]] | None = None,
-        stage_d_z: float | None = 2.3,
+        stage_d_z: float | None = None,
+        enable_surface3: bool = False,
+        allow_fallback_argmax: bool = False,
+        enable_hot_tail: bool = True,
+        small_corpus_min_cos: float = 0.50,
         active_sb_mask: np.ndarray | None = None,
         visible_span_mask: np.ndarray | None = None,
         sb_full_visible_mask: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """
-        v4.1.1 Pure-Mechanism Unbounded Bidirectional TrueSpan Readout:
-        - Preserves exact 60-question `Synthetic-Life-Quant v1.1.1` v4.1 behavior when zero `contradicts` edges exist,
-          and symmetrically pulls dual-alive conflict peers (`[CONFLICT_WITH: Note #k]`) when `contradicts` edges are present.
+        Pure-Mechanism Unbounded Bidirectional TrueSpan Readout (`known_at = now`):
+        - Native corpus-wide Whitened `Null-Z` admission + exact `1:1` bound-span dereference (zero arbitrary hard caps).
+        - Unified corpus-wide `z_sp` + BM25 hot-tail visibility for uncompiled/unbound unsealed spans (`companion` & `work`).
+        - Zero passive D5 (`stage_d_siblings` / `surface3`) contamination by default; clean local OOD abstention.
         """
         core_q, opt_probes = dewrap_query(raw_query)
         opt_clean = [p.strip() for p in opt_probes if p and p.strip()]
@@ -1754,11 +2057,16 @@ class TrueSpanReadout:
             eff_sb_mask if sb_full_visible_mask is None else (eff_sb_mask * sb_full_visible_mask)
         )
 
-        if len(self.store.blocks) == 0 or float(np.sum(eff_sb_mask)) <= 0:
+        n_active_sbs = int(np.sum(eff_sb_mask > 0)) if len(self.store.blocks) > 0 else 0
+        n_valid_sp = int(np.sum(eff_sp_mask > 0)) if len(self.store.spans) > 0 else 0
+
+        if n_active_sbs <= 0 and n_valid_sp <= 0:
             return {
                 "sb_indices": [],
                 "visible_note_sb_indices": [],
+                "raw_deref_sb_indices": [],
                 "span_indices": [],
+                "hot_tail_span_indices": [],
                 "raw_fallback_span_indices": [],
                 "standing_woken_sb_indices": [],
                 "conflict_pairs": [],
@@ -1766,6 +2074,7 @@ class TrueSpanReadout:
                 "z_scores": np.zeros(0, dtype=np.float32),
                 "span_affinities": np.zeros(0, dtype=np.float32),
                 "fallback_argmax_used": False,
+                "active_sb_count": 0,
             }
 
         q_raw = self.encode_fn([core_q])[0]
@@ -1775,398 +2084,870 @@ class TrueSpanReadout:
         else:
             q_iso = q_raw
 
-        c_sp = (self.v_spans_iso @ q_iso).astype(np.float32)
-        b_sp = self.sat_bm_spans.raw_score(core_q)
-        z_sp, zc_sp, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, eff_sp_mask)
+        # Human-Primary, Assistant-Subordinate: primary span Null-Z distribution excludes
+        # intentionally unbound historical assistant paragraphs while keeping all active-bound
+        # spans and uncompiled hot-tail spans.
+        primary_sp_elig = np.where(
+            (self.admitted_span_mask > 0) | (self.pending_span_mask > 0), 1.0, 0.0
+        ).astype(np.float32)
+        primary_sp_mask = eff_sp_mask * primary_sp_elig
+        if float(np.sum(primary_sp_mask > 0)) <= 0:
+            primary_sp_mask = eff_sp_mask
 
-        c_sb = (self.v_sbs_iso @ q_iso).astype(np.float32)
-        b_sb = self.sat_bm_sbs.raw_score(core_q)
-        z_sb_direct, zc_sb, max_zb_sb = _compute_whitened_null_z_detailed(c_sb, b_sb, eff_sb_mask)
-        lexical_strong = max_zb_sb >= 2.5
-
-        z_sb_bound = np.array(
-            [
-                max(
-                    (float(z_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
-                    default=float(z_sb_direct[bi]),
-                )
-                for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
-            ],
-            dtype=np.float32,
-        )
-        zc_sb_bound = np.array(
-            [
-                max(
-                    (float(zc_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
-                    default=float(zc_sb[bi]),
-                )
-                for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
-            ],
-            dtype=np.float32,
-        )
-        z_raw = 0.50 * z_sb_direct + 0.50 * z_sb_bound
-        active_vals = z_raw[eff_sb_mask > 0]
-        med = float(np.median(active_vals))
-        scale_mad = _robust_null_scale(
-            active_vals, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72
-        )
-        bg_std = _trimmed_bg_std(active_vals, upper_quantile=0.85)
-        mad = max(scale_mad, 0.5 * bg_std, 1e-4)
-        z_scores = np.where(eff_sb_mask > 0, (z_raw - med) / mad, -999.0).astype(np.float32)
-
-        base_set: set[int] = {int(i) for i, zv in enumerate(z_scores) if float(zv) >= z_sig}
-        if z_span_or is not None:
-            for bi in range(len(self.store.blocks)):
-                if eff_sb_mask[bi] > 0 and float(z_sb_bound[bi]) >= z_span_or:
-                    base_set.add(bi)
-        if z_dir_or is not None:
-            for bi in range(len(self.store.blocks)):
-                if eff_sb_mask[bi] > 0 and float(z_sb_direct[bi]) >= z_dir_or:
-                    base_set.add(bi)
-        # Pure-semantic OR-gate when lexical signal is silent/weak (immune to zero-overlap starvation)
-        if not lexical_strong:
-            for bi in range(len(self.store.blocks)):
-                if eff_sb_mask[bi] > 0 and (
-                    float(zc_sb[bi]) >= 3.15 or float(zc_sb_bound[bi]) >= 3.45
-                ):
-                    base_set.add(bi)
-
-        id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
-        elig_standing_bis = [
-            bi
-            for bi, blk in enumerate(self.store.blocks)
-            if blk.standing
-            and blk.lifecycle == "active"
-            and eff_sb_mask[bi] > 0
-            and full_sb_vis[bi] > 0
-            and not blk.forgets
-            and not any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
+        if n_valid_sp > 0 and len(self.v_spans_iso) == len(self.store.spans):
+            c_sp = (self.v_spans_iso @ q_iso).astype(np.float32)
+            raw_cos_sp = (
+                (self.v_spans @ q_raw).astype(np.float32)
+                if (len(self.v_spans) == len(self.store.spans) and q_raw.shape[0] == self.v_spans.shape[1])
+                else c_sp
             )
-        ]
-        standing_mult_log = math.log(max(len(elig_standing_bis) / 16.0, 1.0))
-        standing_z_thr = 1.90 + 0.75 * standing_mult_log
-        standing_cos_margin = 0.03 + 0.03 * standing_mult_log
+            b_sp = self.sat_bm_spans.raw_score(core_q)
+            z_sp, zc_sp, max_zb_sp = _compute_whitened_null_z_detailed(
+                c_sp, b_sp, primary_sp_mask, c_raw=raw_cos_sp
+            )
+            z_sp_all = (
+                z_sp
+                if np.array_equal(primary_sp_mask, eff_sp_mask)
+                else _compute_whitened_null_z_detailed(c_sp, b_sp, eff_sp_mask, c_raw=raw_cos_sp)[0]
+            )
+        else:
+            c_sp = np.zeros(len(self.store.spans), dtype=np.float32)
+            b_sp = np.zeros(len(self.store.spans), dtype=np.float32)
+            z_sp = np.full(len(self.store.spans), -999.0, dtype=np.float32)
+            z_sp_all = z_sp
+            zc_sp = np.full(len(self.store.spans), -999.0, dtype=np.float32)
+            raw_cos_sp = np.zeros(len(self.store.spans), dtype=np.float32)
+            max_zb_sp = 0.0
 
-        # Independent MCQ option-probe channel (strictly bypassed when opt_probes is empty -> bit-exact non-MCQ path).
-        # Each option probe computes its OWN whitened Null-Z distribution; local probe maxima feed admission ONLY
-        # and are NEVER written back into global `z_scores` Median/MAD.
-        z_opt_max: np.ndarray | None = None
+        q_toks_core = {
+            t for t in tokenize_mixed(core_q) if len(t) >= 2 and not t.startswith("~")
+        }
+
         z_sp_opt_max: np.ndarray | None = None
-        opt_standing_hits: set[int] = set()
+        opt_vecs: np.ndarray | None = None
         if opt_clean:
-            n_sbs = len(self.store.blocks)
-            z_opt_max = np.full(n_sbs, -999.0, dtype=np.float32)
-            z_opt_span_max = np.full(n_sbs, -999.0, dtype=np.float32)
-            z_opt_dir_max = np.full(n_sbs, -999.0, dtype=np.float32)
-            z_sp_opt_max = np.full(len(self.store.spans), -999.0, dtype=np.float32)
             opt_vecs = self.encode_fn(opt_clean)
-            has_v_sbs = len(self.v_sbs) == n_sbs
-            for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
-                if op_raw.shape[0] == self.corpus_mean_vec.shape[1]:
-                    op_c = op_raw - self.corpus_mean_vec[0]
-                    op_iso = (op_c / (float(np.linalg.norm(op_c)) + 1e-12)).astype(np.float32)
-                else:
-                    op_iso = op_raw
-                z_sp_k, zc_sp_k, _ = _compute_whitened_null_z_detailed(
-                    (self.v_spans_iso @ op_iso).astype(np.float32),
-                    self.sat_bm_spans.raw_score(op_txt),
-                    eff_sp_mask,
-                )
-                z_sp_opt_max = np.maximum(z_sp_opt_max, z_sp_k)
-                z_dir_k, zc_sb_k, max_zb_k = _compute_whitened_null_z_detailed(
-                    (self.v_sbs_iso @ op_iso).astype(np.float32),
-                    self.sat_bm_sbs.raw_score(op_txt),
-                    eff_sb_mask,
-                )
-                z_bnd_k = np.array(
-                    [
-                        max(
-                            (float(z_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
-                            default=float(z_dir_k[bi]),
+            if n_valid_sp > 0 and len(self.v_spans_iso) == len(self.store.spans):
+                z_sp_opt_max = np.full(len(self.store.spans), -999.0, dtype=np.float32)
+                for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
+                    if op_raw.shape[0] == self.corpus_mean_vec.shape[1]:
+                        op_c = op_raw - self.corpus_mean_vec[0]
+                        op_iso = (op_c / (float(np.linalg.norm(op_c)) + 1e-12)).astype(np.float32)
+                    else:
+                        op_iso = op_raw
+                    op_raw_sp = (
+                        (self.v_spans @ op_raw).astype(np.float32)
+                        if (
+                            len(self.v_spans) == len(self.store.spans)
+                            and op_raw.shape[0] == self.v_spans.shape[1]
                         )
-                        for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
-                    ],
-                    dtype=np.float32,
+                        else None
+                    )
+                    z_sp_k, _, _ = _compute_whitened_null_z_detailed(
+                        (self.v_spans_iso @ op_iso).astype(np.float32),
+                        self.sat_bm_spans.raw_score(op_txt),
+                        primary_sp_mask,
+                        c_raw=op_raw_sp,
+                    )
+                    z_sp_opt_max = np.maximum(z_sp_opt_max, z_sp_k)
+
+        ordered_sbs: list[int] = []
+        raw_deref_sbs: set[int] = set()
+        standing_woken: set[int] = set()
+        conflict_pairs_set: set[tuple[str, str]] = set()
+        conflict_notes: dict[int, list[str]] = {}
+        deref_spans: set[int] = set()
+        fallback_argmax_used = False
+        z_scores = np.full(len(self.store.blocks), -999.0, dtype=np.float32)
+
+        if n_active_sbs > 0:
+            c_sb = (self.v_sbs_iso @ q_iso).astype(np.float32)
+            raw_cos_sb = (
+                (self.v_sbs @ q_raw).astype(np.float32)
+                if (
+                    len(self.v_sbs) == len(self.store.blocks)
+                    and q_raw.shape[0] == self.v_sbs.shape[1]
                 )
-                zc_bnd_k = np.array(
-                    [
-                        max(
-                            (float(zc_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
-                            default=float(zc_sb_k[bi]),
-                        )
-                        for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
-                    ],
-                    dtype=np.float32,
+                else c_sb
+            )
+            b_sb = self.sat_bm_sbs.raw_score(core_q)
+            z_sb_direct, zc_sb, max_zb_sb = _compute_whitened_null_z_detailed(
+                c_sb, b_sb, eff_sb_mask, c_raw=raw_cos_sb
+            )
+            lexical_strong = max_zb_sb >= 2.5
+
+            z_sb_bound = np.array(
+                [
+                    max(
+                        (float(z_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                        default=float(z_sb_direct[bi]),
+                    )
+                    for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                ],
+                dtype=np.float32,
+            )
+            zc_sb_bound = np.array(
+                [
+                    max(
+                        (float(zc_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                        default=float(zc_sb[bi]),
+                    )
+                    for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                ],
+                dtype=np.float32,
+            )
+            z_raw = 0.50 * z_sb_direct + 0.50 * z_sb_bound
+            active_vals = z_raw[eff_sb_mask > 0]
+            med = float(np.median(active_vals))
+            scale_mad = _robust_null_scale(
+                active_vals, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72
+            )
+            bg_std = _trimmed_bg_std(active_vals, upper_quantile=0.85)
+            mad = max(scale_mad, 0.5 * bg_std, 1e-4)
+            z_scores = np.where(eff_sb_mask > 0, (z_raw - med) / mad, -999.0).astype(np.float32)
+
+            eff_z_sig = (
+                z_sig
+                * (
+                    0.86
+                    + 0.14
+                    * (math.log(n_active_sbs) / math.log(float(SMALL_CORPUS_N_THRESHOLD)))
                 )
-                zr_k = 0.50 * z_dir_k + 0.50 * z_bnd_k
-                av_k = zr_k[eff_sb_mask > 0]
-                med_k = float(np.median(av_k))
-                mad_k = max(
-                    _robust_null_scale(av_k, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72),
-                    0.5 * _trimmed_bg_std(av_k, upper_quantile=0.85),
-                    1e-4,
+                if 24 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD
+                else z_sig
+            )
+
+            id_to_bi = {b.global_id: idx for idx, b in enumerate(self.store.blocks)}
+            elig_standing_bis = [
+                bi
+                for bi, blk in enumerate(self.store.blocks)
+                if blk.standing
+                and blk.lifecycle == "active"
+                and eff_sb_mask[bi] > 0
+                and full_sb_vis[bi] > 0
+                and not blk.forgets
+                and not any(
+                    (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
                 )
-                z_k = np.where(eff_sb_mask > 0, (zr_k - med_k) / mad_k, -999.0).astype(np.float32)
-                z_opt_max = np.maximum(z_opt_max, z_k)
-                z_opt_span_max = np.maximum(z_opt_span_max, z_bnd_k)
-                z_opt_dir_max = np.maximum(z_opt_dir_max, z_dir_k)
-                if max_zb_k < 2.5:
-                    for bi in range(n_sbs):
-                        if eff_sb_mask[bi] > 0 and (
-                            float(zc_sb_k[bi]) >= 3.45 or float(zc_bnd_k[bi]) >= 3.75
+            ]
+            standing_mult_log = math.log(max(len(elig_standing_bis) / 16.0, 1.0))
+            standing_z_thr = 1.90 + 0.75 * standing_mult_log
+            standing_cos_margin = 0.03 + 0.03 * standing_mult_log
+
+            base_set: set[int] = set()
+            z_opt_max: np.ndarray | None = None
+            opt_standing_hits: set[int] = set()
+            global_single_spike = False
+
+            if n_active_sbs >= 24:
+                bg_med_sb_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
+                bg_med_sp_cos_all = (
+                    float(np.median(raw_cos_sp[primary_sp_mask > 0]))
+                    if float(np.sum(primary_sp_mask > 0)) > 0
+                    else 0.0
+                )
+                n_prim_sp = max(int(np.sum(primary_sp_mask > 0)), 2)
+                # Extreme-value multiplicity scaling sqrt(2*ln(K)) above baseline (N0=60, M0=120)
+                sem_sb_z_thr = 3.15 + max(
+                    0.0,
+                    math.sqrt(2.0 * math.log(max(n_active_sbs, 2)))
+                    - math.sqrt(2.0 * math.log(60.0)),
+                )
+                sem_sp_z_thr = 3.45 + max(
+                    0.0,
+                    math.sqrt(2.0 * math.log(n_prim_sp)) - math.sqrt(2.0 * math.log(120.0)),
+                )
+
+                def _has_semantic_margin_or_lexical(bi_chk: int) -> bool:
+                    sidxs_chk = self.bound_sidxs_per_sb[bi_chk]
+                    if float(b_sb[bi_chk]) > 1e-6 or any(
+                        float(b_sp[si_c]) > 1e-6 for si_c in sidxs_chk if eff_sp_mask[si_c] > 0
+                    ):
+                        return True
+                    if float(raw_cos_sb[bi_chk]) >= bg_med_sb_cos + 0.08:
+                        return True
+                    return any(
+                        float(raw_cos_sp[si_c]) >= bg_med_sp_cos_all + 0.08
+                        for si_c in sidxs_chk
+                        if eff_sp_mask[si_c] > 0
+                    )
+
+                base_set = {
+                    int(i)
+                    for i, zv in enumerate(z_scores)
+                    if float(zv) >= eff_z_sig and _has_semantic_margin_or_lexical(int(i))
+                }
+                if z_span_or is not None:
+                    for bi in range(len(self.store.blocks)):
+                        if (
+                            eff_sb_mask[bi] > 0
+                            and float(z_sb_bound[bi]) >= z_span_or
+                            and _has_semantic_margin_or_lexical(bi)
                         ):
                             base_set.add(bi)
-                # Option-level standing semantic probe wakeup (Bonferroni-guarded)
-                if elig_standing_bis and _is_substantive_standing_query(op_txt):
-                    raw_cos_k = (
-                        (self.v_sbs @ op_raw).astype(np.float32)
-                        if (has_v_sbs and op_raw.shape[0] == self.v_sbs.shape[1])
-                        else (self.v_sbs_iso @ op_iso).astype(np.float32)
+                if z_dir_or is not None:
+                    for bi in range(len(self.store.blocks)):
+                        if (
+                            eff_sb_mask[bi] > 0
+                            and float(z_sb_direct[bi]) >= z_dir_or
+                            and _has_semantic_margin_or_lexical(bi)
+                        ):
+                            base_set.add(bi)
+                # Pure-semantic & LCE §1 bound-span penetration OR-gate when SB lexical signal is silent/weak
+                if not lexical_strong:
+                    for bi in range(len(self.store.blocks)):
+                        if (
+                            eff_sb_mask[bi] > 0
+                            and _has_semantic_margin_or_lexical(bi)
+                            and (
+                                float(zc_sb[bi]) >= sem_sb_z_thr
+                                or float(zc_sb_bound[bi]) >= sem_sp_z_thr
+                                or float(z_sb_bound[bi]) >= max(eff_z_sig, sem_sp_z_thr)
+                            )
+                        ):
+                            base_set.add(bi)
+                # Isolated rare-identifier rescue when `base_set` is otherwise empty (`df <= 4` across corpus)
+                if not base_set:
+                    n_nz_sp = int(np.sum(b_sp[eff_sp_mask > 0] > 0))
+                    n_nz_sb = int(np.sum(b_sb[eff_sb_mask > 0] > 0))
+                    if 1 <= n_nz_sp <= 4 or 1 <= n_nz_sb <= 2:
+                        for bi, sidxs in enumerate(self.bound_sidxs_per_sb):
+                            if eff_sb_mask[bi] <= 0:
+                                continue
+                            max_b_sp_bi = max(
+                                (float(b_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                                default=0.0,
+                            )
+                            if (
+                                1 <= n_nz_sp <= 4
+                                and max_b_sp_bi >= 6.8
+                                and float(z_sb_bound[bi]) >= 1.90
+                            ) or (
+                                1 <= n_nz_sb <= 2
+                                and float(b_sb[bi]) >= 6.8
+                                and float(z_sb_direct[bi]) >= 1.90
+                            ):
+                                base_set.add(bi)
+
+                # Independent MCQ option-probe channel (strictly bypassed when opt_probes is empty -> bit-exact non-MCQ path).
+                if opt_clean and opt_vecs is not None:
+                    n_sbs = len(self.store.blocks)
+                    z_opt_max = np.full(n_sbs, -999.0, dtype=np.float32)
+                    z_opt_span_max = np.full(n_sbs, -999.0, dtype=np.float32)
+                    z_opt_dir_max = np.full(n_sbs, -999.0, dtype=np.float32)
+                    has_v_sbs = len(self.v_sbs) == n_sbs
+                    for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
+                        if op_raw.shape[0] == self.corpus_mean_vec.shape[1]:
+                            op_c = op_raw - self.corpus_mean_vec[0]
+                            op_iso = (op_c / (float(np.linalg.norm(op_c)) + 1e-12)).astype(
+                                np.float32
+                            )
+                        else:
+                            op_iso = op_raw
+                        op_raw_sp_mc = (
+                            (self.v_spans @ op_raw).astype(np.float32)
+                            if (
+                                len(self.v_spans) == len(self.store.spans)
+                                and op_raw.shape[0] == self.v_spans.shape[1]
+                            )
+                            else None
+                        )
+                        op_raw_sb_mc = (
+                            (self.v_sbs @ op_raw).astype(np.float32)
+                            if (has_v_sbs and op_raw.shape[0] == self.v_sbs.shape[1])
+                            else None
+                        )
+                        z_sp_k, zc_sp_k, _ = (
+                            _compute_whitened_null_z_detailed(
+                                (self.v_spans_iso @ op_iso).astype(np.float32),
+                                self.sat_bm_spans.raw_score(op_txt),
+                                primary_sp_mask,
+                                c_raw=op_raw_sp_mc,
+                            )
+                            if (n_valid_sp > 0 and len(self.v_spans_iso) == len(self.store.spans))
+                            else (
+                                np.full(len(self.store.spans), -999.0, dtype=np.float32),
+                                np.full(len(self.store.spans), -999.0, dtype=np.float32),
+                                0.0,
+                            )
+                        )
+                        z_dir_k, zc_sb_k, max_zb_k = _compute_whitened_null_z_detailed(
+                            (self.v_sbs_iso @ op_iso).astype(np.float32),
+                            self.sat_bm_sbs.raw_score(op_txt),
+                            eff_sb_mask,
+                            c_raw=op_raw_sb_mc,
+                        )
+                        z_bnd_k = np.array(
+                            [
+                                max(
+                                    (float(z_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                                    default=float(z_dir_k[bi]),
+                                )
+                                for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                            ],
+                            dtype=np.float32,
+                        )
+                        zc_bnd_k = np.array(
+                            [
+                                max(
+                                    (float(zc_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
+                                    default=float(zc_sb_k[bi]),
+                                )
+                                for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
+                            ],
+                            dtype=np.float32,
+                        )
+                        zr_k = 0.50 * z_dir_k + 0.50 * z_bnd_k
+                        av_k = zr_k[eff_sb_mask > 0]
+                        med_k = float(np.median(av_k))
+                        mad_k = max(
+                            _robust_null_scale(
+                                av_k, right_tail_ratio_trigger=1.20, min_ratio_to_mad=0.72
+                            ),
+                            0.5 * _trimmed_bg_std(av_k, upper_quantile=0.85),
+                            1e-4,
+                        )
+                        z_k = np.where(eff_sb_mask > 0, (zr_k - med_k) / mad_k, -999.0).astype(
+                            np.float32
+                        )
+                        z_opt_max = np.maximum(z_opt_max, z_k)
+                        z_opt_span_max = np.maximum(z_opt_span_max, z_bnd_k)
+                        z_opt_dir_max = np.maximum(z_opt_dir_max, z_dir_k)
+                        if max_zb_k < 2.5:
+                            for bi in range(n_sbs):
+                                if eff_sb_mask[bi] > 0 and (
+                                    float(zc_sb_k[bi]) >= 3.45 or float(zc_bnd_k[bi]) >= 3.75
+                                ):
+                                    base_set.add(bi)
+                        # Option-level standing semantic probe wakeup (Bonferroni-guarded)
+                        if elig_standing_bis and _is_substantive_standing_query(op_txt):
+                            raw_cos_k = (
+                                (self.v_sbs @ op_raw).astype(np.float32)
+                                if (has_v_sbs and op_raw.shape[0] == self.v_sbs.shape[1])
+                                else (self.v_sbs_iso @ op_iso).astype(np.float32)
+                            )
+                            bg_med_k = float(np.median(raw_cos_k[eff_sb_mask > 0]))
+                            for bi in elig_standing_bis:
+                                k_sp = max(
+                                    sum(
+                                        1
+                                        for si in self.bound_sidxs_per_sb[bi]
+                                        if eff_sp_mask[si] > 0
+                                    ),
+                                    1,
+                                )
+                                z_st_k = max(
+                                    float(zc_sb_k[bi]),
+                                    0.85 * (float(zc_bnd_k[bi]) - 0.35 * math.log(k_sp)),
+                                )
+                                if (
+                                    z_st_k >= standing_z_thr + 0.35
+                                    and float(raw_cos_k[bi])
+                                    >= bg_med_k + standing_cos_margin + 0.01
+                                ):
+                                    opt_standing_hits.add(bi)
+
+                    opt_z_sig = eff_z_sig + 0.35
+                    for bi in range(n_sbs):
+                        if eff_sb_mask[bi] <= 0:
+                            continue
+                        if float(z_opt_max[bi]) >= opt_z_sig:
+                            base_set.add(bi)
+                        elif (
+                            z_span_or is not None
+                            and float(z_opt_span_max[bi]) >= z_span_or + 0.35
+                        ):
+                            base_set.add(bi)
+                        elif z_dir_or is not None and float(z_opt_dir_max[bi]) >= z_dir_or + 0.35:
+                            base_set.add(bi)
+
+                term_z = sorted(
+                    [
+                        float(z_scores[bi])
+                        for bi in range(len(self.store.blocks))
+                        if eff_sb_mask[bi] > 0
+                        and not any(
+                            (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
+                            for uid in self.store.blocks[bi].updated_by
+                        )
+                    ],
+                    reverse=True,
+                )
+                global_single_spike = len(term_z) >= 2 and (term_z[0] - term_z[1]) >= 1.35
+
+                if not global_single_spike:
+                    # Broad multi-block right-tail excess-mass test vs Gaussian null P(Z >= 2.35) = 0.0094:
+                    # only expands multi-block clusters when observed tail count significantly exceeds
+                    # binomial null expectation (never flooding 10+ Z=2.2 blocks on a 2-seed tie).
+                    if len(base_set) <= 4:
+                        obs_tail = int(np.sum((eff_sb_mask > 0) & (z_scores >= 2.35)))
+                        exp_tail = 0.0094 * n_active_sbs
+                        min_obs_tail = 4 if n_active_sbs < 80 else 6
+                        if obs_tail >= max(min_obs_tail, int(math.ceil(2.8 * exp_tail + 3.0))):
+                            for bi in range(len(self.store.blocks)):
+                                if (
+                                    eff_sb_mask[bi] > 0
+                                    and float(z_scores[bi]) >= 2.85
+                                    and _has_semantic_margin_or_lexical(bi)
+                                ):
+                                    base_set.add(bi)
+            else:
+                # Small-corpus (< 24 active blocks) finite-sample guard where Median/MAD saturates:
+                # admit genuinely matching active blocks via raw cosine or lexical BM25/token match,
+                # cleanly rejecting random low-cosine OOD noise without finite-MAD Z blowup.
+                probe_pairs: list[tuple[str, set[str], np.ndarray, np.ndarray]] = [
+                    (
+                        core_q,
+                        q_toks_core,
+                        raw_cos_sb,
+                        raw_cos_sp,
                     )
-                    bg_med_k = float(np.median(raw_cos_k[eff_sb_mask > 0]))
+                ]
+                if opt_clean and opt_vecs is not None:
+                    has_v_sbs_sc = len(self.v_sbs) == len(self.store.blocks)
+                    has_v_sps_sc = len(self.v_spans) == len(self.store.spans)
+                    for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
+                        op_toks = {
+                            t
+                            for t in tokenize_mixed(op_txt)
+                            if len(t) >= 2 and not t.startswith("~")
+                        }
+                        op_cos_sb = (
+                            (self.v_sbs @ op_raw).astype(np.float32)
+                            if (has_v_sbs_sc and op_raw.shape[0] == self.v_sbs.shape[1])
+                            else np.zeros(len(self.store.blocks), dtype=np.float32)
+                        )
+                        op_cos_sp = (
+                            (self.v_spans @ op_raw).astype(np.float32)
+                            if (has_v_sps_sc and op_raw.shape[0] == self.v_spans.shape[1])
+                            else np.zeros(len(self.store.spans), dtype=np.float32)
+                        )
+                        probe_pairs.append((op_txt, op_toks, op_cos_sb, op_cos_sp))
+
+                for p_txt, p_toks, p_cos_sb, p_cos_sp in probe_pairs:
+                    bm_sb_norm = self.bm_sbs.score(p_txt)
+                    bm_sp_norm_sc = (
+                        self.bm_spans.score(p_txt)
+                        if n_valid_sp > 0
+                        else np.zeros(len(self.store.spans), dtype=np.float32)
+                    )
+                    for bi in range(len(self.store.blocks)):
+                        if eff_sb_mask[bi] <= 0:
+                            continue
+                        best_c = float(p_cos_sb[bi])
+                        best_bm = float(bm_sb_norm[bi])
+                        doc_toks = {
+                            t
+                            for t in tokenize_mixed(self.sb_index_texts[bi])
+                            if len(t) >= 2 and not t.startswith("~")
+                        }
+                        for si in self.bound_sidxs_per_sb[bi]:
+                            if eff_sp_mask[si] > 0:
+                                best_c = max(best_c, float(p_cos_sp[si]))
+                                best_bm = max(best_bm, float(bm_sp_norm_sc[si]))
+                                doc_toks.update(
+                                    t
+                                    for t in tokenize_mixed(self.span_texts[si])
+                                    if len(t) >= 2 and not t.startswith("~")
+                                )
+                        n_hit_toks = len(p_toks & doc_toks)
+                        tok_cov = n_hit_toks / len(p_toks) if p_toks else 0.0
+                        if (
+                            best_c >= small_corpus_min_cos
+                            or (n_hit_toks >= 1 and tok_cov >= 0.50 and best_bm > 0.0)
+                            or (n_hit_toks >= 1 and tok_cov >= 0.34 and best_bm >= 1.20)
+                            or (
+                                n_hit_toks >= 2
+                                and best_bm > 0.0
+                                and (tok_cov >= 0.22 or best_bm >= 0.30)
+                            )
+                            or (n_hit_toks >= 1 and best_bm >= 1.80)
+                        ):
+                            base_set.add(bi)
+
+            # Two-tier standing=True pure-semantic cosine wakeup bypass (both work & companion profiles,
+            # multiplicity-calibrated over active standing pool size & bound-span count)
+            standing_woken = set(opt_standing_hits)
+            if elig_standing_bis and _is_substantive_standing_query(core_q):
+                if n_active_sbs >= 24:
+                    bg_med_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
                     for bi in elig_standing_bis:
                         k_sp = max(
                             sum(1 for si in self.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
                             1,
                         )
-                        z_st_k = max(
-                            float(zc_sb_k[bi]),
-                            0.85 * (float(zc_bnd_k[bi]) - 0.35 * math.log(k_sp)),
+                        z_st = max(
+                            float(zc_sb[bi]),
+                            0.85 * (float(zc_sb_bound[bi]) - 0.35 * math.log(k_sp)),
                         )
                         if (
-                            z_st_k >= standing_z_thr + 0.35
-                            and float(raw_cos_k[bi]) >= bg_med_k + standing_cos_margin + 0.01
+                            z_st >= standing_z_thr
+                            and float(raw_cos_sb[bi]) >= bg_med_cos + standing_cos_margin
                         ):
-                            opt_standing_hits.add(bi)
-
-            opt_z_sig = z_sig + 0.35
-            for bi in range(n_sbs):
-                if eff_sb_mask[bi] <= 0:
-                    continue
-                if float(z_opt_max[bi]) >= opt_z_sig:
-                    base_set.add(bi)
-                elif z_span_or is not None and float(z_opt_span_max[bi]) >= z_span_or + 0.35:
-                    base_set.add(bi)
-                elif z_dir_or is not None and float(z_opt_dir_max[bi]) >= z_dir_or + 0.35:
-                    base_set.add(bi)
-
-        term_z = sorted(
-            [
-                float(z_scores[bi])
-                for bi in range(len(self.store.blocks))
-                if eff_sb_mask[bi] > 0
-                and not any(
-                    (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
-                    for uid in self.store.blocks[bi].updated_by
-                )
-            ],
-            reverse=True,
-        )
-        global_single_spike = len(term_z) >= 2 and (term_z[0] - term_z[1]) >= 1.35
-
-        n_active_sbs = int(np.sum(eff_sb_mask > 0))
-        if not global_single_spike:
-            # Distribution-driven starved-seed continuity eliminates the 1..3 decoy cliff without fixed Top-K
-            if lexical_strong and 1 <= len(base_set) <= 3:
-                for bi in range(len(self.store.blocks)):
-                    if eff_sb_mask[bi] > 0 and float(z_scores[bi]) >= 2.85:
-                        base_set.add(bi)
-            elif (not lexical_strong) and 1 <= len(base_set) <= 4:
-                for bi in range(len(self.store.blocks)):
-                    if eff_sb_mask[bi] > 0 and (
-                        float(z_scores[bi]) >= 2.20 or float(zc_sb[bi]) >= 2.20
-                    ):
-                        base_set.add(bi)
-            # Broad multi-block right-tail excess-mass test vs Gaussian null P(Z >= 2.20) = 0.0139
-            if len(base_set) <= 4:
-                obs_tail = int(np.sum((eff_sb_mask > 0) & (z_scores >= 2.20)))
-                exp_tail = 0.0139 * n_active_sbs
-                if obs_tail >= max(5, int(math.ceil(2.6 * exp_tail + 2.5))):
-                    for bi in range(len(self.store.blocks)):
-                        if eff_sb_mask[bi] > 0 and float(z_scores[bi]) >= 2.75:
-                            base_set.add(bi)
-
-        # Two-tier standing=True pure-semantic cosine wakeup bypass (both work & companion profiles,
-        # multiplicity-calibrated over active standing pool size & bound-span count)
-        standing_woken: set[int] = set(opt_standing_hits)
-        if elig_standing_bis and _is_substantive_standing_query(core_q):
-            raw_cos_sb = (
-                (self.v_sbs @ q_raw).astype(np.float32)
-                if (len(self.v_sbs) == len(self.store.blocks) and q_raw.shape[0] == self.v_sbs.shape[1])
-                else c_sb
-            )
-            bg_med_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
-            for bi in elig_standing_bis:
-                k_sp = max(
-                    sum(1 for si in self.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
-                    1,
-                )
-                z_st = max(
-                    float(zc_sb[bi]),
-                    0.85 * (float(zc_sb_bound[bi]) - 0.35 * math.log(k_sp)),
-                )
-                if z_st >= standing_z_thr and float(raw_cos_sb[bi]) >= bg_med_cos + standing_cos_margin:
-                    standing_woken.add(bi)
-
-        fallback_argmax_used = False
-        if not base_set:
-            fallback_argmax_used = True
-            if not standing_woken:
-                if 1 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
-                    # In the 1..149 small-corpus regime (from day-1 cold-start stores up to the large-corpus
-                    # IDF plateau), surface up to top-3 highest-z active blocks so downstream readers /
-                    # Decisions 1 can inspect real candidates instead of a single blind argmax block.
-                    ranked_active = sorted(
-                        (bi for bi in range(len(self.store.blocks)) if eff_sb_mask[bi] > 0),
-                        key=lambda bi: (
-                            -max(
-                                float(z_scores[bi]),
-                                (float(z_opt_max[bi]) - 0.35) if z_opt_max is not None else -999.0,
-                            ),
-                            bi,
-                        ),
-                    )
-                    base_set = set(ranked_active[: min(3, len(ranked_active))])
+                            standing_woken.add(bi)
                 else:
-                    base_set = {int(np.argmax(z_scores))}
-        base_sbs = sorted(base_set)
-        admitted_sbs = set(base_sbs) | set(standing_woken)
+                    bm_sb_st = self.bm_sbs.score(core_q)
+                    bg_med_cos_sc = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
+                    for bi in elig_standing_bis:
+                        st_toks = {
+                            t
+                            for t in tokenize_mixed(self.sb_index_texts[bi])
+                            if len(t) >= 2 and not t.startswith("~")
+                        }
+                        best_st_cos = float(raw_cos_sb[bi])
+                        for si in self.bound_sidxs_per_sb[bi]:
+                            if eff_sp_mask[si] > 0:
+                                best_st_cos = max(best_st_cos, float(raw_cos_sp[si]))
+                                st_toks.update(
+                                    t
+                                    for t in tokenize_mixed(self.span_texts[si])
+                                    if len(t) >= 2 and not t.startswith("~")
+                                )
+                        n_st_hits = len(q_toks_core & st_toks)
+                        st_cov = n_st_hits / len(q_toks_core) if q_toks_core else 0.0
+                        if (
+                            best_st_cos >= small_corpus_min_cos
+                            or (
+                                n_active_sbs >= 10
+                                and float(zc_sb[bi]) >= standing_z_thr
+                                and float(raw_cos_sb[bi])
+                                >= max(0.35, bg_med_cos_sc + standing_cos_margin)
+                            )
+                            or (st_cov >= 0.45 and float(bm_sb_st[bi]) > 0.0)
+                            or (n_st_hits >= 2 and float(bm_sb_st[bi]) >= 0.30)
+                        ):
+                            standing_woken.add(bi)
 
-        if not global_single_spike:
-            q_toks = {t for t in tokenize_mixed(core_q) if len(t) >= 2 and not t.startswith("~")}
-            for g in self.surface3_groups:
-                act_members = [bi for bi in g["member_bis"] if eff_sb_mask[bi] > 0]
-                if len(act_members) < 3:
-                    continue
-                m_z = sorted([float(z_scores[bi]) for bi in act_members], reverse=True)
-                if len(m_z) >= 2 and (m_z[0] - m_z[1]) >= 1.25:
-                    continue
-                cand_labels = g.get("all_labels") or [g["label"]]
-                best_lbl_ov = max(
-                    len(
-                        q_toks
-                        & {t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}
+            if not base_set and allow_fallback_argmax:
+                fallback_argmax_used = True
+                if not standing_woken:
+                    if 1 <= n_active_sbs < SMALL_CORPUS_N_THRESHOLD:
+                        ranked_active = sorted(
+                            (bi for bi in range(len(self.store.blocks)) if eff_sb_mask[bi] > 0),
+                            key=lambda bi: (
+                                -max(
+                                    float(z_scores[bi]),
+                                    (float(z_opt_max[bi]) - 0.35)
+                                    if z_opt_max is not None
+                                    else -999.0,
+                                ),
+                                bi,
+                            ),
+                        )
+                        base_set = set(ranked_active[: min(3, len(ranked_active))])
+                    else:
+                        base_set = {int(np.argmax(z_scores))}
+
+            base_sbs = sorted(base_set)
+            admitted_sbs = set(base_sbs) | set(standing_woken)
+
+            if (enable_surface3 or s3_struct_min_seeds is not None) and not global_single_spike:
+                for g in self.surface3_groups:
+                    act_members = [bi for bi in g["member_bis"] if eff_sb_mask[bi] > 0]
+                    if len(act_members) < 3:
+                        continue
+                    m_z = sorted([float(z_scores[bi]) for bi in act_members], reverse=True)
+                    if len(m_z) >= 2 and (m_z[0] - m_z[1]) >= 1.25:
+                        continue
+                    cand_labels = g.get("all_labels") or [g["label"]]
+                    best_lbl_ov = max(
+                        len(
+                            q_toks_core
+                            & {
+                                t
+                                for t in tokenize_mixed(lbl)
+                                if len(t) >= 2 and not t.startswith("~")
+                            }
+                        )
+                        / max(
+                            len(
+                                {
+                                    t
+                                    for t in tokenize_mixed(lbl)
+                                    if len(t) >= 2 and not t.startswith("~")
+                                }
+                            ),
+                            1,
+                        )
+                        for lbl in cand_labels
                     )
-                    / max(
-                        len({t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}),
-                        1,
+                    sig_members = sum(1 for zv in m_z if zv >= 2.0)
+                    struct_seeds = (
+                        sum(
+                            1
+                            for bi in act_members
+                            if bi in base_set and float(z_scores[bi]) >= 3.0
+                        )
+                        if (s3_struct_min_seeds is not None and len(act_members) <= 28)
+                        else 0
                     )
-                    for lbl in cand_labels
-                )
-                sig_members = sum(1 for zv in m_z if zv >= 2.0)
-                struct_seeds = (
-                    sum(1 for bi in act_members if bi in base_set and float(z_scores[bi]) >= 3.0)
-                    if (s3_struct_min_seeds is not None and len(act_members) <= 28)
-                    else 0
-                )
-                if (best_lbl_ov >= 0.50 and sig_members >= 2) or (
-                    s3_struct_min_seeds is not None and struct_seeds >= s3_struct_min_seeds
-                ):
-                    admitted_sbs.update(act_members)
-
-        core_seed_sbs = set(base_set)
-        q_seed = list(core_seed_sbs)
-        while q_seed:
-            cur_bi = q_seed.pop()
-            for ub_id in self.store.blocks[cur_bi].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in core_seed_sbs:
-                    core_seed_sbs.add(ubi)
-                    q_seed.append(ubi)
-        admitted_sbs.update(core_seed_sbs)
-
-        hop1_added: set[int] = set()
-        for bi in list(core_seed_sbs):
-            blk_b = self.store.blocks[bi]
-            for ref_id in blk_b.updates + blk_b.after + blk_b.continued_by:
-                rbi = id_to_bi.get(ref_id)
-                if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= 1.6:
-                    if rbi not in admitted_sbs:
-                        hop1_added.add(rbi)
-                    admitted_sbs.add(rbi)
-        if dag_hop2_z is not None:
-            for bi in list(hop1_added):
-                blk_h1 = self.store.blocks[bi]
-                for ref_id in blk_h1.updates + blk_h1.after + blk_h1.continued_by:
-                    rbi = id_to_bi.get(ref_id)
-                    if (
-                        rbi is not None
-                        and eff_sb_mask[rbi] > 0
-                        and float(z_scores[rbi]) >= dag_hop2_z
+                    if (best_lbl_ov >= 0.50 and sig_members >= 2) or (
+                        s3_struct_min_seeds is not None and struct_seeds >= s3_struct_min_seeds
                     ):
-                        admitted_sbs.add(rbi)
+                        admitted_sbs.update(act_members)
 
-        if stage_d_siblings is not None and stage_d_z is not None:
+            core_seed_sbs = set(base_set)
+            q_seed = list(core_seed_sbs)
+            while q_seed:
+                cur_bi = q_seed.pop()
+                for ub_id in self.store.blocks[cur_bi].updated_by:
+                    ubi = id_to_bi.get(ub_id)
+                    if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in core_seed_sbs:
+                        core_seed_sbs.add(ubi)
+                        q_seed.append(ubi)
+            admitted_sbs.update(core_seed_sbs)
+
+            upd_hop_z = min(1.6, float(sup_deref_z)) if sup_deref_z is not None else 1.6
+            hop1_added: set[int] = set()
+            updates_chain_bis: set[int] = set()
             for bi in list(core_seed_sbs):
-                for sbi in stage_d_siblings.get(bi, ()):
-                    if (
-                        eff_sb_mask[sbi] > 0
-                        and full_sb_vis[sbi] > 0
-                        and float(z_scores[sbi]) >= stage_d_z
-                    ):
-                        admitted_sbs.add(sbi)
+                blk_b = self.store.blocks[bi]
+                for ref_id in blk_b.updates:
+                    rbi = id_to_bi.get(ref_id)
+                    if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= upd_hop_z:
+                        if rbi not in admitted_sbs:
+                            hop1_added.add(rbi)
+                        admitted_sbs.add(rbi)
+                        updates_chain_bis.add(rbi)
+                for ref_id in blk_b.after + blk_b.continued_by:
+                    rbi = id_to_bi.get(ref_id)
+                    if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= 1.6:
+                        if rbi not in admitted_sbs:
+                            hop1_added.add(rbi)
+                        admitted_sbs.add(rbi)
+            if dag_hop2_z is not None:
+                for bi in list(hop1_added):
+                    blk_h1 = self.store.blocks[bi]
+                    for ref_id in blk_h1.updates:
+                        rbi = id_to_bi.get(ref_id)
+                        if (
+                            rbi is not None
+                            and eff_sb_mask[rbi] > 0
+                            and float(z_scores[rbi]) >= dag_hop2_z
+                        ):
+                            admitted_sbs.add(rbi)
+                            if bi in updates_chain_bis:
+                                updates_chain_bis.add(rbi)
+                    for ref_id in blk_h1.after + blk_h1.continued_by:
+                        rbi = id_to_bi.get(ref_id)
+                        if (
+                            rbi is not None
+                            and eff_sb_mask[rbi] > 0
+                            and float(z_scores[rbi]) >= dag_hop2_z
+                        ):
+                            admitted_sbs.add(rbi)
 
-        # Dual-alive `contradicts` / `contradicted_by` symmetric conflict peer closure
-        conflict_pulled_bis: set[int] = set()
-        conflict_pairs_set: set[tuple[str, str]] = set()
-        conflict_notes: dict[int, list[str]] = {}
-        for bi in list(admitted_sbs):
-            blk_c = self.store.blocks[bi]
-            for peer_id in blk_c.contradicts + blk_c.contradicted_by:
-                pbi = id_to_bi.get(peer_id)
-                if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
-                    admitted_sbs.add(pbi)
-                    conflict_pulled_bis.add(pbi)
-                    conflict_pulled_bis.add(bi)
-                    pair = tuple(
-                        sorted((blk_c.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
+            eff_stage_d_z = (
+                2.3 if (stage_d_siblings is not None and stage_d_z is None) else stage_d_z
+            )
+            if stage_d_siblings is not None and eff_stage_d_z is not None:
+                for bi in list(core_seed_sbs):
+                    for sbi in stage_d_siblings.get(bi, ()):
+                        if (
+                            eff_sb_mask[sbi] > 0
+                            and full_sb_vis[sbi] > 0
+                            and float(z_scores[sbi]) >= eff_stage_d_z
+                        ):
+                            admitted_sbs.add(sbi)
+
+            # Dual-alive `contradicts` / `contradicted_by` symmetric conflict peer closure
+            conflict_pulled_bis: set[int] = set()
+            for bi in list(admitted_sbs):
+                blk_c = self.store.blocks[bi]
+                for peer_id in blk_c.contradicts + blk_c.contradicted_by:
+                    pbi = id_to_bi.get(peer_id)
+                    if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
+                        admitted_sbs.add(pbi)
+                        conflict_pulled_bis.add(pbi)
+                        conflict_pulled_bis.add(bi)
+                        pair = tuple(
+                            sorted(
+                                (blk_c.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0)
+                            )
+                        )
+                        conflict_pairs_set.add((pair[0], pair[1]))
+
+            conflict_resolved_bis = set(conflict_pulled_bis)
+            q_cf = list(conflict_pulled_bis)
+            while q_cf:
+                cur_cf = q_cf.pop()
+                for ub_id in self.store.blocks[cur_cf].updated_by:
+                    ubi = id_to_bi.get(ub_id)
+                    if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in conflict_resolved_bis:
+                        conflict_resolved_bis.add(ubi)
+                        q_cf.append(ubi)
+
+            queue_f = list(admitted_sbs)
+            while queue_f:
+                cur_bi = queue_f.pop()
+                for ub_id in self.store.blocks[cur_bi].updated_by:
+                    ubi = id_to_bi.get(ub_id)
+                    if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in admitted_sbs:
+                        admitted_sbs.add(ubi)
+                        queue_f.append(ubi)
+
+            ordered_sbs = sorted(admitted_sbs)
+            admitted_set_final = set(ordered_sbs)
+            for bi in ordered_sbs:
+                blk = self.store.blocks[bi]
+                peers = [
+                    pid
+                    for pid in dict.fromkeys(blk.contradicts + blk.contradicted_by)
+                    if pid in id_to_bi and id_to_bi[pid] in admitted_set_final
+                ]
+                if peers:
+                    conflict_notes[bi] = peers
+
+            # `raw_of_sb="hits"` (LCE_DESIGN 11-08): direct Null-Z hits, terminal `updates` heads,
+            # woken standing hits, conflict peers, and `sup_deref_z`-qualified `updates` precursors
+            # dereference their 1:1 bound raw spans; auxiliary neighbors pulled purely along `after`
+            # / `continued_by` carry their 1-line `SB.text` summary without dumping neighbor chatter.
+            deref_eligible_sbs = (
+                core_seed_sbs | standing_woken | conflict_resolved_bis | updates_chain_bis
+            )
+            for bi in ordered_sbs:
+                if bi not in deref_eligible_sbs:
+                    continue
+                blk = self.store.blocks[bi]
+                has_active_updater = any(
+                    (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
+                )
+                sup_ok = (
+                    (bi in base_set)
+                    or (bi in conflict_pulled_bis)
+                    or (
+                        bi in updates_chain_bis
+                        and sup_deref_z is not None
+                        and float(z_scores[bi]) >= sup_deref_z
                     )
-                    conflict_pairs_set.add((pair[0], pair[1]))
+                    or (
+                        bi in core_seed_sbs
+                        and sup_deref_z is not None
+                        and float(z_scores[bi]) >= sup_deref_z
+                    )
+                )
+                if (not has_active_updater) or sup_ok:
+                    raw_deref_sbs.add(bi)
+                    for si in self.bound_sidxs_per_sb[bi]:
+                        if eff_sp_mask[si] > 0:
+                            deref_spans.add(si)
 
-        queue_f = list(admitted_sbs)
-        while queue_f:
-            cur_bi = queue_f.pop()
-            for ub_id in self.store.blocks[cur_bi].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in admitted_sbs:
-                    admitted_sbs.add(ubi)
-                    queue_f.append(ubi)
+        # Corpus-wide hot-tail visibility for uncompiled/unbound pending spans across BOTH
+        # `companion` and `work` profiles inside the exact same whitened `z_sp` + BM25 distribution.
+        hot_tail_spans: set[int] = set()
+        if enable_hot_tail and n_valid_sp > 0:
+            pending_mask = getattr(self, "pending_span_mask", None)
+            if pending_mask is None or len(pending_mask) != len(self.store.spans):
+                any_bnd = {sid for b in self.store.blocks for sid in b.spans}
+                noop_s = getattr(self.store, "noop_span_ids", set())
+                pending_mask = np.array(
+                    [
+                        1.0
+                        if (
+                            sp.span_id not in self.store.sealed_span_ids
+                            and sp.span_id not in noop_s
+                            and sp.span_id not in any_bnd
+                        )
+                        else 0.0
+                        for sp in self.store.spans
+                    ],
+                    dtype=np.float32,
+                )
+            pending_elig = (pending_mask > 0) & (eff_sp_mask > 0)
+            if np.any(pending_elig):
+                if n_valid_sp >= 24:
+                    eff_sp_z_sig = (
+                        z_sig
+                        * (
+                            0.86
+                            + 0.14
+                            * (
+                                math.log(min(n_valid_sp, SMALL_CORPUS_N_THRESHOLD))
+                                / math.log(float(SMALL_CORPUS_N_THRESHOLD))
+                            )
+                        )
+                        if n_valid_sp < SMALL_CORPUS_N_THRESHOLD
+                        else z_sig
+                    )
+                    bg_med_sp_cos = float(np.median(raw_cos_sp[eff_sp_mask > 0]))
+                    n_nz_ht_sp = int(np.sum(b_sp[eff_sp_mask > 0] > 0))
+                    sem_ht_z_thr = 3.15 + max(
+                        0.0,
+                        math.sqrt(2.0 * math.log(max(n_valid_sp, 2)))
+                        - math.sqrt(2.0 * math.log(120.0)),
+                    )
+                    for si in np.flatnonzero(pending_elig):
+                        idx_i = int(si)
+                        has_sp_margin = (
+                            float(b_sp[idx_i]) > 1e-6
+                            or float(raw_cos_sp[idx_i]) >= bg_med_sp_cos + 0.08
+                        )
+                        if (
+                            (float(z_sp[idx_i]) >= eff_sp_z_sig and has_sp_margin)
+                            or (
+                                1 <= n_nz_ht_sp <= 4
+                                and float(b_sp[idx_i]) >= 6.8
+                                and float(z_sp[idx_i]) >= 1.90
+                            )
+                            or (
+                                z_sp_opt_max is not None
+                                and float(z_sp_opt_max[idx_i]) >= eff_sp_z_sig + 0.35
+                            )
+                            or (
+                                max_zb_sp < 2.5
+                                and float(zc_sp[idx_i]) >= sem_ht_z_thr
+                                and float(raw_cos_sp[idx_i]) >= bg_med_sp_cos + 0.08
+                            )
+                        ):
+                            hot_tail_spans.add(idx_i)
+                else:
+                    bm_sp_small = self.bm_spans.score(core_q)
+                    for si in np.flatnonzero(pending_elig):
+                        idx_i = int(si)
+                        sp_toks = {
+                            t
+                            for t in tokenize_mixed(self.span_texts[idx_i])
+                            if len(t) >= 2 and not t.startswith("~")
+                        }
+                        n_sp_hits = len(q_toks_core & sp_toks)
+                        sp_cov = n_sp_hits / len(q_toks_core) if q_toks_core else 0.0
+                        if (
+                            float(raw_cos_sp[idx_i]) >= small_corpus_min_cos
+                            or (n_sp_hits >= 1 and float(bm_sp_small[idx_i]) >= 0.80)
+                            or (n_sp_hits >= 1 and sp_cov >= 0.45 and float(bm_sp_small[idx_i]) > 0.0)
+                            or (n_sp_hits >= 2 and float(bm_sp_small[idx_i]) >= 0.30)
+                        ):
+                            hot_tail_spans.add(idx_i)
 
-        ordered_sbs = sorted(admitted_sbs)
-        admitted_set_final = set(ordered_sbs)
-        for bi in ordered_sbs:
-            blk = self.store.blocks[bi]
-            peers = [
-                pid
-                for pid in dict.fromkeys(blk.contradicts + blk.contradicted_by)
-                if pid in id_to_bi and id_to_bi[pid] in admitted_set_final
-            ]
-            if peers:
-                conflict_notes[bi] = peers
+                # Pair immediate pending user<->assistant turn-exchange partner in the same session
+                if hot_tail_spans:
+                    seed_ht = list(hot_tail_spans)
+                    n_total_sp = len(self.store.spans)
+                    for si in seed_ht:
+                        sp_i = self.store.spans[si]
+                        if sp_i.role not in ("user", "assistant"):
+                            continue
+                        lo_j = max(0, si - 3)
+                        hi_j = min(n_total_sp, si + 4)
+                        for sj in range(lo_j, hi_j):
+                            if sj == si or not pending_elig[sj]:
+                                continue
+                            sp_j = self.store.spans[sj]
+                            if (
+                                sp_j.session_id == sp_i.session_id
+                                and sp_j.role in ("user", "assistant")
+                                and sp_j.role != sp_i.role
+                                and abs(sp_j.msg_idx - sp_i.msg_idx) <= 1
+                            ):
+                                hot_tail_spans.add(sj)
+                deref_spans.update(hot_tail_spans)
 
-        deref_spans: set[int] = set()
-        for bi in ordered_sbs:
-            blk = self.store.blocks[bi]
-            has_active_updater = any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
-            )
-            sup_ok = (
-                (bi in base_set)
-                or (bi in conflict_pulled_bis)
-                or (sup_deref_z is not None and float(z_scores[bi]) >= sup_deref_z)
-            )
-            if (not has_active_updater) or sup_ok:
-                for si in self.bound_sidxs_per_sb[bi]:
-                    if eff_sp_mask[si] > 0:
-                        deref_spans.add(si)
-
-        raw_fallback_spans: list[int] = []
-        if self.raw_fallback and raw_fallback_z is not None:
+        raw_fallback_spans: list[int] = list(hot_tail_spans)
+        if self.raw_fallback and raw_fallback_z is not None and n_valid_sp > 0:
             all_active_bound = {
                 si
                 for bi, sidxs in enumerate(self.bound_sidxs_per_sb)
-                if eff_sb_mask[bi] > 0
+                if bi < len(eff_sb_mask) and eff_sb_mask[bi] > 0
                 for si in sidxs
             }
             for si in range(len(self.store.spans)):
@@ -2175,7 +2956,7 @@ class TrueSpanReadout:
                     and si not in all_active_bound
                     and eff_sp_mask[si] > 0
                     and (
-                        float(z_sp[si]) >= raw_fallback_z
+                        float(z_sp_all[si]) >= raw_fallback_z
                         or (
                             z_sp_opt_max is not None
                             and float(z_sp_opt_max[si]) >= raw_fallback_z + 0.35
@@ -2188,8 +2969,10 @@ class TrueSpanReadout:
         return {
             "sb_indices": ordered_sbs,
             "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
+            "raw_deref_sb_indices": sorted(bi for bi in raw_deref_sbs if full_sb_vis[bi] > 0),
             "span_indices": sorted(deref_spans),
-            "raw_fallback_span_indices": sorted(raw_fallback_spans),
+            "hot_tail_span_indices": sorted(hot_tail_spans),
+            "raw_fallback_span_indices": sorted(set(raw_fallback_spans)),
             "standing_woken_sb_indices": sorted(standing_woken),
             "conflict_pairs": sorted(conflict_pairs_set),
             "conflict_notes": conflict_notes,

@@ -483,16 +483,16 @@ def test_tenant_pool_defer_compile_and_invalid_type_rejected(
         pool.close()
 
 
-def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocked_compiler(
+def test_defer_compile_stage1_under_50ms_sync_hot_tail_indexing_and_blocked_compiler(
     tmp_path: Path,
 ) -> None:
-    """Prove Stage-1 fast WAL persist stays < 50ms with 0 LLM and 0 encoder hot-path calls."""
+    """Prove Stage-1 fast WAL persist stays < 50ms with 0 LLM calls, synchronously indexes hot-tail
+    span vectors + token_df in a single batch, and makes Turn-0 /search 100% recallable."""
     gate = threading.Event()
     encode_calls: list[int] = []
 
-    def _slow_encode(texts: list[str]) -> np.ndarray:
+    def _tracked_local_encode(texts: list[str]) -> np.ndarray:
         encode_calls.append(len(texts))
-        time.sleep(0.25)
         return _hash_encode(texts, dim=64)
 
     def _blocked_compile(prompt: str) -> str:
@@ -507,13 +507,15 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
     svc = TrueSpanV41Service(
         sqlite_path=tmp_path / "fast50ms.sqlite",
         compile_profile="work",
-        encode_fn=_slow_encode,
+        encode_fn=_tracked_local_encode,
         vector_dim=64,
         compile_fn=_blocked_compile,
     )
     try:
-        # Warm up SQLite schema/file handle with an unrelated read before timing Stage 1
+        # Warm up SQLite schema/file handle + readout cache before timing Stage 1
         _ = svc.health()
+        _ = svc.runtime.readout()
+        encode_calls.clear()
         t0 = time.monotonic()
         res = svc.add(
             {
@@ -539,13 +541,15 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
         assert res["deferred_compile"] is True
         assert res["compiler_llm_calls"] == 0
         assert res["msg_range"] == ["M1", "M2"]
-        # Strictly zero encoder calls and zero compiler wait on the synchronous Stage-1 path
-        assert len(encode_calls) == 0
-        assert elapsed_ms < 150.0, (
-            f"Stage-1 WAL persist unexpectedly blocked: {elapsed_ms:.1f}ms"
+        # Single memoized batch encode for Stage-1 hot-tail vector persistence (0 duplicate!)
+        assert encode_calls == [2]
+        assert elapsed_ms < 50.0, (
+            f"Stage-1 WAL persist + hot-tail index exceeded 50ms: {elapsed_ms:.1f}ms"
         )
 
-        # Immediately searchable via zero-LLM session_search while compiler is blocked
+        # Immediately searchable via `/search` (hot_tail_spans) and `session_search`!
+        sr = svc.search({"user_id": "jason", "query": "FAST_WAL_LATENCY_GUARD_42"})
+        assert any("FAST_WAL_LATENCY_GUARD_42" in sp["full_text"] for sp in sr["hot_tail_spans"])
         ss = svc.session_search(
             {"user_id": "jason", "query": "FAST_WAL_LATENCY_GUARD_42", "match_mode": "literal"}
         )
@@ -555,7 +559,7 @@ def test_defer_compile_stage1_stays_under_50ms_even_with_slow_encoder_and_blocke
         drain = svc.drain_deferred_compile(timeout=10.0)
         assert drain["idle"] is True
         assert drain["remaining_pending"] == 0
-        assert len(encode_calls) >= 1  # Stage-2 asynchronously encoded SB + backfilled span vectors
+        assert len(encode_calls) >= 2  # Stage-2 asynchronously encoded the compiled SB
         assert all(v == 0 for v in svc.repo.verify_integrity().values())
     finally:
         gate.set()

@@ -943,7 +943,11 @@ def test_zero_llm_migration_and_1215_1219_duplicate_span_cleanup_e2e(tmp_path: P
         {"user_id": "xiyue", "scope": "xiyue-pi", "query": "阴雨天泡岩茶科幻小说"}
     )
     assert any("岩茶" in s["text"] for s in sres["summaries"])
-    assert any("乌龙茶" in st["text"] for st in sres.get("standing_blocks", []))
+    assert not any("乌龙茶" in st["text"] for st in sres.get("standing_blocks", []))
+    sres_oolong = svc_post.search(
+        {"user_id": "xiyue", "scope": "xiyue-pi", "query": "平时长期偏爱喝什么乌龙茶"}
+    )
+    assert any("乌龙茶" in st["text"] for st in sres_oolong.get("standing_blocks", []))
 
     add_after = svc_post.add(
         {

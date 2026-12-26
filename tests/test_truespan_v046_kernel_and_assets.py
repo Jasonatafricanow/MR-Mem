@@ -405,7 +405,7 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert "truespan" in code_toks and "truespa" not in code_toks
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
-    assert "腰花" in code_toks and "花面" in code_toks
+    assert "招牌" in code_toks and "牌面" in code_toks
 
     # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
     long_asst = (
@@ -516,6 +516,7 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         vector_dim=16,
         decision_filter=None,
     )
+    # Default (`allow_tier_c_standing=False`) omits Tier-C N15, keeping Tier-A + Tier-B
     res_s = svc.search(
         {
             "user_id": "u1",
@@ -525,10 +526,23 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         }
     )
     ids = [b["global_id"] for b in res_s["standing_blocks"]]
-    assert ids[0] == "N13"
-    assert "N14" in ids
-    assert "N15" in ids
-    assert "N1" not in ids
+    assert ids == ["N13", "N14"]
+
+    # Explicit opt-in (`allow_tier_c_standing=True`) packs Tier-A -> Tier-B -> Tier-C newest
+    res_s_tc = svc.search(
+        {
+            "user_id": "u1",
+            "query": "吃啥晚饭",
+            "standing_max_chars": 260,
+            "include_spans": False,
+            "allow_tier_c_standing": True,
+        }
+    )
+    ids_tc = [b["global_id"] for b in res_s_tc["standing_blocks"]]
+    assert ids_tc[0] == "N13"
+    assert "N14" in ids_tc
+    assert "N15" in ids_tc
+    assert "N1" not in ids_tc
     svc.close()
 
 

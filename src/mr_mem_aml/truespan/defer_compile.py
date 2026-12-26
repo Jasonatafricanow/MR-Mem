@@ -837,7 +837,19 @@ def fast_persist_deferred_spans(
                 if refs_for_sp:
                     span_assets_by_sid[sp.span_id] = refs_for_sp
 
-        # Commit ONLY spans + span_assets to SQLite WAL with encode_fn=None -> millisecond latency
+        # Stage-1 synchronous incremental vector + token_df persistence (<15ms, 0 new SQLite tables).
+        # Memoize batch encoding once so SQLite embed_vectors write and in-memory TrueSpanReadout
+        # incremental sync share the exact same float32 embeddings without double encoding.
+        stage1_memo: dict[tuple[str, ...], Any] = {}
+
+        def _stage1_encode(txts: list[str]) -> Any:
+            key = tuple(txts)
+            cached = stage1_memo.get(key)
+            if cached is None:
+                cached = service.encode_fn(txts)
+                stage1_memo[key] = cached
+            return cached
+
         commit_res = service.repo.commit_window(
             service.runtime.store,
             spans,
@@ -848,11 +860,19 @@ def fast_persist_deferred_spans(
             compile_profile=engine_profile,
             raw_compiler_response="",
             max_cumulative_spans=service.max_spans_per_sb,
-            encode_fn=None,
+            encode_fn=_stage1_encode if spans else None,
             span_assets=span_assets_by_sid or None,
         )
         if spans and hasattr(service, "_register_spans_in_dedup_index_locked"):
             service._register_spans_in_dedup_index_locked(spans)
+        if spans and getattr(service.runtime, "_readout_cache", None) is not None:
+            ro_cache = service.runtime._readout_cache
+            orig_ro_enc = ro_cache.encode_fn
+            ro_cache.encode_fn = _stage1_encode
+            try:
+                service.runtime.readout()
+            finally:
+                ro_cache.encode_fn = orig_ro_enc
 
         job = DeferredCompileJob(
             window_id=str(commit_res["window_id"]),
