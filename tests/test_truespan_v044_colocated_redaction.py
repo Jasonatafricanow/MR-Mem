@@ -219,3 +219,115 @@ def test_colocated_ascii_identifier_boundary_preserves_superstring_sibling(
                 assert "api_v1 " not in qsp["full_text"]
     finally:
         svc.close()
+
+
+def test_english_prose_not_over_redacted_while_proper_noun_and_tech_id_masked(
+    tmp_path: Path,
+) -> None:
+    """Regression for PM2-32K bug: common English words/substrings (drums, you, but, practice,
+    his, school, tion, ing) must NEVER be replaced with [REDACTED], while co-located forgotten
+    English proper-noun phrases and technical identifiers are still masked cleanly.
+    """
+    svc = TrueSpanV41Service(
+        sqlite_path=tmp_path / "en_prose_redaction.sqlite",
+        compile_profile="work",
+    )
+    try:
+        r_seed = svc.add(
+            {
+                "request_id": "seed-en-dual",
+                "session_id": "s_en",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "User",
+                        "timestamp": "2026-10-05T09:00:00Z",
+                        "content": (
+                            "A shy teenager who excels in playing the drums after school "
+                            "practice, but can elaborate when confident. Backup venue is "
+                            "Emerald Bamboo Court (code secret_token_99) while active venue "
+                            "stays Gale Force Hall."
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "speaker": "Assistant",
+                        "timestamp": "2026-10-05T09:00:05Z",
+                        "content": (
+                            "Would you like me to keep Gale Force Hall and forget Emerald "
+                            "Bamboo Court (secret_token_99) while noting your drums practice "
+                            "after school?"
+                        ),
+                    },
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "new",
+                            "anchors": ["user"],
+                            "text": (
+                                "User asked to note backup venue Emerald Bamboo Court with "
+                                "secret_token_99 after school drums practice but before dinner."
+                            ),
+                        },
+                        {
+                            "action": "new",
+                            "anchors": ["user", "assistant"],
+                            "text": (
+                                "User is a teenage drummer whose active venue stays "
+                                "Gale Force Hall."
+                            ),
+                            "standing": True,
+                        },
+                    ],
+                },
+            }
+        )
+        assert r_seed["status"] == "committed"
+        n_forget = r_seed["touched_ids"][0]
+
+        svc.add(
+            {
+                "request_id": "fgt-en-venue",
+                "session_id": "s_en_fgt",
+                "messages": [
+                    {
+                        "role": "user",
+                        "speaker": "User",
+                        "timestamp": "2026-10-06T09:00:00Z",
+                        "content": (
+                            "Please forget backup venue Emerald Bamboo Court and secret_token_99."
+                        ),
+                    }
+                ],
+                "inline_proposal": {
+                    "v": 1,
+                    "items": [
+                        {
+                            "action": "forgets",
+                            "anchors": ["user"],
+                            "forgets": [n_forget],
+                            "text": "Forget Emerald Bamboo Court and secret_token_99.",
+                        }
+                    ],
+                },
+            }
+        )
+
+        redactor = build_colocated_span_redactor(svc.runtime.store)
+        en_spans = [sp for sp in svc.runtime.store.spans if sp.session_id == "s_en"]
+        assert len(en_spans) >= 2
+        combined = "\n".join(redactor(sp) for sp in en_spans)
+
+        # Forgotten English proper noun & technical identifier MUST be masked
+        assert "Emerald Bamboo Court" not in combined
+        assert "secret_token_99" not in combined
+        assert "[REDACTED]" in combined
+
+        # Active sibling proper noun & ordinary English words MUST remain intact
+        assert "Gale Force Hall" in combined
+        for word in ("drums", "practice", "school", "but", "you", "Would", "playing"):
+            assert word in combined, f"Ordinary English word {word!r} was wrongly redacted!"
+    finally:
+        svc.close()
