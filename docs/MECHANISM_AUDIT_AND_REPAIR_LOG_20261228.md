@@ -362,3 +362,14 @@
   - **`BEAM-100K`**：`52.25 → 54.12 (+1.87, +13.05 vs Base)`（均 `15.4k` 字，`beam3 48.88 → 59.04 (+10.16)`）：**`summarization 51.25 → 62.92 (+11.67)`**（无正则/无 `Stretch` 入侵即反超 `v0.1 59.23` 与 `0fd31e9 59.24`！）、**`event_ordering 37.22 → 47.78 (+10.56)`**、**`instruction_following 50.00 → 66.67 (+16.67)`**；
   - **纯数学分布精准度**：脉络骨架触发于 **`6/6 event_ordering`、`5/6 summarization`、`3/6 multi_session_reasoning`**，而在 `knowledge_update` / `preference_following` / `temporal_reasoning` 及全量 **`0/62 PM2-32K`** 点查询上严格 **0 触发**（`59/62` PM2 题与 P4 逐字节一致，均字数仅 `+1.7%`）；`95.6%` 高绑定库 `beam100k_2_r1` 均 `14.6k` / 峰 `33.6k`（较 R1 峰降 `-74.3%`），`0` 侧车、`0` 编辑戳、`0` 封存泄漏。
   - **收尾 `P5`**：在 `semantic_blocks` / `governance_edges` 迎回记忆侧晨昏线一等字段（`happened / settles` + `retracts` 区分，严守 §4.1 不外露读出），并清理 `contract.py` 的 `sanitize_sb_text_numbers` 与过度正则脱水收口。
+
+### [2026-12-28 23:12 CST] `P5`（迎回记忆侧晨昏线 `happened/settles` + `retracts` 区分 + `contract.py` 正则与破坏性改写脱水）验收与全系列本地锁底
+- **改动范围**：`contract.py`（净减 `-138` LOC）、`store.py`、`storage_sqlite.py`、`purge.py`、`retrieval.py`、`readout.py`、`runtime_modes.py`、`body_proposal.py`、`service.py`、`__init__.py`（`src/` 净增 `+240` LOC）+ `tests/test_p5_terminator_and_contract_dehydration.py` + 3 处非破坏性保留校准；**`contract.py` 正则数 `46 → 19 (-58.7%)`、`sanitize_sb_text_numbers` 全仓清零（`0`）、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`）、`context_renderer.py` 0 改动且维持 0 内部导入、`SECURITY.md` 0 违规**。
+- **原生机制**：
+  1. **记忆侧晨昏线 + `retracts` 区分（`contract/store/storage_sqlite/purge/retrieval/readout/runtime_modes/body_proposal`）**：一等字段 `happened`（`past | open | unknown`）落盘至 `semantic_blocks.happened`（幂等 `ALTER TABLE` 迁移），`settles / retracts` 落盘至 `governance_edges`（原子重建迁移不新增 `CREATE TABLE` 字面量）；写入编译侧 `[open]/[settled]/[retracted]` 可见，D2/D3 纳入强核边无条件闭合，**D4 `rendered_context` 严守 §4.1 零状态戳外露（`0/122`）**；
+  2. **`contract.py` 脱水**：彻底删除 `sanitize_sb_text_numbers` 与 27 条过度/重复正则（不再把数字/日期改写成“若干金额/特定时刻/实测数值”），重试降级为非破坏性 Markdown 代码围栏与空白清理，保留专名锚点与 `STATIC_SYSTEM_PREFIX_END` KV 前缀恒等。
+- **工程门禁与跨仓验证**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`smoke_offline.py` PASS、`MR-Mem pytest` **`724 passed, 1 skipped`**、`LCE` 17/17、`Agent-WorkBench` 18/18；`Mind-Runtime` 67/68（仅 `tests/host/test_truespan_inline_proposal_adapter.py:133` 一例旧断言依赖已废除的 `"0.42"` 破坏性重写，待同步校准）。
+- **5 冻结库 SQLite 实库迁移 + `122/122` 零回归逐字节校验（`\$0.00`）**：
+  - 5 个实盘库（`beam100k:2/3/5` + `pm232k:656/689`）均完成 `semantic_blocks.happened` 与 `governance_edges` CHECK 幂等迁移，表数不变、`verify_integrity() == 0`；
+  - 对照 `P3 (66c6660)` 的全量 `122Q` `rendered_context` SHA-256：**`122/122` 逐字节一致（`0` 回归、`0` 戳泄漏、`0` 被动侧车加载）**。
+- **全系列 `P0 → P1 → P2 → P4 → P3(3A) → P5` 原生机制修复收官小结**：6 项机制全部本地原子锁底（未 push）；在**零重编 5 个冻结旧库**、读出体量仅 `v0.1` 的 **`1/6.7`**（`10.7k` vs `72.1k`）且 `0` 侧车 / `0` 编辑戳 / `0` 封存泄漏的前提下，122Q 同尺得分从 **`47.25 → 55.31 (+8.06)`**（**BEAM `41.07 → 54.12 (+13.05)`**、**PM2 `53.23 → 56.45~58.06`**），且全套 18 项 Path A 原语已完成从补丁/正则/阈值汤到原生机制的结构性回归；下一步如要做封板对标 `0fd31e9 (63.02)`，可直接基于新基线做一轮干净重编实测验证写入侧 `P1/P2/P4/P5` 的全量红利。

@@ -168,7 +168,12 @@ class DynamicSessionRuntime:
             len(self.store.sealed_span_ids),
             len(self.store.noop_span_ids),
             sum(
-                len(b.facets) + len(b.after) + len(b.updates) + len(b.contradicts)
+                len(b.facets)
+                + len(b.after)
+                + len(b.updates)
+                + len(b.contradicts)
+                + len(b.settles)
+                + len(b.retracts)
                 for b in self.store.blocks
             ),
         )
@@ -266,7 +271,10 @@ class DynamicSessionRuntime:
         same_sess = [
             b
             for b in self.store.blocks
-            if b.lifecycle == "active" and not b.updated_by and b.session_id == current_session_id
+            if b.lifecycle == "active"
+            and not b.updated_by
+            and not b.retracted_by
+            and b.session_id == current_session_id
         ]
         open_elig = [b for b in same_sess if len(b.spans) < self.max_open_frontier_spans]
         rolled_elig = [b for b in same_sess if len(b.spans) >= self.max_open_frontier_spans]
@@ -278,18 +286,28 @@ class DynamicSessionRuntime:
         open_lines: list[str] = []
         for b in chosen_open:
             ts = f" | {b.timestamp}" if b.timestamp else ""
+            term = (
+                " [settled]"
+                if b.settled_by
+                else (" [open]" if b.happened == "open" else "")
+            )
             fc = f" [facets={','.join(b.facets)}]" if b.facets else ""
             open_lines.append(
-                f"{b.global_id} [{b.session_id}{ts} | spans={len(b.spans)}/{self.max_spans_per_sb}]{fc}: {b.text}"
+                f"{b.global_id} [{b.session_id}{ts} | spans={len(b.spans)}/{self.max_spans_per_sb}]{term}{fc}: {b.text}"
             )
 
         recent_rolled = rolled_elig[-2:]
         rolled_lines: list[str] = []
         for b in recent_rolled:
             ts = f" | {b.timestamp}" if b.timestamp else ""
+            term = (
+                " [settled]"
+                if b.settled_by
+                else (" [open]" if b.happened == "open" else "")
+            )
             fc = f" [facets={','.join(b.facets)}]" if b.facets else ""
             rolled_lines.append(
-                f"{b.global_id} [{b.session_id}{ts}] [ROLLED_OVER_FRONTIER: link continuation via after]{fc}: {b.text}"
+                f"{b.global_id} [{b.session_id}{ts}] [ROLLED_OVER_FRONTIER: link continuation via after]{term}{fc}: {b.text}"
             )
         return (
             open_lines,
@@ -314,7 +332,12 @@ class DynamicSessionRuntime:
         elig_mask = np.array(
             [
                 1.0
-                if (b.lifecycle == "active" and not b.updated_by and b.global_id not in exclude_ids)
+                if (
+                    b.lifecycle == "active"
+                    and not b.updated_by
+                    and not b.retracted_by
+                    and b.global_id not in exclude_ids
+                )
                 else 0.0
                 for b in self.store.blocks
             ],
@@ -528,7 +551,14 @@ class DynamicSessionRuntime:
         for bi in ranked_sorted:
             b = self.store.blocks[bi]
             woken_ids.add(b.global_id)
-            state = " [standing]" if b.standing else ""
+            state_tags: list[str] = []
+            if b.settled_by:
+                state_tags.append("[settled]")
+            elif b.happened == "open":
+                state_tags.append("[open]")
+            if b.standing:
+                state_tags.append("[standing]")
+            state = (" " + " ".join(state_tags)) if state_tags else ""
             conflicts = sorted(set(b.contradicts) | set(b.contradicted_by))
             cf = f" [conflicts_with={','.join(conflicts)}]" if conflicts else ""
             fc = f" [facets={','.join(b.facets)}]" if b.facets else ""

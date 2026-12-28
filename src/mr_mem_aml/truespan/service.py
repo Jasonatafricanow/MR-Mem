@@ -20,7 +20,6 @@ from mr_mem.contracts.compile_profile import (
     CompileProfile,
     parse_compile_profile,
     resolve_scope_compile_profile,
-    scrub_forbidden_numbers_lossless,
 )
 from mr_mem_aml.truespan.body_proposal import (
     ADMISSION_PATH_FALLBACK,
@@ -811,11 +810,11 @@ def _make_sleep_llm(
 
 
 def _build_deterministic_summary(spans: Sequence[Span], *, technical: bool) -> str:
-    """Create a contract-valid, number-scrubbed atomic SB summary when running zero-key."""
+    """Create a contract-valid atomic SB summary when running zero-key (zero destructive number rewriting)."""
     user_texts = [sp.full_text.strip() for sp in spans if sp.role == "user" and sp.full_text.strip()]
     base_texts = user_texts or [sp.full_text.strip() for sp in spans if sp.full_text.strip()]
     joined = "；".join(t.replace("\n", " ") for t in base_texts[:4])
-    cleaned = scrub_forbidden_numbers_lossless(joined, technical=technical)
+    cleaned = re.sub(r"```[a-zA-Z0-9_+-]*\s*([\s\S]*?)\s*```", r" \1 ", joined).replace("```", " ")
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > 220:
         cleaned = cleaned[:220].rstrip(" ，,、;；")

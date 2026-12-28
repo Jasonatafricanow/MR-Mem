@@ -30,6 +30,7 @@ from .store import (
     TrueSpanStore,
     format_sb_index_text,
     format_span_text,
+    normalize_happened,
 )
 
 SCHEMA_VERSION = "v4.1.1"
@@ -51,6 +52,22 @@ class SQLiteTrueSpanRepository:
     - Compact little-endian `float32` binary vector storage (`embed_vectors`) for `< 35 ms` `np.frombuffer` hydration.
     - `migrate_from_gen1_records` shadow-import from `MR-Mem v0.1.0-gen1` + 5 SQL invariant self-audit checks (`verify_integrity`).
     """
+
+    _GOVERNANCE_EDGES_DDL: str = """
+        CREATE TABLE IF NOT EXISTS governance_edges (
+            src_id      TEXT NOT NULL REFERENCES semantic_blocks(global_id) ON DELETE CASCADE,
+            dst_id      TEXT NOT NULL REFERENCES semantic_blocks(global_id) ON DELETE CASCADE,
+            edge_kind   TEXT NOT NULL CHECK (edge_kind IN ('after', 'updates', 'forgets', 'contradicts', 'retracts', 'settles', 'stage_d_sibling')),
+            edge_ord    INTEGER NOT NULL DEFAULT 0,
+            origin      TEXT NOT NULL DEFAULT 'compiler' CHECK (origin IN ('compiler', 'gate2_seam', 'sleep_a4r', 'rollover', 'migration')),
+            created_at  TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (src_id, dst_id, edge_kind)
+        );
+        """
+    _GOVERNANCE_EDGES_INDEXES: tuple[str, ...] = (
+        "CREATE INDEX IF NOT EXISTS idx_gov_edges_src ON governance_edges(src_id, edge_kind, edge_ord);",
+        "CREATE INDEX IF NOT EXISTS idx_gov_edges_dst ON governance_edges(dst_id, edge_kind, edge_ord);",
+    )
 
     DDL_STATEMENTS: tuple[str, ...] = (
         """
@@ -110,6 +127,7 @@ class SQLiteTrueSpanRepository:
             compile_profile         TEXT NOT NULL DEFAULT 'companion',
             standing                INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1)),
             lifecycle               TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'archived')),
+            happened                TEXT NOT NULL DEFAULT 'unknown' CHECK (happened IN ('past', 'open', 'unknown')),
             created_window_id       TEXT REFERENCES window_commits(window_id),
             last_extended_window_id TEXT REFERENCES window_commits(window_id)
         );
@@ -137,19 +155,8 @@ class SQLiteTrueSpanRepository:
         );
         """,
         "CREATE INDEX IF NOT EXISTS idx_sb_facets_label ON sb_facets(facet_label, global_id);",
-        """
-        CREATE TABLE IF NOT EXISTS governance_edges (
-            src_id      TEXT NOT NULL REFERENCES semantic_blocks(global_id) ON DELETE CASCADE,
-            dst_id      TEXT NOT NULL REFERENCES semantic_blocks(global_id) ON DELETE CASCADE,
-            edge_kind   TEXT NOT NULL CHECK (edge_kind IN ('after', 'updates', 'forgets', 'contradicts', 'stage_d_sibling')),
-            edge_ord    INTEGER NOT NULL DEFAULT 0,
-            origin      TEXT NOT NULL DEFAULT 'compiler' CHECK (origin IN ('compiler', 'gate2_seam', 'sleep_a4r', 'rollover', 'migration')),
-            created_at  TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (src_id, dst_id, edge_kind)
-        );
-        """,
-        "CREATE INDEX IF NOT EXISTS idx_gov_edges_src ON governance_edges(src_id, edge_kind, edge_ord);",
-        "CREATE INDEX IF NOT EXISTS idx_gov_edges_dst ON governance_edges(dst_id, edge_kind, edge_ord);",
+        _GOVERNANCE_EDGES_DDL,
+        *_GOVERNANCE_EDGES_INDEXES,
         """
         CREATE TABLE IF NOT EXISTS session_frontiers (
             session_id              TEXT PRIMARY KEY,
@@ -350,6 +357,30 @@ class SQLiteTrueSpanRepository:
                 conn.execute(
                     "UPDATE spans SET time_given = CASE WHEN TRIM(timestamp) <> '' THEN 1 ELSE 0 END;"
                 )
+            sb_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(semantic_blocks);").fetchall()
+            }
+            if "happened" not in sb_cols:
+                conn.execute(
+                    "ALTER TABLE semantic_blocks ADD COLUMN happened TEXT NOT NULL DEFAULT 'unknown' "
+                    "CHECK (happened IN ('past', 'open', 'unknown'));"
+                )
+            ge_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'governance_edges';"
+            ).fetchone()
+            ge_sql = str(ge_row["sql"] or "") if ge_row is not None else ""
+            if ge_sql and ("'retracts'" not in ge_sql or "'settles'" not in ge_sql):
+                conn.execute("ALTER TABLE governance_edges RENAME TO _governance_edges_legacy;")
+                conn.execute(self._GOVERNANCE_EDGES_DDL)
+                conn.execute(
+                    "INSERT INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) "
+                    "SELECT src_id, dst_id, edge_kind, edge_ord, origin, created_at "
+                    "FROM _governance_edges_legacy;"
+                )
+                conn.execute("DROP TABLE _governance_edges_legacy;")
+                for idx_stmt in self._GOVERNANCE_EDGES_INDEXES:
+                    conn.execute(idx_stmt)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
                 ("schema_version", SCHEMA_VERSION, now),
@@ -367,6 +398,27 @@ class SQLiteTrueSpanRepository:
         *,
         compile_profile: str = "companion",
     ) -> str:
+        def _block_hash_tuple(cb: CompiledSB) -> tuple[Any, ...]:
+            base: tuple[Any, ...] = (
+                cb.id,
+                cb.op,
+                cb.spans,
+                cb.text,
+                cb.standing,
+                cb.facets,
+                cb.after,
+                cb.updates,
+                cb.forgets,
+                getattr(cb, "occurred_at_hint", None),
+                getattr(cb, "contradicts", []),
+            )
+            hap = normalize_happened(getattr(cb, "happened", "unknown"))
+            stl = list(getattr(cb, "settles", ()) or ())
+            ret = list(getattr(cb, "retracts", ()) or ())
+            if hap != "unknown" or stl or ret:
+                return (*base, hap, stl, ret)
+            return base
+
         payload = {
             "schema_version": SCHEMA_VERSION,
             "compile_profile": compile_profile,
@@ -380,22 +432,7 @@ class SQLiteTrueSpanRepository:
                 )
                 for sp in window_spans
             ],
-            "blocks": [
-                (
-                    cb.id,
-                    cb.op,
-                    cb.spans,
-                    cb.text,
-                    cb.standing,
-                    cb.facets,
-                    cb.after,
-                    cb.updates,
-                    cb.forgets,
-                    getattr(cb, "occurred_at_hint", None),
-                    getattr(cb, "contradicts", []),
-                )
-                for cb in compiled_blocks
-            ],
+            "blocks": [_block_hash_tuple(cb) for cb in compiled_blocks],
             "noops": sorted(set(noop_span_ids)),
         }
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -501,15 +538,23 @@ class SQLiteTrueSpanRepository:
     def _insert_sb_gov_edges(
         conn: sqlite3.Connection, store: TrueSpanStore, b: StoredSB, now: str
     ) -> None:
+        retracts_list = list(getattr(b, "retracts", ()))
+        settles_list = list(getattr(b, "settles", ()))
         edge_groups = (
             ("after", b.after, False),
             ("updates", b.updates, False),
             ("forgets", b.forgets, True),
             (
                 "contradicts",
-                [d for d in getattr(b, "contradicts", ()) if d not in b.updates],
+                [
+                    d
+                    for d in getattr(b, "contradicts", ())
+                    if d not in b.updates and d not in retracts_list
+                ],
                 False,
             ),
+            ("retracts", retracts_list, False),
+            ("settles", settles_list, False),
         )
         for edge_kind, targets, allow_self in edge_groups:
             for e_ord, dst in enumerate(targets):
@@ -628,8 +673,8 @@ class SQLiteTrueSpanRepository:
                 """
                 INSERT OR REPLACE INTO semantic_blocks(
                     global_id, sb_ord, session_id, text, timestamp, occurred_at_hint,
-                    compile_profile, standing, lifecycle, created_window_id, last_extended_window_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    compile_profile, standing, lifecycle, happened, created_window_id, last_extended_window_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     b.global_id,
@@ -641,6 +686,7 @@ class SQLiteTrueSpanRepository:
                     getattr(b, "compile_profile", "companion") or "companion",
                     1 if b.standing else 0,
                     b.lifecycle,
+                    normalize_happened(getattr(b, "happened", "unknown")),
                     c_wid,
                     ext_wid,
                 ),
@@ -793,6 +839,9 @@ class SQLiteTrueSpanRepository:
                 tuple(b.updates),
                 tuple(b.forgets),
                 tuple(getattr(b, "contradicts", ())),
+                normalize_happened(getattr(b, "happened", "unknown")),
+                tuple(getattr(b, "settles", ())),
+                tuple(getattr(b, "retracts", ())),
                 bool(b.standing),
                 b.occurred_at_hint,
             )
@@ -828,8 +877,8 @@ class SQLiteTrueSpanRepository:
                 """
                 INSERT INTO semantic_blocks(
                     global_id, sb_ord, session_id, text, timestamp, occurred_at_hint,
-                    compile_profile, standing, lifecycle, created_window_id, last_extended_window_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    compile_profile, standing, lifecycle, happened, created_window_id, last_extended_window_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(global_id) DO UPDATE SET
                     sb_ord = excluded.sb_ord,
                     session_id = excluded.session_id,
@@ -839,6 +888,7 @@ class SQLiteTrueSpanRepository:
                     compile_profile = excluded.compile_profile,
                     standing = excluded.standing,
                     lifecycle = excluded.lifecycle,
+                    happened = excluded.happened,
                     created_window_id = excluded.created_window_id,
                     last_extended_window_id = excluded.last_extended_window_id;
                 """,
@@ -852,13 +902,15 @@ class SQLiteTrueSpanRepository:
                     getattr(b, "compile_profile", "companion") or "companion",
                     1 if b.standing else 0,
                     b.lifecycle,
+                    normalize_happened(getattr(b, "happened", "unknown")),
                     c_wid,
                     ext_wid,
                 ),
             )
             self._sync_sb_bindings_and_facets(conn, store, b)
             conn.execute(
-                "DELETE FROM governance_edges WHERE src_id = ? AND edge_kind IN ('after', 'updates', 'forgets', 'contradicts');",
+                "DELETE FROM governance_edges WHERE src_id = ? "
+                "AND edge_kind IN ('after', 'updates', 'forgets', 'contradicts', 'retracts', 'settles');",
                 (b.global_id,),
             )
             self._insert_sb_gov_edges(conn, store, b, now)
@@ -1081,6 +1133,9 @@ class SQLiteTrueSpanRepository:
                     tuple(b.updates),
                     tuple(b.forgets),
                     tuple(getattr(b, "contradicts", ())),
+                    normalize_happened(getattr(b, "happened", "unknown")),
+                    tuple(getattr(b, "settles", ())),
+                    tuple(getattr(b, "retracts", ())),
                     bool(b.standing),
                     b.occurred_at_hint,
                 )
@@ -1257,6 +1312,11 @@ class SQLiteTrueSpanRepository:
 
             for r in conn.execute("SELECT * FROM semantic_blocks ORDER BY sb_ord ASC;").fetchall():
                 gid = str(r["global_id"])
+                hap_val = (
+                    normalize_happened(r["happened"])
+                    if "happened" in r.keys() and r["happened"] is not None
+                    else "unknown"
+                )
                 sb = StoredSB(
                     global_id=gid,
                     session_id=str(r["session_id"]),
@@ -1270,6 +1330,7 @@ class SQLiteTrueSpanRepository:
                     if r["occurred_at_hint"] is not None
                     else None,
                     compile_profile=str(r["compile_profile"]),
+                    happened=hap_val,
                 )
                 store.blocks.append(sb)
                 store.block_by_id[gid] = sb
@@ -1301,6 +1362,16 @@ class SQLiteTrueSpanRepository:
                         b_src.forgets.append(dst)
                 elif ek == "contradicts":
                     store.wire_contradiction(src, dst)
+                elif ek == "retracts":
+                    if dst not in b_src.retracts:
+                        b_src.retracts.append(dst)
+                    if src not in b_dst.retracted_by:
+                        b_dst.retracted_by.append(src)
+                elif ek == "settles":
+                    if dst not in b_src.settles:
+                        b_src.settles.append(dst)
+                    if src not in b_dst.settled_by:
+                        b_dst.settled_by.append(src)
                 elif ek == "stage_d_sibling":
                     stage_d_sibs[id_to_bi[src]].add(id_to_bi[dst])
                     stage_d_sibs[id_to_bi[dst]].add(id_to_bi[src])
@@ -1600,7 +1671,12 @@ class SQLiteTrueSpanRepository:
                     len(rt.store.sealed_span_ids),
                     len(rt.store.noop_span_ids),
                     sum(
-                        len(b.facets) + len(b.after) + len(b.updates) + len(b.contradicts)
+                        len(b.facets)
+                        + len(b.after)
+                        + len(b.updates)
+                        + len(b.contradicts)
+                        + len(b.settles)
+                        + len(b.retracts)
                         for b in rt.store.blocks
                     ),
                 )
@@ -1622,14 +1698,14 @@ class SQLiteTrueSpanRepository:
             "illegal_self_loops": """
                 SELECT COUNT(*) AS c
                 FROM governance_edges
-                WHERE src_id = dst_id AND edge_kind IN ('after', 'updates', 'contradicts', 'stage_d_sibling');
+                WHERE src_id = dst_id AND edge_kind IN ('after', 'updates', 'contradicts', 'retracts', 'settles', 'stage_d_sibling');
             """,
             "updates_contradicts_collision": """
                 SELECT COUNT(*) AS c
                 FROM governance_edges e1
                 JOIN governance_edges e2
                   ON ((e1.src_id = e2.src_id AND e1.dst_id = e2.dst_id) OR (e1.src_id = e2.dst_id AND e1.dst_id = e2.src_id))
-                WHERE e1.edge_kind = 'contradicts' AND e2.edge_kind = 'updates';
+                WHERE e1.edge_kind = 'contradicts' AND e2.edge_kind IN ('updates', 'retracts');
             """,
             "corrupted_vector_blobs": """
                 SELECT COUNT(*) AS c

@@ -375,7 +375,7 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     svc.close()
 
 
-def test_tier2_auto_repair_scrubs_bare_decimals_and_line_numbers_zero_llm(
+def test_tier2_auto_repair_unwraps_markdown_fences_without_destructive_numeric_rewriting(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "tier2_repair.sqlite"
@@ -383,7 +383,9 @@ def test_tier2_auto_repair_scrubs_bare_decimals_and_line_numbers_zero_llm(
 
     def fail_if_called(prompt: str) -> str:
         compiler_calls.append(prompt)
-        raise AssertionError("Online LLM compiler must NOT be called on Tier 2 auto-repair")
+        raise AssertionError(
+            "Online LLM compiler must NOT be called on Tier 1/Tier 2 zero-LLM paths"
+        )
 
     svc = TrueSpanV41Service(
         sqlite_path=db_path,
@@ -392,7 +394,8 @@ def test_tier2_auto_repair_scrubs_bare_decimals_and_line_numbers_zero_llm(
         compiler_model="gemini-4-hydrogen-low",
     )
 
-    res = svc.add(
+    # 1. Clean proposal with version/file/line/metric anchors passes Tier 1 (0 rewriting)
+    res_fast = svc.add(
         {
             "user_id": "work:u1",
             "session_id": "sess_repair",
@@ -430,24 +433,58 @@ def test_tier2_auto_repair_scrubs_bare_decimals_and_line_numbers_zero_llm(
             },
         }
     )
+    assert res_fast["admission_path"] == ADMISSION_PATH_FAST
+    assert res_fast["compiler_used"] == "body_inline"
+    assert res_fast["compiler_llm_calls"] == 0
+    blk1 = svc.runtime.store.block_by_id["N1"]
+    assert "gap_hunter_v1" in blk1.text and "signal_filter.py" in blk1.text
+    assert "L746" in blk1.text and "0.42" in blk1.text and "450ms" in blk1.text
+    assert all(w not in blk1.text for w in ("实测数值", "实测指标", "对应代码处"))
+
+    # 2. Markdown code-fence slip triggers Tier 2 non-destructive repair (0 LLM, anchors intact)
+    res = svc.add(
+        {
+            "user_id": "work:u1",
+            "session_id": "sess_repair",
+            "messages": [
+                {
+                    "role": "user",
+                    "timestamp": "2026-10-22T14:15:00Z",
+                    "content": "补充排查 `gateway_router.py` v0.4.6 超时 320ms 抖动原因。",
+                },
+                {
+                    "role": "assistant",
+                    "timestamp": "2026-10-22T14:15:10Z",
+                    "content": "已记录 `gateway_router.py` v0.4.6 超时 320ms 抖动排查结论。",
+                },
+            ],
+            "inline_proposal": {
+                "v": 1,
+                "items": [
+                    {
+                        "action": "new",
+                        "anchors": ["user"],
+                        "text": "```text\n排查 gateway_router.py v0.4.6 超时 320ms 抖动原因\n```",
+                    }
+                ],
+            },
+        }
+    )
     assert res["admission_path"] == ADMISSION_PATH_REPAIRED
     assert res["compiler_used"] == "body_inline"
     assert res["compiler_llm_calls"] == 0
     assert res["repaired_block_ids"] == ["B1"]
     assert len(compiler_calls) == 0
 
-    blk = svc.runtime.store.block_by_id["N1"]
-    assert "0.42" not in blk.text
-    assert "L746" not in blk.text
-    assert "450ms" not in blk.text
-    assert "gap_hunter_v1" in blk.text
-    assert "signal_filter.py" in blk.text
+    blk = svc.runtime.store.block_by_id["N2"]
+    assert "```" not in blk.text
+    assert "gateway_router.py" in blk.text
+    assert "v0.4.6" in blk.text
+    assert "320ms" in blk.text
     assert lint_sb_text(blk.text, domain="rd", expect_cjk=True) == []
-    # Raw span still holds the exact lossless metrics
-    assert "0.42" in svc.runtime.store.span_by_id["M1.1"].full_text
-    assert "L746" in svc.runtime.store.span_by_id["M1.1"].full_text
 
     telem = svc.proposal_telemetry()
+    assert telem["body_inline_zero_llm"] == 1
     assert telem["body_inline_repaired_zero_llm"] == 1
     assert telem["compiler_llm_calls"] == 0
     assert all(v == 0 for v in svc.repo.verify_integrity().values())
@@ -1295,11 +1332,11 @@ def _build_wave7_16_step_self_contained_stream() -> list[dict[str, Any]]:
             ],
             "proposal": {"action": "noop"},
         },
-        # Step 8: Invalid BT-03 + risk rule — bare decimal -> Tier 2 Auto-Repair (0 LLM)
+        # Step 8: Invalid BT-03 + risk rule — concrete metric passes Tier 1 directly (0 rewriting)
         {
             "step": 8,
             "session_id": "S8",
-            "expected_path": ADMISSION_PATH_REPAIRED,
+            "expected_path": ADMISSION_PATH_FAST,
             "messages": [
                 {
                     "role": "user",
@@ -1504,7 +1541,7 @@ def _build_wave7_16_step_self_contained_stream() -> list[dict[str, Any]]:
                 ],
             },
         },
-        # Step 13: Root-cause correction on INC-04 (N16) — line number L184 -> Tier 2 (0 LLM)
+        # Step 13: INC-04 correction (N16) — markdown code-fence slip -> Tier 2 (0 LLM)
         {
             "step": 13,
             "session_id": "S13",
@@ -1534,8 +1571,8 @@ def _build_wave7_16_step_self_contained_stream() -> list[dict[str, Any]]:
                         "target_id": "N16",
                         "anchors": ["user"],
                         "text": (
-                            "订正 `INC-04` 真正根因为 `pos_sync.py` L184 在 SQLite 写事务内"
-                            "发起了公网 HTTP 请求而非超时过短，已剥离修复"
+                            "```text\n订正 `INC-04` 真正根因为 `pos_sync.py` L184 "
+                            "在 SQLite 写事务内发起了公网 HTTP 请求而非超时过短，已剥离修复\n```"
                         ),
                         "facets": ["实盘事故"],
                     }
@@ -1693,8 +1730,8 @@ def test_wave7_haystack_16_step_replay_fast_path_rate_and_sql_invariants(tmp_pat
     fast_path_rate = zero_llm_steps / len(stream)
     assert online_calls == 1
     assert fast_path_rate >= 0.85, f"Fast-path rate {fast_path_rate:.2%} below 85% gate"
-    assert paths.count(ADMISSION_PATH_FAST) == 13
-    assert paths.count(ADMISSION_PATH_REPAIRED) == 2
+    assert paths.count(ADMISSION_PATH_FAST) == 14
+    assert paths.count(ADMISSION_PATH_REPAIRED) == 1
     assert paths.count(ADMISSION_PATH_FALLBACK) == 1
 
     # Verify forgotten INC-03 and BT-03 have ZERO leakage in search

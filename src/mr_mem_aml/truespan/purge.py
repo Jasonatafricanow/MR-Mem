@@ -23,6 +23,7 @@ from .security import (
 )
 from .segmenter import Span
 from .storage_sqlite import SQLiteTrueSpanRepository
+from .store import normalize_happened
 
 _ALNUM_ID_RE = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*", re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
@@ -331,6 +332,11 @@ def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
 
     for r in conn.execute("SELECT * FROM semantic_blocks ORDER BY sb_ord ASC;").fetchall():
         gid = str(r["global_id"])
+        hap_val = (
+            normalize_happened(r["happened"])
+            if "happened" in r.keys() and r["happened"] is not None
+            else "unknown"
+        )
         sb = StoredSB(
             global_id=gid,
             session_id=str(r["session_id"]),
@@ -344,9 +350,46 @@ def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
             if r["occurred_at_hint"] is not None
             else None,
             compile_profile=str(r["compile_profile"]),
+            happened=hap_val,
         )
         store.blocks.append(sb)
         store.block_by_id[gid] = sb
+
+    for r in conn.execute(
+        "SELECT src_id, dst_id, edge_kind FROM governance_edges ORDER BY src_id, edge_kind, edge_ord ASC;"
+    ).fetchall():
+        src = str(r["src_id"])
+        dst = str(r["dst_id"])
+        ek = str(r["edge_kind"])
+        if src not in store.block_by_id or dst not in store.block_by_id:
+            continue
+        b_src = store.block_by_id[src]
+        b_dst = store.block_by_id[dst]
+        if ek == "after":
+            if dst not in b_src.after:
+                b_src.after.append(dst)
+            if src not in b_dst.continued_by:
+                b_dst.continued_by.append(src)
+        elif ek == "updates":
+            if dst not in b_src.updates:
+                b_src.updates.append(dst)
+            if src not in b_dst.updated_by:
+                b_dst.updated_by.append(src)
+        elif ek == "forgets":
+            if dst not in b_src.forgets:
+                b_src.forgets.append(dst)
+        elif ek == "contradicts":
+            store.wire_contradiction(src, dst)
+        elif ek == "retracts":
+            if dst not in b_src.retracts:
+                b_src.retracts.append(dst)
+            if src not in b_dst.retracted_by:
+                b_dst.retracted_by.append(src)
+        elif ek == "settles":
+            if dst not in b_src.settles:
+                b_src.settles.append(dst)
+            if src not in b_dst.settled_by:
+                b_dst.settled_by.append(src)
     return store
 
 
@@ -392,7 +435,12 @@ def _refresh_runtime_from_repo(
             len(store.sealed_span_ids),
             len(store.noop_span_ids),
             sum(
-                len(b.facets) + len(b.after) + len(b.updates) + len(b.contradicts)
+                len(b.facets)
+                + len(b.after)
+                + len(b.updates)
+                + len(b.contradicts)
+                + len(b.settles)
+                + len(b.retracts)
                 for b in store.blocks
             ),
         )

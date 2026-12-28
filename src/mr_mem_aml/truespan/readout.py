@@ -368,12 +368,12 @@ def expand_and_deref_d3(
             return cur in admitted_seed_set and _has_lexical_affinity(nxt)
 
         # Directed anti-backflow BFS (0fd31e9 native mechanism):
-        # - updates/updated_by & contradicts/contradicted_by: 100% unconditional bidirectional closure.
+        # - updates/updated_by, retracts/retracted_by, settles/settled_by & contradicts/contradicted_by:
+        #   100% unconditional bidirectional strong kernel closure.
         # - after (parents): mode in ("both", "rel", "up") -> enqueue "up" (0 parent->sibling backflow).
         # - continued_by (children): mode in ("both", "rel", "down") -> enqueue "down" (0 child->parent bounce).
         admitted_sbs: set[int] = set(admitted_seeds)
         strong_closure_bis: set[int] = set(admitted_seeds)
-        conflict_pulled_bis: set[int] = set()
         visited_modes: dict[int, set[str]] = {bi: {"both"} for bi in admitted_seeds}
         queue: deque[tuple[int, str]] = deque((bi, "both") for bi in admitted_seeds)
 
@@ -391,7 +391,14 @@ def expand_and_deref_d3(
         while queue:
             cur, mode = queue.popleft()
             blk_cur = store.blocks[cur]
-            for ref_id in (*blk_cur.updates, *blk_cur.updated_by):
+            for ref_id in (
+                *blk_cur.updates,
+                *blk_cur.updated_by,
+                *blk_cur.retracts,
+                *blk_cur.retracted_by,
+                *blk_cur.settles,
+                *blk_cur.settled_by,
+            ):
                 nxt = id_to_bi.get(ref_id)
                 if nxt is not None and eff_sb_mask[nxt] > 0:
                     _enqueue(nxt, "rel", is_strong=True)
@@ -399,8 +406,6 @@ def expand_and_deref_d3(
                 pbi = id_to_bi.get(peer_id)
                 if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
                     _enqueue(pbi, "rel", is_strong=True)
-                    conflict_pulled_bis.add(pbi)
-                    conflict_pulled_bis.add(cur)
                     pair = tuple(
                         sorted((blk_cur.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
                     )
@@ -454,7 +459,7 @@ def expand_and_deref_d3(
                     continue
                 if any(
                     uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0
-                    for uid in blk_s.updated_by
+                    for uid in (*blk_s.updated_by, *blk_s.retracted_by)
                 ):
                     continue
                 sess_queues.setdefault(blk_s.session_id, []).append(bi)
@@ -996,14 +1001,20 @@ def project_event_window_readout(
             continue
         visited_back.add(cur_b)
         blk_cur = store.blocks[cur_b]
-        for edge_kind, prev_gids in (("updates", blk_cur.updates), ("after", blk_cur.after)):
+        for edge_kind, prev_gids in (
+            ("updates", blk_cur.updates),
+            ("retracts", blk_cur.retracts),
+            ("settles", blk_cur.settles),
+            ("after", blk_cur.after),
+        ):
+            is_strong_back = edge_kind in ("updates", "retracts", "settles")
             for prev_gid in prev_gids:
                 prev_bi = index.sb_id_to_idx.get(prev_gid)
                 if prev_bi is None or masks.full_sb_mask[prev_bi] <= 0 or store.blocks[prev_bi].lifecycle != "active":
                     continue
                 if _sb_in_win(prev_bi):
                     proj_sbs.add(prev_bi)
-                    if edge_kind == "updates" and cur_hit:
+                    if is_strong_back and cur_hit:
                         proj_raw_deref_sbs.add(prev_bi)
                         user_added = False
                         for si_p in index.bound_user_sidxs_per_sb[prev_bi]:
@@ -1015,7 +1026,7 @@ def project_event_window_readout(
                                 if masks.full_sp_mask[si_a] > 0 and _sp_in_win(si_a):
                                     proj_spans.add(si_a)
                 else:
-                    back_queue.append((prev_bi, cur_hit if edge_kind == "updates" else False))
+                    back_queue.append((prev_bi, cur_hit if is_strong_back else False))
 
     out_sbs = sorted(proj_sbs)
     vis_gids = {store.blocks[bi].global_id for bi in out_sbs}
@@ -1065,7 +1076,10 @@ def collect_standing_blocks(
             continue
         if b.forgets or FORGET_DIRECTIVE_GUARD_RE.search(b.text or ""):
             continue
-        if any((uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in b.updated_by):
+        if any(
+            (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
+            for uid in (*b.updated_by, *b.retracted_by)
+        ):
             continue
         if not (b.text or "").strip():
             continue
@@ -1672,7 +1686,17 @@ def execute_d3_readout(
     for bi in visible_sb_indices:
         b = store.blocks[bi]
         cf_peers = list(conflict_notes.get(bi, ()))
-        nbs = set(b.updates) | set(b.updated_by) | set(b.after) | set(b.continued_by) | set(cf_peers)
+        nbs = (
+            set(b.updates)
+            | set(b.updated_by)
+            | set(b.retracts)
+            | set(b.retracted_by)
+            | set(b.settles)
+            | set(b.settled_by)
+            | set(b.after)
+            | set(b.continued_by)
+            | set(cf_peers)
+        )
         if nbs:
             dag_neighbors[b.global_id] = nbs
         if not request.has_time_window and bi in raw_deref_sb_set:

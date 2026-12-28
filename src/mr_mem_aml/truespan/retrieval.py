@@ -1282,7 +1282,8 @@ def retrieve_d2_seeds(
             and full_sb_vis[bi] > 0
             and not blk.forgets
             and not any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
+                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0)
+                for uid in (*blk.updated_by, *blk.retracted_by)
             )
         ]
         standing_mult_log = math.log(max(len(elig_standing_bis) / 16.0, 1.0))
@@ -1561,6 +1562,10 @@ def retrieve_d2_seeds(
                 for gid in (
                     *blk_chk.updates,
                     *blk_chk.updated_by,
+                    *blk_chk.retracts,
+                    *blk_chk.retracted_by,
+                    *blk_chk.settles,
+                    *blk_chk.settled_by,
                     *blk_chk.contradicts,
                     *blk_chk.contradicted_by,
                 ):

@@ -485,8 +485,8 @@ def test_health_exposes_inline_proposal_telemetry_shared_and_per_user(tmp_path: 
                             "action": "new",
                             "anchors": ["user"],
                             "text": (
-                                "复盘模块 signal_filter.py L746 处夏普仅 0.42 "
-                                "且耗时 450ms 的失败归因"
+                                "```text\n复盘模块 signal_filter.py L746 处夏普仅 0.42 "
+                                "且耗时 450ms 的失败归因\n```"
                             ),
                         }
                     ],

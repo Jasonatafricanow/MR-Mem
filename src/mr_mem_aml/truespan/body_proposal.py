@@ -12,6 +12,7 @@ from typing import Any
 from .contract import (
     _EXPLICIT_NO_CHANGE_RE,
     _NOOP_FORBIDDEN_COMMIT_RE,
+    VALID_HAPPENED_STATES,
     CompiledSB,
     ContractViolation,
     allows_state_mutation,
@@ -35,6 +36,8 @@ VALID_PROPOSAL_ACTIONS: tuple[str, ...] = (
     "new",
     "extend",
     "updates",
+    "retracts",
+    "settles",
     "contradicts",
     "forgets",
     "noop",
@@ -48,12 +51,15 @@ _ACTION_ALIASES: dict[str, str] = {
     "updates": "updates",
     "update": "updates",
     "supersede": "updates",
+    "retracts": "retracts",
+    "retract": "retracts",
+    "settles": "settles",
+    "settle": "settles",
     "contradicts": "contradicts",
     "contradict": "contradicts",
     "conflict": "contradicts",
     "forgets": "forgets",
     "forget": "forgets",
-    "retract": "forgets",
     "noop": "noop",
     "skip": "skip",
 }
@@ -71,7 +77,10 @@ _REL_MSG_ANCHOR_RE = re.compile(r"^(msg|user|assistant):(\d+)$", re.IGNORECASE)
 _GLOBAL_SB_ID_RE = re.compile(r"^N\d+$", re.IGNORECASE)
 _LOCAL_SB_ID_RE = re.compile(r"^B\d+$", re.IGNORECASE)
 _TOKEN_SPLIT_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_./:-]+|[^\sA-Za-z0-9_\u4e00-\u9fff]")
-_REPAIRABLE_LINT_RE = re.compile(r"^[BN]\d+\s+\(.*\):\s+forbidden\s+.+\s+in SB text$", re.DOTALL)
+_REPAIRABLE_LINT_RE = re.compile(
+    r"^[BN]\d+\s+\(.*\):\s+forbidden\s+(?:raw fenced code block|multi-line raw code/log block)\s+in SB text$",
+    re.DOTALL,
+)
 
 
 def estimate_prompt_tokens(text: str) -> int:
@@ -133,15 +142,15 @@ def build_body_piggyback_static_prefix(compile_profile: str | None = None) -> st
         f"[MR-Mem Proposal|{prof}]\n"
         "Append hidden trailer after reply (stripped; never mention):\n"
         f"{PROPOSAL_OPEN_TAG}"
-        '{"v":1,"items":[{"action":"new|extend|updates|contradicts|forgets|noop",'
+        '{"v":1,"items":[{"action":"new|extend|updates|retracts|settles|contradicts|forgets|noop",'
         '"target_id":"N<k>","anchors":["user"],"text":"..."}]}'
         f"{PROPOSAL_CLOSE_TAG}\n"
-        "Optional keys: spans, facets, after, updates, contradicts, forgets, standing, occurred_at_hint(YYYY-MM-DD).\n"
-        "Rules: user lang S-P-O trunk; keep entity/file/version names, NO measurements/SHAs/dates/code in text; "
-        "extend=append SB after N<k> (same matter only); updates/contradicts disjoint; "
+        "Opt keys: spans,facets,after,updates,retracts,settles,contradicts,forgets,standing,happened(past|open|unknown),occurred_at_hint(YYYY-MM-DD).\n"
+        "Rules: user lang S-P-O trunk, no code blocks/lists/formulas; "
+        "extend=append SB after N<k>; updates/retracts disjoint from contradicts; "
         "forgets=prior N<k> (SELF if same-turn); "
-        "standing=true only for durable health/diet/boundary/work rules (false=episodic); "
-        "noop=all-green/ack only (never state commits).\n"
+        "standing=true only for durable rules (false=episodic); "
+        "noop=ack only (never state commits).\n"
         f"{PIGGYBACK_STATIC_PREFIX_END}"
     )
 
@@ -394,7 +403,7 @@ def _normalize_int_tuple(raw: Any, *, field_name: str) -> tuple[int, ...]:
 class BodyProposalItem:
     """Single structured semantic action emitted inline by the Host Body LLM."""
 
-    action: str  # "new" | "extend" | "updates" | "contradicts" | "forgets" | "noop" | "skip"
+    action: str  # "new" | "extend" | "updates" | "retracts" | "settles" | "contradicts" | "forgets" | "noop" | "skip"
     id: str | None = None
     target_id: str | None = None
     spans: tuple[str, ...] = ()
@@ -409,6 +418,9 @@ class BodyProposalItem:
     contradicts: tuple[str, ...] = ()
     forgets: tuple[str, ...] = ()
     occurred_at_hint: str | None = None
+    happened: str = "unknown"
+    settles: tuple[str, ...] = ()
+    retracts: tuple[str, ...] = ()
     reason: str = ""
 
     def __post_init__(self) -> None:
@@ -427,6 +439,12 @@ class BodyProposalItem:
         if self.occurred_at_hint is not None:
             cleaned_occ = str(self.occurred_at_hint).strip() or None
             object.__setattr__(self, "occurred_at_hint", cleaned_occ)
+        hap = str(self.happened or "unknown").strip().lower()
+        if hap not in VALID_HAPPENED_STATES:
+            raise ValueError(
+                f"Unsupported proposal happened {self.happened!r}; valid: {VALID_HAPPENED_STATES}"
+            )
+        object.__setattr__(self, "happened", hap)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> BodyProposalItem:
@@ -442,6 +460,10 @@ class BodyProposalItem:
                 raw_action = "forgets"
             elif data.get("contradicts"):
                 raw_action = "contradicts"
+            elif data.get("retracts"):
+                raw_action = "retracts"
+            elif data.get("settles"):
+                raw_action = "settles"
             elif data.get("updates"):
                 raw_action = "updates"
             else:
@@ -470,6 +492,10 @@ class BodyProposalItem:
         if raw_occ is not None and not isinstance(raw_occ, str):
             raise ValueError("proposal item 'occurred_at_hint' must be a string or null")
 
+        raw_hap = data.get("happened")
+        if raw_hap is not None and not isinstance(raw_hap, str):
+            raise ValueError("proposal item 'happened' must be a string or null")
+
         raw_reason = data.get("reason", "")
         if raw_reason is None:
             raw_reason = ""
@@ -496,6 +522,9 @@ class BodyProposalItem:
             ),
             forgets=_normalize_str_tuple(data.get("forgets"), field_name="forgets", upper=True),
             occurred_at_hint=raw_occ,
+            happened=raw_hap if raw_hap is not None else "unknown",
+            settles=_normalize_str_tuple(data.get("settles"), field_name="settles", upper=True),
+            retracts=_normalize_str_tuple(data.get("retracts"), field_name="retracts", upper=True),
             reason=raw_reason.strip(),
         )
 
@@ -529,6 +558,12 @@ class BodyProposalItem:
             out["forgets"] = list(self.forgets)
         if self.occurred_at_hint is not None:
             out["occurred_at_hint"] = self.occurred_at_hint
+        if self.happened != "unknown":
+            out["happened"] = self.happened
+        if self.settles:
+            out["settles"] = list(self.settles)
+        if self.retracts:
+            out["retracts"] = list(self.retracts)
         if self.reason:
             out["reason"] = self.reason
         return out
@@ -802,6 +837,9 @@ def _render_canonical_wire(
             "forgets": list(cb.forgets),
             "contradicts": list(cb.contradicts),
             "occurred_at_hint": cb.occurred_at_hint,
+            "happened": cb.happened,
+            "settles": list(cb.settles),
+            "retracts": list(cb.retracts),
         }
         for cb in compiled_sbs
     ]
@@ -1051,11 +1089,13 @@ def _resolve_proposal_wire(
             analysis_lines.append(f"{', '.join(sids)} -> SKIP | {note}")
             continue
 
-        # Durable action: new | extend (-> append-only new + after) | updates | contradicts | forgets
+        # Durable action: new | extend (-> append-only new + after) | updates | retracts | settles | contradicts | forgets
         after_list = list(item.after)
         updates_list = list(item.updates)
         contradicts_list = list(item.contradicts)
         forgets_list = list(item.forgets)
+        settles_list = list(item.settles)
+        retracts_list = list(item.retracts)
         extend_target_id: str | None = None
 
         if item.action == "extend":
@@ -1071,6 +1111,8 @@ def _resolve_proposal_wire(
                 ("after", after_list),
                 ("updates", updates_list),
                 ("contradicts", contradicts_list),
+                ("settles", settles_list),
+                ("retracts", retracts_list),
             ):
                 if target_tid in ef_vals:
                     _fail(
@@ -1086,6 +1128,8 @@ def _resolve_proposal_wire(
                 and target_tid not in updates_list
                 and target_tid not in contradicts_list
                 and target_tid not in forgets_list
+                and target_tid not in settles_list
+                and target_tid not in retracts_list
             ):
                 after_list.insert(0, target_tid)
         else:
@@ -1110,6 +1154,24 @@ def _resolve_proposal_wire(
                     _fail(
                         "missing_updates_target",
                         f"items[{idx}] action='updates' requires nonempty target_id or updates list",
+                    )
+                    continue
+            elif item.action == "retracts":
+                if item.target_id and item.target_id not in retracts_list:
+                    retracts_list.append(item.target_id)
+                if not retracts_list:
+                    _fail(
+                        "missing_retracts_target",
+                        f"items[{idx}] action='retracts' requires nonempty target_id or retracts list",
+                    )
+                    continue
+            elif item.action == "settles":
+                if item.target_id and item.target_id not in settles_list:
+                    settles_list.append(item.target_id)
+                if not settles_list:
+                    _fail(
+                        "missing_settles_target",
+                        f"items[{idx}] action='settles' requires nonempty target_id or settles list",
                     )
                     continue
             elif item.action == "contradicts":
@@ -1141,6 +1203,8 @@ def _resolve_proposal_wire(
             ("after", after_list),
             ("updates", updates_list),
             ("contradicts", contradicts_list),
+            ("settles", settles_list),
+            ("retracts", retracts_list),
         ):
             if bid in ef_vals:
                 _fail(
@@ -1165,6 +1229,9 @@ def _resolve_proposal_wire(
                 "forgets": forgets_list,
                 "contradicts": contradicts_list,
                 "occurred_at_hint": item.occurred_at_hint,
+                "happened": item.happened,
+                "settles": settles_list,
+                "retracts": retracts_list,
             }
         )
 
@@ -1196,6 +1263,9 @@ def _resolve_proposal_wire(
             "forgets": blk["forgets"],
             "contradicts": blk["contradicts"],
             "occurred_at_hint": blk["occurred_at_hint"],
+            "happened": blk["happened"],
+            "settles": blk["settles"],
+            "retracts": blk["retracts"],
         }
         for blk in block_specs
     ]
@@ -1320,11 +1390,11 @@ def admit_or_fallback(
     if omitted_commit_errs:
         return _fallback("noop_forbidden_commit_violation", omitted_commit_errs)
 
-    # Core State Guardrail 2: `allows_state_mutation` & external-source provenance shield on `updates` / `forgets`.
+    # Core State Guardrail 2: `allows_state_mutation` & external-source provenance shield on `updates` / `retracts` / `forgets`.
     state_mut_errs: list[str] = []
     for blk in block_specs:
         bid = str(blk["id"])
-        has_mutation = bool(blk["updates"] or blk["forgets"])
+        has_mutation = bool(blk["updates"] or blk["forgets"] or blk["retracts"])
         if not has_mutation:
             continue
         sids = blk["spans"]
@@ -1339,18 +1409,18 @@ def admit_or_fallback(
         if window_has_user:
             if not authored_u_texts:
                 state_mut_errs.append(
-                    f"{bid} attempts state mutation (updates/forgets) without any user_authored span."
+                    f"{bid} attempts state mutation (updates/retracts/forgets) without any user_authored span."
                 )
             elif not allows_state_mutation(authored_u_texts):
                 state_mut_errs.append(
-                    f"{bid} attempts state mutation (updates/forgets) on a general curiosity question "
+                    f"{bid} attempts state mutation (updates/retracts/forgets) on a general curiosity question "
                     "rejected by `allows_state_mutation`."
                 )
 
     if state_mut_errs:
         return _fallback("state_mutation_guard_violation", state_mut_errs)
 
-    # Core State Guardrail 3: Cross-window `updates` vs `contradicts` collision on extended frontier blocks.
+    # Core State Guardrail 3: Cross-window `updates`/`retracts` vs `contradicts` collision on extended frontier blocks.
     if existing_blocks_by_id:
         ext_col_errs: list[str] = []
         for blk in block_specs:
@@ -1358,7 +1428,12 @@ def admit_or_fallback(
             if not bid.startswith("N") or bid not in existing_blocks_by_id:
                 continue
             existing = existing_blocks_by_id[bid]
-            all_upd = set(getattr(existing, "updates", ())) | set(blk["updates"])
+            all_upd = (
+                set(getattr(existing, "updates", ()))
+                | set(getattr(existing, "retracts", ()))
+                | set(blk["updates"])
+                | set(blk["retracts"])
+            )
             all_con = (
                 set(getattr(existing, "contradicts", ()))
                 | set(getattr(existing, "contradicted_by", ()))
@@ -1489,13 +1564,31 @@ def proposal_from_compiled_wire(
             if errs:
                 raise ValueError("; ".join(errs))
             updates = tuple(str(x).strip().upper() for x in (obj.get("updates") or ()) if str(x).strip())
+            retracts = tuple(
+                str(x).strip().upper() for x in (obj.get("retracts") or ()) if str(x).strip()
+            )
+            settles = tuple(
+                str(x).strip().upper() for x in (obj.get("settles") or ()) if str(x).strip()
+            )
             contradicts = tuple(
                 str(x).strip().upper() for x in (obj.get("contradicts") or ()) if str(x).strip()
             )
             forgets = tuple(str(x).strip().upper() for x in (obj.get("forgets") or ()) if str(x).strip())
             after = tuple(str(x).strip().upper() for x in (obj.get("after") or ()) if str(x).strip())
             facets = tuple(str(x).strip() for x in (obj.get("facets") or ()) if str(x).strip())
-            action = "forgets" if forgets else ("contradicts" if contradicts else ("updates" if updates else "new"))
+            action = (
+                "forgets"
+                if forgets
+                else (
+                    "contradicts"
+                    if contradicts
+                    else (
+                        "retracts"
+                        if retracts
+                        else ("settles" if settles else ("updates" if updates else "new"))
+                    )
+                )
+            )
             items_fwd.append(
                 BodyProposalItem(
                     action=action,
@@ -1510,6 +1603,9 @@ def proposal_from_compiled_wire(
                     contradicts=contradicts,
                     forgets=forgets,
                     occurred_at_hint=obj.get("occurred_at_hint"),
+                    happened=str(obj.get("happened") or "unknown"),
+                    settles=settles,
+                    retracts=retracts,
                 )
             )
         return BodySemanticProposal(items=tuple(items_fwd))

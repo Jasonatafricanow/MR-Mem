@@ -21,6 +21,21 @@ _FORBIDDEN_ASSET_BINARY_KEYS = frozenset(
     {"data", "bytes", "raw_bytes", "blob", "base64", "content_b64", "content_base64"}
 )
 
+VALID_HAPPENED_STATES: tuple[str, ...] = ("past", "open", "unknown")
+
+
+def normalize_happened(raw: Any) -> str:
+    """Normalize memory-side terminator state to ``'past' | 'open' | 'unknown'``."""
+    s = str(raw or "").strip().lower()
+    return s if s in VALID_HAPPENED_STATES else "unknown"
+
+
+_FORGET_ECHO_RE = re.compile(
+    r"(?:\b(?:forgot|forgotten|erased|deleted|removed|retracted)\b"
+    r"|已封存|已遗忘|已忘掉|已抹除|已抹掉|已删除|已作废|不再记住)",
+    re.IGNORECASE,
+)
+
 _GLOBAL_WIPE_FORGET_RE = re.compile(
     r"(?:\b(?:forget|erase|delete|wipe|clear|remove)\s+"
     r"(?:everything\s+about\s+me|all(?:\s+of)?(?:\s+my)?\s+(?:persona|profile|preferences|memories|details|info|information|history|data)"
@@ -161,6 +176,11 @@ class StoredSB:
     compile_profile: str = "companion"
     contradicts: list[str] = field(default_factory=list)
     contradicted_by: list[str] = field(default_factory=list)
+    happened: str = "unknown"  # Memory-side terminator: "past" | "open" | "unknown"
+    settles: list[str] = field(default_factory=list)
+    settled_by: list[str] = field(default_factory=list)
+    retracts: list[str] = field(default_factory=list)
+    retracted_by: list[str] = field(default_factory=list)
 
 
 def format_span_text(sp: Span) -> str:
@@ -233,7 +253,12 @@ class TrueSpanStore:
             return False
         b_src = self.block_by_id[src_id]
         b_dst = self.block_by_id[dst_id]
-        if dst_id in b_src.updates or src_id in b_dst.updates:
+        if (
+            dst_id in b_src.updates
+            or src_id in b_dst.updates
+            or dst_id in b_src.retracts
+            or src_id in b_dst.retracts
+        ):
             return False
         added = False
         if dst_id not in b_src.contradicts:
@@ -328,6 +353,9 @@ class TrueSpanStore:
         for cb in compiled_blocks:
             cb_occ = getattr(cb, "occurred_at_hint", None)
             cb_contra = list(getattr(cb, "contradicts", ()) or ())
+            cb_happened = normalize_happened(getattr(cb, "happened", "unknown"))
+            cb_settles = list(getattr(cb, "settles", ()) or ())
+            cb_retracts = list(getattr(cb, "retracts", ()) or ())
             if cb.op == "extend" and cb.id in self.block_by_id:
                 existing = self.block_by_id[cb.id]
                 # Enforce 100% Append-Only Immutable SBs: never overwrite existing.text or existing.spans in-place.
@@ -356,20 +384,39 @@ class TrueSpanStore:
                 if cb.forgets:
                     if existing.global_id not in g_forgets_ext:
                         g_forgets_ext.insert(0, existing.global_id)
-                g_updates = [
-                    x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
-                ]
-                g_contra = [
-                    x
-                    for r in cb_contra
-                    if (x := resolve_ref(r)) is not None and x != gid and x not in g_updates
-                ]
+                g_updates = list(
+                    dict.fromkeys(
+                        x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
+                    )
+                )
+                g_settles = list(
+                    dict.fromkeys(
+                        x for r in cb_settles if (x := resolve_ref(r)) is not None and x != gid
+                    )
+                )
+                g_retracts = list(
+                    dict.fromkeys(
+                        x for r in cb_retracts if (x := resolve_ref(r)) is not None and x != gid
+                    )
+                )
+                g_contra = list(
+                    dict.fromkeys(
+                        x
+                        for r in cb_contra
+                        if (x := resolve_ref(r)) is not None
+                        and x != gid
+                        and x not in g_updates
+                        and x not in g_retracts
+                    )
+                )
                 g_after_base = (
                     []
                     if (
                         cb.forgets
                         or existing.global_id in g_updates
                         or existing.global_id in g_contra
+                        or existing.global_id in g_settles
+                        or existing.global_id in g_retracts
                     )
                     else [existing.global_id]
                 )
@@ -397,6 +444,9 @@ class TrueSpanStore:
                     occurred_at_hint=cb_occ,
                     compile_profile=compile_profile or existing.compile_profile,
                     contradicts=g_contra,
+                    happened=cb_happened,
+                    settles=g_settles,
+                    retracts=g_retracts,
                 )
                 self.blocks.append(sb_fork)
                 self.block_by_id[gid] = sb_fork
@@ -410,6 +460,12 @@ class TrueSpanStore:
                 for cid in g_contra:
                     if gid not in self.block_by_id[cid].contradicted_by:
                         self.block_by_id[cid].contradicted_by.append(gid)
+                for sid_st in g_settles:
+                    if gid not in self.block_by_id[sid_st].settled_by:
+                        self.block_by_id[sid_st].settled_by.append(gid)
+                for rid in g_retracts:
+                    if gid not in self.block_by_id[rid].retracted_by:
+                        self.block_by_id[rid].retracted_by.append(gid)
                 for fid in g_forgets_ext:
                     target_ext = self.block_by_id[fid]
                     if not self._is_protected_multi_attr_standing(target_ext, sb_fork):
@@ -429,13 +485,36 @@ class TrueSpanStore:
                 "",
             )
 
-            g_after = [x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid]
-            g_updates = [x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid]
-            g_contra = [
-                x
-                for r in cb_contra
-                if (x := resolve_ref(r)) is not None and x != gid and x not in g_updates
-            ]
+            g_after = list(
+                dict.fromkeys(
+                    x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid
+                )
+            )
+            g_updates = list(
+                dict.fromkeys(
+                    x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
+                )
+            )
+            g_settles = list(
+                dict.fromkeys(
+                    x for r in cb_settles if (x := resolve_ref(r)) is not None and x != gid
+                )
+            )
+            g_retracts = list(
+                dict.fromkeys(
+                    x for r in cb_retracts if (x := resolve_ref(r)) is not None and x != gid
+                )
+            )
+            g_contra = list(
+                dict.fromkeys(
+                    x
+                    for r in cb_contra
+                    if (x := resolve_ref(r)) is not None
+                    and x != gid
+                    and x not in g_updates
+                    and x not in g_retracts
+                )
+            )
             self_forget = any(r.strip().upper() == "SELF" for r in cb.forgets)
             g_forgets = [
                 x
@@ -459,6 +538,9 @@ class TrueSpanStore:
                 occurred_at_hint=cb_occ,
                 compile_profile=compile_profile,
                 contradicts=g_contra,
+                happened=cb_happened,
+                settles=g_settles,
+                retracts=g_retracts,
             )
             self.blocks.append(sb)
             self.block_by_id[gid] = sb
@@ -473,6 +555,12 @@ class TrueSpanStore:
             for cid in g_contra:
                 if gid not in self.block_by_id[cid].contradicted_by:
                     self.block_by_id[cid].contradicted_by.append(gid)
+            for sid_st in g_settles:
+                if gid not in self.block_by_id[sid_st].settled_by:
+                    self.block_by_id[sid_st].settled_by.append(gid)
+            for rid in g_retracts:
+                if gid not in self.block_by_id[rid].retracted_by:
+                    self.block_by_id[rid].retracted_by.append(gid)
             for fid in g_forgets:
                 target = self.block_by_id[fid]
                 if not self._is_protected_multi_attr_standing(target, sb):
@@ -511,11 +599,6 @@ class TrueSpanStore:
                 (m_idx, sp_list[0].role, [x.span_id for x in sp_list])
             )
 
-        forget_echo_re = re.compile(
-            r"(?:\b(?:forgot|forgotten|erased|deleted|removed|retracted)\b"
-            r"|已封存|已遗忘|已忘掉|已抹除|已抹掉|已删除|已作废|不再记住)",
-            re.IGNORECASE,
-        )
         echo_chain_sids: set[str] = set()
         for sess_id, msg_rows in by_sess_msgs.items():
             sealing_follow_up = False
@@ -547,7 +630,7 @@ class TrueSpanStore:
                     elif co_located_forget_turn or sealing_follow_up:
                         for s_cand in sids_r:
                             sp_c = self.span_by_id.get(s_cand)
-                            if sp_c is not None and forget_echo_re.search(sp_c.full_text):
+                            if sp_c is not None and _FORGET_ECHO_RE.search(sp_c.full_text):
                                 echo_chain_sids.add(s_cand)
 
         paired_turn_spans = {sid for sid in echo_chain_sids if sid not in active_bound}
@@ -558,10 +641,23 @@ class TrueSpanStore:
                 a.is_sealed = sealed
 
     def active_steps_for_prompt(self, max_steps: int = 75) -> list[str]:
+        """Render memory-side frontier steps for the compiler prompt (terminator tags are memory-side ONLY)."""
         candidates = [b for b in self.blocks if b.lifecycle == "active"][-max_steps:]
         out: list[str] = []
         for b in candidates:
-            state = " [superseded]" if b.updated_by else (" [standing]" if b.standing else "")
+            tags: list[str] = []
+            if b.retracted_by:
+                tags.append("[retracted]")
+            elif b.updated_by:
+                tags.append("[superseded]")
+            else:
+                if b.settled_by:
+                    tags.append("[settled]")
+                elif b.happened == "open":
+                    tags.append("[open]")
+                if b.standing:
+                    tags.append("[standing]")
+            state = (" " + " ".join(tags)) if tags else ""
             conflicts = sorted(set(b.contradicts) | set(b.contradicted_by))
             cf_str = f" [conflicts_with={','.join(conflicts)}]" if conflicts else ""
             fc_str = f" [facets={','.join(b.facets)}]" if b.facets else ""
@@ -600,6 +696,11 @@ def snapshot_truespan_store(store: TrueSpanStore) -> TrueSpanStore:
             compile_profile=b.compile_profile,
             contradicts=list(b.contradicts),
             contradicted_by=list(b.contradicted_by),
+            happened=b.happened,
+            settles=list(b.settles),
+            settled_by=list(b.settled_by),
+            retracts=list(b.retracts),
+            retracted_by=list(b.retracted_by),
         )
         blocks_copy.append(bc)
         snap.block_by_id[bc.global_id] = bc

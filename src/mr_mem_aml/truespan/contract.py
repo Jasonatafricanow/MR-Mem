@@ -21,6 +21,9 @@ class ContractViolation(ValueError):
         super().__init__("TrueSpan Contract Violations:\n- " + "\n- ".join(errors))
 
 
+VALID_HAPPENED_STATES: tuple[str, ...] = ("past", "open", "unknown")
+
+
 @dataclass
 class CompiledSB:
     id: str  # "B1".."Bm" for immutable blocks
@@ -35,6 +38,9 @@ class CompiledSB:
     forgets: list[str] = field(default_factory=list)
     occurred_at_hint: str | None = None
     contradicts: list[str] = field(default_factory=list)
+    happened: str = "unknown"  # Memory-side terminator: "past" | "open" | "unknown"
+    settles: list[str] = field(default_factory=list)
+    retracts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -45,77 +51,15 @@ _ISO_DATE_OR_DT_RE = re.compile(
     r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
 )
 
-# Retained for explicit numeric-scrubbing repair (`sanitize_sb_text_numbers`);
-# NOT enforced as bans in `lint_sb_text` so legitimate numbers, versions, SHAs, dates, and metrics survive in SB.text.
-_COMMON_FORBIDDEN: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"[$€£¥]\s*\d"), "currency amount"),
-    (re.compile(r"(?<!\d)\d{1,2}:\d{2}(?!\d)"), "clock/stopwatch time"),
-    (re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%"), "percentage"),
-    (re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}(?!\d)"), "4-digit year/date"),
-    (re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])"), "5+ digit number/zip/count"),
-    (
-        re.compile(
-            r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?!\d)",
-            re.IGNORECASE,
-        ),
-        "calendar date",
-    ),
-    (re.compile(r"(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号]"), "Chinese calendar date"),
-]
-
-_RD_EXTRA_FORBIDDEN: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?<!\d)\d+\.\d+(?!\d)"), "decimal score/threshold/metric"),
-    (
-        re.compile(
-            r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
-        ),
-        "git commit SHA",
-    ),
-    (
-        re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE),
-        "source line number",
-    ),
-    (
-        re.compile(
-            r"(?<!\d)\d+\s*(?:ms|msec|sec|seconds|MB|GB|KB|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
-            re.IGNORECASE,
-        ),
-        "latency/size/token measurement",
-    ),
-]
-
 _RAW_TRACEBACK_IN_SB_RE = re.compile(
     r"(?:Traceback \(most recent call last\):|\n\s*File \".+\", line \d+)",
     re.IGNORECASE,
 )
-_INLINE_CODE_FENCE_STRIP_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]+)?\s*([\s\S]*?)\s*```")
 _STEP_LIST_IN_SB_RE = re.compile(
     r"(?:^|[\s；;])1[.)、]\s*\S+.*[\s；;]2[.)、]\s*\S+.*[\s；;]3[.)、]\s*\S+"
 )
 _FORMULA_IN_SB_RE = re.compile(
     r"[A-Za-z0-9_)\]]\s*=\s*[A-Za-z0-9_(\[-]+\s*[+*/]\s*[A-Za-z0-9_(\[]+"
-)
-
-# Proper entity/version/ticket/identifier tokens preserved intact in SB.text per LCE_FROZEN §1 & #26:
-# e.g. `v0.4.6`, `TrueSpan V4.1.1`, `HTTP/1.1`, `Mind-Runtime 0.4.6`, `Node.js 20.11.0`, `Python 3.12`,
-# `bge-small-zh-v1.5`, `Stage-1`, `INC-03`, `PR #19`, `Ed25519`.
-_PROPER_ENTITY_VERSION_RE = re.compile(
-    r"(?:\b[A-Z][A-Za-z0-9_]*(?:[.-][A-Za-z][A-Za-z0-9_]*)*(?:[-\s/#]+[vV]?\d+(?:\.\d+){0,3}[A-Za-z]?(?:-[A-Za-z0-9._-]+)?)\b"
-    r"|\b[vV]\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9._-]+)?\b"
-    r"|\b(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9.]+)+\b"
-    r"|\b[A-Za-z]{2,}\d+[A-Za-z0-9]*\b)"
-)
-_GENERIC_METRIC_HEAD_RE = re.compile(
-    r"^(?:Score|Threshold|Latency|Accuracy|Precision|Recall|Cost|Price|Ratio|Rate|Count|Total|Mean|Median|Max|Min|P\d{2}|F1)\b",
-    re.IGNORECASE,
-)
-_TRAILING_MEASURE_UNIT_RE = re.compile(
-    r"^\s*(?:%|ms|msec|sec|seconds|MB|GB|KB|QPS|RPS|fps|Hz|chars|tokens|毫秒|秒|字符)(?![A-Za-z])",
-    re.IGNORECASE,
-)
-_RD_UNIT_EXTRA_RE = re.compile(
-    r"(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msec|sec|seconds|MB|GB|KB|QPS|RPS|fps|Hz|chars|tokens|毫秒|秒|字符)(?![a-zA-Z])",
-    re.IGNORECASE,
 )
 _FORGET_ECHO_CONFIRM_RE = re.compile(
     r"(?:\b(?:forgot|forgotten|erased|deleted|removed|retracted)\b"
@@ -162,8 +106,7 @@ _LEGACY_ANALYSIS_LINE_RE = re.compile(
 )
 _VALID_EDGE_ID_RE = re.compile(r"^(?:B\d+|N\d+|SELF)$")
 
-_PTR_EXACT_SPAN_RE = re.compile(r"^M(\d+)\.(\d+)$", re.IGNORECASE)
-_PTR_WHOLE_MSG_RE = re.compile(r"^M(\d+)$", re.IGNORECASE)
+_PTR_SINGLE_RE = re.compile(r"^M(\d+)(?:\.(\d+))?$", re.IGNORECASE)
 _PTR_SUBSPAN_RANGE_RE = re.compile(
     r"^M(\d+)\.(\d+)\s*(?:[-–—~～]|\.\.)\s*(?:M(\d+)\.)?(\d+)$",
     re.IGNORECASE,
@@ -212,96 +155,15 @@ def resolve_compile_profile(
     return "companion"
 
 
-def _mask_proper_entity_identifiers(text: str) -> tuple[str, dict[str, str]]:
-    """Temporarily mask proper entity/model/version/ticket identifiers (`TrueSpan v4`, `Python 3.12`,
-    `v0.4.6`, `Stage-1`, `bge-small-zh-v1.5`, `INC-03`) so numeric measurement lint/sanitization
-    never mutilates proper names while still catching raw measurements, SHAs, dates, and bare scores."""
-    placeholders: dict[str, str] = {}
-
-    def _repl(m: re.Match[str]) -> str:
-        tok = m.group(0)
-        # Do not mask git hex commit SHAs (7-40 hex chars) or source line numbers (`L746`, `line 120`)
-        if re.fullmatch(
-            r"(?=[0-9a-f]{7,40}$)(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*",
-            tok,
-            flags=re.IGNORECASE,
-        ):
-            return tok
-        if re.fullmatch(r"(?:L\d{2,5}|lines?\s+\d{1,5})", tok, flags=re.IGNORECASE):
-            return tok
-        if re.fullmatch(
-            r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}",
-            tok,
-            flags=re.IGNORECASE,
-        ):
-            return tok
-        if _GENERIC_METRIC_HEAD_RE.match(tok):
-            return tok
-        if _TRAILING_MEASURE_UNIT_RE.match(text[m.end() :]):
-            return tok
-        # Do not mask tokens ending in a single unit letter (`31.5s`) when preceded by a metric word
-        if re.search(r"\d+(?:\.\d+)+s$", tok, flags=re.IGNORECASE):
-            return tok
-        key = f"__ENTID_{len(placeholders)}__"
-        placeholders[key] = tok
-        return key
-
-    masked = _PROPER_ENTITY_VERSION_RE.sub(_repl, text)
-    return masked, placeholders
-
-
-def sanitize_sb_text_numbers(text: str, *, domain: str = "chat") -> str:
-    """Deterministic final-retry SB.text sanitizer per `LCE_FROZEN.md §1`:
-    Preserves proper entity/version/model identifiers (`TrueSpan v4`, `Python 3.12`, `v0.4.6`, `Stage-1`)
-    100% intact while scrubbing concrete numeric measurements, dates, commit hashes, line numbers,
-    and code wrappers that belong strictly in bound raw spans."""
+def _unwrap_sb_markdown_formatting(text: str) -> str:
+    """Non-destructively unwrap accidental markdown code fences & multi-line whitespace (0 numeric rewriting)."""
     t = (text or "").strip()
     if not t:
         return t
-    t = _INLINE_CODE_FENCE_STRIP_RE.sub(lambda m: " ".join(m.group(1).split()), t)
-    t = re.sub(r"\s+", " ", t).strip()
-    masked, placeholders = _mask_proper_entity_identifiers(t)
-
-    replacements: list[tuple[re.Pattern[str], str]] = [
-        (re.compile(r"[$€£¥]\s*\d+(?:,\d{3})*(?:\.\d+)?"), "若干金额"),
-        (re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)"), "特定时刻"),
-        (re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*%"), "相应比例"),
-        (
-            re.compile(r"(?:(?:19|20)\d{2}\s*[-/年]\s*)?(?<!\d)\d{1,2}\s*[-/月]\s*\d{1,2}\s*[日号]?"),
-            "此前日期",
-        ),
-        (
-            re.compile(
-                r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*(?:19|20)\d{2})?(?!\d)",
-                re.IGNORECASE,
-            ),
-            "earlier date",
-        ),
-        (re.compile(r"(?<![A-Za-z0-9_-])(?:19|20)\d{2}\s*年?"), ""),
-        (re.compile(r"(?<![A-Za-z0-9_-])\d{5,}(?![A-Za-z0-9_-])"), "多位数"),
-        (_RD_UNIT_EXTRA_RE, "实测指标"),
-        (
-            re.compile(r"(?:\b(?:L\d{2,5}|lines?\s+\d{1,5})\b|第\s*\d{1,5}\s*行)", re.IGNORECASE),
-            "对应代码处",
-        ),
-        (
-            re.compile(
-                r"(?<![0-9a-zA-Z_])(?=[0-9a-f]{7,40}(?![0-9a-zA-Z_]))(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*"
-            ),
-            "目标提交",
-        ),
-    ]
-    if domain in ("rd", "work"):
-        replacements.append((re.compile(r"(?<!\d)\d+\.\d+(?!\d)"), "实测数值"))
-
-    for pat, rep in replacements:
-        masked = pat.sub(rep, masked)
-    for key, orig in placeholders.items():
-        masked = masked.replace(key, orig)
-    masked = re.sub(r"\s{2,}", " ", masked).strip(" ，,、;；")
-    if len(masked) > 340:
-        masked = masked[:339].rstrip(" ，,、;；") + "…"
-    return masked
+    if "```" in t:
+        t = re.sub(r"```[a-zA-Z0-9_+-]*\s*([\s\S]*?)\s*```", r" \1 ", t)
+        t = t.replace("```", " ")
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def strip_reasoning_think_tags(raw_output: str) -> str:
@@ -315,8 +177,8 @@ def strip_reasoning_think_tags(raw_output: str) -> str:
 
 
 def _span_sort_key(span_id: str) -> tuple[int, int]:
-    m = _PTR_EXACT_SPAN_RE.match(span_id.strip())
-    if not m:
+    m = _PTR_SINGLE_RE.match(span_id.strip())
+    if not m or m.group(2) is None:
         return (10**9, 10**9)
     return int(m.group(1)), int(m.group(2))
 
@@ -372,23 +234,21 @@ def expand_span_pointers(
         up = tok.strip().upper()
         if not up:
             continue
-        m_exact = _PTR_EXACT_SPAN_RE.match(up)
-        if m_exact:
-            cand = f"M{int(m_exact.group(1))}.{int(m_exact.group(2))}"
-            if cand in span_map:
-                _add_many([cand])
+        m_single = _PTR_SINGLE_RE.match(up)
+        if m_single:
+            m_idx = int(m_single.group(1))
+            if m_single.group(2) is not None:
+                cand = f"M{m_idx}.{int(m_single.group(2))}"
+                if cand in span_map:
+                    _add_many([cand])
+                else:
+                    errs.append(f"unknown span pointer '{tok}'")
             else:
-                errs.append(f"unknown span pointer '{tok}'")
-            continue
-
-        m_whole = _PTR_WHOLE_MSG_RE.match(up)
-        if m_whole:
-            m_idx = int(m_whole.group(1))
-            matched = by_msg.get(m_idx, [])
-            if matched:
-                _add_many(matched)
-            else:
-                errs.append(f"whole-message pointer '{tok}' matched no spans in window")
+                matched = by_msg.get(m_idx, [])
+                if matched:
+                    _add_many(matched)
+                else:
+                    errs.append(f"whole-message pointer '{tok}' matched no spans in window")
             continue
 
         m_sub_rng = _PTR_SUBSPAN_RANGE_RE.match(up)
@@ -460,25 +320,20 @@ def allows_state_mutation(user_texts: Sequence[str]) -> bool:
     if (
         is_question
         and _GENERAL_CURIOSITY_Q_RE.search(joined)
-        and not re.search(
-            r"\b(?:i\s+(?:switched|stopped|quit|dropped|changed|no\s+longer)|we\s+(?:switched|changed|rolled\s+back))\b",
-            joined,
-            re.IGNORECASE,
-        )
+        and not re.search(r"\b(?:i|my|we|our)\b", joined, re.IGNORECASE)
     ):
-        if not re.search(r"\b(?:i|my|we|our)\b", joined, re.IGNORECASE):
-            return False
+        return False
     return True
 
 
 def lint_sb_text(
     text: str, *, domain: str = "chat", expect_cjk: bool = False, is_tombstone: bool = False
 ) -> list[str]:
-    """Enforce `LCE_FROZEN.md §1` SB.text boundary:
-    - Subject + Predicate + Object sentence trunk preserving proper entity/model/version names
-      (`PostgreSQL`, `TrueSpan v4`, `Python 3.12`, `v0.4.6`, `Stage-1`, `bge-small-zh-v1.5`).
-    - Forbids concrete numeric measurements (`31ms`, `70%`, `$350`), dates/timestamps, bare metric decimals,
-      git commit SHAs, line numbers, formulas, step lists, raw code blocks, and `>340c` bloat."""
+    """Enforce lightweight structural `SB.text` guardrails per `LCE_FROZEN.md §1`:
+    - Preserves proper entity/model/version/status/numeric anchors intact without destructive rewriting.
+    - Rejects language drift, `>340c` bloat, raw fenced code blocks, multi-line tracebacks,
+      numbered step lists, and mathematical formulas that belong in bound raw spans."""
+    del domain  # Retained in signature for compatibility; structural lint is domain-uniform.
     violations: list[str] = []
     t = (text or "").strip()
     cjk_cnt = sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff")
@@ -497,17 +352,6 @@ def lint_sb_text(
         violations.append("forbidden numbered step list in SB text")
     if _FORMULA_IN_SB_RE.search(t):
         violations.append("forbidden mathematical formula in SB text")
-
-    masked, _ = _mask_proper_entity_identifiers(t)
-    patterns: list[tuple[re.Pattern[str], str]] = list(_COMMON_FORBIDDEN) + [
-        (_RD_UNIT_EXTRA_RE, "latency/size/rate measurement"),
-    ]
-    if domain in ("rd", "work"):
-        patterns.extend(_RD_EXTRA_FORBIDDEN)
-    for pat, label in patterns:
-        m = pat.search(masked)
-        if m:
-            violations.append(f"forbidden {label} '{m.group(0)}' in SB text")
     return violations
 
 
@@ -588,9 +432,6 @@ def tokenize_mixed(text: str) -> list[str]:
                 if stem:
                     out.append(f"~{stem}")
     return out
-
-
-_tokenize_for_envelope = tokenize_mixed
 
 
 def _extract_json_payload(text: str) -> tuple[Any, str]:
@@ -980,11 +821,6 @@ def parse_and_lock_window(
         key=lambda row: min((_span_sort_key(s) for s in row[2]), default=(10**9, 10**9))
     )
 
-    raw_to_local_map: dict[str, str] = {}
-    for local_bid, converted_prior, _, _ in prelim_blocks:
-        if converted_prior is not None:
-            raw_to_local_map[converted_prior] = local_bid
-
     valid_local_so_far: set[str] = set()
     compiled_sbs: list[CompiledSB] = []
     bound_all: set[str] = set()
@@ -1009,12 +845,12 @@ def parse_and_lock_window(
             txt, domain=effective_domain, expect_cjk=expect_cjk_flag, is_tombstone=is_tomb
         )
         if lint_errs and allow_final_retry_numeric_scrub:
-            scrubbed = sanitize_sb_text_numbers(txt, domain=effective_domain)
+            unwrapped = _unwrap_sb_markdown_formatting(txt)
             re_errs = lint_sb_text(
-                scrubbed, domain=effective_domain, expect_cjk=expect_cjk_flag, is_tombstone=is_tomb
+                unwrapped, domain=effective_domain, expect_cjk=expect_cjk_flag, is_tombstone=is_tomb
             )
             if not re_errs:
-                txt = scrubbed
+                txt = unwrapped
                 lint_errs = []
         for v in lint_errs:
             errors.append(f"{local_bid} ({txt!r}): {v}")
@@ -1029,6 +865,19 @@ def parse_and_lock_window(
                 )
             else:
                 occ_hint = occ_s.replace(" ", "T")
+
+        raw_hap = item.get("happened")
+        if raw_hap is None or not str(raw_hap).strip():
+            happened_val = "unknown"
+        else:
+            hap_norm = str(raw_hap).strip().lower()
+            if hap_norm not in VALID_HAPPENED_STATES:
+                errors.append(
+                    f"{local_bid}.happened '{raw_hap}' must be one of {VALID_HAPPENED_STATES}."
+                )
+                happened_val = "unknown"
+            else:
+                happened_val = hap_norm
 
         raw_facets = item.get("facets") or []
         clean_facets: list[str] = []
@@ -1070,7 +919,7 @@ def parse_and_lock_window(
             )
 
         edges: dict[str, list[str]] = {}
-        for ef in ("after", "updates", "forgets", "contradicts"):
+        for ef in ("after", "updates", "forgets", "contradicts", "settles", "retracts"):
             raw_e = item.get(ef) or []
             if not isinstance(raw_e, list):
                 errors.append(f"{local_bid}.{ef} must be a list.")
@@ -1107,7 +956,7 @@ def parse_and_lock_window(
                         errors.append(f"{local_bid}.{ef} references unknown prior step '{r_str}'.")
                     elif r_str not in clean_e:
                         clean_e.append(r_str)
-            if ef == "updates" and clean_e and not can_mutate:
+            if ef in ("updates", "retracts") and clean_e and not can_mutate:
                 for downgraded in clean_e:
                     if downgraded not in edges.get("after", []):
                         edges.setdefault("after", []).append(downgraded)
@@ -1121,13 +970,17 @@ def parse_and_lock_window(
                 and converted_prior not in edges["updates"]
                 and converted_prior not in edges["contradicts"]
                 and converted_prior not in edges["forgets"]
+                and converted_prior not in edges["settles"]
+                and converted_prior not in edges["retracts"]
             ):
                 edges["after"].insert(0, converted_prior)
 
-        overlap_upd_con = set(edges["updates"]) & set(edges["contradicts"])
+        overlap_upd_con = (set(edges["updates"]) | set(edges["retracts"])) & set(
+            edges["contradicts"]
+        )
         if overlap_upd_con:
             errors.append(
-                f"{local_bid} cannot simultaneously `updates` (supersede) and `contradicts` (keep dual-alive) the same target {sorted(overlap_upd_con)}."
+                f"{local_bid} cannot simultaneously `updates`/`retracts` and `contradicts` (keep dual-alive) the same target {sorted(overlap_upd_con)}."
             )
 
         win_sids_in_blk = [s for s in sids if s in {sp.span_id for sp in active_spans}]
@@ -1146,6 +999,9 @@ def parse_and_lock_window(
                 forgets=edges["forgets"],
                 occurred_at_hint=occ_hint,
                 contradicts=edges["contradicts"],
+                happened=happened_val,
+                settles=edges["settles"],
+                retracts=edges["retracts"],
             )
         )
         valid_local_so_far.add(local_bid)
@@ -1332,7 +1188,9 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
    - Set `"occurred_at_hint": "YYYY-MM-DD"` only when a turn explicitly states a past real-world event date earlier than `REFERENCE_KNOWN_AT` (`null` otherwise).
 4. **Five Governance Primitives (`after`, `updates`, `contradicts`, `forgets`, `standing`) & Anti-Greedy-Snake Rule**:
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project or course (unrelated remarks and distinct sub-topics MUST leave `"after": []`).
-   - `updates`: earlier `N<x>` or `B<y>` whose mutable state, preference, plan, diagnosis, or rule is superseded, corrected, or rolled back.
+   - `updates`: earlier `N<x>` or `B<y>` whose mutable state, preference, plan, diagnosis, or rule is superseded or evolved.
+   - `retracts`: earlier `N<x>` or `B<y>` factually withdrawn or corrected as mistaken (keeps history active rather than sealing it like `forgets`).
+   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"` where `"open"` marks an unsettled future intent/plan and `"past"` marks a settled event/decision; `"settles": ["N<x>"]` links a dark-side resolution back to an earlier `[open]` intent).
    - `contradicts`: earlier `N<x>` or `B<y>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted by the user (`["SELF"]` only for same-turn mention-and-retraction or unseen earlier windows; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
    - `standing`: set `"standing": true` only for durable cross-session personal or operational constraints (chronic health/medical conditions, allergies, therapy background, dietary/lifestyle taboos, personal boundaries, persistent schedule/communication/formatting rules); set `"standing": false` for episodic events or transient tasks.
@@ -1428,6 +1286,8 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
 4. **Five Governance Primitives (`after`, `updates`, `contradicts`, `forgets`, `standing`) & Anti-Greedy-Snake Rule**:
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete task/matter (e.g. executing a prior decision or falsifying a specific prior hypothesis). NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project (project-level grouping belongs to Tree; independent tasks and side-remarks MUST keep `"after": []`).
    - `updates`: earlier `N<x>` or `B<y>` whose decision, parameter, schema, draft thesis, or diagnosis is superseded, patched, or rolled back.
+   - `retracts`: earlier `N<x>` or `B<y>` factually withdrawn or falsified as mistaken (keeps history active rather than sealing it like `forgets`).
+   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"`; `"settles": ["N<x>"]` settles an earlier `[open]` intent/plan).
    - `contradicts`: earlier `N<x>` or `B<y>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted from memory (`["SELF"]` only for same-turn mention-and-retraction or unseen earlier windows; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
    - `standing`: set `"standing": true` only for durable cross-session architectural invariants, engineering/review/release redlines, editorial mandates, or persistent personal/workflow rules; set `"standing": false` for single build steps or episodic debugging runs.
@@ -1519,6 +1379,8 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
 4. **Five Governance Primitives (`updates`, `after`, `forgets`, `contradicts`, `standing`) & Anti-Greedy-Snake Rule**:
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["B<y>"]` or `["N<x>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent in dialogue, overlap in time, or belong to the same broad project or course (project-level grouping belongs to Tree; independent matters and standalone remarks MUST keep `"after": []`).
    - `updates`: earlier `B<y>` or `N<x>` whose mutable state, parameter, todo, diagnosis, or rule is superseded, corrected, or rolled back.
+   - `retracts`: earlier `B<y>` or `N<x>` factually withdrawn or corrected as mistaken (keeps history active rather than sealing it like `forgets`).
+   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"`; `"settles": ["B<y>"]` or `["N<x>"]` resolves an earlier `[open]` intent/plan).
    - `contradicts`: earlier `B<y>` or `N<x>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `B<y>` or `N<x>` explicitly ordered forgotten, deleted, or retracted from memory (list the target `B<y>`/`N<x>` ID in `"forgets"`; use `["SELF"]` only for same-turn mention-and-retraction or unseen earlier shards; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
    - `standing`: {standing_rule}

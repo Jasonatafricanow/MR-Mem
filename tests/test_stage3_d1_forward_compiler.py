@@ -228,11 +228,10 @@ def test_forward_immutable_json_range_pointers_over_16_spans_and_verify_integrit
 
 
 def test_lint_sb_text_lce_frozen_spo_trunk_preserves_entity_versions_and_rejects_metrics() -> None:
-    """Verify LCE_FROZEN §1 (#26 & #34 cross-repo Agent-WorkBench pairing): proper entity/model,
-    version, and protocol names (`PostgreSQL`, `TrueSpan V4.1.1`, `HTTP/1.1`, `Mind-Runtime 0.4.6`,
-    `Node.js 20.11.0`, `Python 3.12`, `v0.4.6`, `Stage-1`, `bge-small-zh-v1.5`, `INC-03`) survive,
-    while bare decimals (`0.85`), raw measurements (`31.5ms`), SHAs (`a1b2c3d4`), formulas,
-    step lists, raw code, and bloat fail."""
+    """Verify P5 dehydrated structural `lint_sb_text`: proper entity/model/version/status/numeric
+    anchors (`PostgreSQL`, `TrueSpan V4.1.1`, `HTTP/1.1`, `Mind-Runtime 0.4.6`, `Node.js 20.11.0`,
+    `Python 3.12`, `v0.4.6`, `Stage-1`, `bge-small-zh-v1.5`, `INC-03`, `0.85`, `31.5ms`, `a1b2c3d4`)
+    survive intact without destructive rewriting, while formulas, lists, code, and bloat fail."""
     clean_spo_text = (
         "用户决定在 TrueSpan V4.1.1（v0.4.6）、Mind-Runtime 0.4.6、Node.js 20.11.0 "
         "与 Python 3.12 环境下通过 HTTP/1.1 将 Stage-1 存储后端切换至 PostgreSQL "
@@ -241,16 +240,17 @@ def test_lint_sb_text_lce_frozen_spo_trunk_preserves_entity_versions_and_rejects
     assert lint_sb_text(clean_spo_text, domain="rd", expect_cjk=True) == []
     assert lint_sb_text(clean_spo_text, domain="chat", expect_cjk=True) == []
 
-    errs_dec = lint_sb_text("用户将检索阈值固定为 0.85", domain="rd", expect_cjk=True)
-    assert any("decimal" in e for e in errs_dec)
-    errs_ms = lint_sb_text("用户实测网关延迟降至 31.5ms", domain="rd", expect_cjk=True)
-    assert any("measurement" in e or "decimal" in e for e in errs_ms)
-    errs_sha = lint_sb_text(
-        "用户在提交 a1b2c3d4 与 fc9e268546 修复连接池",
-        domain="rd",
-        expect_cjk=True,
+    # Proper-noun/version/status/numeric anchors pass without destructive regex bans or rewriting
+    assert lint_sb_text("用户将检索阈值固定为 0.85", domain="rd", expect_cjk=True) == []
+    assert lint_sb_text("用户实测网关延迟降至 31.5ms", domain="rd", expect_cjk=True) == []
+    assert (
+        lint_sb_text(
+            "用户在提交 a1b2c3d4 与 fc9e268546 修复连接池",
+            domain="rd",
+            expect_cjk=True,
+        )
+        == []
     )
-    assert any("git commit SHA" in e for e in errs_sha)
     errs_eq = lint_sb_text(
         "用户定义评分公式 score = alpha + beta * gamma",
         domain="rd",

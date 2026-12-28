@@ -28,7 +28,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "lint_sb_text": ("mr_mem_aml.truespan.contract", "lint_sb_text"),
     "parse_and_lock_window": ("mr_mem_aml.truespan.contract", "parse_and_lock_window"),
     "resolve_compile_profile": ("mr_mem_aml.truespan.contract", "resolve_compile_profile"),
-    "sanitize_sb_text_numbers": ("mr_mem_aml.truespan.contract", "sanitize_sb_text_numbers"),
     "split_static_dynamic_prompt": ("mr_mem_aml.truespan.contract", "split_static_dynamic_prompt"),
     "strip_reasoning_think_tags": ("mr_mem_aml.truespan.contract", "strip_reasoning_think_tags"),
     # engine
