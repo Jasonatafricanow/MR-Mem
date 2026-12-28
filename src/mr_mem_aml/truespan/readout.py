@@ -14,13 +14,18 @@ from typing import Any
 
 import numpy as np
 
-from .colocated_redaction import _mask_span_text, build_colocated_span_redactor
+from .colocated_redaction import (
+    _mask_span_text,
+    build_colocated_span_redactor,
+    build_partial_forget_redactors,
+)
 from .contract import FORGET_DIRECTIVE_GUARD_RE, en_light_stem, tokenize_mixed
 from .retrieval import (
     D2QueryMasks,
     D2RetrievalResult,
     D2ScoringParams,
     TrueSpanIndex,
+    _compute_whitened_null_z_detailed,
     _is_substantive_standing_query,
     dewrap_query,
     retrieve_d2_seeds,
@@ -30,20 +35,6 @@ from .segmenter import Span
 from .store import TrueSpanStore, format_bitemporal_text
 
 _CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?\n；;])")
-
-_STANDING_FORMAT_DIRECTIVE_RE = re.compile(
-    r"(?:\b(?:output|reply|respond|response|answer|writing|communication|formatting)\s+"
-    r"(?:format|style|tone|rule|guideline|preference|in\s+bullet|concisely|briefly)"
-    r"|\b(?:always|never|prefer\s+to)\s+(?:reply|respond|answer|format|write|start|end|use\s+(?:bullet|markdown|tables?|json|plain))"
-    r"|\b(?:bullet\s*points?|numbered\s+list|markdown|json\s+only|concise\s+(?:answers?|replies|responses?)|"
-    r"no\s+emojis?|avoid\s+(?:jargon|emojis?|filler|fluff)|step-by-step\s+(?:format|explanation)|"
-    r"plain\s+language|formal\s+tone|casual\s+tone|tl;dr|tldr)\b"
-    r"|(?:(?:回复|回答|输出|表达|写作|沟通|交互)(?:时|一律|必须|请|要|格式|风格|语气|口吻|规范)"
-    r"|(?:回复|回答|输出)[^\n，。；]{0,8}(?:不要|禁止|不用|切勿|一律|必须|永远)"
-    r"|(?:不要|禁止|不用|切勿|别)(?:用|使用)(?:表格|列表|markdown|代码块|表情)"
-    r"|(?:分点|要点列表|表格形式|纯中文|纯英文|双语对照|先给结论|先说结论|直接给结论|不客套|禁(?:止|用)表情|格式要求|输出规范)))",
-    re.IGNORECASE,
-)
 
 _TOMBSTONE_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -101,9 +92,18 @@ def build_forget_safe_span_accessor(
     base_redactor: Callable[[Span], str],
 ) -> tuple[frozenset[str], Callable[[Span], str]]:
     """Structural readout guard for `forgets`-turn spans & dual-bound assistant confirmation echoes."""
+    partial_span_redactor, _ = build_partial_forget_redactors(store)
+
+    def _composed_base(sp: Span) -> str:
+        t = base_redactor(sp)
+        if t == sp.full_text:
+            return partial_span_redactor(sp)
+        pt = partial_span_redactor(sp)
+        return pt if pt != sp.full_text else t
+
     cmd_blocks = [b for b in store.blocks if getattr(b, "forgets", ())]
     if not cmd_blocks:
-        return frozenset(), base_redactor
+        return frozenset(), _composed_base
 
     cache_sig = (
         len(store.blocks),
@@ -115,10 +115,10 @@ def build_forget_safe_span_accessor(
     if cached_acc is not None and cached_acc[0] == cache_sig:
         sup_cached, ov_cached = cached_acc[1], cached_acc[2]
         if not ov_cached and not sup_cached:
-            return frozenset(), base_redactor
+            return frozenset(), _composed_base
         return (
             sup_cached,
-            lambda sp: ov_cached[sp.span_id] if sp.span_id in ov_cached else base_redactor(sp),
+            lambda sp: ov_cached[sp.span_id] if sp.span_id in ov_cached else _composed_base(sp),
         )
 
     active_by_span: dict[str, list[Any]] = {}
@@ -144,7 +144,9 @@ def build_forget_safe_span_accessor(
         cluster: list[Any] = [cmd_b]
         for tid in getattr(cmd_b, "forgets", ()):
             tb = store.block_by_id.get(tid)
-            if tb is not None and tb not in cluster:
+            # Active multi-attribute standing targets are surgically redacted via
+            # `build_partial_forget_redactors`; never pull their whole spans into echo suppression.
+            if tb is not None and tb.lifecycle == "archived" and tb not in cluster:
                 cluster.append(tb)
         c_sids: set[str] = set()
         c_turns: set[tuple[str, int]] = set()
@@ -180,7 +182,7 @@ def build_forget_safe_span_accessor(
 
     if not cluster_by_span:
         store._forget_accessor_cache = (cache_sig, frozenset(), {})
-        return frozenset(), base_redactor
+        return frozenset(), _composed_base
 
     overrides: dict[str, str] = {}
     suppressed: set[str] = set()
@@ -203,7 +205,7 @@ def build_forget_safe_span_accessor(
                 if fsid in store.sealed_span_ids and fsid in store.span_by_id:
                     f_parts.append(store.span_by_id[fsid].full_text)
         forgotten_src = "\n".join(f_parts)
-        cur_txt = base_redactor(sp)
+        cur_txt = _composed_base(sp)
         masked = (
             _mask_span_text(cur_txt, forgotten_src, active_protected)
             if forgotten_src
@@ -251,11 +253,11 @@ def build_forget_safe_span_accessor(
     sup_frozen = frozenset(suppressed)
     store._forget_accessor_cache = (cache_sig, sup_frozen, dict(overrides))
     if not overrides and not sup_frozen:
-        return frozenset(), base_redactor
+        return frozenset(), _composed_base
 
     return (
         sup_frozen,
-        lambda sp: overrides[sp.span_id] if sp.span_id in overrides else base_redactor(sp),
+        lambda sp: overrides[sp.span_id] if sp.span_id in overrides else _composed_base(sp),
     )
 
 
@@ -294,6 +296,7 @@ def expand_and_deref_d3(
             "fallback_argmax_used": False,
             "active_sb_count": 0,
             "query_vecs": {},
+            "pre_seal_data": dict(d2_result.pre_seal_data),
         }
 
     eff_sb_mask = d2_result.eff_sb_mask
@@ -544,6 +547,7 @@ def expand_and_deref_d3(
         "fallback_argmax_used": d2_result.fallback_argmax_used,
         "active_sb_count": n_active_sbs,
         "query_vecs": dict(d2_result.query_vecs),
+        "pre_seal_data": dict(d2_result.pre_seal_data),
     }
 
 
@@ -555,7 +559,7 @@ class D3ReadoutRequest:
     preset_cfg: Mapping[str, Any]
     include_spans: bool = True
     standing_max_chars: int = 1200
-    allow_tier_c_standing: bool = False
+    allow_tier_c_standing: bool = True
     allow_fallback_argmax: bool = False
     small_corpus_min_cos: float = 0.50
     req_scope: str | None = None
@@ -608,6 +612,93 @@ class D3VisibilityMasks:
     eff_full_sb_vis: np.ndarray
     eff_sp_mask: np.ndarray
     n_active_vis: int
+
+
+def _find_hard_forget_isolated_masks(
+    store: TrueSpanStore,
+    index: TrueSpanIndex,
+    *,
+    max_ep: float | None = None,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Readout-time hard-forget isolation for compile-missed immediate-predecessor turns (`0fd31e9` Tier 3).
+
+    When a non-self `forgets` directive `fb` immediately follows (`1 <= gap <= 2`) an unsealed,
+    non-standing active SB `pb` in the same session whose spans show strong semantic alignment
+    (`max isotropic cosine >= 0.35`) with `fb`'s spans, isolate `pb` (and its non-shared spans)
+    from readout without mutating physical storage. Respects bitemporal `max_ep`.
+    """
+    if len(store.blocks) < 8 or len(index.v_spans_iso) != len(store.spans):
+        return frozenset(), frozenset()
+    cmd_bis = [
+        bi
+        for bi, b in enumerate(store.blocks)
+        if b.forgets and not (len(b.forgets) == 1 and b.forgets[0] == b.global_id)
+    ]
+    if not cmd_bis:
+        return frozenset(), frozenset()
+
+    cache_sig = (len(store.blocks), len(store.spans), len(store.sealed_span_ids), max_ep)
+    cached = getattr(store, "_hard_forget_iso_cache", None)
+    if cached is not None and cached[0] == cache_sig:
+        return cached[1], cached[2]
+
+    sp_map = index.span_id_to_idx
+    iso_bis: set[int] = set()
+    for fbi in cmd_bis:
+        fb = store.blocks[fbi]
+        if max_ep is not None:
+            fb_ep = parse_iso_epoch(fb.timestamp)
+            if fb_ep is not None and fb_ep > max_ep + 1e-6:
+                continue
+        f_ms = [store.span_by_id[s].msg_idx for s in fb.spans if s in store.span_by_id]
+        if not f_ms:
+            continue
+        f_min = min(f_ms)
+        f_sidxs = [sp_map[s] for s in fb.spans if s in sp_map]
+        if not f_sidxs:
+            continue
+        for pbi, pb in enumerate(store.blocks):
+            if (
+                pb.lifecycle != "active"
+                or pb.standing
+                or pb.session_id != fb.session_id
+                or pb.global_id == fb.global_id
+                or pb.global_id in fb.forgets
+            ):
+                continue
+            p_ms = [store.span_by_id[s].msg_idx for s in pb.spans if s in store.span_by_id]
+            if not p_ms or not (1 <= f_min - max(p_ms) <= 2):
+                continue
+            p_sidxs = [sp_map[s] for s in pb.spans if s in sp_map]
+            if not p_sidxs:
+                continue
+            max_iso = max(
+                (float(index.v_spans_iso[fi] @ index.v_spans_iso[si]) for fi in f_sidxs for si in p_sidxs),
+                default=0.0,
+            )
+            if max_iso >= 0.35:
+                iso_bis.add(pbi)
+
+    if not iso_bis:
+        res_empty: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
+        store._hard_forget_iso_cache = (cache_sig, *res_empty)
+        return res_empty
+
+    non_iso_active_sids = {
+        s
+        for bi, b in enumerate(store.blocks)
+        if b.lifecycle == "active" and bi not in iso_bis
+        for s in b.spans
+    }
+    iso_sidxs = {
+        sp_map[s]
+        for bi in iso_bis
+        for s in store.blocks[bi].spans
+        if s in sp_map and s not in non_iso_active_sids
+    }
+    out_pair = (frozenset(iso_bis), frozenset(iso_sidxs))
+    store._hard_forget_iso_cache = (cache_sig, *out_pair)
+    return out_pair
 
 
 def build_readout_visibility_masks(
@@ -666,6 +757,41 @@ def build_readout_visibility_masks(
     eff_sb_mask = full_sb_mask.copy()
     eff_full_sb_vis = full_sb_mask.copy() if sb_full_visible_mask is None else sb_full_visible_mask.copy()
     eff_sp_mask = full_sp_mask.copy()
+    iso_max_ep = (
+        min(replay_known_at_ep, event_window_ep)
+        if (replay_known_at_ep is not None and event_window_ep is not None)
+        else (replay_known_at_ep if replay_known_at_ep is not None else event_window_ep)
+    )
+    iso_bis, iso_sidxs = _find_hard_forget_isolated_masks(store, index, max_ep=iso_max_ep)
+    if iso_bis:
+        full_sb_mask = full_sb_mask.copy()
+        eff_sb_mask = eff_sb_mask.copy()
+        eff_full_sb_vis = eff_full_sb_vis.copy()
+        if active_sb_mask is not None:
+            active_sb_mask = active_sb_mask.copy()
+        else:
+            active_sb_mask = full_sb_mask.copy()
+        if sb_full_visible_mask is not None:
+            sb_full_visible_mask = sb_full_visible_mask.copy()
+        else:
+            sb_full_visible_mask = eff_full_sb_vis.copy()
+        for pbi in iso_bis:
+            full_sb_mask[pbi] = 0.0
+            eff_sb_mask[pbi] = 0.0
+            eff_full_sb_vis[pbi] = 0.0
+            active_sb_mask[pbi] = 0.0
+            sb_full_visible_mask[pbi] = 0.0
+        if iso_sidxs:
+            full_sp_mask = full_sp_mask.copy()
+            eff_sp_mask = eff_sp_mask.copy()
+            if visible_span_mask is not None:
+                visible_span_mask = visible_span_mask.copy()
+            else:
+                visible_span_mask = np.ones(len(store.spans), dtype=np.float32)
+            for psi in iso_sidxs:
+                full_sp_mask[psi] = 0.0
+                eff_sp_mask[psi] = 0.0
+                visible_span_mask[psi] = 0.0
     if event_window_ep is not None:
         for idx, sp in enumerate(store.spans):
             ep = parse_iso_epoch(sp.timestamp)
@@ -845,9 +971,17 @@ def collect_standing_blocks(
     include_raw_quotes: bool = True,
     standing_woken_set: set[int] | frozenset[int] | None = None,
     z_scores: np.ndarray | None = None,
-    allow_tier_c_standing: bool = False,
+    allow_tier_c_standing: bool = True,
 ) -> list[dict[str, Any]]:
-    """Collect active, non-superseded `standing=True` constraints (Tier-A format directives -> Tier-B query-woken)."""
+    """Collect active, non-superseded `standing=True` constraints (regex-free stem-vs-raw separation).
+
+    Priority 1 (`bi in standing_woken_set`): ranked first by `z_scores` desc, emitting BOTH
+    1-line `SB.text` stem AND forget-safe user raw quote spans (`include_raw_quotes=True`).
+    Priority 2 (remaining active standing blocks when `allow_tier_c_standing=True`): compact
+    1-line `SB.text` stems ONLY (`spans=[]`, up to 12 stems bounded by `max_chars`), ranked by
+    `z_scores` desc (tie-broken newest first). When `allow_tier_c_standing=False`, only woken
+    standing blocks are emitted.
+    """
     if max_chars <= 0:
         return []
     id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
@@ -871,99 +1005,230 @@ def collect_standing_blocks(
     if not eligible_bis:
         return []
 
-    tier_a = [
-        bi
-        for bi in reversed(eligible_bis)
-        if _STANDING_FORMAT_DIRECTIVE_RE.search(store.blocks[bi].text or "")
-    ]
-    tier_a_set = set(tier_a)
-    tier_b = sorted(
-        [bi for bi in eligible_bis if bi in woken and bi not in tier_a_set],
-        key=lambda i: (
-            -(float(z_scores[i]) if z_scores is not None and i < len(z_scores) else 0.0),
-            -i,
-        ),
-    )
-    if allow_tier_c_standing:
-        tier_ab_set = tier_a_set | set(tier_b)
-        tier_c = [bi for bi in reversed(eligible_bis) if bi not in tier_ab_set]
-        prioritized = tier_a + tier_b + tier_c
-    else:
-        prioritized = tier_a + tier_b
+    def _z_of(i: int) -> float:
+        return float(z_scores[i]) if (z_scores is not None and i < len(z_scores)) else 0.0
 
+    woken_ranked = sorted(
+        [bi for bi in eligible_bis if bi in woken],
+        key=lambda i: (-_z_of(i), -i),
+    )
+    woken_set_eff = set(woken_ranked)
+    remaining_ranked: list[int] = []
+    if allow_tier_c_standing:
+        rem_raw = [bi for bi in eligible_bis if bi not in woken_set_eff]
+        if rem_raw:
+            z_vals = [_z_of(i) for i in rem_raw]
+            has_z_spread = len(rem_raw) > 1 and (max(z_vals) - min(z_vals)) > 1e-5
+            if has_z_spread:
+                rem_raw.sort(key=lambda i: (-_z_of(i), -i))
+            else:
+                rem_raw.reverse()
+            remaining_ranked = rem_raw[:12]
+
+    prioritized = woken_ranked + remaining_ranked
     if not prioritized:
         return []
 
-    if include_raw_quotes:
+    _, redact_sb_text = build_partial_forget_redactors(store)
+    if include_raw_quotes and woken_ranked:
         suppressed_st_sids, redact_span_text = build_forget_safe_span_accessor(
             store, build_colocated_span_redactor(store)
         )
     else:
         suppressed_st_sids, redact_span_text = frozenset(), None
-    per_block_quote_cap = (
-        max_chars if len(prioritized) == 1 else max(160, max_chars // min(len(prioritized), 4))
-    )
-    standing_out: list[dict[str, Any]] = []
-    used_chars = 0
 
+    # Phase 1: pack compact 1-line SB.text stems (woken first, then remaining non-woken stems).
+    packed: list[tuple[int, dict[str, Any]]] = []
+    used_chars = 0
     for bi in prioritized:
         b = store.blocks[bi]
-        entry_text = (b.text or "").strip()
+        entry_text = redact_sb_text(b, (b.text or "").strip()).strip()
+        if not entry_text:
+            continue
         if used_chars > 0 and used_chars + len(entry_text) + 2 > max_chars:
             if max_chars - used_chars < 24:
                 break
             continue
         used_chars += len(entry_text) + 2
-
-        quote_spans: list[dict[str, Any]] = []
-        if include_raw_quotes and redact_span_text is not None:
-            quote_budget_left = min(max_chars - used_chars, per_block_quote_cap)
-            for sid in b.spans:
-                if sid in suppressed_st_sids:
-                    continue
-                si = span_id_to_idx.get(sid)
-                if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
-                    continue
-                sp = store.spans[si]
-                if sp.role != "user":
-                    continue
-                qtxt = (redact_span_text(sp) or "").strip()
-                if not qtxt or FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
-                    continue
-                if quote_budget_left < 24:
-                    break
-                snippet = (
-                    qtxt
-                    if len(qtxt) <= quote_budget_left
-                    else (qtxt[: max(0, quote_budget_left - 1)].rstrip() + "…")
-                )
-                quote_spans.append(
-                    {
-                        "span_id": sp.span_id,
-                        "role": sp.role,
-                        "speaker": sp.speaker,
-                        "timestamp": sp.timestamp,
-                        "full_text": snippet,
-                    }
-                )
-                used_chars += len(snippet) + 2
-                quote_budget_left -= len(snippet) + 2
-
-        standing_out.append(
-            {
-                "global_id": b.global_id,
-                "session_id": b.session_id,
-                "text": entry_text,
-                "timestamp": b.timestamp,
-                "facets": list(b.facets),
-                "spans": quote_spans,
-                "pinned_standing": True,
-            }
+        packed.append(
+            (
+                bi,
+                {
+                    "global_id": b.global_id,
+                    "session_id": b.session_id,
+                    "text": entry_text,
+                    "timestamp": b.timestamp,
+                    "facets": list(b.facets),
+                    "spans": [],
+                    "pinned_standing": True,
+                },
+            )
         )
         if used_chars >= max_chars:
             break
 
-    return standing_out
+    # Phase 2: expand forget-safe user raw quote spans ONLY for query-woken standing blocks.
+    if include_raw_quotes and redact_span_text is not None and used_chars < max_chars:
+        woken_packed = [(bi, item) for bi, item in packed if bi in woken_set_eff]
+        if woken_packed:
+            rem_budget = max_chars - used_chars
+            per_block_quote_cap = (
+                rem_budget
+                if len(woken_packed) == 1
+                else max(160, rem_budget // min(len(woken_packed), 4))
+            )
+            for bi, item in woken_packed:
+                if used_chars >= max_chars:
+                    break
+                b = store.blocks[bi]
+                quote_budget_left = min(max_chars - used_chars, per_block_quote_cap)
+                quote_spans: list[dict[str, Any]] = []
+                for sid in b.spans:
+                    if sid in suppressed_st_sids:
+                        continue
+                    si = span_id_to_idx.get(sid)
+                    if si is None or si >= len(eff_sp_mask) or eff_sp_mask[si] <= 0:
+                        continue
+                    sp = store.spans[si]
+                    if sp.role != "user":
+                        continue
+                    qtxt = (redact_span_text(sp) or "").strip()
+                    if not qtxt or FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
+                        continue
+                    if quote_budget_left < 24:
+                        break
+                    snippet = (
+                        qtxt
+                        if len(qtxt) <= quote_budget_left
+                        else (qtxt[: max(0, quote_budget_left - 1)].rstrip() + "…")
+                    )
+                    quote_spans.append(
+                        {
+                            "span_id": sp.span_id,
+                            "role": sp.role,
+                            "speaker": sp.speaker,
+                            "timestamp": sp.timestamp,
+                            "full_text": snippet,
+                        }
+                    )
+                    used_chars += len(snippet) + 2
+                    quote_budget_left -= len(snippet) + 2
+                item["spans"] = quote_spans
+
+    return [item for _, item in packed]
+
+
+def _compute_pre_seal_on_the_fly(
+    store: TrueSpanStore,
+    index: TrueSpanIndex,
+    probes: list[str],
+    precomputed_probe_vecs: Mapping[str, np.ndarray] | None,
+) -> dict[str, Any]:
+    """Fallback pre-seal rank/cosine computation when `collect_forget_tombstones` is called directly."""
+    n_sbs = len(store.blocks)
+    n_sps = len(store.spans)
+    vmap: dict[str, np.ndarray] = dict(precomputed_probe_vecs) if precomputed_probe_vecs else {}
+    missing = [p for p in dict.fromkeys(probes) if p not in vmap]
+    if missing:
+        for m_txt, m_vec in zip(missing, index.encode_fn(missing), strict=True):
+            vmap[m_txt] = m_vec
+    all_sb_mask = np.ones(n_sbs, dtype=np.float32)
+    all_sp_mask = np.ones(n_sps, dtype=np.float32)
+    user_sp_mask = np.array(
+        [1.0 if sp.role != "assistant" else 0.0 for sp in store.spans], dtype=np.float32
+    )
+    sb_ranks: dict[int, int] = {}
+    u_sp_ranks: dict[int, int] = {}
+    a_sp_ranks: dict[int, int] = {}
+    sb_z: np.ndarray | None = None
+    sb_iso: np.ndarray | None = None
+    sb_raw: np.ndarray | None = None
+    u_sp_z: np.ndarray | None = None
+    u_sp_iso: np.ndarray | None = None
+    u_sp_raw: np.ndarray | None = None
+    a_sp_z: np.ndarray | None = None
+    a_sp_iso: np.ndarray | None = None
+    top_act_sb_iso = top_act_sb_raw = 0.0
+    top_act_u_sp_iso = top_act_u_sp_raw = top_act_a_sp_iso = 0.0
+    has_sbs = len(index.v_sbs_iso) == n_sbs and n_sbs > 0
+    has_sps = len(index.v_spans_iso) == n_sps and n_sps > 0
+
+    for p_txt in probes:
+        q_raw = vmap[p_txt]
+        if q_raw.shape[0] == index.corpus_mean_vec.shape[1]:
+            q_c = q_raw - index.corpus_mean_vec[0]
+            q_iso = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
+        else:
+            q_iso = q_raw
+        if has_sbs:
+            c_sb = (index.v_sbs_iso @ q_iso).astype(np.float32)
+            r_sb = (
+                (index.v_sbs @ q_raw).astype(np.float32)
+                if (len(index.v_sbs) == n_sbs and q_raw.shape[0] == index.v_sbs.shape[1])
+                else c_sb
+            )
+            b_sb = index.sat_bm_sbs.raw_score(p_txt)
+            z_sb_k, _, _ = _compute_whitened_null_z_detailed(c_sb, b_sb, all_sb_mask, c_raw=r_sb)
+            for rk, bi in enumerate(np.argsort(-z_sb_k)[:20]):
+                bi_i = int(bi)
+                if bi_i not in sb_ranks or rk < sb_ranks[bi_i]:
+                    sb_ranks[bi_i] = rk
+            sb_z = z_sb_k if sb_z is None else np.maximum(sb_z, z_sb_k)
+            sb_iso = c_sb.copy() if sb_iso is None else np.maximum(sb_iso, c_sb)
+            sb_raw = r_sb.copy() if sb_raw is None else np.maximum(sb_raw, r_sb)
+            if np.any(index.active_sb_mask > 0):
+                top_act_sb_iso = max(top_act_sb_iso, float(np.max(c_sb[index.active_sb_mask > 0])))
+                top_act_sb_raw = max(top_act_sb_raw, float(np.max(r_sb[index.active_sb_mask > 0])))
+        if has_sps:
+            c_sp = (index.v_spans_iso @ q_iso).astype(np.float32)
+            r_sp = (
+                (index.v_spans @ q_raw).astype(np.float32)
+                if (len(index.v_spans) == n_sps and q_raw.shape[0] == index.v_spans.shape[1])
+                else c_sp
+            )
+            b_sp = index.sat_bm_spans.raw_score(p_txt)
+            z_u_k, _, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, user_sp_mask, c_raw=r_sp)
+            z_a_k, _, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, all_sp_mask, c_raw=r_sp)
+            for rk, si in enumerate(np.argsort(-z_u_k)[:24]):
+                si_i = int(si)
+                if user_sp_mask[si_i] > 0 and (si_i not in u_sp_ranks or rk < u_sp_ranks[si_i]):
+                    u_sp_ranks[si_i] = rk
+            for rk, si in enumerate(np.argsort(-z_a_k)[:24]):
+                si_i = int(si)
+                if si_i not in a_sp_ranks or rk < a_sp_ranks[si_i]:
+                    a_sp_ranks[si_i] = rk
+            u_sp_z = z_u_k if u_sp_z is None else np.maximum(u_sp_z, z_u_k)
+            u_sp_iso = c_sp.copy() if u_sp_iso is None else np.maximum(u_sp_iso, c_sp)
+            u_sp_raw = r_sp.copy() if u_sp_raw is None else np.maximum(u_sp_raw, r_sp)
+            a_sp_z = z_a_k if a_sp_z is None else np.maximum(a_sp_z, z_a_k)
+            a_sp_iso = c_sp.copy() if a_sp_iso is None else np.maximum(a_sp_iso, c_sp)
+            unsealed_u = (index.unsealed_span_mask > 0) & (user_sp_mask > 0)
+            if np.any(unsealed_u):
+                top_act_u_sp_iso = max(top_act_u_sp_iso, float(np.max(c_sp[unsealed_u])))
+                top_act_u_sp_raw = max(top_act_u_sp_raw, float(np.max(r_sp[unsealed_u])))
+            if np.any(index.unsealed_span_mask > 0):
+                top_act_a_sp_iso = max(
+                    top_act_a_sp_iso, float(np.max(c_sp[index.unsealed_span_mask > 0]))
+                )
+
+    return {
+        "sb_ranks": sb_ranks,
+        "u_sp_ranks": u_sp_ranks,
+        "a_sp_ranks": a_sp_ranks,
+        "sb_z": sb_z if sb_z is not None else np.zeros(0, dtype=np.float32),
+        "sb_iso": sb_iso if sb_iso is not None else np.zeros(0, dtype=np.float32),
+        "sb_raw": sb_raw if sb_raw is not None else np.zeros(0, dtype=np.float32),
+        "u_sp_z": u_sp_z if u_sp_z is not None else np.zeros(0, dtype=np.float32),
+        "u_sp_iso": u_sp_iso if u_sp_iso is not None else np.zeros(0, dtype=np.float32),
+        "u_sp_raw": u_sp_raw if u_sp_raw is not None else np.zeros(0, dtype=np.float32),
+        "a_sp_z": a_sp_z if a_sp_z is not None else np.zeros(0, dtype=np.float32),
+        "a_sp_iso": a_sp_iso if a_sp_iso is not None else np.zeros(0, dtype=np.float32),
+        "top_act_sb_iso": top_act_sb_iso,
+        "top_act_sb_raw": top_act_sb_raw,
+        "top_act_u_sp_iso": top_act_u_sp_iso,
+        "top_act_u_sp_raw": top_act_u_sp_raw,
+        "top_act_a_sp_iso": top_act_a_sp_iso,
+    }
 
 
 def collect_forget_tombstones(
@@ -976,8 +1241,9 @@ def collect_forget_tombstones(
     req_scope: str | None,
     max_tombstones: int = 2,
     precomputed_probe_vecs: Mapping[str, np.ndarray] | None = None,
+    pre_seal_data: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """On-demand third-person `[FORGET]` tombstones when query targets a sealed forget directive (0 raw span leak)."""
+    """On-demand third-person `[FORGET]` tombstones gated by `pre_seal_hits` (0 raw span leak, 0 extra encodes)."""
     if not query.strip() or max_tombstones <= 0:
         return []
     forget_bis = [bi for bi, b in enumerate(store.blocks) if b.forgets]
@@ -985,29 +1251,40 @@ def collect_forget_tombstones(
         return []
 
     id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
+    sp_to_si = index.span_id_to_idx
     core_q, opt_probes = dewrap_query(query.strip())
     probes = [core_q] + [p.strip() for p in opt_probes if p and p.strip()]
-    probe_toks_list = [_tombstone_content_keys(p) for p in probes]
-    probe_isos: list[np.ndarray | None] = [None] * len(probes)
-    if len(index.v_sbs) == len(store.blocks) and len(index.v_sbs_iso) == len(store.blocks):
-        vmap: dict[str, np.ndarray] = (
-            dict(precomputed_probe_vecs) if precomputed_probe_vecs else {}
-        )
-        missing = [p for p in dict.fromkeys(probes) if p not in vmap]
-        if missing:
-            for m_txt, m_vec in zip(missing, index.encode_fn(missing), strict=True):
-                vmap[m_txt] = m_vec
-        for idx_p, p_txt in enumerate(probes):
-            q_vec = vmap[p_txt]
-            if q_vec.shape[0] == index.corpus_mean_vec.shape[1]:
-                q_c = q_vec - index.corpus_mean_vec[0]
-                probe_isos[idx_p] = (
-                    q_c / (float(np.linalg.norm(q_c)) + 1e-12)
-                ).astype(np.float32)
-            else:
-                probe_isos[idx_p] = q_vec
+    probe_toks_union: set[str] = set()
+    for p in probes:
+        probe_toks_union.update(_tombstone_content_keys(p))
 
-    scored: list[tuple[float, int, Any]] = []
+    psd = (
+        pre_seal_data
+        if (pre_seal_data and len(pre_seal_data.get("sb_iso", ())) == len(store.blocks))
+        else _compute_pre_seal_on_the_fly(store, index, probes, precomputed_probe_vecs)
+    )
+    sb_ranks: Mapping[int, int] = psd.get("sb_ranks") or {}
+    u_sp_ranks: Mapping[int, int] = psd.get("u_sp_ranks") or {}
+    a_sp_ranks: Mapping[int, int] = psd.get("a_sp_ranks") or {}
+    sb_z: np.ndarray = psd.get("sb_z", np.zeros(0, dtype=np.float32))
+    sb_iso: np.ndarray = psd.get("sb_iso", np.zeros(0, dtype=np.float32))
+    sb_raw: np.ndarray = psd.get("sb_raw", np.zeros(0, dtype=np.float32))
+    u_sp_z: np.ndarray = psd.get("u_sp_z", np.zeros(0, dtype=np.float32))
+    u_sp_iso: np.ndarray = psd.get("u_sp_iso", np.zeros(0, dtype=np.float32))
+    u_sp_raw: np.ndarray = psd.get("u_sp_raw", np.zeros(0, dtype=np.float32))
+    a_sp_z: np.ndarray = psd.get("a_sp_z", np.zeros(0, dtype=np.float32))
+    a_sp_iso: np.ndarray = psd.get("a_sp_iso", np.zeros(0, dtype=np.float32))
+    top_act_sb_iso = float(psd.get("top_act_sb_iso", 0.0))
+    top_act_sb_raw = float(psd.get("top_act_sb_raw", 0.0))
+    top_act_u_sp_iso = float(psd.get("top_act_u_sp_iso", 0.0))
+    top_act_u_sp_raw = float(psd.get("top_act_u_sp_raw", 0.0))
+    top_act_a_sp_iso = float(psd.get("top_act_a_sp_iso", 0.0))
+
+    has_sb_scores = len(sb_iso) == len(store.blocks)
+    has_sp_scores = len(u_sp_iso) == len(store.spans)
+    mature_store = len(store.blocks) >= 24
+
+    scored: list[tuple[tuple[int, float, float, int], float, int, Any]] = []
     for bi in forget_bis:
         b = store.blocks[bi]
         if as_of_ep is not None:
@@ -1026,44 +1303,112 @@ def collect_forget_tombstones(
             ):
                 continue
 
-        match_bis = [bi]
-        for tid in b.forgets:
-            tbi = id_to_bi.get(tid)
-            if tbi is not None:
-                match_bis.append(tbi)
+        fb_keys = _tombstone_content_keys(b.text or "")
+        is_anaphoric = len(fb_keys) <= 2
+        check_bis = [bi]
+        if is_anaphoric or not mature_store:
+            for tid in b.forgets:
+                tbi = id_to_bi.get(tid)
+                if (
+                    tbi is not None
+                    and tbi not in check_bis
+                    and store.blocks[tbi].lifecycle == "archived"
+                    and not store.blocks[tbi].standing
+                ):
+                    check_bis.append(tbi)
 
-        cand_toks: set[str] = set()
-        for mbi in match_bis:
-            mb = store.blocks[mbi]
-            cand_toks.update(_tombstone_content_keys(mb.text or ""))
+        cand_keys = set(fb_keys)
+        for mbi in check_bis[1:]:
+            cand_keys.update(_tombstone_content_keys(store.blocks[mbi].text or ""))
+        ov = len(probe_toks_union & cand_keys)
 
-        best_probe_sc = -1.0
-        for idx_p, (p_toks, p_iso) in enumerate(zip(probe_toks_list, probe_isos, strict=True)):
-            max_iso = -1.0
-            if p_iso is not None:
-                for mbi in match_bis:
-                    if mbi < len(index.v_sbs_iso):
-                        max_iso = max(max_iso, float(np.dot(index.v_sbs_iso[mbi], p_iso)))
-            overlap = p_toks & cand_toks
-            rare_hit = any(len(t) >= 4 for t in overlap)
-            is_opt = idx_p > 0
-            iso_hi = 0.46 if is_opt else 0.42
-            iso_ov2 = 0.24 if is_opt else 0.15
-            iso_rare = 0.36 if is_opt else 0.30
-            if (
-                (max_iso >= iso_hi)
-                or (len(overlap) >= 2 and max_iso >= iso_ov2)
-                or (rare_hit and max_iso >= iso_rare)
-            ):
-                sc = max(0.0, max_iso) + 0.12 * len(overlap)
-                if sc > best_probe_sc:
-                    best_probe_sc = sc
-        if best_probe_sc >= 0.0:
-            scored.append((best_probe_sc, bi, b))
+        f_u_sidxs = [
+            sp_to_si[s]
+            for mbi in check_bis
+            for s in store.blocks[mbi].spans
+            if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
+        ]
+        f_a_sidxs = [
+            sp_to_si[s]
+            for s in b.spans
+            if s in sp_to_si and store.spans[sp_to_si[s]].role == "assistant"
+        ]
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
+        rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
+        rk_u = min((u_sp_ranks.get(si, 99) for si in f_u_sidxs), default=99)
+        rk_a = min((a_sp_ranks.get(si, 99) for si in f_a_sidxs), default=99)
+
+        if mature_store and has_sb_scores:
+            b_sb_z = max((float(sb_z[mbi]) for mbi in check_bis), default=-99.0)
+            b_sb_iso = max((float(sb_iso[mbi]) for mbi in check_bis), default=0.0)
+            sb_rel = (b_sb_iso / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if b_sb_iso >= 0.25 else 0.0)
+            sb_hit = (
+                (rk_sb <= 3 or sb_rel >= 0.95)
+                and b_sb_z >= 3.0
+                and (sb_rel >= 0.75 or (ov >= 1 and sb_rel >= 0.55))
+                and b_sb_iso >= 0.20
+            )
+            u_hit = False
+            u_rel = 0.0
+            b_u_z = -99.0
+            if has_sp_scores and f_u_sidxs:
+                b_u_z = max(float(u_sp_z[si]) for si in f_u_sidxs)
+                b_u_iso = max(float(u_sp_iso[si]) for si in f_u_sidxs)
+                u_rel = (b_u_iso / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if b_u_iso >= 0.25 else 0.0)
+                u_hit = (
+                    (rk_u <= 6 or u_rel >= 0.95)
+                    and b_u_z >= 3.0
+                    and (u_rel >= 0.75 or (ov >= 1 and u_rel >= 0.50))
+                    and b_u_iso >= 0.20
+                )
+            a_hit = False
+            a_rel = 0.0
+            b_a_z = -99.0
+            if has_sp_scores and f_a_sidxs:
+                b_a_z = max(float(a_sp_z[si]) for si in f_a_sidxs)
+                b_a_iso = max(float(a_sp_iso[si]) for si in f_a_sidxs)
+                a_rel = (b_a_iso / top_act_a_sp_iso) if top_act_a_sp_iso > 0.05 else (1.0 if b_a_iso >= 0.30 else 0.0)
+                a_hit = rk_a <= 4 and b_a_z >= 4.0 and a_rel >= 0.85 and b_a_iso >= 0.30
+            admit = sb_hit or u_hit or a_hit
+            direct_hit = int(rk_sb <= 3 or rk_u <= 6 or rk_a <= 4)
+            r_score = max(
+                sb_rel if sb_hit else 0.0,
+                u_rel if u_hit else 0.0,
+                a_rel if a_hit else 0.0,
+            )
+            z_best = max(b_sb_z, b_u_z, b_a_z)
+        else:
+            b_sb_raw = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0) if has_sb_scores else 0.0
+            b_u_raw = (
+                max((float(u_sp_raw[si]) for si in f_u_sidxs), default=0.0)
+                if (has_sp_scores and f_u_sidxs)
+                else 0.0
+            )
+            r_raw = max(b_sb_raw, b_u_raw)
+            top_raw = max(top_act_sb_raw, top_act_u_sp_raw)
+            direct_hit = int(rk_sb <= 1 or rk_u <= 2)
+            rel_raw = (r_raw / top_raw) if top_raw > 0.05 else (1.0 if r_raw >= 0.20 else 0.0)
+            if top_raw > 0.05:
+                admit = (
+                    (direct_hit and (r_raw >= 0.75 * top_raw or (ov >= 2 and r_raw >= 0.20)))
+                    or (r_raw >= 0.95 * top_raw and r_raw >= 0.22)
+                )
+            else:
+                admit = bool((direct_hit and (r_raw >= 0.20 or ov >= 1)) or ov >= 2)
+            r_score = rel_raw if top_raw > 0.05 else r_raw
+            z_best = r_raw + 0.1 * ov
+
+        if admit:
+            scored.append(((direct_hit, r_score, z_best, -min(rk_sb, rk_u, rk_a)), r_score, bi, b))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
     out: list[dict[str, Any]] = []
-    for _sc, _bi, b in scored[:max_tombstones]:
+    if not scored:
+        return out
+    best_r = scored[0][1]
+    for _key, r_m, _bi, b in scored[:max_tombstones]:
+        if best_r > 0.0 and r_m < 0.85 * best_r:
+            continue
         directive = (b.text or "").strip()
         if not directive:
             directive = "The user explicitly asked to forget prior details on this topic."
@@ -1113,6 +1458,7 @@ def execute_d3_readout(
     retrieval_mode = "standard"
     time_window_meta: dict[str, Any] | None = None
     query_vecs: Mapping[str, np.ndarray] | None = None
+    pre_seal_data: Mapping[str, Any] | None = None
 
     if request.has_time_window:
         retrieval_mode = "time_window"
@@ -1167,6 +1513,7 @@ def execute_d3_readout(
                 enable_hot_tail=True,
             )
         query_vecs = res.get("query_vecs")
+        pre_seal_data = res.get("pre_seal_data") or None
         z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))
         conflict_notes = dict(res.get("conflict_notes", {}))
         conflict_pairs_raw = list(res.get("conflict_pairs", ()))
@@ -1222,6 +1569,7 @@ def execute_d3_readout(
         collect_forget_tombstones(
             store, index, query=request.query, as_of_ep=request.event_window_ep,
             scope_index=scope_index, req_scope=request.req_scope, precomputed_probe_vecs=query_vecs,
+            pre_seal_data=pre_seal_data,
         )
         if request.query.strip()
         else []
@@ -1233,6 +1581,7 @@ def execute_d3_readout(
             return []
         return [a.to_dict(abstract_only=False) for a in store.span_assets.get(sid, ()) if not a.is_sealed]
 
+    _, redact_sb_text = build_partial_forget_redactors(store)
     if request.include_spans:
         suppressed_sids, redact_span_text = build_forget_safe_span_accessor(
             store, build_colocated_span_redactor(store)
@@ -1282,7 +1631,7 @@ def execute_d3_readout(
                     top_asset_refs.append(ad)
         sum_item: dict[str, Any] = {
             "global_id": b.global_id, "session_id": b.session_id,
-            "text": format_bitemporal_text(b.text, b.timestamp, b.occurred_at_hint),
+            "text": format_bitemporal_text(redact_sb_text(b, b.text), b.timestamp, b.occurred_at_hint),
             "timestamp": b.timestamp, "occurred_at_hint": b.occurred_at_hint,
             "facets": list(b.facets), "spans": sum_span_ids,
             "raw_deref": bi in raw_deref_sb_set, "context_only": bi not in raw_deref_sb_set,
@@ -1346,7 +1695,6 @@ def execute_d3_readout(
 
 __all__ = [
     "D3ReadoutBundle", "D3ReadoutRequest", "D3VisibilityMasks",
-    "_STANDING_FORMAT_DIRECTIVE_RE",
     "_is_substantive_standing_query", "_tombstone_content_keys",
     "build_forget_safe_span_accessor", "build_readout_visibility_masks",
     "collect_forget_tombstones", "collect_standing_blocks",

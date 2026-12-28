@@ -948,7 +948,19 @@ def test_zero_llm_migration_and_1215_1219_duplicate_span_cleanup_e2e(tmp_path: P
         {"user_id": "xiyue", "scope": "xiyue-pi", "query": "阴雨天泡岩茶科幻小说"}
     )
     assert any("岩茶" in s["text"] for s in sres["summaries"])
-    assert not any("乌龙茶" in st["text"] for st in sres.get("standing_blocks", []))
+    # Non-woken standing block emits compact stem ONLY (zero raw quote stuffing); opt-out hides it
+    for st in sres.get("standing_blocks", []):
+        if "乌龙茶" in st["text"]:
+            assert st["spans"] == []
+    sres_optout = svc_post.search(
+        {
+            "user_id": "xiyue",
+            "scope": "xiyue-pi",
+            "query": "阴雨天泡岩茶科幻小说",
+            "allow_tier_c_standing": False,
+        }
+    )
+    assert not any("乌龙茶" in st["text"] for st in sres_optout.get("standing_blocks", []))
     sres_oolong = svc_post.search(
         {"user_id": "xiyue", "scope": "xiyue-pi", "query": "平时长期偏爱喝什么乌龙茶"}
     )

@@ -833,8 +833,10 @@ def test_passive_d5_decontamination_raw_of_sb_hits_and_assistant_subordinate(
 def test_tier_c_standing_ablation_zero_unrelated_noise_and_100_woken_recall(
     tmp_path: Path,
 ) -> None:
-    """Unrelated `standing=True` blocks inject `0` chars on unrelated queries by default,
-    while query-woken `Tier-B` standing memories and `Tier-A` format directives recall 100%."""
+    """Native regex-free stem-vs-raw standing readout:
+    - Default (`allow_tier_c_standing=True`): non-woken standing blocks emit compact 1-line stems
+      ONLY (`spans=[]`, 0 raw quote bloat), while query-woken standing ranks #1 WITH raw quotes.
+    - Explicit opt-out (`allow_tier_c_standing=False`): strictly 0 non-woken standing blocks."""
     enc = _semantic_and_ngram_encoder(256)
     db_path = tmp_path / "standing_ablation.sqlite"
     svc = _seed_mature_service(db_path, compile_profile="companion", n_blocks=60, encode_fn=enc)
@@ -896,17 +898,29 @@ def test_tier_c_standing_ablation_zero_unrelated_noise_and_100_woken_recall(
         )
         gout_gid = r_gout["touched_ids"][0]
 
-        # 1. Unrelated factual query -> 0 chars of Tier-C standing noise!
-        r_unrel = svc.search({"query": "查询历史批次 HIST_ITEM_010 的记录内容"})
+        # 1. Explicit opt-out (`allow_tier_c_standing=False`) emits 0 unrelated standing blocks
+        r_unrel = svc.search(
+            {"query": "查询历史批次 HIST_ITEM_010 的记录内容", "allow_tier_c_standing": False}
+        )
         assert r_unrel["standing_blocks"] == []
         assert not any(d["metadata"].get("kind") == "standing" for d in r_unrel["data"])
 
-        # 2. Implicit dinner query (axis 0, zero lexical overlap with '痛风') wakes gout standing!
+        # 2. Implicit dinner query wakes gout standing:
+        #    - Default: gout ranks #1 WITH raw quotes; non-woken blocks are stems ONLY (spans=[])
         r_dinner = svc.search({"query": "今晚朋友聚餐去大排档吃宵夜点什么菜合适？"})
-        woken_gids = {st["global_id"] for st in r_dinner["standing_blocks"]}
-        assert gout_gid in woken_gids
-        # Still zero unrelated quiet-hours Tier-C blocks stuffed alongside the woken gout block!
-        assert len(r_dinner["standing_blocks"]) == 1
+        assert r_dinner["standing_blocks"][0]["global_id"] == gout_gid
+        assert len(r_dinner["standing_blocks"][0]["spans"]) >= 1
+        for st_other in r_dinner["standing_blocks"][1:]:
+            assert st_other["spans"] == []
+
+        #    - Opt-out (`allow_tier_c_standing=False`): strictly ONLY the woken gout block!
+        r_dinner_optout = svc.search(
+            {
+                "query": "今晚朋友聚餐去大排档吃宵夜点什么菜合适？",
+                "allow_tier_c_standing": False,
+            }
+        )
+        assert [st["global_id"] for st in r_dinner_optout["standing_blocks"]] == [gout_gid]
     finally:
         svc.close()
 

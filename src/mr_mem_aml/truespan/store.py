@@ -21,6 +21,21 @@ _FORBIDDEN_ASSET_BINARY_KEYS = frozenset(
     {"data", "bytes", "raw_bytes", "blob", "base64", "content_b64", "content_base64"}
 )
 
+_GLOBAL_WIPE_FORGET_RE = re.compile(
+    r"(?:\b(?:forget|erase|delete|wipe|clear|remove)\s+"
+    r"(?:everything\s+about\s+me|all(?:\s+of)?(?:\s+my)?\s+(?:persona|profile|preferences|memories|details|info|information|history|data)"
+    r"|my\s+(?:entire|whole|full)\s+(?:persona|profile|history|memory))\b"
+    r"|(?:全部|所有|整个|彻底清空)(?:人设|档案|偏好|记忆|信息))",
+    re.IGNORECASE,
+)
+
+
+def _is_global_wipe_forget(sb_text: str, user_texts: Sequence[str]) -> bool:
+    """Return True only when a forget directive explicitly asks to wipe an entire profile/persona."""
+    if _GLOBAL_WIPE_FORGET_RE.search(sb_text or ""):
+        return True
+    return any(_GLOBAL_WIPE_FORGET_RE.search(t or "") for t in user_texts)
+
 
 @dataclass
 class SpanAssetRef:
@@ -228,6 +243,33 @@ class TrueSpanStore:
             added = True
         return added
 
+    def _is_protected_multi_attr_standing(self, target: StoredSB, forget_sb: StoredSB) -> bool:
+        """Protect multi-attribute `standing=True` persona/profile SBs from wholesale archival by narrow forgets."""
+        if (
+            target.global_id == forget_sb.global_id
+            or not target.standing
+            or target.lifecycle != "active"
+            or target.forgets
+        ):
+            return False
+        target_user_spans = [
+            self.span_by_id[sid]
+            for sid in target.spans
+            if sid in self.span_by_id and self.span_by_id[sid].role != "assistant"
+        ]
+        target_user_chars = sum(len(sp.full_text) for sp in target_user_spans)
+        is_multi_attr = (len(target_user_spans) >= 2 and target_user_chars >= 240) or (
+            target_user_chars >= 400 and target_user_chars >= 4 * max(len(forget_sb.text), 1)
+        )
+        if not is_multi_attr:
+            return False
+        f_user_texts = [
+            self.span_by_id[sid].full_text
+            for sid in forget_sb.spans
+            if sid in self.span_by_id and self.span_by_id[sid].role != "assistant"
+        ]
+        return not _is_global_wipe_forget(forget_sb.text, f_user_texts)
+
     def _next_global_id(self) -> str:
         """Allocate a strictly monotonic collision-free ``N<k>`` ID even after dedup/purge gaps."""
         max_n = max(len(self.blocks), int(getattr(self, "max_allocated_sb_num", 0) or 0))
@@ -360,7 +402,9 @@ class TrueSpanStore:
                     if gid not in self.block_by_id[cid].contradicted_by:
                         self.block_by_id[cid].contradicted_by.append(gid)
                 for fid in g_forgets_ext:
-                    self.block_by_id[fid].lifecycle = "archived"
+                    target_ext = self.block_by_id[fid]
+                    if not self._is_protected_multi_attr_standing(target_ext, sb_fork):
+                        target_ext.lifecycle = "archived"
                 continue
 
             gid = self._next_global_id()
@@ -413,7 +457,9 @@ class TrueSpanStore:
                 if gid not in self.block_by_id[cid].contradicted_by:
                     self.block_by_id[cid].contradicted_by.append(gid)
             for fid in g_forgets:
-                self.block_by_id[fid].lifecycle = "archived"
+                target = self.block_by_id[fid]
+                if not self._is_protected_multi_attr_standing(target, sb):
+                    target.lifecycle = "archived"
 
         self._recompute_sealed_spans()
         return touched_ids

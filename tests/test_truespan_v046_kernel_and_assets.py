@@ -478,32 +478,32 @@ def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) 
         vector_dim=16,
         decision_filter=None,
     )
-    # Default (`allow_tier_c_standing=False`) omits Tier-C N15, keeping Tier-A + Tier-B
+    # Opt-out (`allow_tier_c_standing=False`) emits strictly query-woken standing (N14)
     res_s = svc.search(
         {
             "user_id": "u1",
             "query": "吃啥晚饭",
             "standing_max_chars": 260,
             "include_spans": False,
+            "allow_tier_c_standing": False,
         }
     )
     ids = [b["global_id"] for b in res_s["standing_blocks"]]
-    assert ids == ["N13", "N14"]
+    assert ids == ["N14"]
 
-    # Explicit opt-in (`allow_tier_c_standing=True`) packs Tier-A -> Tier-B -> Tier-C newest
+    # Default (`allow_tier_c_standing=True`) ranks query-woken N14 #1 + compact stems within budget
     res_s_tc = svc.search(
         {
             "user_id": "u1",
             "query": "吃啥晚饭",
             "standing_max_chars": 260,
-            "include_spans": False,
-            "allow_tier_c_standing": True,
+            "include_spans": True,
         }
     )
     ids_tc = [b["global_id"] for b in res_s_tc["standing_blocks"]]
-    assert ids_tc[0] == "N13"
-    assert "N14" in ids_tc
-    assert "N15" in ids_tc
+    assert ids_tc[0] == "N14"
+    assert len(res_s_tc["standing_blocks"][0]["spans"]) >= 1
+    assert all(b["spans"] == [] for b in res_s_tc["standing_blocks"][1:])
     assert "N1" not in ids_tc
     svc.close()
 

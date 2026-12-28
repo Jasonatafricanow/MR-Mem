@@ -933,6 +933,7 @@ class D2RetrievalResult:
     small_store_matched: bool = False
     query_vecs: Mapping[str, np.ndarray] = field(default_factory=dict)
     mcq_meta: Mapping[str, Any] = field(default_factory=dict)
+    pre_seal_data: Mapping[str, Any] = field(default_factory=dict)
 
 
 def retrieve_d2_seeds(
@@ -990,6 +991,118 @@ def retrieve_d2_seeds(
     if float(np.sum(primary_sp_mask > 0)) <= 0:
         primary_sp_mask = eff_sp_mask
 
+    has_forgets_in_store = any(bool(b.forgets) for b in store.blocks)
+    pre_seal_sb_ranks: dict[int, int] = {}
+    pre_seal_u_sp_ranks: dict[int, int] = {}
+    pre_seal_a_sp_ranks: dict[int, int] = {}
+    pre_seal_sb_z: np.ndarray | None = None
+    pre_seal_sb_iso: np.ndarray | None = None
+    pre_seal_sb_raw: np.ndarray | None = None
+    pre_seal_u_sp_z: np.ndarray | None = None
+    pre_seal_u_sp_iso: np.ndarray | None = None
+    pre_seal_u_sp_raw: np.ndarray | None = None
+    pre_seal_a_sp_z: np.ndarray | None = None
+    pre_seal_a_sp_iso: np.ndarray | None = None
+    pre_seal_top_act_sb_iso: float = 0.0
+    pre_seal_top_act_sb_raw: float = 0.0
+    pre_seal_top_act_u_sp_iso: float = 0.0
+    pre_seal_top_act_u_sp_raw: float = 0.0
+    pre_seal_top_act_a_sp_iso: float = 0.0
+    pre_all_sb_mask: np.ndarray | None = (
+        np.ones(len(store.blocks), dtype=np.float32) if has_forgets_in_store else None
+    )
+    pre_all_sp_mask: np.ndarray | None = (
+        np.ones(len(store.spans), dtype=np.float32) if has_forgets_in_store else None
+    )
+    pre_user_sp_mask: np.ndarray | None = (
+        np.array([1.0 if sp.role != "assistant" else 0.0 for sp in store.spans], dtype=np.float32)
+        if has_forgets_in_store
+        else None
+    )
+
+    def _accum_pre_seal_spans(
+        c_sp_k: np.ndarray, b_sp_k: np.ndarray, raw_sp_k: np.ndarray
+    ) -> None:
+        nonlocal pre_seal_u_sp_z, pre_seal_u_sp_iso, pre_seal_u_sp_raw
+        nonlocal pre_seal_a_sp_z, pre_seal_a_sp_iso
+        nonlocal pre_seal_top_act_u_sp_iso, pre_seal_top_act_u_sp_raw, pre_seal_top_act_a_sp_iso
+        if not has_forgets_in_store or len(c_sp_k) != len(store.spans) or len(store.spans) == 0:
+            return
+        assert pre_user_sp_mask is not None and pre_all_sp_mask is not None
+        z_u_k, _, _ = _compute_whitened_null_z_detailed(
+            c_sp_k, b_sp_k, pre_user_sp_mask, c_raw=raw_sp_k
+        )
+        z_a_k, _, _ = _compute_whitened_null_z_detailed(
+            c_sp_k, b_sp_k, pre_all_sp_mask, c_raw=raw_sp_k
+        )
+        for rk, si in enumerate(np.argsort(-z_u_k)[:24]):
+            si_i = int(si)
+            if pre_user_sp_mask[si_i] > 0 and (
+                si_i not in pre_seal_u_sp_ranks or rk < pre_seal_u_sp_ranks[si_i]
+            ):
+                pre_seal_u_sp_ranks[si_i] = rk
+        for rk, si in enumerate(np.argsort(-z_a_k)[:24]):
+            si_i = int(si)
+            if si_i not in pre_seal_a_sp_ranks or rk < pre_seal_a_sp_ranks[si_i]:
+                pre_seal_a_sp_ranks[si_i] = rk
+        pre_seal_u_sp_z = z_u_k if pre_seal_u_sp_z is None else np.maximum(pre_seal_u_sp_z, z_u_k)
+        pre_seal_u_sp_iso = (
+            c_sp_k.copy() if pre_seal_u_sp_iso is None else np.maximum(pre_seal_u_sp_iso, c_sp_k)
+        )
+        pre_seal_u_sp_raw = (
+            raw_sp_k.copy()
+            if pre_seal_u_sp_raw is None
+            else np.maximum(pre_seal_u_sp_raw, raw_sp_k)
+        )
+        pre_seal_a_sp_z = z_a_k if pre_seal_a_sp_z is None else np.maximum(pre_seal_a_sp_z, z_a_k)
+        pre_seal_a_sp_iso = (
+            c_sp_k.copy() if pre_seal_a_sp_iso is None else np.maximum(pre_seal_a_sp_iso, c_sp_k)
+        )
+        unsealed_u = (eff_sp_mask > 0) & (pre_user_sp_mask > 0)
+        if np.any(unsealed_u):
+            pre_seal_top_act_u_sp_iso = max(
+                pre_seal_top_act_u_sp_iso, float(np.max(c_sp_k[unsealed_u]))
+            )
+            pre_seal_top_act_u_sp_raw = max(
+                pre_seal_top_act_u_sp_raw, float(np.max(raw_sp_k[unsealed_u]))
+            )
+        if np.any(eff_sp_mask > 0):
+            pre_seal_top_act_a_sp_iso = max(
+                pre_seal_top_act_a_sp_iso, float(np.max(c_sp_k[eff_sp_mask > 0]))
+            )
+
+    def _accum_pre_seal_sbs(
+        c_sb_k: np.ndarray, b_sb_k: np.ndarray, raw_sb_k: np.ndarray
+    ) -> None:
+        nonlocal pre_seal_sb_z, pre_seal_sb_iso, pre_seal_sb_raw
+        nonlocal pre_seal_top_act_sb_iso, pre_seal_top_act_sb_raw
+        if not has_forgets_in_store or len(c_sb_k) != len(store.blocks) or len(store.blocks) == 0:
+            return
+        assert pre_all_sb_mask is not None
+        z_sb_k, _, _ = _compute_whitened_null_z_detailed(
+            c_sb_k, b_sb_k, pre_all_sb_mask, c_raw=raw_sb_k
+        )
+        for rk, bi in enumerate(np.argsort(-z_sb_k)[:20]):
+            bi_i = int(bi)
+            if bi_i not in pre_seal_sb_ranks or rk < pre_seal_sb_ranks[bi_i]:
+                pre_seal_sb_ranks[bi_i] = rk
+        pre_seal_sb_z = z_sb_k if pre_seal_sb_z is None else np.maximum(pre_seal_sb_z, z_sb_k)
+        pre_seal_sb_iso = (
+            c_sb_k.copy() if pre_seal_sb_iso is None else np.maximum(pre_seal_sb_iso, c_sb_k)
+        )
+        pre_seal_sb_raw = (
+            raw_sb_k.copy()
+            if pre_seal_sb_raw is None
+            else np.maximum(pre_seal_sb_raw, raw_sb_k)
+        )
+        if np.any(eff_sb_mask > 0):
+            pre_seal_top_act_sb_iso = max(
+                pre_seal_top_act_sb_iso, float(np.max(c_sb_k[eff_sb_mask > 0]))
+            )
+            pre_seal_top_act_sb_raw = max(
+                pre_seal_top_act_sb_raw, float(np.max(raw_sb_k[eff_sb_mask > 0]))
+            )
+
     if n_valid_sp > 0 and len(index.v_spans_iso) == len(store.spans):
         c_sp = (index.v_spans_iso @ q_iso).astype(np.float32)
         raw_cos_sp = (
@@ -998,6 +1111,7 @@ def retrieve_d2_seeds(
             else c_sp
         )
         b_sp = index.sat_bm_spans.raw_score(core_q)
+        _accum_pre_seal_spans(c_sp, b_sp, raw_cos_sp)
         z_sp, zc_sp, max_zb_sp = _compute_whitened_null_z_detailed(
             c_sp, b_sp, primary_sp_mask, c_raw=raw_cos_sp
         )
@@ -1044,6 +1158,7 @@ def retrieve_d2_seeds(
                     )
                     else None
                 )
+                _accum_pre_seal_spans(op_c_sp, op_b_sp, op_raw_sp if op_raw_sp is not None else op_c_sp)
                 z_sp_k, _, _ = _compute_whitened_null_z_detailed(
                     op_c_sp,
                     op_b_sp,
@@ -1086,6 +1201,7 @@ def retrieve_d2_seeds(
             else c_sb
         )
         b_sb = index.sat_bm_sbs.raw_score(core_q)
+        _accum_pre_seal_sbs(c_sb, b_sb, raw_cos_sb)
         z_sb_direct, zc_sb, _ = _compute_whitened_null_z_detailed(
             c_sb, b_sb, eff_sb_mask, c_raw=raw_cos_sb
         )
@@ -1215,8 +1331,10 @@ def retrieve_d2_seeds(
                         0.0,
                     )
                 )
+                op_c_sb = (index.v_sbs_iso @ op_iso).astype(np.float32)
+                _accum_pre_seal_sbs(op_c_sb, op_b_sb, op_raw_sb)
                 z_dir_k, zc_sb_k, _ = _compute_whitened_null_z_detailed(
-                    (index.v_sbs_iso @ op_iso).astype(np.float32),
+                    op_c_sb,
                     op_b_sb,
                     eff_sb_mask,
                     c_raw=op_raw_sb if has_v_sbs else None,
@@ -1577,6 +1695,58 @@ def retrieve_d2_seeds(
                     ):
                         hot_tail_seeds.add(idx_i)
 
+    pre_seal_payload: dict[str, Any] = {}
+    if has_forgets_in_store:
+        # Ensure SB pre-seal stats are also computed if all SBs were archived (n_active_sbs == 0).
+        if pre_seal_sb_z is None and len(index.v_sbs_iso) == len(store.blocks) and len(store.blocks) > 0:
+            c_sb0 = (index.v_sbs_iso @ q_iso).astype(np.float32)
+            raw_sb0 = (
+                (index.v_sbs @ q_raw).astype(np.float32)
+                if (len(index.v_sbs) == len(store.blocks) and q_raw.shape[0] == index.v_sbs.shape[1])
+                else c_sb0
+            )
+            _accum_pre_seal_sbs(c_sb0, index.sat_bm_sbs.raw_score(core_q), raw_sb0)
+            if opt_clean and opt_vecs is not None:
+                for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
+                    op_iso = (
+                        ((op_raw - index.corpus_mean_vec[0]) / (float(np.linalg.norm(op_raw - index.corpus_mean_vec[0])) + 1e-12)).astype(np.float32)
+                        if op_raw.shape[0] == index.corpus_mean_vec.shape[1]
+                        else op_raw
+                    )
+                    op_c_sb0 = (index.v_sbs_iso @ op_iso).astype(np.float32)
+                    op_raw_sb0 = (
+                        (index.v_sbs @ op_raw).astype(np.float32)
+                        if (len(index.v_sbs) == len(store.blocks) and op_raw.shape[0] == index.v_sbs.shape[1])
+                        else op_c_sb0
+                    )
+                    _accum_pre_seal_sbs(op_c_sb0, index.sat_bm_sbs.raw_score(op_txt), op_raw_sb0)
+        if pre_seal_u_sp_z is None and len(index.v_spans_iso) == len(store.spans) and len(store.spans) > 0:
+            c_sp0 = (index.v_spans_iso @ q_iso).astype(np.float32)
+            raw_sp0 = (
+                (index.v_spans @ q_raw).astype(np.float32)
+                if (len(index.v_spans) == len(store.spans) and q_raw.shape[0] == index.v_spans.shape[1])
+                else c_sp0
+            )
+            _accum_pre_seal_spans(c_sp0, index.sat_bm_spans.raw_score(core_q), raw_sp0)
+        pre_seal_payload = {
+            "sb_ranks": pre_seal_sb_ranks,
+            "u_sp_ranks": pre_seal_u_sp_ranks,
+            "a_sp_ranks": pre_seal_a_sp_ranks,
+            "sb_z": pre_seal_sb_z if pre_seal_sb_z is not None else np.zeros(0, dtype=np.float32),
+            "sb_iso": pre_seal_sb_iso if pre_seal_sb_iso is not None else np.zeros(0, dtype=np.float32),
+            "sb_raw": pre_seal_sb_raw if pre_seal_sb_raw is not None else np.zeros(0, dtype=np.float32),
+            "u_sp_z": pre_seal_u_sp_z if pre_seal_u_sp_z is not None else np.zeros(0, dtype=np.float32),
+            "u_sp_iso": pre_seal_u_sp_iso if pre_seal_u_sp_iso is not None else np.zeros(0, dtype=np.float32),
+            "u_sp_raw": pre_seal_u_sp_raw if pre_seal_u_sp_raw is not None else np.zeros(0, dtype=np.float32),
+            "a_sp_z": pre_seal_a_sp_z if pre_seal_a_sp_z is not None else np.zeros(0, dtype=np.float32),
+            "a_sp_iso": pre_seal_a_sp_iso if pre_seal_a_sp_iso is not None else np.zeros(0, dtype=np.float32),
+            "top_act_sb_iso": pre_seal_top_act_sb_iso,
+            "top_act_sb_raw": pre_seal_top_act_sb_raw,
+            "top_act_u_sp_iso": pre_seal_top_act_u_sp_iso,
+            "top_act_u_sp_raw": pre_seal_top_act_u_sp_raw,
+            "top_act_a_sp_iso": pre_seal_top_act_a_sp_iso,
+        }
+
     return D2RetrievalResult(
         core_query=core_q, q_toks_core=q_toks_core,
         eff_sb_mask=eff_sb_mask, eff_sp_mask=eff_sp_mask, full_sb_vis=full_sb_vis,
@@ -1590,4 +1760,5 @@ def retrieve_d2_seeds(
         hot_tail_sidxs=tuple(sorted(hot_tail_seeds)), fallback_argmax_used=fallback_argmax_used,
         small_store_matched=small_store_matched, query_vecs=query_vecs,
         mcq_meta={"option_count": len(opt_clean), "opt_standing_hits": tuple(sorted(opt_standing_hits))},
+        pre_seal_data=pre_seal_payload,
     )

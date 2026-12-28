@@ -321,3 +321,17 @@
   - **`PM2-32K`**：`53.23 → 54.84 (+1.61)`（均读出仅 **`5.5k` 字** = `v0.1` 的 `1/9.7`）：`anti_stereotypical_pref` **`54.55 (+27.28)`**、`health_and_medical` **`80.00 (+20.00)`**、`therapy_background` **`85.71 (+14.28)`**、`pm232k:689` **`56.25 (+9.37)`**；
   - **零误拒答 & 防膨胀验证**：122Q `abstained = 0/122`（`BEAM:abstention` 稳守 `50.00`）；`95.6%` 高绑定库 `beam100k_2_r1` 均 `12.1k` / 峰 `25.7k`（vs R1 `35.8k / 131k`，峰降 `-80.4%`），`physical_sealed_span_leaks = 0`、`[REDACTED] = 0`。
   - **暴露待 `P2`/`P4` 解决的剩余结构短板**：`contradiction_resolution = 0.00`（待 `P4` 补独立 `[CONFLICT]` 容器与 D4 对齐）、`ask_to_forget = 57.14` 及 `pm232k:689` 缺失整块 `N1` 人设与 `54/62` 题墓碑污染（待 `P2` 立即治理）。
+
+### [2026-12-28 21:51 CST] `P2`（去正则 `standing` 原生读出 + `forgets` 防连坐 + `pre_seal_hits` 按需墓碑与硬隔离）验收与本地锁底
+- **改动范围**：`colocated_redaction.py`、`readout.py`、`retrieval.py`、`service.py`、`store.py` + `tests/test_p2_standing_and_precision_forgets.py` + 4 处旧正则/Tier-C 门禁校准；**彻底删除 `_STANDING_FORMAT_DIRECTIVE_RE`（0 新增格式/意图正则）、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`）、`SECURITY.md` 0 违规**。
+- **原生机制**：
+  1. **去正则 `standing` 句干/原话分离（`readout.py` + `service.py`）**：彻底删除 15 行格式硬正则；按优先级先排查询唤醒的 `standing`（句干 + 原话），再排其余活跃未取代 `standing` 的 1 行紧凑句干（最多 `12` 条、`spans=[]` 零原话倾倒），显式传 `allow_tier_c_standing=False` 时严格归零；
+  2. **多属性 `standing` 外科防连坐（`store.py` + `colocated_redaction.py`）**：窄遗忘指向多属性 `standing=True` 块（如整套人设卡）时不再整块 `archived`，而是保持活跃并用 `build_partial_forget_redactors` 在读出副本的摘要与原文中精准遮罩被忘子项，其余单事实/非 `standing`/全局清空遗忘仍保持 100% 物理 `archived` + `is_sealed=1`；
+  3. **`pre_seal_hits` 按需墓碑 + 漏绑硬隔离（`retrieval.py` + `readout.py`）**：零额外编码复用 `c_sb/c_sp` 生成过滤前预排位（`D2RetrievalResult.pre_seal_data`）精准门控 `[FORGET]` 墓碑，并补齐同会话紧邻前驱漏绑硬隔离。
+- **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`pytest` **714 passed, 1 skipped**（10 套遗忘安全回归全绿）、`smoke_offline.py` PASS、`Mind-Runtime` 85/85、`Agent-WorkBench` 18/18、`LCE` 19/19。
+- **同尺 122Q 免重编 + `\$0` 零 LLM `pm232k:689` 回放实测（`gemini-4-hydrogen-low`，`\$0.00`）**：
+  - **`ALL 122Q`**：`47.25 (Base) → 52.08 (P1) → 52.94 (P2)`（**`+5.69` vs Base**）；`BEAM 49.32`（均 `12.9k` 字），`PM2 56.45 (+1.61 vs P1, +3.22 vs Base)`（均 `5.85k` 字）；
+  - **`standing` 可见度与收益**：BEAM `standing` 可见率 **`11/60 → 60/60 (100%)`**（紧凑句干仅 `+398c`），推动 `BEAM:IF 45.83 → 50.00`（持平 `v0.1`/`0fd31e9`）、`PF 66.67 → 70.83`、`summarization 48.47 → 52.64`；
+  - **墓碑降噪与零泄漏**：PM2 非遗忘题墓碑污染 **`40/48 → 14/48`（总量 `-70.3%`）**，14 道遗忘题 **`14/14` 精确金标墓碑且 `0/14` 泄漏**（3 处历史漏封全部闭合、`0` `[REDACTED]` 误杀），带动 `pm232k:656 53.33 → 56.67`、`stereotypical_pref 20 → 60`、`anti_stereotypical_pref 54.55 → 63.64`；
+  - **`pm232k:689` 零 LLM 回放实证**：经修复后 `store.py` 回放重演，`N1` 保持 `active`（`32/32` 题 `standing` 可见，`therapy_background +33.3%`），且全 32 题被忘子项非墓碑泄漏严格 **`0`**。
+  - **下一步 `P4`**：补齐 D4 独立 `[CONFLICT]` 容器（打通已建 15 条矛盾边）、`spans.time_given` 零伪造时间戳、并让 122Q 评测脚手架直接消费 D4 嵌套渲染。

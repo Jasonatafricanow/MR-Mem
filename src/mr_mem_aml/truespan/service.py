@@ -2369,7 +2369,7 @@ class TrueSpanV41Service:
                 D3ReadoutRequest(
                     query=query, preset_cfg=preset_cfg, include_spans=include_spans,
                     standing_max_chars=standing_max_chars,
-                    allow_tier_c_standing=bool(payload.get("allow_tier_c_standing", False)),
+                    allow_tier_c_standing=bool(payload.get("allow_tier_c_standing", True)),
                     allow_fallback_argmax=bool(payload.get("allow_fallback_argmax", False)),
                     small_corpus_min_cos=float(payload.get("small_corpus_min_cos") or 0.50),
                     req_scope=req_scope, filter_session_id=filter_session_id,

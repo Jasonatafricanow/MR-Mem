@@ -284,8 +284,9 @@ def test_d3_expand_and_execute_standalone_without_calling_d2() -> None:
     assert [s["global_id"] for s in bundle.summaries] == ["N1", "N2", "N3"]
     assert [sp["span_id"] for sp in bundle.spans] == ["M1.1", "M2.1", "M3.1"]
     assert bundle.conflict_pairs == [["N2", "N3"]]
-    # Tier-A global format directive (N4) is pinned into standing_blocks by D3 independently.
+    # Active non-superseded standing block (N4) is surfaced as a compact stem by D3 independently.
     assert [st["global_id"] for st in bundle.standing_blocks] == ["N4"]
+    assert bundle.standing_blocks[0]["spans"] == []
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         bundle.abstained = True  # type: ignore[misc]
