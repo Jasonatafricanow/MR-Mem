@@ -104,7 +104,7 @@ READOUT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-DEFAULT_STANDING_MAX_CHARS: int = 1200
+DEFAULT_STANDING_MAX_CHARS: int = 1800
 DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
 DEFAULT_TIME_WINDOW_MAX_SPANS: int = 200
 VALID_OVERVIEW_MODES: frozenset[str] = frozenset({"auto", "always", "off"})

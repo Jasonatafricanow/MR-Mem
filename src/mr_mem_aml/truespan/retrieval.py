@@ -896,7 +896,7 @@ class D2ScoringParams:
     allow_fallback_argmax: bool = False
     enable_hot_tail: bool = True
     small_corpus_min_cos: float = 0.50
-    elastic_pool_size: int = 16
+    elastic_pool_size: int = 12
     elastic_rel_ratio: float = 0.72
     elastic_lex_ratio: float = 0.55
 
@@ -1555,6 +1555,7 @@ def retrieve_d2_seeds(
             for a in admitted:
                 covered_tokens.update(cand_toks[a])
             max_admitted_rel = max((float(eff_rel[a]) for a in admitted), default=0.0)
+            max_admitted_cos = max((float(eff_cos[a]) for a in admitted), default=0.0)
             max_admitted_b = max((float(eff_b[a]) for a in admitted), default=0.0)
 
             def _strong_edge_connected(bi_chk: int) -> bool:
@@ -1579,12 +1580,21 @@ def retrieve_d2_seeds(
             for bi in pool:
                 if bi in admitted_set:
                     continue
-                if max_admitted_rel > 0.0:
+                if max_admitted_rel > 0.0 or max_admitted_cos > 0.0:
                     cond_a = (
                         (
-                            float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
+                            (
+                                max_admitted_rel > 0.0
+                                and float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
+                            )
+                            or (
+                                max_admitted_cos > 0.0
+                                and float(eff_cos[bi]) >= cfg.elastic_rel_ratio * max_admitted_cos
+                                and (not use_bg_med or float(eff_rel[bi]) >= 0.08)
+                            )
                             or (
                                 use_bg_med
+                                and max_admitted_rel > 0.0
                                 and store.blocks[bi].session_id not in admitted_sessions
                                 and float(z_scores[bi]) >= cfg.z_sig
                                 and float(eff_rel[bi]) >= 0.55 * max_admitted_rel
@@ -1623,6 +1633,8 @@ def retrieve_d2_seeds(
                     covered_tokens.update(cand_toks[bi])
                     if float(eff_rel[bi]) > max_admitted_rel:
                         max_admitted_rel = float(eff_rel[bi])
+                    if float(eff_cos[bi]) > max_admitted_cos:
+                        max_admitted_cos = float(eff_cos[bi])
                     if float(eff_b[bi]) > max_admitted_b:
                         max_admitted_b = float(eff_b[bi])
 

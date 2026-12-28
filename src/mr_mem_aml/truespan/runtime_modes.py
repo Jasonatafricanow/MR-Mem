@@ -14,6 +14,7 @@ from .contract import (
     FORGET_DIRECTIVE_GUARD_RE,
     CompiledSB,
     build_window_prompt,
+    en_light_stem,
 )
 from .engine import (
     TrueSpanReadout,
@@ -566,6 +567,40 @@ class DynamicSessionRuntime:
             lines.append(f"{b.global_id} [{b.session_id}{ts}]{state}{cf}{fc}: {b.text}")
         return lines, woken_ids
 
+    def resolve_session_reference_timestamp(self, spans: Sequence[Span]) -> str:
+        """Resolve latest explicit `time_given=True` timestamp from `spans`, falling back ONLY
+        to earlier `time_given=True` spans of the same `session_id` already in `self.store.spans`.
+        Returns `""` when the session has no real timestamps (never fabricates wall-clock time)."""
+        cur_ts = next(
+            (
+                sp.timestamp
+                for sp in reversed(spans)
+                if getattr(sp, "time_given", True) and sp.timestamp
+            ),
+            "",
+        )
+        if cur_ts:
+            return cur_ts
+        max_msg_by_sess: dict[str, int] = {}
+        for sp in spans:
+            if sp.session_id:
+                prev_m = max_msg_by_sess.get(sp.session_id, -1)
+                if sp.msg_idx > prev_m:
+                    max_msg_by_sess[sp.session_id] = sp.msg_idx
+        if not max_msg_by_sess:
+            return ""
+        return next(
+            (
+                sp.timestamp
+                for sp in reversed(self.store.spans)
+                if sp.session_id in max_msg_by_sess
+                and sp.msg_idx <= max_msg_by_sess[sp.session_id]
+                and getattr(sp, "time_given", True)
+                and sp.timestamp
+            ),
+            "",
+        )
+
     def prepare_micro_window(
         self,
         new_messages: Sequence[dict[str, Any]],
@@ -609,7 +644,7 @@ class DynamicSessionRuntime:
         ref_ts = (
             reference_timestamp
             if reference_timestamp is not None
-            else next((sp.timestamp for sp in reversed(spans) if sp.timestamp), "")
+            else self.resolve_session_reference_timestamp(spans)
         )
         prompt = build_window_prompt(
             spans,
@@ -643,8 +678,13 @@ class DynamicSessionRuntime:
             "the", "and", "for", "with", "from", "that", "this", "what", "about", "user",
             "assistant", "please", "forget", "forgot", "erase", "delete", "remove", "drop",
             "memory", "remember", "remembering", "stop", "never", "mention", "told", "said",
-            "just", "previous", "earlier", "last", "prior", "record", "details", "asked",
-            "request", "requested", "用户", "助手", "要求", "请求", "遗忘", "忘掉", "忘记",
+            "just", "previous", "earlier", "last", "prior", "record", "detail", "details",
+            "ask", "asks", "asked", "request", "requested", "instruct", "instructs",
+            "instructed", "feel", "feeling", "felt", "have", "has", "had", "been", "were",
+            "when", "where", "which", "will", "would", "could", "should", "they", "their",
+            "them", "your", "into", "over", "also", "very", "more", "some", "without",
+            "constantly", "always", "often", "really", "actually", "thing", "things",
+            "用户", "助手", "要求", "请求", "遗忘", "忘掉", "忘记",
             "抹掉", "抹除", "删除", "记录", "之前", "刚才", "前面", "上一条", "那条", "那件事",
             "不再", "记住", "不要", "再提", "关于", "有关",
         }
@@ -655,13 +695,38 @@ class DynamicSessionRuntime:
         re.IGNORECASE,
     )
 
+    @classmethod
+    def _self_forget_content_keys(cls, text: str) -> set[str]:
+        """Deduplicated canonical content stems for orphan `SELF` forget matching."""
+        keys: set[str] = set()
+        for t in tokenize_mixed(text):
+            if t.startswith("~"):
+                continue
+            low = t.lower()
+            if low.isascii() and len(low) < 3:
+                continue
+            if not low.isascii() and len(low) < 2:
+                continue
+            if low in cls._SELF_FORGET_STOPWORDS:
+                continue
+            if len(low) >= 4 and low.isascii() and low.isalpha():
+                st = en_light_stem(low)
+                if st and st not in cls._SELF_FORGET_STOPWORDS:
+                    keys.add(st)
+                else:
+                    keys.add(low)
+            else:
+                keys.add(low)
+        return keys
+
     def resolve_orphan_self_forgets(
         self,
         compiled_sbs: Sequence[CompiledSB],
         window_spans: Sequence[Span],
     ) -> list[str]:
-        """Resolve orphan `forgets: ["SELF"]` directives back to adjacent high-affinity active
-        same-session block(s) so online streaming never seals only the command while leaking the target."""
+        """Resolve orphan `forgets: ["SELF"]` directives back to concrete active same-session
+        target block(s) (including immediate-predecessor non-standing SBs within `1 <= gap <= 2`)
+        so online streaming physically archives & seals forgotten targets without collateral wipe."""
         resolved_targets: list[str] = []
         sp_by_id = {sp.span_id: sp for sp in window_spans}
         active_by_sess: dict[str, list[int]] = defaultdict(list)
@@ -673,51 +738,68 @@ class DynamicSessionRuntime:
         for idx_cb, cb in enumerate(compiled_sbs):
             if cb.op != "new" or not cb.forgets:
                 continue
-            if not all(r.strip().upper() == "SELF" for r in cb.forgets):
+            if not all(r.strip().upper() in ("SELF", cb.id.upper()) for r in cb.forgets):
                 continue
             cb_spans = [sp_by_id[sid] for sid in cb.spans if sid in sp_by_id]
             user_txt = " ".join(sp.full_text for sp in cb_spans if sp.role == "user").strip()
+            full_cb_txt = " ".join(sp.full_text for sp in cb_spans).strip()
             probe_txt = f"{cb.text} {user_txt}".strip()
+            probe_full_txt = f"{cb.text} {full_cb_txt}".strip()
             if not FORGET_DIRECTIVE_GUARD_RE.search(probe_txt):
                 continue
 
-            # Candidate pool: recent active store blocks in the same session + earlier same-window blocks
-            cand_entries: list[tuple[str, str, int]] = []
+            f_min = min((sp.msg_idx for sp in cb_spans), default=None)
+
+            # Candidate tuple: (cid, text, rec_dist, is_imm_pred)
+            cand_entries: list[tuple[str, str, int, bool]] = []
+            for offset, prev_cb in enumerate(reversed(compiled_sbs[:idx_cb])):
+                if prev_cb.session_id != cb.session_id or prev_cb.forgets or prev_cb.op != "new":
+                    continue
+                p_spans = [sp_by_id[sid] for sid in prev_cb.spans if sid in sp_by_id]
+                p_txt = " ".join(sp.full_text for sp in p_spans)
+                is_imm = False
+                if f_min is not None and not prev_cb.standing and p_spans:
+                    has_later_user = any(sp.role == "user" and sp.msg_idx >= f_min for sp in p_spans)
+                    p_pre_ms = [sp.msg_idx for sp in p_spans if sp.msg_idx < f_min]
+                    is_imm = (not has_later_user) and bool(p_pre_ms) and (1 <= f_min - max(p_pre_ms) <= 2)
+                cand_entries.append((prev_cb.id, f"{prev_cb.text} {p_txt}".strip(), offset + 1, is_imm))
+
+            base_rank = len(cand_entries)
             sess_bis = active_by_sess.get(cb.session_id, [])[-8:]
             for rev_rank, bi in enumerate(reversed(sess_bis)):
                 b = self.store.blocks[bi]
-                span_txt = " ".join(
-                    self.store.span_by_id[sid].full_text
-                    for sid in b.spans
-                    if sid in self.store.span_by_id
+                b_spans = [self.store.span_by_id[sid] for sid in b.spans if sid in self.store.span_by_id]
+                span_txt = " ".join(sp.full_text for sp in b_spans)
+                is_imm = False
+                if f_min is not None and not b.standing and b_spans:
+                    has_later_user = any(sp.role == "user" and sp.msg_idx >= f_min for sp in b_spans)
+                    p_pre_ms = [sp.msg_idx for sp in b_spans if sp.msg_idx < f_min]
+                    is_imm = (not has_later_user) and bool(p_pre_ms) and (1 <= f_min - max(p_pre_ms) <= 2)
+                cand_entries.append(
+                    (b.global_id, f"{b.text} {span_txt}".strip(), base_rank + rev_rank + 1, is_imm)
                 )
-                cand_entries.append((b.global_id, f"{b.text} {span_txt}".strip(), rev_rank + 1))
-            for prev_cb in reversed(compiled_sbs[:idx_cb]):
-                if prev_cb.session_id == cb.session_id and not prev_cb.forgets and prev_cb.op == "new":
-                    p_txt = " ".join(
-                        sp_by_id[sid].full_text for sid in prev_cb.spans if sid in sp_by_id
-                    )
-                    cand_entries.insert(0, (prev_cb.id, f"{prev_cb.text} {p_txt}".strip(), 1))
+
             if not cand_entries:
                 continue
 
-            probe_toks = {
-                t
-                for t in tokenize_mixed(probe_txt)
-                if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
-            }
+            probe_toks = self._self_forget_content_keys(probe_txt)
             if not probe_toks and self._ANAPHORIC_FORGET_RE.search(probe_txt):
-                target_id = cand_entries[0][0]
+                imm_cands = [c[0] for c in cand_entries if c[3]]
+                target_id = imm_cands[0] if imm_cands else cand_entries[0][0]
                 cb.forgets = [target_id]
                 resolved_targets.append(target_id)
                 continue
 
-            texts = [probe_txt] + [c[1] for c in cand_entries]
+            texts = [probe_txt, probe_full_txt] + [c[1] for c in cand_entries]
             vecs = self.encode_fn(texts)
             q_vec = vecs[0]
+            q_full_vec = vecs[1]
             scored: list[tuple[float, int, str]] = []
-            for c_i, (cid, ctext, rec_dist) in enumerate(cand_entries):
-                cos = float(vecs[c_i + 1] @ q_vec) if len(vecs) > c_i + 1 else 0.0
+            imm_matched: list[tuple[float, str]] = []
+            for c_i, (cid, ctext, rec_dist, is_imm) in enumerate(cand_entries):
+                c_vec = vecs[c_i + 2] if len(vecs) > c_i + 2 else None
+                cos = float(c_vec @ q_vec) if c_vec is not None else 0.0
+                full_cos = float(c_vec @ q_full_vec) if c_vec is not None else 0.0
                 if ro is not None and cid in self.store.block_by_id:
                     bi_m = next(
                         (i for i, b in enumerate(self.store.blocks) if b.global_id == cid), None
@@ -728,18 +810,22 @@ class DynamicSessionRuntime:
                         and q_vec.shape[0] == ro.v_sbs.shape[1]
                     ):
                         cos = max(cos, float(ro.v_sbs[bi_m] @ q_vec))
-                c_toks = {
-                    t
-                    for t in tokenize_mixed(ctext)
-                    if len(t) >= 2 and t not in self._SELF_FORGET_STOPWORDS
-                }
+                        full_cos = max(full_cos, float(ro.v_sbs[bi_m] @ q_full_vec))
+                c_toks = self._self_forget_content_keys(ctext)
                 ov = len(probe_toks & c_toks)
-                prox_bonus = 0.08 if rec_dist == 1 else (0.04 if rec_dist == 2 else 0.0)
-                score = cos + 0.18 * ov + prox_bonus
-                if ov >= 1 or cos >= 0.30 or (rec_dist <= 2 and cos >= 0.15):
-                    scored.append((score, -rec_dist, cid))
+                prox_bonus = 0.12 if is_imm else (0.04 if rec_dist <= 2 else 0.0)
+                eff_cos = max(cos, full_cos) if is_imm else cos
+                score = eff_cos + 0.18 * ov + prox_bonus
+                if is_imm:
+                    if ov >= 1 or eff_cos >= 0.30 or (rec_dist == 1 and eff_cos >= 0.18):
+                        scored.append((score, -rec_dist, cid))
+                        imm_matched.append((score, cid))
+                else:
+                    if ov >= 2 or (ov >= 1 and cos >= 0.35) or cos >= 0.45:
+                        scored.append((score, -rec_dist, cid))
             if not scored and self._ANAPHORIC_FORGET_RE.search(probe_txt):
-                target_id = cand_entries[0][0]
+                imm_cands = [c[0] for c in cand_entries if c[3]]
+                target_id = imm_cands[0] if imm_cands else cand_entries[0][0]
                 cb.forgets = [target_id]
                 resolved_targets.append(target_id)
                 continue
@@ -747,9 +833,12 @@ class DynamicSessionRuntime:
                 scored.sort(key=lambda x: (-x[0], -x[1]))
                 top_sc = scored[0][0]
                 picked = [scored[0][2]]
-                for sc, _, cid in scored[1:2]:
-                    if sc >= max(0.45, 0.85 * top_sc) and cid not in picked:
+                for sc, _, cid in scored[1:3]:
+                    if sc >= max(0.45, 0.80 * top_sc) and cid not in picked:
                         picked.append(cid)
+                for _isc, icid in sorted(imm_matched, key=lambda x: -x[0]):
+                    if icid not in picked:
+                        picked.append(icid)
                 cb.forgets = picked
                 resolved_targets.extend(picked)
         return resolved_targets

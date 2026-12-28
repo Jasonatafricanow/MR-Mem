@@ -629,7 +629,7 @@ class D3ReadoutRequest:
     query: str
     preset_cfg: Mapping[str, Any]
     include_spans: bool = True
-    standing_max_chars: int = 1200
+    standing_max_chars: int = 1800
     allow_tier_c_standing: bool = True
     allow_fallback_argmax: bool = False
     small_corpus_min_cos: float = 0.50
@@ -688,36 +688,35 @@ class D3VisibilityMasks:
     n_active_vis: int
 
 
-def _find_hard_forget_isolated_masks(
+def _find_hard_forget_isolated_map(
     store: TrueSpanStore,
     index: TrueSpanIndex,
     *,
     max_ep: float | None = None,
-) -> tuple[frozenset[int], frozenset[int]]:
+) -> tuple[frozenset[int], frozenset[int], dict[int, frozenset[int]]]:
     """Readout-time hard-forget isolation for compile-missed immediate-predecessor turns (`0fd31e9` Tier 3).
 
-    When a non-self `forgets` directive `fb` immediately follows (`1 <= gap <= 2`) an unsealed,
+    Inspects ALL `forgets` directives — including `"SELF"`-only / self-only `[fb.global_id]` directives
+    with zero external targets. When `fb` immediately follows (`1 <= gap <= 2`) an unsealed,
     non-standing active SB `pb` in the same session whose spans show strong semantic alignment
-    (`max isotropic cosine >= 0.35`) with `fb`'s spans, isolate `pb` (and its non-shared spans)
-    from readout without mutating physical storage. Respects bitemporal `max_ep`.
+    (`max cosine >= 0.35`) with `fb`'s spans, isolate `pb` (and its non-shared spans) from readout
+    and link `pb` under `iso_by_forget[fbi]` without mutating physical storage. Respects `max_ep`.
     """
-    if len(store.blocks) < 8 or len(index.v_spans_iso) != len(store.spans):
-        return frozenset(), frozenset()
-    cmd_bis = [
-        bi
-        for bi, b in enumerate(store.blocks)
-        if b.forgets and not (len(b.forgets) == 1 and b.forgets[0] == b.global_id)
-    ]
+    if len(store.blocks) < 2 or len(index.v_spans_iso) != len(store.spans):
+        return frozenset(), frozenset(), {}
+    cmd_bis = [bi for bi, b in enumerate(store.blocks) if b.forgets]
     if not cmd_bis:
-        return frozenset(), frozenset()
+        return frozenset(), frozenset(), {}
 
     cache_sig = (len(store.blocks), len(store.spans), len(store.sealed_span_ids), max_ep)
     cached = getattr(store, "_hard_forget_iso_cache", None)
     if cached is not None and cached[0] == cache_sig:
-        return cached[1], cached[2]
+        return cached[1], cached[2], cached[3]
 
     sp_map = index.span_id_to_idx
+    use_raw_fallback = len(store.blocks) < 8 and len(index.v_spans) == len(store.spans)
     iso_bis: set[int] = set()
+    iso_by_forget_mut: dict[int, set[int]] = {}
     for fbi in cmd_bis:
         fb = store.blocks[fbi]
         if max_ep is not None:
@@ -740,21 +739,37 @@ def _find_hard_forget_isolated_masks(
                 or pb.global_id in fb.forgets
             ):
                 continue
-            p_ms = [store.span_by_id[s].msg_idx for s in pb.spans if s in store.span_by_id]
-            if not p_ms or not (1 <= f_min - max(p_ms) <= 2):
+            p_spans = [store.span_by_id[s] for s in pb.spans if s in store.span_by_id]
+            if not p_spans:
+                continue
+            if any(sp.role == "user" and sp.msg_idx >= f_min for sp in p_spans):
+                continue
+            p_pre_ms = [sp.msg_idx for sp in p_spans if sp.msg_idx < f_min]
+            if not p_pre_ms or not (1 <= f_min - max(p_pre_ms) <= 2):
                 continue
             p_sidxs = [sp_map[s] for s in pb.spans if s in sp_map]
             if not p_sidxs:
                 continue
-            max_iso = max(
+            max_sim = max(
                 (float(index.v_spans_iso[fi] @ index.v_spans_iso[si]) for fi in f_sidxs for si in p_sidxs),
                 default=0.0,
             )
-            if max_iso >= 0.35:
+            if use_raw_fallback:
+                max_raw = max(
+                    (float(index.v_spans[fi] @ index.v_spans[si]) for fi in f_sidxs for si in p_sidxs),
+                    default=0.0,
+                )
+                max_sim = max(max_sim, max_raw)
+            if max_sim >= 0.35:
                 iso_bis.add(pbi)
+                iso_by_forget_mut.setdefault(fbi, set()).add(pbi)
 
     if not iso_bis:
-        res_empty: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
+        res_empty: tuple[frozenset[int], frozenset[int], dict[int, frozenset[int]]] = (
+            frozenset(),
+            frozenset(),
+            {},
+        )
         store._hard_forget_iso_cache = (cache_sig, *res_empty)
         return res_empty
 
@@ -770,9 +785,21 @@ def _find_hard_forget_isolated_masks(
         for s in store.blocks[bi].spans
         if s in sp_map and s not in non_iso_active_sids
     }
-    out_pair = (frozenset(iso_bis), frozenset(iso_sidxs))
-    store._hard_forget_iso_cache = (cache_sig, *out_pair)
-    return out_pair
+    iso_by_forget = {k: frozenset(v) for k, v in iso_by_forget_mut.items()}
+    out_triple = (frozenset(iso_bis), frozenset(iso_sidxs), iso_by_forget)
+    store._hard_forget_iso_cache = (cache_sig, *out_triple)
+    return out_triple
+
+
+def _find_hard_forget_isolated_masks(
+    store: TrueSpanStore,
+    index: TrueSpanIndex,
+    *,
+    max_ep: float | None = None,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Return `(isolated_sb_indices, isolated_span_indices)` for Tier-3 hard-forget isolation."""
+    iso_bis, iso_sidxs, _ = _find_hard_forget_isolated_map(store, index, max_ep=max_ep)
+    return iso_bis, iso_sidxs
 
 
 def build_readout_visibility_masks(
@@ -1047,7 +1074,7 @@ def collect_standing_blocks(
     eff_sb_mask: np.ndarray,
     full_sb_vis: np.ndarray,
     eff_sp_mask: np.ndarray,
-    max_chars: int = 1200,
+    max_chars: int = 1800,
     include_raw_quotes: bool = True,
     standing_woken_set: set[int] | frozenset[int] | None = None,
     z_scores: np.ndarray | None = None,
@@ -1058,7 +1085,7 @@ def collect_standing_blocks(
     Priority 1 (`bi in standing_woken_set`): ranked first by `z_scores` desc, emitting BOTH
     1-line `SB.text` stem AND forget-safe user raw quote spans (`include_raw_quotes=True`).
     Priority 2 (remaining active standing blocks when `allow_tier_c_standing=True`): compact
-    1-line `SB.text` stems ONLY (`spans=[]`, up to 12 stems bounded by `max_chars`), ranked by
+    1-line `SB.text` stems ONLY (`spans=[]`, up to 16 stems bounded by `max_chars`), ranked by
     `z_scores` desc (tie-broken newest first). When `allow_tier_c_standing=False`, only woken
     standing blocks are emitted.
     """
@@ -1106,7 +1133,7 @@ def collect_standing_blocks(
                 rem_raw.sort(key=lambda i: (-_z_of(i), -i))
             else:
                 rem_raw.reverse()
-            remaining_ranked = rem_raw[:12]
+            remaining_ranked = rem_raw[:16]
 
     prioritized = woken_ranked + remaining_ranked
     if not prioritized:
@@ -1367,6 +1394,7 @@ def collect_forget_tombstones(
     has_sb_scores = len(sb_iso) == len(store.blocks)
     has_sp_scores = len(u_sp_iso) == len(store.spans)
     mature_store = len(store.blocks) >= 24
+    _, _, iso_by_forget = _find_hard_forget_isolated_map(store, index, max_ep=as_of_ep)
 
     scored: list[tuple[tuple[int, float, float, int], float, int, Any]] = []
     for bi in forget_bis:
@@ -1381,6 +1409,8 @@ def collect_forget_tombstones(
                 tb = store.block_by_id.get(tid)
                 if tb is not None:
                     cand_sids.extend(tb.spans)
+            for pbi in iso_by_forget.get(bi, ()):
+                cand_sids.extend(store.blocks[pbi].spans)
             if cand_sids and not any(
                 match_scope((scope_index.get(sid) or {}).get("sc", ""), (req_scope,))
                 for sid in cand_sids
@@ -1390,6 +1420,19 @@ def collect_forget_tombstones(
         fb_keys = _tombstone_content_keys(b.text or "")
         is_anaphoric = len(fb_keys) <= 2
         check_bis = [bi]
+        iso_preds = sorted(iso_by_forget.get(bi, ()))
+        if iso_preds and (
+            is_anaphoric
+            or not mature_store
+            or (
+                has_sb_scores
+                and float(sb_z[bi]) >= 2.0
+                and float(sb_iso[bi]) >= 0.20
+            )
+        ):
+            for pbi in iso_preds:
+                if pbi not in check_bis:
+                    check_bis.append(pbi)
         if is_anaphoric or not mature_store:
             for tid in b.forgets:
                 tbi = id_to_bi.get(tid)

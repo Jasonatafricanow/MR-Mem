@@ -345,7 +345,7 @@ def _build_deferred_window_prep_locked(
     )
     combined_history_lines = rolled_lines + woken_lines
     combined_woken_ids = rolled_ids | woken_ids
-    ref_ts = next((sp.timestamp for sp in reversed(target_spans) if sp.timestamp), "")
+    ref_ts = service.runtime.resolve_session_reference_timestamp(target_spans)
     prompt = build_window_prompt(
         target_spans,
         active_steps=combined_history_lines,

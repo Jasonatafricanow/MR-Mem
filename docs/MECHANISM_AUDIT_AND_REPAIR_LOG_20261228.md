@@ -373,3 +373,14 @@
   - 5 个实盘库（`beam100k:2/3/5` + `pm232k:656/689`）均完成 `semantic_blocks.happened` 与 `governance_edges` CHECK 幂等迁移，表数不变、`verify_integrity() == 0`；
   - 对照 `P3 (66c6660)` 的全量 `122Q` `rendered_context` SHA-256：**`122/122` 逐字节一致（`0` 回归、`0` 戳泄漏、`0` 被动侧车加载）**。
 - **全系列 `P0 → P1 → P2 → P4 → P3(3A) → P5` 原生机制修复收官小结**：6 项机制全部本地原子锁底（未 push）；在**零重编 5 个冻结旧库**、读出体量仅 `v0.1` 的 **`1/6.7`**（`10.7k` vs `72.1k`）且 `0` 侧车 / `0` 编辑戳 / `0` 封存泄漏的前提下，122Q 同尺得分从 **`47.25 → 55.31 (+8.06)`**（**BEAM `41.07 → 54.12 (+13.05)`**、**PM2 `53.23 → 56.45~58.06`**），且全套 18 项 Path A 原语已完成从补丁/正则/阈值汤到原生机制的结构性回归；下一步如要做封板对标 `0fd31e9 (63.02)`，可直接基于新基线做一轮干净重编实测验证写入侧 `P1/P2/P4/P5` 的全量红利。
+
+### [2026-12-29 01:10 CST] `e9ed1be` 5 库干净重编基线审计 & `P5.1`（4 项实抓写入/召回根因修复）锁底
+- **`e9ed1be` 首轮 5 库干净重编对照基线（2-Pass D4 原生 122Q，`\$0.00`，`0` 劈窗、`5/5` `verify_integrity==0`、`11` 被动表）**：
+  - **`ALL 122Q` 2-Pass**：`54.39`（Pass 1 `53.80` / Pass 2 `54.98`，vs 基线 `bdd9ad2` **`+7.14`**）；
+  - **`BEAM-100K` 2-Pass**：创 TrueSpan 新高 **`55.59`**（Pass 2 **`56.79`**，较基线 **`+14.52`**、较免重编 **`+1.47`**），均读出仅 **`11.5k` 字**（`v0.1` 的 `1/7.9`、`0fd31e9` 的 `1/2.7`）：`beam2 62.60`、`summarization 60.5`、`multi_session_reasoning 41.7`、`event_ordering 52.1`、`IE 90.3`、`temporal 33.3`、`CR 11.5`（Pass 2 `22.9`）；
+  - **`PM2-32K` 2-Pass**：`53.23`（均 `5.3k` 字，`0` 伪造 `2026-01-01` 时间戳、`pm232k:689` `N1` 存活且 `STANDING 62/62` 可见、`therapy_background 71.4`）；
+  - **首轮重编精准暴露 4 项根因**：① `contract.py` `## Required JSON Output Schema` 漏列 `happened/settles/retracts` 致 `0/511` 产出；② `companion` 将附带个人偏好/健康披露压缩成泛化任务块 + `retrieval.py` 先减 `bg_med` 再乘 `0.72` 扼杀低词面间接语义召回（PM2 19/29 错题漏金标）；③ `forgets: ["SELF"]` 在写入消解与读出 Tier-3 均漏过紧邻前驱（唯一 1 例泄漏 `pm232k:4859`）；④ BEAM 同会话后续窗口未继承第 0 轮真实日期作为 `reference_timestamp`。
+- **`P5.1`（4 项精准原生修复）实现与门禁验证**：
+  - **改动范围**：`contract.py`、`retrieval.py`、`readout.py`、`runtime_modes.py`、`defer_compile.py`、`service.py`（`src/` `+256/-81`）+ `tests/test_p5_1_compiler_schema_and_recall_fixes.py`；**0 新增正则（`contract.py` 保持 `19`）、0 新增 SQLite 表（`11`/`18`）、0 考题词、`STATIC_SYSTEM_PREFIX_END` 100% 恒等、`SECURITY.md` 0 违规**。
+  - **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`smoke_offline.py` PASS、`MR-Mem pytest` **`728 passed, 1 skipped`**、`Mind-Runtime` **144/144**、`Agent-WorkBench` **18/18**、`LCE` **17/17**。
+  - **免重编只读 5 库前验**：`pm232k:4859` 泄漏 **`1 → 0`** 且墓碑 **`0 → 1`**；PM2 非遗忘题金标进读出 **`19/42 → 30/42 (+11, 0 回归)`**（均 `7.7k` 字）；BEAM 金标进读出 **`25/36 → 28/36 (+3, 0 回归)`**（均 `18.3k` 字）；随即启动第二轮 5 库干净重编 + 2-Pass 122Q 验收。

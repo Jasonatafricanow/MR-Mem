@@ -1184,16 +1184,17 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
    - Assistant speech is subordinate: do NOT lazily bind entire multi-paragraph assistant walls of chatter or tutorials via whole-message `"M<k>"` when `"M<k>"` has multiple sub-spans; bind the user's spans (`"M<u>"` or `"M<u>.<p>"`) plus ONLY the specific relevant assistant conclusion, answer, or decisive result paragraph (`"M<k>.<p>"` or `"M<k>.<a>-<b>"`).
 3. **Subject + Predicate + Object Sentence Trunk (`text`, 12-160 chars, Same Primary Language, Zero Raw Measurements)**:
    - Write `text` in the same primary natural language as the user's messages as a clean Subject + Predicate + Object understanding (`主语 + 谓语 + 宾语`, specific enough to identify WHICH matter is discussed).
+   - When a user's episodic request (such as writing help, editing, translation, Q&A, or brainstorming) incidentally reveals a personal preference, taste, dislike, health/medical history, hobby, family/cultural background, or personal boundary, `text` MUST explicitly capture that personal disclosure rather than summarizing the turn as a generic task-only wrapper.
    - Preserve proper entity/product/module/version identifiers that name the subject (`PostgreSQL`, `TrueSpan v4`, `Python 3.12`, `Stage-1`, `gateway_router.py`), while STRICTLY EXCLUDING concrete numeric values, measurements (`ms`, `KB`, `%`, `$`), dates/timestamps, clock times, commit hashes, line numbers, formulas, step lists, and code blocks from `text` (all concrete numbers, code, and dates live in the bound raw `spans`).
    - Set `"occurred_at_hint": "YYYY-MM-DD"` only when a turn explicitly states a past real-world event date earlier than `REFERENCE_KNOWN_AT` (`null` otherwise).
 4. **Five Governance Primitives (`after`, `updates`, `contradicts`, `forgets`, `standing`) & Anti-Greedy-Snake Rule**:
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project or course (unrelated remarks and distinct sub-topics MUST leave `"after": []`).
    - `updates`: earlier `N<x>` or `B<y>` whose mutable state, preference, plan, diagnosis, or rule is superseded or evolved.
    - `retracts`: earlier `N<x>` or `B<y>` factually withdrawn or corrected as mistaken (keeps history active rather than sealing it like `forgets`).
-   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"` where `"open"` marks an unsettled future intent/plan and `"past"` marks a settled event/decision; `"settles": ["N<x>"]` links a dark-side resolution back to an earlier `[open]` intent).
+   - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"` where `"open"` marks an unsettled future intent/plan and `"past"` marks a settled event/decision/fact; `"settles": ["N<x>"]` links a dark-side resolution back to an earlier `[open]` intent).
    - `contradicts`: earlier `N<x>` or `B<y>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted by the user (`["SELF"]` only for same-turn mention-and-retraction or unseen earlier windows; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
-   - `standing`: set `"standing": true` only for durable cross-session personal or operational constraints (chronic health/medical conditions, allergies, therapy background, dietary/lifestyle taboos, personal boundaries, persistent schedule/communication/formatting rules); set `"standing": false` for episodic events or transient tasks.
+   - `standing`: set `"standing": true` for durable cross-session personal or operational constraints — including durable personal preferences, tastes, dislikes, hobbies, personal boundaries, chronic health/medical conditions or history, therapy/family/cultural background traits, dietary/lifestyle taboos, and persistent schedule/communication/formatting rules — even when disclosed incidentally inside an episodic request; set `"standing": false` for one-off episodic events or transient tasks.
    - `facets`: `0-2` short category labels only for countable recurring episode classes (reusing `EXISTING_CANONICAL_FACETS` when matching; `[]` otherwise).
 5. **Streaming Frontier Cursor (`carry_from`)**:
    - {carry_rule}
@@ -1206,9 +1207,12 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "spans": ["M1", "M2.2"],
       "text": "...",
       "standing": true,
+      "happened": "past",
       "facets": [],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1218,9 +1222,12 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "spans": ["M3.1", "M4.1"],
       "text": "...",
       "standing": false,
+      "happened": "open",
       "facets": [],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1287,7 +1294,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete task/matter (e.g. executing a prior decision or falsifying a specific prior hypothesis). NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project (project-level grouping belongs to Tree; independent tasks and side-remarks MUST keep `"after": []`).
    - `updates`: earlier `N<x>` or `B<y>` whose decision, parameter, schema, draft thesis, or diagnosis is superseded, patched, or rolled back.
    - `retracts`: earlier `N<x>` or `B<y>` factually withdrawn or falsified as mistaken (keeps history active rather than sealing it like `forgets`).
-   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"`; `"settles": ["N<x>"]` settles an earlier `[open]` intent/plan).
+   - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"` where `"open"` marks an unsettled plan/intent and `"past"` marks a settled event/decision; `"settles": ["N<x>"]` settles an earlier `[open]` intent/plan).
    - `contradicts`: earlier `N<x>` or `B<y>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted from memory (`["SELF"]` only for same-turn mention-and-retraction or unseen earlier windows; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
    - `standing`: set `"standing": true` only for durable cross-session architectural invariants, engineering/review/release redlines, editorial mandates, or persistent personal/workflow rules; set `"standing": false` for single build steps or episodic debugging runs.
@@ -1303,9 +1310,12 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "spans": ["M1", "M2.2"],
       "text": "...",
       "standing": false,
+      "happened": "open",
       "facets": [],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1315,9 +1325,12 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "spans": ["M3.1"],
       "text": "...",
       "standing": true,
+      "happened": "past",
       "facets": [],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1343,11 +1356,20 @@ def _build_atomic_truespan_prompt(
         'review/release/safety redlines, editorial/formatting mandates, or persistent personal/workflow rules; '
         'set `"standing": false` for episodic investigations, single task steps, or transient status.'
         if profile == "work"
-        else 'Set `"standing": true` only for durable cross-session personal profile constraints: '
-        'chronic health/medical conditions, allergies/intolerances, therapy/psychological background, '
-        'dietary/lifestyle taboos and persistent preferences/dislikes, family/interpersonal boundaries, '
-        'and persistent schedule/communication/work-formatting rules; '
-        'set `"standing": false` for episodic events, transient plans, or superseded states.'
+        else 'Set `"standing": true` for durable cross-session personal profile constraints — '
+        'including chronic health/medical conditions or history, allergies/intolerances, therapy/psychological '
+        'or family/cultural background traits, dietary/lifestyle taboos, durable personal preferences, tastes, '
+        'dislikes, hobbies, interpersonal boundaries, and persistent schedule/communication/work-formatting rules '
+        '(even when revealed incidentally inside an episodic request); '
+        'set `"standing": false` for one-off episodic events, transient plans, or superseded states.'
+    )
+    incidental_rule = (
+        ""
+        if profile == "work"
+        else "\n   - When a user's episodic request (such as writing help, editing, translation, Q&A, or brainstorming) "
+        "incidentally reveals a personal preference, taste, dislike, health/medical history, hobby, "
+        "family/cultural background, or personal boundary, `text` MUST explicitly capture that personal disclosure "
+        "rather than summarizing the turn as a generic task-only wrapper."
     )
     footer = _render_dynamic_context_footer(
         window_spans,
@@ -1372,7 +1394,7 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
    - **Autonomous Multi-Step Agent Runs**: when `WINDOW_SPANS` contains consecutive `assistant` messages (`M<a>..M<b>`) where an agent autonomously inspects files, tests hypotheses, proposes designs, falsifies trials, or executes steps without user interruption, compile each coherent autonomous investigation/proposal/execution phase into its own `B<j>` block (binding `"M<a>.1"` or `"M<a>-M<b>"` across those agent turns so zero autonomous steps, intermediate proposals, or findings are skipped).
 
 3. **Subject + Predicate + Object Sentence Trunk (`text`, 14-160 chars, Same Primary Language, Proper Names Kept, Zero Measurements)**:
-   - Write `text` in the same primary natural language as the user's messages as a clean Subject + Predicate + Object sentence trunk (`主语 + 谓语 + 宾语`, specific enough to identify WHICH matter/module/entity is discussed).
+   - Write `text` in the same primary natural language as the user's messages as a clean Subject + Predicate + Object sentence trunk (`主语 + 谓语 + 宾语`, specific enough to identify WHICH matter/module/entity is discussed).{incidental_rule}
    - Preserve proper entity/person/product/module/table/model/version names (`PostgreSQL`, `TrueSpan v4`, `Python 3.12`, `Stage-1`, `bge-small-zh-v1.5`, `gateway_router.py`), while STRICTLY EXCLUDING concrete numeric measurements (`ms`, `KB`, `QPS`, `%`, `$`), bare decimal scores, git commit hex SHAs, source line numbers (`L746`), calendar dates/timestamps, clock times, formulas, step lists, and fenced code blocks from `text` (all concrete numbers, SHAs, dates, and code stay losslessly inside the bound `spans`).
    - Set `"occurred_at_hint": "YYYY-MM-DD"` only when a turn explicitly states a past real-world event date earlier than `REFERENCE_KNOWN_AT` (`null` otherwise).
 
@@ -1380,7 +1402,7 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["B<y>"]` or `["N<x>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent in dialogue, overlap in time, or belong to the same broad project or course (project-level grouping belongs to Tree; independent matters and standalone remarks MUST keep `"after": []`).
    - `updates`: earlier `B<y>` or `N<x>` whose mutable state, parameter, todo, diagnosis, or rule is superseded, corrected, or rolled back.
    - `retracts`: earlier `B<y>` or `N<x>` factually withdrawn or corrected as mistaken (keeps history active rather than sealing it like `forgets`).
-   - `happened` / `settles`: optional memory-side terminator fields (`"happened": "past" | "open" | "unknown"`; `"settles": ["B<y>"]` or `["N<x>"]` resolves an earlier `[open]` intent/plan).
+   - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"` where `"open"` marks an unsettled intent/plan and `"past"` marks a settled event/decision; `"settles": ["B<y>"]` or `["N<x>"]` resolves an earlier `[open]` intent/plan).
    - `contradicts`: earlier `B<y>` or `N<x>` that factually conflicts with new evidence while both claims remain unresolved.
    - `forgets`: earlier `B<y>` or `N<x>` explicitly ordered forgotten, deleted, or retracted from memory (list the target `B<y>`/`N<x>` ID in `"forgets"`; use `["SELF"]` only for same-turn mention-and-retraction or unseen earlier shards; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts).
    - `standing`: {standing_rule}
@@ -1395,9 +1417,12 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
       "spans": ["M1", "M2.2"],
       "text": "...",
       "standing": false,
+      "happened": "past",
       "facets": ["量化数据管线"],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1407,9 +1432,12 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
       "spans": ["M3", "M4.1"],
       "text": "...",
       "standing": false,
+      "happened": "open",
       "facets": [],
       "after": [],
       "updates": ["B1"],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
@@ -1419,9 +1447,12 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
       "spans": ["M5.1"],
       "text": "...",
       "standing": true,
+      "happened": "past",
       "facets": [],
       "after": [],
       "updates": [],
+      "settles": [],
+      "retracts": [],
       "forgets": [],
       "contradicts": [],
       "occurred_at_hint": null
