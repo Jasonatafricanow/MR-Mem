@@ -22,6 +22,7 @@ from .engine import (
     hybrid_norm_score,
     tokenize_mixed,
 )
+from .retrieval import _ELASTIC_STOPWORDS
 from .segmenter import Span, presegment_messages
 
 
@@ -305,7 +306,10 @@ class DynamicSessionRuntime:
         anaphora_context: Sequence[str] = (),
     ) -> tuple[list[str], set[str]]:
         """
-        v4.1 Bidirectional Whitened Null Z-Score Historical Wakeup (zero rigid top_k=8 truncation when `wakeup_top_k=None`).
+        Human-primary Bidirectional Whitened Null Z-Score Historical Wakeup + Rare-Entity Lexical Slots.
+        All substantive user spans in the window participate (zero `[:6]` truncation), using
+        human-primary `bound_user_sidxs_per_sb`, plus up to 4 reserved rare-entity lexical slots
+        (`older_closed` cross-session wakeup).
         """
         elig_mask = np.array(
             [
@@ -321,14 +325,18 @@ class DynamicSessionRuntime:
             return [], set()
 
         ro = self.readout()
-        user_queries = [
-            sp.full_text
-            for sp in window_spans
-            if sp.role == "user" and len(sp.full_text.strip()) > 6
-        ]
+        user_queries = list(
+            dict.fromkeys(
+                sp.full_text.strip()
+                for sp in window_spans
+                if sp.role == "user" and len(sp.full_text.strip()) > 6
+            )
+        )
         if not user_queries:
-            user_queries = [sp.full_text for sp in window_spans[:3] if sp.full_text.strip()]
-        probe_texts = list(user_queries[:6])
+            user_queries = list(
+                dict.fromkeys(sp.full_text.strip() for sp in window_spans[:3] if sp.full_text.strip())
+            )
+        probe_texts = list(user_queries)
         if anaphora_context and all(len(q) < 36 for q in probe_texts):
             probe_texts.append(" ".join(probe_texts + list(anaphora_context)[:2]))
         elif len(probe_texts) > 1:
@@ -337,6 +345,11 @@ class DynamicSessionRuntime:
             return [], set()
 
         q_vecs = self.encode_fn(probe_texts)
+        prim_sp_mask = (
+            ro.admitted_span_mask
+            if float(np.sum(ro.admitted_span_mask > 0)) > 0
+            else ro.unsealed_span_mask
+        )
         use_whitened_z = len(self.store.blocks) >= 24 and int(np.sum(ro.active_sb_mask)) >= 20
 
         if use_whitened_z:
@@ -351,7 +364,7 @@ class DynamicSessionRuntime:
                 z_sp = compute_whitened_null_z(
                     (ro.v_spans_iso @ q_iso).astype(np.float32),
                     ro.sat_bm_spans.raw_score(q_txt),
-                    ro.unsealed_span_mask,
+                    prim_sp_mask,
                 )
                 z_dir = compute_whitened_null_z(
                     (ro.v_sbs_iso @ q_iso).astype(np.float32),
@@ -361,10 +374,10 @@ class DynamicSessionRuntime:
                 z_bnd = np.array(
                     [
                         max(
-                            (float(z_sp[si]) for si in sidxs if ro.unsealed_span_mask[si] > 0),
+                            (float(z_sp[si]) for si in sidxs if prim_sp_mask[si] > 0),
                             default=float(z_dir[bi]),
                         )
-                        for bi, sidxs in enumerate(ro.bound_sidxs_per_sb)
+                        for bi, sidxs in enumerate(ro.bound_user_sidxs_per_sb)
                     ],
                     dtype=np.float32,
                 )
@@ -401,13 +414,16 @@ class DynamicSessionRuntime:
             for q_txt, q_vec in zip(probe_texts, q_vecs, strict=True):
                 s_rel = (
                     hybrid_norm_score(ro.v_spans @ q_vec, ro.bm_spans.score(q_txt))
-                    * ro.unsealed_span_mask
+                    * prim_sp_mask
                 )
                 sb_rel = hybrid_norm_score(ro.v_sbs @ q_vec, ro.bm_sbs.score(q_txt))
                 sb_up = np.array(
                     [
-                        max((float(s_rel[si]) for si in sidxs), default=0.0)
-                        for sidxs in ro.bound_sidxs_per_sb
+                        max(
+                            (float(s_rel[si]) for si in sidxs if prim_sp_mask[si] > 0),
+                            default=0.0,
+                        )
+                        for sidxs in ro.bound_user_sidxs_per_sb
                     ],
                     dtype=np.float32,
                 )
@@ -418,6 +434,56 @@ class DynamicSessionRuntime:
                 for i in np.argsort(-best_scores)
                 if elig_mask[int(i)] > 0 and float(best_scores[int(i)]) > 0.15
             ]
+
+        # Reserve up to 4 rare-entity lexical slots (0fd31e9 `_link_steps` older_closed fallback)
+        # so cross-session historical facts sharing rare entities wake up even under semantic drift.
+        lex_slots = 4 if self.wakeup_top_k is None else min(4, max(1, self.wakeup_top_k // 3))
+        if self.wakeup_top_k is not None:
+            sem_cap = max(0, self.wakeup_top_k - lex_slots)
+            ranked = ranked[:sem_cap]
+
+        q_lex_toks = {
+            t
+            for q_txt in user_queries
+            for t in tokenize_mixed(q_txt)
+            if len(t) >= 2 and not t.startswith("~") and t not in _ELASTIC_STOPWORDS
+        }
+        if q_lex_toks and lex_slots > 0:
+            elig_bis = [int(i) for i in np.flatnonzero(elig_mask > 0)]
+            cand_toks_w: dict[int, set[str]] = {}
+            df_w: dict[str, int] = {}
+            for bi in elig_bis:
+                toks = {
+                    t
+                    for t in tokenize_mixed(ro.sb_index_texts[bi])
+                    if len(t) >= 2 and not t.startswith("~") and t not in _ELASTIC_STOPWORDS
+                }
+                for si in ro.bound_user_sidxs_per_sb[bi]:
+                    if prim_sp_mask[si] > 0:
+                        toks.update(
+                            t
+                            for t in tokenize_mixed(ro.span_texts[si])
+                            if len(t) >= 2
+                            and not t.startswith("~")
+                            and t not in _ELASTIC_STOPWORDS
+                        )
+                cand_toks_w[bi] = toks
+                for tok in toks:
+                    df_w[tok] = df_w.get(tok, 0) + 1
+            ranked_set = set(ranked)
+            lex_scored: list[tuple[float, int, int]] = []
+            max_rare_df = max(2, int(0.08 * len(elig_bis))) if len(elig_bis) >= 25 else len(elig_bis)
+            for bi in elig_bis:
+                if bi in ranked_set:
+                    continue
+                shared = q_lex_toks & cand_toks_w[bi]
+                rare_shared = {tok for tok in shared if 0 < df_w.get(tok, 0) <= max_rare_df}
+                if rare_shared:
+                    idf_sum = sum(1.0 / df_w[tok] for tok in rare_shared)
+                    lex_scored.append((-idf_sum, -len(rare_shared), bi))
+            lex_scored.sort()
+            for _, _, bi in lex_scored[:lex_slots]:
+                ranked.append(bi)
 
         if self.wakeup_top_k is not None:
             ranked = ranked[: self.wakeup_top_k]

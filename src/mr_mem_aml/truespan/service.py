@@ -51,7 +51,6 @@ from mr_mem_aml.truespan.decision_filter import (
 )
 from mr_mem_aml.truespan.purge import purge_truespan_store
 from mr_mem_aml.truespan.readout import (
-    _TEMPORAL_EVOLUTION_QUERY_RE,
     D3ReadoutRequest,
     execute_d3_readout,
     parse_iso_epoch,
@@ -2266,7 +2265,6 @@ class TrueSpanV41Service:
                 query = query.rstrip() + "\nOptions:\n" + "\n".join(f"- {o}" for o in clean_opts)
 
         core_q_for_routing, _ = dewrap_query(query.strip())
-        is_temporal_evolution = bool(core_q_for_routing and _TEMPORAL_EVOLUTION_QUERY_RE.search(core_q_for_routing))
 
         raw_scope = payload.get("scope")
         if raw_scope is not None and not isinstance(raw_scope, str):
@@ -2302,8 +2300,6 @@ class TrueSpanV41Service:
         for opt_k in ("z_sig", "z_span_or", "z_dir_or", "dag_hop2_z", "stage_d_z", "raw_fallback_z", "sup_deref_z"):
             if payload.get(opt_k) is not None:
                 preset_cfg[opt_k] = float(payload[opt_k])
-        if is_temporal_evolution and payload.get("sup_deref_z") is None:
-            preset_cfg["sup_deref_z"] = min(float(preset_cfg["sup_deref_z"]), 0.65)
 
         as_of_raw, occurred_before_raw = payload.get("as_of"), payload.get("occurred_before")
         cutoff_raw = occurred_before_raw if occurred_before_raw is not None else as_of_raw
@@ -2394,7 +2390,7 @@ class TrueSpanV41Service:
                 macro_overview = self._build_macro_overview_locked(
                     eff_sb_mask=bundle.eff_sb_mask, full_sb_vis=bundle.eff_full_sb_vis,
                     as_of_raw=str(cutoff_raw) if cutoff_raw is not None else None,
-                    max_chars=overview_max_chars, include_evolved_history=is_temporal_evolution,
+                    max_chars=overview_max_chars, include_evolved_history=False,
                 )
                 if macro_overview is not None and retrieval_mode == "standard":
                     retrieval_mode = "macro_overview"

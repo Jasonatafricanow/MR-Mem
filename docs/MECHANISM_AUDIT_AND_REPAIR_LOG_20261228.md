@@ -307,3 +307,17 @@
     - `BEAM:information_extraction`：**`52.78 → 75.00 (+22.22)`**（免重编捞回 `+186` 未绑助手片与 `30` 个代码块）；`BEAM:summarization` `10.42 → 24.31 (+13.89)`；`BEAM:preference_following` `75.00 → 83.33 (+8.33)`；`PM2:neutral_preferences` `50.00 → 57.14 (+7.14)`；`pm232k:689` `46.88 → 50.00 (+3.12)`；`ask_to_forget` 稳居 **`71.43`**（`0` 封存泄漏、`0` `[REDACTED]`）；
     - 角色占比与防膨胀实证：BEAM 均字数 **`11,320 → 7,534 (-33.4%)`**（助手片 `-57.0%`，用户字数占比 `50.3% → 66.4%`）；PM2 均字数 **`4,712 → 3,759 (-20.2%)`**（助手字数 `-39.2%`）；在 `95.6%` 高绑定重编库（此前 `R1` 暴涨至 `35,832c` 均 / `131k` 峰）上稳定收敛于 **`7,912c` 均 / `20,460c` 峰（`-77.9%` 膨胀消除）**，证明高绑定场景彻底免疫倾倒；
     - 暴露待 `P1` 拆除的耦合瓶颈：因移除助手对 `primary_sp_mask` 抬分，尚未拆除的 `M4` 15 道硬 `Null-Z` 拒答/跨会话封杀阀令 `event_ordering` 1 题翻空（`9,639c → 0c`）及 2 题欠召回，整体 `122Q` 暂为 `46.85`（`BEAM 40.26 / PM2 53.23`），下一步直接推进 `P1` 拆除此阈值汤与跨会话封杀。
+
+### [2026-12-28 21:02 CST] `P1`（弹性多锚点 + 解除跨会话硬封杀的有向防倒灌闭合 + 拆 15 阈值汤）验收与本地锁底
+- **改动范围**：`retrieval.py`、`readout.py`（`-87` LOC）、`runtime_modes.py`、`service.py`（`src/` 净增仅 **`+8` LOC**）+ `tests/test_p1_elastic_anchors_and_cross_session.py`；**0 新增正则（净删 `_TEMPORAL_EVOLUTION_QUERY_RE`，切断 `_RETROSPECTIVE_HORIZON_QUERY_RE` 对 D3 的阈值扭曲）、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`）、`SECURITY.md` 0 违规**。
+- **原生机制**：
+  1. **D2 弹性多锚点与单一信号底线（`retrieval.py`）**：彻底拆除 15+ 道耦合绝对魔法 Z 阈值（`sem_sb_z_thr`、`sem_sp_z_thr`、`max_b>=6.8 & z>=1.90`、`global_single_spike`、`obs_tail`、`z>=2.85`、`<24` 5 分支阈值迷宫、`z_span_or`/`z_dir_or`），改用 Top-16 候选池 + 单一零信号底线 + `0fd31e9` 原生三条件弹性扩锚（相对峰比 `cond_a >= 0.72`、未覆盖稀缺/数字实体 `cond_b`、强核边连通 `cond_c`）；
+  2. **D3 有向防倒灌演进图与跨会话解封（`readout.py` + `service.py`）**：删除 `mature_dag_guard` 对跨会话 `continued_by` 与 2-hop `after` 的硬 `continue` 封杀、6 道 DAG Z 阈值与 `_TEMPORAL_EVOLUTION_QUERY_RE` hack；`updates/updated_by` 与 `contradicts/contradicted_by` 100% 无条件双向闭合，`after`（`up`）与 `continued_by`（`down`）严格单向（`0` 父→兄弟子倒灌），跨会话按纯相对相关度 `>= 0.55` 放行；
+  3. **写侧跨会话历史唤醒（`runtime_modes.py`）**：取消 `user_queries[:6]` 截断，切换为人主 `admitted_span_mask` / `bound_user_sidxs_per_sb`，并补入最多 `4` 个稀缺实体 IDF 词法历史槽位。
+- **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`pytest` **711 passed, 1 skipped**、`smoke_offline.py` PASS、`LCE` 19/19、`Agent-WorkBench` 12/12、`Mind-Runtime` MR-Mem 专项 85/85。
+- **同尺 122Q 免重编实测（5 冻结库，`gemini-4-hydrogen-low`，`\$0.00`）**：
+  - **`ALL 122Q`**：`47.25 (Base) → 46.85 (P0) → 52.08 (P1)`（**`+4.83` vs Base、`+5.23` vs P0**，已反超纯 BM25+向量基线 `50.45`）；
+  - **`BEAM-100K`**：`41.07 → 40.26 → 49.22 (+8.15)`（均读出仅 **`12.5k` 字** = `v0.1` 的 `1/7.3`，用户占比 `74.34%`）：`information_extraction` **`91.67 (+38.89)`**、`summarization` **`48.47 (+38.05)`**（无正则/无 Stretch 线上入侵！）、`event_ordering` **`45.83 (+27.50)`**、`instruction_following` **`45.83 (+29.16)`**；三库全线上涨（`beam2: 54.04`, `beam3: 46.38`, `beam5: 47.25`）；
+  - **`PM2-32K`**：`53.23 → 54.84 (+1.61)`（均读出仅 **`5.5k` 字** = `v0.1` 的 `1/9.7`）：`anti_stereotypical_pref` **`54.55 (+27.28)`**、`health_and_medical` **`80.00 (+20.00)`**、`therapy_background` **`85.71 (+14.28)`**、`pm232k:689` **`56.25 (+9.37)`**；
+  - **零误拒答 & 防膨胀验证**：122Q `abstained = 0/122`（`BEAM:abstention` 稳守 `50.00`）；`95.6%` 高绑定库 `beam100k_2_r1` 均 `12.1k` / 峰 `25.7k`（vs R1 `35.8k / 131k`，峰降 `-80.4%`），`physical_sealed_span_leaks = 0`、`[REDACTED] = 0`。
+  - **暴露待 `P2`/`P4` 解决的剩余结构短板**：`contradiction_resolution = 0.00`（待 `P4` 补独立 `[CONFLICT]` 容器与 D4 对齐）、`ask_to_forget = 57.14` 及 `pm232k:689` 缺失整块 `N1` 人设与 `54/62` 题墓碑污染（待 `P2` 立即治理）。

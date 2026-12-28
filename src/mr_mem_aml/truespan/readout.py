@@ -6,6 +6,7 @@ Strict purity invariants: zero service instance references, zero locks, zero D5/
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -16,7 +17,6 @@ import numpy as np
 from .colocated_redaction import _mask_span_text, build_colocated_span_redactor
 from .contract import FORGET_DIRECTIVE_GUARD_RE, en_light_stem, tokenize_mixed
 from .retrieval import (
-    _RETROSPECTIVE_HORIZON_QUERY_RE,
     D2QueryMasks,
     D2RetrievalResult,
     D2ScoringParams,
@@ -42,16 +42,6 @@ _STANDING_FORMAT_DIRECTIVE_RE = re.compile(
     r"|(?:回复|回答|输出)[^\n，。；]{0,8}(?:不要|禁止|不用|切勿|一律|必须|永远)"
     r"|(?:不要|禁止|不用|切勿|别)(?:用|使用)(?:表格|列表|markdown|代码块|表情)"
     r"|(?:分点|要点列表|表格形式|纯中文|纯英文|双语对照|先给结论|先说结论|直接给结论|不客套|禁(?:止|用)表情|格式要求|输出规范)))",
-    re.IGNORECASE,
-)
-
-_TEMPORAL_EVOLUTION_QUERY_RE = re.compile(
-    r"(?:\b(?:chronolog\w*|in\s+(?:what|which|the|correct|proper|chronological|temporal)\s+order|"
-    r"order\s+(?:in\s+which|of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|(?:the|all|these|those|following)\s+(?:events|items|milestones|activities|occurrences|steps|actions))|"
-    r"earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
-    r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
-    r"(?:evolved|evolution|progression|trajectory|timeline|history\s+of|used\s+to|originally|previously|before\s+(?:switching|changing|moving|updating)))\b"
-    r"|(?:按时间|依时间|时间顺序|先后顺序|前后顺序|排列顺序|时间线|先发生|后发生|谁先谁后|哪个先发生|演变|演进|变化历程|变化脉络|最初|之前.*后来|盘点.*变化))",
     re.IGNORECASE,
 )
 
@@ -277,12 +267,14 @@ def expand_and_deref_d3(
     sup_deref_z: float | None = 1.8,
     raw_fallback_z: float | None = 5.3,
     dag_hop2_z: float | None = 2.1,
+    cross_session_rel_ratio: float = 0.55,
     stage_d_siblings: dict[int, set[int]] | None = None,
     stage_d_z: float | None = None,
     enable_hot_tail: bool = True,
     raw_fallback: bool | None = None,
 ) -> dict[str, Any]:
-    """Stateless D3 causal graph closure, 1:1 bound-span deref, pending hot-tail pairing & raw fallback."""
+    """Stateless D3 directed anti-backflow closure, 1:1 bound-span deref, hot-tail pairing & raw fallback."""
+    del sup_deref_z, dag_hop2_z  # Retained in signature for compatibility; closure is threshold-free.
     n_active_sbs = d2_result.active_sb_count
     n_valid_sp = d2_result.valid_span_count
     if n_active_sbs <= 0 and n_valid_sp <= 0:
@@ -326,127 +318,102 @@ def expand_and_deref_d3(
     if n_active_sbs > 0:
         id_to_bi = {b.global_id: idx for idx, b in enumerate(store.blocks)}
         base_set = set(d2_result.base_seed_bis)
-        base_sbs = sorted(base_set)
-        admitted_sbs = set(base_sbs) | set(standing_woken)
+        admitted_seeds = sorted(base_set | standing_woken)
+        admitted_seed_set = set(admitted_seeds)
 
-        core_seed_sbs = set(base_set)
-        q_seed = list(core_seed_sbs)
-        while q_seed:
-            cur_bi = q_seed.pop()
-            for ub_id in store.blocks[cur_bi].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in core_seed_sbs:
-                    core_seed_sbs.add(ubi)
-                    q_seed.append(ubi)
-        admitted_sbs.update(core_seed_sbs)
+        if len(d2_result.rel_sb) == len(store.blocks):
+            rel_sb = d2_result.rel_sb
+        else:
+            bg_sb = d2_result.bg_med_sb_cos
+            bg_sp = d2_result.bg_med_sp_cos_all
+            rel_sb = np.zeros(len(store.blocks), dtype=np.float32)
+            for bi in range(len(store.blocks)):
+                if eff_sb_mask[bi] <= 0:
+                    continue
+                sp_vis = [si for si in index.bound_user_sidxs_per_sb[bi] if eff_sp_mask[si] > 0]
+                rel_sb[bi] = max(
+                    [
+                        0.0,
+                        float(raw_cos_sb[bi]) - bg_sb,
+                        *(float(raw_cos_sp[si]) - bg_sp for si in sp_vis),
+                    ]
+                )
 
-        mature_dag_guard = n_active_sbs >= 24
-        is_retro_horizon = bool(_RETROSPECTIVE_HORIZON_QUERY_RE.search(d2_result.core_query))
-        bg_med_sb_cos = d2_result.bg_med_sb_cos
-        bg_med_sp_cos_all = d2_result.bg_med_sp_cos_all
-        eff_z_sig = d2_result.eff_z_sig
+        max_admitted_rel = max((float(rel_sb[bi]) for bi in admitted_seeds), default=0.0)
+        has_dense_rel = max_admitted_rel > 0.0
 
-        def _has_neighbor_query_affinity(rbi_chk: int) -> bool:
-            if not mature_dag_guard:
-                return True
-            if float(b_sb[rbi_chk]) > 1e-6 or float(raw_cos_sb[rbi_chk]) >= bg_med_sb_cos + 0.06:
+        def _has_lexical_affinity(bi_chk: int) -> bool:
+            if float(b_sb[bi_chk]) > 1e-6:
                 return True
             return any(
-                eff_sp_mask[si_n] > 0
-                and (
-                    float(b_sp[si_n]) > 1e-6
-                    or float(raw_cos_sp[si_n]) >= bg_med_sp_cos_all + 0.06
-                )
-                for si_n in index.bound_user_sidxs_per_sb[rbi_chk]
+                eff_sp_mask[si_n] > 0 and float(b_sp[si_n]) > 1e-6
+                for si_n in index.bound_user_sidxs_per_sb[bi_chk]
             )
 
-        upd_hop_z = min(1.6, float(sup_deref_z)) if sup_deref_z is not None else 1.6
-        hop1_updates_added: set[int] = set()
-        hop1_after_same_sess: set[int] = set()
-        hop1_legacy_small: set[int] = set()
-        updates_chain_bis: set[int] = set()
-        cross_after_z_thr = max(2.75, eff_z_sig - 1.05)
-        same_after_z_thr = 1.80 if mature_dag_guard else 1.60
-        same_cont_z_thr = (
-            max(2.90, eff_z_sig - 0.85)
-            if (mature_dag_guard and is_retro_horizon)
-            else (2.25 if mature_dag_guard else 1.60)
-        )
-
-        for bi in list(core_seed_sbs):
-            blk_b = store.blocks[bi]
-            for ref_id in blk_b.updates:
-                rbi = id_to_bi.get(ref_id)
-                if rbi is not None and eff_sb_mask[rbi] > 0 and float(z_scores[rbi]) >= upd_hop_z:
-                    if rbi not in admitted_sbs:
-                        hop1_updates_added.add(rbi)
-                    admitted_sbs.add(rbi)
-                    updates_chain_bis.add(rbi)
-            for ref_id in blk_b.after:
-                rbi = id_to_bi.get(ref_id)
-                if rbi is None or eff_sb_mask[rbi] <= 0 or not _has_neighbor_query_affinity(rbi):
-                    continue
-                same_sess = store.blocks[rbi].session_id == blk_b.session_id
-                req_z = same_after_z_thr if same_sess else cross_after_z_thr
-                if float(z_scores[rbi]) >= req_z:
-                    if rbi not in admitted_sbs:
-                        if same_sess:
-                            hop1_after_same_sess.add(rbi)
-                        if not mature_dag_guard:
-                            hop1_legacy_small.add(rbi)
-                    admitted_sbs.add(rbi)
-            for ref_id in blk_b.continued_by:
-                rbi = id_to_bi.get(ref_id)
-                if rbi is None or eff_sb_mask[rbi] <= 0:
-                    continue
-                same_sess = store.blocks[rbi].session_id == blk_b.session_id
-                if mature_dag_guard and not same_sess:
-                    continue
-                if float(z_scores[rbi]) >= same_cont_z_thr and _has_neighbor_query_affinity(rbi):
-                    if rbi not in admitted_sbs and not mature_dag_guard:
-                        hop1_legacy_small.add(rbi)
-                    admitted_sbs.add(rbi)
-
-        if dag_hop2_z is not None:
-            for bi in list(hop1_updates_added):
-                blk_h1 = store.blocks[bi]
-                for ref_id in blk_h1.updates:
-                    rbi = id_to_bi.get(ref_id)
-                    if (
-                        rbi is not None
-                        and eff_sb_mask[rbi] > 0
-                        and float(z_scores[rbi]) >= dag_hop2_z
-                    ):
-                        admitted_sbs.add(rbi)
-                        if bi in updates_chain_bis:
-                            updates_chain_bis.add(rbi)
-            eff_hop2_after_z = (
-                max(float(dag_hop2_z), 2.30) if mature_dag_guard else float(dag_hop2_z)
-            )
-            for bi in list(hop1_after_same_sess if mature_dag_guard else hop1_legacy_small):
-                blk_h1 = store.blocks[bi]
-                cand_refs = (
-                    blk_h1.after if mature_dag_guard else (blk_h1.after + blk_h1.continued_by)
+        def _can_follow_after(cur: int, nxt: int) -> bool:
+            if store.blocks[nxt].session_id == store.blocks[cur].session_id:
+                return float(rel_sb[nxt]) > 0.0 or _has_lexical_affinity(nxt)
+            if has_dense_rel:
+                return (
+                    float(rel_sb[nxt]) >= cross_session_rel_ratio * max_admitted_rel
+                    and float(rel_sb[nxt]) > 0.0
                 )
-                for ref_id in cand_refs:
-                    rbi = id_to_bi.get(ref_id)
-                    if (
-                        rbi is not None
-                        and eff_sb_mask[rbi] > 0
-                        and (
-                            not mature_dag_guard
-                            or store.blocks[rbi].session_id == blk_h1.session_id
-                        )
-                        and float(z_scores[rbi]) >= eff_hop2_after_z
-                        and _has_neighbor_query_affinity(rbi)
-                    ):
-                        admitted_sbs.add(rbi)
+            return cur in admitted_seed_set and _has_lexical_affinity(nxt)
+
+        # Directed anti-backflow BFS (0fd31e9 native mechanism):
+        # - updates/updated_by & contradicts/contradicted_by: 100% unconditional bidirectional closure.
+        # - after (parents): mode in ("both", "rel", "up") -> enqueue "up" (0 parent->sibling backflow).
+        # - continued_by (children): mode in ("both", "rel", "down") -> enqueue "down" (0 child->parent bounce).
+        admitted_sbs: set[int] = set(admitted_seeds)
+        strong_closure_bis: set[int] = set(admitted_seeds)
+        conflict_pulled_bis: set[int] = set()
+        visited_modes: dict[int, set[str]] = {bi: {"both"} for bi in admitted_seeds}
+        queue: deque[tuple[int, str]] = deque((bi, "both") for bi in admitted_seeds)
+
+        def _enqueue(nxt: int, mode: str, *, is_strong: bool = False) -> None:
+            if eff_sb_mask[nxt] <= 0:
+                return
+            admitted_sbs.add(nxt)
+            if is_strong:
+                strong_closure_bis.add(nxt)
+            modes = visited_modes.setdefault(nxt, set())
+            if mode not in modes:
+                modes.add(mode)
+                queue.append((nxt, mode))
+
+        while queue:
+            cur, mode = queue.popleft()
+            blk_cur = store.blocks[cur]
+            for ref_id in (*blk_cur.updates, *blk_cur.updated_by):
+                nxt = id_to_bi.get(ref_id)
+                if nxt is not None and eff_sb_mask[nxt] > 0:
+                    _enqueue(nxt, "rel", is_strong=True)
+            for peer_id in (*blk_cur.contradicts, *blk_cur.contradicted_by):
+                pbi = id_to_bi.get(peer_id)
+                if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
+                    _enqueue(pbi, "rel", is_strong=True)
+                    conflict_pulled_bis.add(pbi)
+                    conflict_pulled_bis.add(cur)
+                    pair = tuple(
+                        sorted((blk_cur.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
+                    )
+                    conflict_pairs_set.add((pair[0], pair[1]))
+            if mode in ("both", "rel", "up"):
+                for ref_id in blk_cur.after:
+                    nxt = id_to_bi.get(ref_id)
+                    if nxt is not None and eff_sb_mask[nxt] > 0 and _can_follow_after(cur, nxt):
+                        _enqueue(nxt, "up")
+            if mode in ("both", "rel", "down"):
+                for ref_id in blk_cur.continued_by:
+                    nxt = id_to_bi.get(ref_id)
+                    if nxt is not None and eff_sb_mask[nxt] > 0 and _can_follow_after(cur, nxt):
+                        _enqueue(nxt, "down")
 
         eff_stage_d_z = (
             2.3 if (stage_d_siblings is not None and stage_d_z is None) else stage_d_z
         )
         if stage_d_siblings is not None and eff_stage_d_z is not None:
-            for bi in list(core_seed_sbs):
+            for bi in list(strong_closure_bis):
                 for sbi in stage_d_siblings.get(bi, ()):
                     if (
                         eff_sb_mask[sbi] > 0
@@ -454,41 +421,6 @@ def expand_and_deref_d3(
                         and float(z_scores[sbi]) >= eff_stage_d_z
                     ):
                         admitted_sbs.add(sbi)
-
-        conflict_pulled_bis: set[int] = set()
-        for bi in list(admitted_sbs):
-            blk_c = store.blocks[bi]
-            for peer_id in blk_c.contradicts + blk_c.contradicted_by:
-                pbi = id_to_bi.get(peer_id)
-                if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
-                    admitted_sbs.add(pbi)
-                    conflict_pulled_bis.add(pbi)
-                    conflict_pulled_bis.add(bi)
-                    pair = tuple(
-                        sorted(
-                            (blk_c.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0)
-                        )
-                    )
-                    conflict_pairs_set.add((pair[0], pair[1]))
-
-        conflict_resolved_bis = set(conflict_pulled_bis)
-        q_cf = list(conflict_pulled_bis)
-        while q_cf:
-            cur_cf = q_cf.pop()
-            for ub_id in store.blocks[cur_cf].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in conflict_resolved_bis:
-                    conflict_resolved_bis.add(ubi)
-                    q_cf.append(ubi)
-
-        queue_f = list(admitted_sbs)
-        while queue_f:
-            cur_bi = queue_f.pop()
-            for ub_id in store.blocks[cur_bi].updated_by:
-                ubi = id_to_bi.get(ub_id)
-                if ubi is not None and eff_sb_mask[ubi] > 0 and ubi not in admitted_sbs:
-                    admitted_sbs.add(ubi)
-                    queue_f.append(ubi)
 
         ordered_sbs = sorted(admitted_sbs)
         admitted_set_final = set(ordered_sbs)
@@ -502,35 +434,16 @@ def expand_and_deref_d3(
             if peers:
                 conflict_notes[bi] = peers
 
-        deref_eligible_sbs = (
-            core_seed_sbs | standing_woken | conflict_resolved_bis | updates_chain_bis
-        )
+        # raw_of_sb="hits": strong closure (hit anchors, standing, updates/updated_by chain,
+        # conflict peers) gets 1:1 user-primary deref; walked after/continued_by neighbors
+        # remain context_only=True (1-line SB.text only, zero neighbor raw span dump).
         for bi in ordered_sbs:
-            if bi not in deref_eligible_sbs:
+            if bi not in strong_closure_bis:
                 continue
-            blk = store.blocks[bi]
-            has_active_updater = any(
-                (uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0) for uid in blk.updated_by
-            )
-            sup_ok = (
-                (bi in base_set)
-                or (bi in conflict_pulled_bis)
-                or (
-                    bi in updates_chain_bis
-                    and sup_deref_z is not None
-                    and float(z_scores[bi]) >= sup_deref_z
-                )
-                or (
-                    bi in core_seed_sbs
-                    and sup_deref_z is not None
-                    and float(z_scores[bi]) >= sup_deref_z
-                )
-            )
-            if (not has_active_updater) or sup_ok:
-                raw_deref_sbs.add(bi)
-                for si in index.bound_user_sidxs_per_sb[bi]:
-                    if eff_sp_mask[si] > 0:
-                        deref_spans.add(si)
+            raw_deref_sbs.add(bi)
+            for si in index.bound_user_sidxs_per_sb[bi]:
+                if eff_sp_mask[si] > 0:
+                    deref_spans.add(si)
 
     attached_asst_by_sb: dict[int, list[int]] = {}
     if raw_deref_sbs and n_valid_sp > 0:
@@ -1433,7 +1346,7 @@ def execute_d3_readout(
 
 __all__ = [
     "D3ReadoutBundle", "D3ReadoutRequest", "D3VisibilityMasks",
-    "_STANDING_FORMAT_DIRECTIVE_RE", "_TEMPORAL_EVOLUTION_QUERY_RE",
+    "_STANDING_FORMAT_DIRECTIVE_RE",
     "_is_substantive_standing_query", "_tombstone_content_keys",
     "build_forget_safe_span_accessor", "build_readout_visibility_masks",
     "collect_forget_tombstones", "collect_standing_blocks",
