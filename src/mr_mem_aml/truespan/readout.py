@@ -274,6 +274,7 @@ def expand_and_deref_d3(
     stage_d_z: float | None = None,
     enable_hot_tail: bool = True,
     raw_fallback: bool | None = None,
+    skeleton_max_chars: int = 5000,
 ) -> dict[str, Any]:
     """Stateless D3 directed anti-backflow closure, 1:1 bound-span deref, hot-tail pairing & raw fallback."""
     del sup_deref_z, dag_hop2_z  # Retained in signature for compatibility; closure is threshold-free.
@@ -297,6 +298,9 @@ def expand_and_deref_d3(
             "active_sb_count": 0,
             "query_vecs": {},
             "pre_seal_data": dict(d2_result.pre_seal_data),
+            "broad_multi_session": False,
+            "active_session_count": 0,
+            "relevant_session_count": 0,
         }
 
     eff_sb_mask = d2_result.eff_sb_mask
@@ -425,6 +429,65 @@ def expand_and_deref_d3(
                     ):
                         admitted_sbs.add(sbi)
 
+        # Distribution-driven broad-session chronological skeleton (ZERO regex, ZERO Stretch):
+        # When active-SB scores are mathematically broad and flat across >=3 sessions, append
+        # 1-line `context_only=True` (`raw_deref=False`, zero raw-span dump) stems round-robin
+        # across relevant sessions (uncovered sessions first) so D4 `[HISTORY]` renders the full
+        # chronological timeline skeleton without raw-span bloat.
+        if (
+            d2_result.broad_multi_session
+            and admitted_seeds
+            and not d2_result.fallback_argmax_used
+            and skeleton_max_chars > 0
+        ):
+            admitted_sessions = {store.blocks[bi].session_id for bi in admitted_sbs}
+            sess_queues: dict[str, list[int]] = {}
+            for bi in range(len(store.blocks)):
+                if bi in admitted_sbs or eff_sb_mask[bi] <= 0 or full_sb_vis[bi] <= 0:
+                    continue
+                blk_s = store.blocks[bi]
+                if blk_s.lifecycle != "active" or blk_s.forgets:
+                    continue
+                if float(rel_sb[bi]) <= 0.0:
+                    continue
+                if FORGET_DIRECTIVE_GUARD_RE.search(blk_s.text or ""):
+                    continue
+                if any(
+                    uid in id_to_bi and eff_sb_mask[id_to_bi[uid]] > 0
+                    for uid in blk_s.updated_by
+                ):
+                    continue
+                sess_queues.setdefault(blk_s.session_id, []).append(bi)
+            for s_bis in sess_queues.values():
+                s_bis.sort(key=lambda b_i: (-float(rel_sb[b_i]), -float(z_scores[b_i]), b_i))
+            sess_order = sorted(
+                sess_queues,
+                key=lambda s_id: (
+                    0 if s_id not in admitted_sessions else 1,
+                    -max(float(rel_sb[b_i]) for b_i in sess_queues[s_id]),
+                    s_id,
+                ),
+            )
+            if sess_order:
+                used_skel = 0
+                ptrs = {s_id: 0 for s_id in sess_order}
+                progressed = True
+                while progressed and used_skel < skeleton_max_chars:
+                    progressed = False
+                    for s_id in sess_order:
+                        q_bis = sess_queues[s_id]
+                        idx_q = ptrs[s_id]
+                        while idx_q < len(q_bis):
+                            cand_bi = q_bis[idx_q]
+                            idx_q += 1
+                            est_c = len((store.blocks[cand_bi].text or "").strip()) + 30
+                            if used_skel + est_c <= skeleton_max_chars:
+                                used_skel += est_c
+                                admitted_sbs.add(cand_bi)
+                                progressed = True
+                                break
+                        ptrs[s_id] = idx_q
+
         ordered_sbs = sorted(admitted_sbs)
         admitted_set_final = set(ordered_sbs)
         for bi in ordered_sbs:
@@ -548,6 +611,9 @@ def expand_and_deref_d3(
         "active_sb_count": n_active_sbs,
         "query_vecs": dict(d2_result.query_vecs),
         "pre_seal_data": dict(d2_result.pre_seal_data),
+        "broad_multi_session": bool(d2_result.broad_multi_session),
+        "active_session_count": int(d2_result.active_session_count),
+        "relevant_session_count": int(d2_result.relevant_session_count),
     }
 
 
@@ -597,6 +663,9 @@ class D3ReadoutBundle:
     time_window_meta: dict[str, Any] | None = None
     eff_sb_mask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     eff_full_sb_vis: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    broad_multi_session: bool = False
+    active_session_count: int = 0
+    relevant_session_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -1474,6 +1543,9 @@ def execute_d3_readout(
         standing_woken_set: set[int] = set()
         attached_asst_by_sb: dict[int, list[int]] = {}
         fallback_argmax_used = False
+        broad_multi_session = False
+        active_session_count = 0
+        relevant_session_count = 0
     else:
         cfg = request.preset_cfg
         if precomputed_d2 is not None:
@@ -1522,6 +1594,9 @@ def execute_d3_readout(
         hot_tail_set = set(res.get("hot_tail_span_indices", ()))
         standing_woken_set = set(res.get("standing_woken_sb_indices", ()))
         fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
+        broad_multi_session = bool(res.get("broad_multi_session", False))
+        active_session_count = int(res.get("active_session_count", 0))
+        relevant_session_count = int(res.get("relevant_session_count", 0))
         visible_sb_indices = list(res["visible_note_sb_indices"])
         raw_deref_sb_set = set(res.get("raw_deref_sb_indices", visible_sb_indices))
         selected_span_indices = list(res["span_indices"])
@@ -1693,6 +1768,9 @@ def execute_d3_readout(
         fallback_argmax_used=fallback_argmax_used, n_active_vis=masks.n_active_vis,
         z_scores=z_scores, time_window_meta=time_window_meta,
         eff_sb_mask=masks.eff_sb_mask, eff_full_sb_vis=masks.eff_full_sb_vis,
+        broad_multi_session=broad_multi_session,
+        active_session_count=active_session_count,
+        relevant_session_count=relevant_session_count,
     )
 
 

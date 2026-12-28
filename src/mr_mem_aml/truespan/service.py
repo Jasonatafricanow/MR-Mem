@@ -2398,16 +2398,39 @@ class TrueSpanV41Service:
             )
             retrieval_mode = bundle.retrieval_mode
             macro_overview: dict[str, Any] | None = None
-            if overview_mode in ("always", "auto") and self._get_sidecar().should_build_macro_overview(
-                overview_mode=overview_mode, has_time_window=has_time_window, core_query=core_q_for_routing,
-            ):
-                macro_overview = self._build_macro_overview_locked(
-                    eff_sb_mask=bundle.eff_sb_mask, full_sb_vis=bundle.eff_full_sb_vis,
-                    as_of_raw=str(cutoff_raw) if cutoff_raw is not None else None,
-                    max_chars=overview_max_chars, include_evolved_history=False,
+            if overview_mode in ("always", "auto"):
+                ret_sess_cnt = len(
+                    {s.get("session_id") for s in bundle.summaries if s.get("session_id")}
                 )
-                if macro_overview is not None and retrieval_mode == "standard":
-                    retrieval_mode = "macro_overview"
+                top1_z_val = (
+                    float(np.max(bundle.z_scores[bundle.eff_sb_mask > 0]))
+                    if (
+                        len(bundle.z_scores) > 0
+                        and len(bundle.eff_sb_mask) == len(bundle.z_scores)
+                        and np.any(bundle.eff_sb_mask > 0)
+                    )
+                    else 0.0
+                )
+                if self._get_sidecar().should_build_macro_overview(
+                    overview_mode=overview_mode,
+                    has_time_window=has_time_window,
+                    core_query=core_q_for_routing,
+                    broad_multi_session=bundle.broad_multi_session,
+                    active_session_count=bundle.active_session_count,
+                    retrieved_session_count=ret_sess_cnt,
+                    active_sb_count=bundle.n_active_vis,
+                    top1_z=top1_z_val,
+                    has_decision_filter=(self.decision_filter is not None),
+                ):
+                    macro_overview = self._build_macro_overview_locked(
+                        eff_sb_mask=bundle.eff_sb_mask,
+                        full_sb_vis=bundle.eff_full_sb_vis,
+                        as_of_raw=str(cutoff_raw) if cutoff_raw is not None else None,
+                        max_chars=overview_max_chars,
+                        include_evolved_history=False,
+                    )
+                    if macro_overview is not None and retrieval_mode == "standard":
+                        retrieval_mode = "macro_overview"
 
             pctx = (
                 self._build_turn_proposal_context_locked(

@@ -11,7 +11,6 @@ Physically decoupled from passive ``TrueSpanV41Service.search`` and ``add`` hot 
 from __future__ import annotations
 
 import logging
-import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -61,40 +60,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 DEFAULT_MACRO_OVERVIEW_MAX_CHARS: int = 12000
-
-MACRO_OVERVIEW_QUERY_RE = re.compile(
-    r"(?:\b(?:(?:summarize|summary\s+of|summaries\s+of|overview\s+of|recap\s+of|synthesize|synthesise)\s+"
-    r"(?:the\s+|our\s+|my\s+|all\s+|key\s+|main\s+|major\s+)?(?:entire|whole|full|complete|overall|all|everything|"
-    r"conversation|conversations|discussion|discussions|history|chat|chats|sessions|"
-    r"events|topics|projects|milestones|story|journey|points|themes|developments|progress|interactions|exchanges)|"
-    r"(?:summarize|summary|overview|recap|synthesize|synthesise)\b.{0,65}\b(?:so\s+far|over\s+time|"
-    r"across\s+(?:our|all|the)\s+(?:sessions|conversations|chats|discussions)|"
-    r"from\s+(?:our|all|previous|past)\s+(?:sessions|conversations|chats|discussions)|"
-    r"we(?:'ve|\s+have)?\s+(?:discussed|talked\s+about|covered)|"
-    r"all\s+(?:the\s+)?(?:sessions|conversations|chats|events|topics|projects|discussions))|"
-    r"(?:overall|full|complete|entire|comprehensive|global)\s+(?:summary|overview|recap|timeline)|"
-    r"(?:how\s+(?:has|have|did)\s+.{0,45}\s+(?:evolved|changed|progressed|developed|shifted)\s+(?:over\s+time|across|since|from))|"
-    r"(?:evolution|progression|trajectory|timeline|chronology|history)\s+of\b|"
-    r"(?:trace|track|walk\s+(?:me\s+)?through|review)\s+(?:the\s+|our\s+|my\s+)?(?:evolution|progression|timeline|history|changes?|journey|arc|themes?|topics?)|"
-    r"(?:all|every|major|main|key|recurring)\s+(?:themes?|topics?|subjects?|interests?|projects?|areas?|patterns?)\s+(?:we(?:'ve|\s+have)?\s+|discussed|covered|talked\s+about|across|from|in\s+(?:our|the)\s+(?:chats?|conversations?|sessions?))|"
-    r"(?:what|which)\s+(?:topics?|themes?|projects?|events?)\s+(?:have\s+we|did\s+we)\s+(?:discussed|talked\s+about|covered|worked\s+on)|"
-    r"chronolog\w*|"
-    r"in\s+(?:what|which|the|correct|proper|chronological|temporal)\s+order|"
-    r"order\s+in\s+which|order\s+of\s+(?:the\s+)?(?:events|occurrences|items|steps|actions|these|those|happenings)|"
-    r"order\s+(?:the\s+|all\s+|these\s+|those\s+|following\s+)(?:events|items|milestones|activities|occurrences|steps|actions|following)|"
-    r"(?:what|which|correct|exact|proper)\s+order|"
-    r"(?:arrange|sort|rank|put|place|list)\s+.{0,55}\s+(?:in\s+(?:chronological\s+|temporal\s+|correct\s+)?order|chronologically|by\s+(?:time|date)|from\s+(?:earliest|first|oldest)\s+to\s+(?:latest|last|newest))|"
-    r"sequence\s+of|earliest\s+to\s+latest|first\s+to\s+last|oldest\s+to\s+newest|"
-    r"which\s+(?:event\s+|one\s+)?(?:came|happened|occurred)\s+(?:first|earlier|last|before|after)|"
-    r"in\s+order\s+from|"
-    r"list\s+all\s+(?:the\s+)?(?:events|topics|projects|milestones))\b"
-    r"|(?:(?:全部|整体|全程|所有|完整|全局|跨会话|多轮|一路|从头到尾|从早到晚).{0,10}(?:总结|梳理|复盘|回顾|概览|脉络|归纳|发生|聊过|主题|演变|演进|历程|盘点|排序)"
-    r"|(?:总结|梳理|复盘|回顾|概览|列出|盘点|汇总|归纳).{0,10}(?:全部|所有|整体|全程|完整|主要|核心|今天所有|至今|目前为止|这些天|这段时间)"
-    r"|(?:演变|演进|变化)(?:过程|脉络|历程|轨迹|盘点|梳理)"
-    r"|(?:按时间|依时间|时间先后|按时间顺序|时间顺序|先后顺序|前后顺序|排列顺序|完整时间线|全部时间线|全局时间线|全程时间线|整体时间线)"
-    r"|(?:先发生|后发生|谁先谁后|哪个先发生|全局概览|全程复盘|整体梳理|脉络梳理)))",
-    re.IGNORECASE,
-)
 
 
 def _load_merged_stretches_and_links(
@@ -231,14 +196,26 @@ class TrueSpanSidecarCoordinator:
         overview_mode: str,
         has_time_window: bool,
         core_query: str,
+        broad_multi_session: bool = False,
+        active_session_count: int = 0,
+        retrieved_session_count: int = 0,
+        active_sb_count: int = 0,
+        top1_z: float = 0.0,
+        has_decision_filter: bool = False,
     ) -> bool:
+        """Pure mathematical dispersion gate for explicit opt-in D5 macro overview (0 regex)."""
         if overview_mode == "always":
             return True
+        if overview_mode != "auto" or has_time_window or not core_query:
+            return False
+        if broad_multi_session:
+            return True
+        if retrieved_session_count >= 2 and (active_sb_count < 24 or top1_z < 4.5):
+            return True
         return (
-            overview_mode == "auto"
-            and not has_time_window
-            and bool(core_query)
-            and bool(MACRO_OVERVIEW_QUERY_RE.search(core_query))
+            has_decision_filter
+            and 2 <= active_sb_count < 24
+            and active_session_count >= 2
         )
 
     def build_macro_overview_locked(

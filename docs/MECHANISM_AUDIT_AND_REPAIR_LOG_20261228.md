@@ -349,3 +349,16 @@
   - **`PM2-32K`**：`56.45 → 58.06 (+1.61, +4.83 vs Base)`（`pm232k:689 59.38`、`sensitive_info 66.67`、`anti_stereotypical_pref 63.64`、`stereotypical_pref 60.00`）；
   - **纯度与延迟**：`0/122` 编辑戳、`0` `[REDACTED]`、`0` 封存泄漏，热延迟 `27.0 / 31.4 ms`。
   - **下一步 `P3(3A)`**：彻底删除 33 行 `MACRO_OVERVIEW_QUERY_RE` 正则路由（严守 `Stretch` 睡眠期灵感/同构边界不侵入线上 RAG），评估并补齐原生轻量会话/SB 脉络骨架对全局总结与事件排序的承接。
+
+### [2026-12-28 22:48 CST] `P3(3A)`（删除 33 行 `MACRO_OVERVIEW_QUERY_RE` 正则路由 + 严守 `Stretch` 睡眠期边界 + 纯分布驱动跨会话脉络骨架）验收与本地锁底
+- **改动范围**：`sidecar_coordinator.py`、`retrieval.py`、`readout.py`、`service.py`、`context_renderer.py`（`src/` 净增 `+205` LOC）+ `tests/test_p3_regex_free_timeline_skeleton.py`；**彻底删除 33 行 `MACRO_OVERVIEW_QUERY_RE` 与无用 `import re`（0 新增意图/总结/时序正则）、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`）、被动查询加载 0 个 D5/D6/`Stretch` 侧车、`SECURITY.md` 0 违规**。
+- **原生机制（严格执行路线 3A，尊重 `9bd27e98 L125` 边界）**：
+  1. **`sidecar_coordinator.py` + `service.py`**：彻底删除 33 行 `MACRO_OVERVIEW_QUERY_RE`；显式 `overview_mode="auto"` 改为基于 D2/D3 跨会话纯分布统计量门控（`overview_mode="always"` 与 `/v1/memory/export_timeline` 保持不变；默认被动检索保持 `overview_mode="off"`，0 侧车加载）；
+  2. **`retrieval.py`**：通过 `sat_bm` 倒排集合交集（O(1)）消除 `cond_b` 的 `pool[:16]` 多事件盲区（每未覆盖稀缺词仅取最高分 1 块，池外上限 `<= 6`），补齐跨会话未覆盖会话 `cond_a` 保护（单会话库 `PM2` 增量为 `0`），并计算纯数学跨会话色散遥测 `broad_multi_session`；
+  3. **`readout.py` + `context_renderer.py`**：仅在 `broad_multi_session` 成立时按会话轮询补充未覆盖活跃 SB 的 1 行 `context_only=True` 句干（`raw_deref=False`，零原文倾倒，预算 `<= 5,000c`）原生排入 D4 `[HISTORY]`；同步修复 `_sb_chrono_tuple` 对 `context_only` SB 从 `M<msg>.<part>` 解析时间序。
+- **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`pytest` **721 passed, 1 skipped**、`smoke_offline.py` PASS、`Mind-Runtime` 132/132、`LCE` 32/32、`Agent-WorkBench` 16/16。
+- **同尺 D4 原生 122Q 免重编实测（5 冻结库，`gemini-4-hydrogen-low`，`\$0.00`）**：
+  - **`ALL 122Q`**：`47.25 (Base) → 55.20 (P4) → 55.31 (P3)`（**`+8.06` vs Base**），均读出 **`10.7k` 字**（`v0.1` 的 `1/6.7`、`0fd31e9` 的 `1/2.3`）；
+  - **`BEAM-100K`**：`52.25 → 54.12 (+1.87, +13.05 vs Base)`（均 `15.4k` 字，`beam3 48.88 → 59.04 (+10.16)`）：**`summarization 51.25 → 62.92 (+11.67)`**（无正则/无 `Stretch` 入侵即反超 `v0.1 59.23` 与 `0fd31e9 59.24`！）、**`event_ordering 37.22 → 47.78 (+10.56)`**、**`instruction_following 50.00 → 66.67 (+16.67)`**；
+  - **纯数学分布精准度**：脉络骨架触发于 **`6/6 event_ordering`、`5/6 summarization`、`3/6 multi_session_reasoning`**，而在 `knowledge_update` / `preference_following` / `temporal_reasoning` 及全量 **`0/62 PM2-32K`** 点查询上严格 **0 触发**（`59/62` PM2 题与 P4 逐字节一致，均字数仅 `+1.7%`）；`95.6%` 高绑定库 `beam100k_2_r1` 均 `14.6k` / 峰 `33.6k`（较 R1 峰降 `-74.3%`），`0` 侧车、`0` 编辑戳、`0` 封存泄漏。
+  - **收尾 `P5`**：在 `semantic_blocks` / `governance_edges` 迎回记忆侧晨昏线一等字段（`happened / settles` + `retracts` 区分，严守 §4.1 不外露读出），并清理 `contract.py` 的 `sanitize_sb_text_numbers` 与过度正则脱水收口。

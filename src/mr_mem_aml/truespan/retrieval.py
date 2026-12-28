@@ -934,6 +934,9 @@ class D2RetrievalResult:
     query_vecs: Mapping[str, np.ndarray] = field(default_factory=dict)
     mcq_meta: Mapping[str, Any] = field(default_factory=dict)
     pre_seal_data: Mapping[str, Any] = field(default_factory=dict)
+    broad_multi_session: bool = False
+    active_session_count: int = 0
+    relevant_session_count: int = 0
 
 
 def retrieve_d2_seeds(
@@ -1183,6 +1186,9 @@ def retrieve_d2_seeds(
     fallback_argmax_used = False
     global_single_spike = False
     small_store_matched = False
+    broad_multi_session = False
+    active_session_count = 0
+    relevant_session_count = 0
     bg_med_sb_cos = 0.0
     bg_med_sp_cos_all = 0.0
     eff_z_sig = cfg.z_sig
@@ -1563,12 +1569,22 @@ def retrieve_d2_seeds(
                         return True
                 return False
 
+            admitted_sessions: set[str] = {store.blocks[a].session_id for a in admitted_set}
+
             for bi in pool:
                 if bi in admitted_set:
                     continue
                 if max_admitted_rel > 0.0:
                     cond_a = (
-                        float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
+                        (
+                            float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
+                            or (
+                                use_bg_med
+                                and store.blocks[bi].session_id not in admitted_sessions
+                                and float(z_scores[bi]) >= cfg.z_sig
+                                and float(eff_rel[bi]) >= 0.55 * max_admitted_rel
+                            )
+                        )
                         and _has_signal(bi)
                     )
                 else:
@@ -1598,13 +1614,121 @@ def retrieve_d2_seeds(
                 if cond_a or cond_b or cond_c:
                     admitted.append(bi)
                     admitted_set.add(bi)
+                    admitted_sessions.add(store.blocks[bi].session_id)
                     covered_tokens.update(cand_toks[bi])
                     if float(eff_rel[bi]) > max_admitted_rel:
                         max_admitted_rel = float(eff_rel[bi])
                     if float(eff_b[bi]) > max_admitted_b:
                         max_admitted_b = float(eff_b[bi])
 
+            # Eliminate the pool[:16] blindspot for multi-event / multi-entity queries via O(1)
+            # inverted set intersection across all active visible SBs (bounded, zero regex).
+            if len(active_bis) > len(pool):
+                uncov_ext = [
+                    t
+                    for t in (q_subst - covered_tokens)
+                    if any(c.isdigit() for c in t)
+                    or (not t.isascii() and len(t) >= 2)
+                    or (t.isascii() and len(t) >= 4)
+                ]
+                if uncov_ext:
+                    active_set = set(active_bis)
+                    pool_set = set(pool)
+                    rare_df_cap = max(2, min(4, int(0.04 * n_active_sbs)))
+                    sb_posts = index.sat_bm_sbs._postings
+                    sp_posts = index.sat_bm_spans._postings
+                    sb_idf = index.sat_bm_sbs.idf
+                    sp_idf = index.sat_bm_spans.idf
+                    outside_tok_hits: dict[int, list[str]] = {}
+                    outside_cand_meta: dict[int, list[tuple[str, int]]] = {}
+                    for tok in uncov_ext:
+                        in_sb_idf = tok in sb_idf
+                        in_sp_idf = tok in sp_idf
+                        if not in_sb_idf and not in_sp_idf:
+                            continue
+                        hit_bis: set[int] = set()
+                        if in_sb_idf:
+                            for bi_h in sb_posts.get(tok, ()):
+                                if bi_h in active_set:
+                                    hit_bis.add(bi_h)
+                        if in_sp_idf:
+                            for si_h in sp_posts.get(tok, ()):
+                                if eff_sp_mask[si_h] > 0 and index.admitted_span_mask[si_h] > 0:
+                                    for bi_h in index.parent_sbs_per_span[si_h]:
+                                        if bi_h in active_set:
+                                            hit_bis.add(bi_h)
+                        if not hit_bis or len(hit_bis) > rare_df_cap or (hit_bis & admitted_set):
+                            continue
+                        best_bi = min(hit_bis, key=_sb_rank_key)
+                        if best_bi in pool_set:
+                            continue
+                        outside_cand_meta.setdefault(best_bi, []).append((tok, len(hit_bis)))
+
+                    for best_bi, tok_df_list in outside_cand_meta.items():
+                        r_v = float(eff_rel[best_bi])
+                        z_v = float(z_scores[best_bi])
+                        b_v = float(eff_b[best_bi])
+                        is_uncov_sess = store.blocks[best_bi].session_id not in admitted_sessions
+                        matched_toks: list[str] = []
+                        if len(tok_df_list) >= 2 and (r_v > 0.0 or b_v >= 2.5):
+                            matched_toks = [t for t, _ in tok_df_list]
+                        else:
+                            for tok, df_tok in tok_df_list:
+                                if any(c.isdigit() for c in tok):
+                                    ok_ext = r_v > 0.0 or z_v >= 0.8 or (is_uncov_sess and b_v >= 2.0)
+                                elif df_tok == 1 and is_uncov_sess and b_v >= 2.5:
+                                    ok_ext = True
+                                else:
+                                    ok_ext = (
+                                        r_v >= max(0.06, 0.35 * max_admitted_rel)
+                                        and z_v >= 1.2
+                                    )
+                                if ok_ext:
+                                    matched_toks.append(tok)
+                        if matched_toks:
+                            outside_tok_hits[best_bi] = matched_toks
+
+                    if outside_tok_hits:
+                        ranked_ext = sorted(
+                            outside_tok_hits,
+                            key=lambda bi_e: (-len(outside_tok_hits[bi_e]), _sb_rank_key(bi_e)),
+                        )[:6]
+                        for bi_e in ranked_ext:
+                            if bi_e not in admitted_set:
+                                admitted.append(bi_e)
+                                admitted_set.add(bi_e)
+                                admitted_sessions.add(store.blocks[bi_e].session_id)
+                                covered_tokens.update(_sb_toks(bi_e))
+
             base_set = admitted_set
+
+        # Pure mathematical cross-session score dispersion (0 regex): detects broad multi-session
+        # flat relevance distributions (vs sharp single-topic point queries).
+        sess_peak_rel: dict[str, float] = {}
+        for bi in active_bis:
+            if full_sb_vis[bi] <= 0:
+                continue
+            sid_b = store.blocks[bi].session_id
+            r_b = float(eff_rel[bi])
+            if sid_b not in sess_peak_rel or r_b > sess_peak_rel[sid_b]:
+                sess_peak_rel[sid_b] = r_b
+        active_session_count = len(sess_peak_rel)
+        if base_set and active_session_count >= 2:
+            rels_sorted = sorted((float(eff_rel[bi]) for bi in active_bis), reverse=True)
+            top1_r = rels_sorted[0] if rels_sorted else 0.0
+            top1_z = max((float(z_scores[bi]) for bi in active_bis), default=0.0)
+            if top1_r > 1e-6:
+                relevant_session_count = sum(
+                    1 for r_s in sess_peak_rel.values() if r_s >= 0.55 * top1_r
+                )
+                q80_idx = min(len(rels_sorted) - 1, max(0, int(0.20 * len(rels_sorted)) - 1))
+                r_q80_ratio = rels_sorted[q80_idx] / top1_r
+                broad_multi_session = bool(
+                    n_active_sbs >= 6
+                    and relevant_session_count >= 3
+                    and top1_z < 3.90
+                    and r_q80_ratio >= 0.45
+                )
 
         standing_woken = set(opt_standing_hits)
         if elig_standing_bis and _is_substantive_standing_query(core_q):
@@ -1761,4 +1885,7 @@ def retrieve_d2_seeds(
         small_store_matched=small_store_matched, query_vecs=query_vecs,
         mcq_meta={"option_count": len(opt_clean), "opt_standing_hits": tuple(sorted(opt_standing_hits))},
         pre_seal_data=pre_seal_payload,
+        broad_multi_session=broad_multi_session,
+        active_session_count=active_session_count,
+        relevant_session_count=relevant_session_count,
     )

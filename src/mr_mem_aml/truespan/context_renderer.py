@@ -475,10 +475,10 @@ def _sb_chrono_tuple(
     min_msg, min_part = 10**9, 10**9
     for sid in sb.get("spans") or ():
         sp = spans_by_id.get(sid)
+        m_i, p_i = _span_pos(sp) if sp is not None else _span_pos({"span_id": sid})
+        if (m_i, p_i) < (min_msg, min_part):
+            min_msg, min_part = m_i, p_i
         if sp is not None:
-            m_i, p_i = _span_pos(sp)
-            if (m_i, p_i) < (min_msg, min_part):
-                min_msg, min_part = m_i, p_i
             sp_ep = _parse_ts_epoch(sp.get("timestamp"))
             if sp_ep is not None and (min_ep is None or sp_ep < min_ep):
                 min_ep = sp_ep
