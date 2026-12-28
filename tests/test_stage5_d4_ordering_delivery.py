@@ -6,7 +6,7 @@ and the user's core readout design intent:
   `1,800c / [:12] / cap=3` magic hard caps in core MR-Mem or benchmark profiles);
 - Clean two-axis message time (`[timestamp]` / `[t_start..t_end]`, zero fabricated timestamps,
   zero 3rd `event_time` header axis);
-- Strict section ordering: `[FORGET] -> [STANDING] -> [HISTORY] -> [CONFLICT] -> [HOT_TAIL]`;
+- Strict section ordering: `[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]`;
 - Chronological + causal topological ordering (`T1 -> T2`) with indented dated raw spans nested
   immediately beneath each SB summary (`0` detached span soup, `0` `[UPDATED_BY:]` pollution);
 - Active dual-alive `[CONFLICT]` pairing with timestamps and verbatim raw span quotes;
@@ -346,16 +346,23 @@ def test_conflict_peers_forget_abstention_standing_non_eviction_and_raw_of_sb_hi
     # top_k=4 keeps ALL 4 SBs despite 2 standing blocks; N3 (z=2.1) is pulled via N7 conflict pair
     res = render_evidence_for_llm(payload, top_k=4)
     assert res.stats["standing_count"] == 2
-    assert res.stats["history_sb_count"] == 4
     assert res.stats["conflict_sb_count"] == 2
+    assert res.stats["history_sb_count"] == 2
+    assert res.text.index("[STANDING]") < res.text.index("[CONFLICT]") < res.text.index("[HISTORY]")
+    conflict_sec = res.sections["CONFLICT"]
     hist = res.sections["HISTORY"]
-    # Clean chronological order: N3 (08-03) -> N6 (08-04) -> N7 (08-05) -> N8 (no ts)
-    assert hist.index("(N3)") < hist.index("(N6)") < hist.index("(N7)") < hist.index("(N8)")
-    assert "failover_timeout=30s" in hist
-    assert "failover_timeout=10s" in hist
-    # Zero synthetic editorial stamps (`[CONFLICT_WITH:]`, `Conflict Pair`, etc.)
-    assert "[CONFLICT" not in res.text
+    # Contradicting peers render side-by-side chronologically in [CONFLICT] without duplication
+    assert conflict_sec.index("(N3)") < conflict_sec.index("(N7)")
+    assert "failover_timeout=30s" in conflict_sec
+    assert "failover_timeout=10s" in conflict_sec
+    assert "(N3)" not in hist and "(N7)" not in hist
+    # Non-conflicting SBs stay in clean chronological order in [HISTORY]: N6 (08-04) -> N8 (no ts)
+    assert hist.index("(N6)") < hist.index("(N8)")
+    # Zero synthetic editorial stamps (`[CONFLICT_WITH:]`, `Conflict Pair`, `[SUPERSEDED]`, etc.)
+    assert "[CONFLICT_WITH" not in res.text
     assert "Conflict Pair" not in res.text
+    assert "[SUPERSEDED" not in res.text
+    assert "[UPDATED_BY" not in res.text
     # Context-only neighbor N6 renders its 1-line SB summary without dumping M6.1 raw chatter
     assert "前序背景讨论：梳理高可用演练范围" in hist
     assert "这段背景闲聊不该在 context_only=True 时展开成大段原文" not in res.text

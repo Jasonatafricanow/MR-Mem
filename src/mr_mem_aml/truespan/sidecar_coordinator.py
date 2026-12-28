@@ -1298,7 +1298,8 @@ class TrueSpanSidecarCoordinator:
                             "session_id": sp.session_id,
                             "role": sp.role,
                             "speaker": sp.speaker,
-                            "timestamp": sp.timestamp,
+                            "timestamp": sp.timestamp if sp.time_given else "",
+                            "time_given": bool(sp.time_given),
                             "source_kind": sp.source_kind,
                             "full_text": clean_txt,
                         }

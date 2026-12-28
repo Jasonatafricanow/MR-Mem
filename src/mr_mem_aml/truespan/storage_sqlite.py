@@ -86,6 +86,7 @@ class SQLiteTrueSpanRepository:
             role            TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')),
             speaker         TEXT NOT NULL,
             timestamp       TEXT NOT NULL DEFAULT '',
+            time_given      INTEGER NOT NULL DEFAULT 0 CHECK (time_given IN (0, 1)),
             kind            TEXT NOT NULL CHECK (kind IN ('prose', 'code')),
             source_kind     TEXT NOT NULL DEFAULT 'user_authored'
                             CHECK (source_kind IN ('user_authored', 'pasted_external', 'tool_log', 'longform_essay')),
@@ -337,6 +338,18 @@ class SQLiteTrueSpanRepository:
                 conn.execute(stmt)
             for stmt in self.ASSET_DDL_STATEMENTS:
                 conn.execute(stmt)
+            span_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(spans);").fetchall()
+            }
+            if "time_given" not in span_cols:
+                conn.execute(
+                    "ALTER TABLE spans ADD COLUMN time_given INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (time_given IN (0, 1));"
+                )
+                conn.execute(
+                    "UPDATE spans SET time_given = CASE WHEN TRIM(timestamp) <> '' THEN 1 ELSE 0 END;"
+                )
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) VALUES (?, ?, NULL, ?);",
                 ("schema_version", SCHEMA_VERSION, now),
@@ -437,12 +450,14 @@ class SQLiteTrueSpanRepository:
         sk = getattr(sp, "source_kind", "user_authored") or "user_authored"
         role_val = sp.role if sp.role in ("user", "assistant", "system", "tool") else "user"
         kind_val = sp.kind if sp.kind in ("prose", "code") else "prose"
+        ts_val = str(sp.timestamp or "")
+        tg_val = 1 if bool(getattr(sp, "time_given", bool(ts_val.strip()))) and bool(ts_val.strip()) else 0
         conn.execute(
             """
             INSERT INTO spans(
                 span_id, span_ord, msg_id, msg_idx, part_idx, session_id, role, speaker,
-                timestamp, kind, source_kind, full_text, is_noop, is_sealed, window_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                timestamp, time_given, kind, source_kind, full_text, is_noop, is_sealed, window_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 sp.span_id,
@@ -453,7 +468,8 @@ class SQLiteTrueSpanRepository:
                 sp.session_id,
                 role_val,
                 sp.speaker,
-                sp.timestamp or "",
+                ts_val if tg_val else "",
+                tg_val,
                 kind_val,
                 sk,
                 sp.full_text,
@@ -1176,6 +1192,12 @@ class SQLiteTrueSpanRepository:
         conn = self._connect()
         try:
             for r in conn.execute("SELECT * FROM spans ORDER BY span_ord ASC;").fetchall():
+                ts_str = str(r["timestamp"])
+                tg_bool = (
+                    bool(int(r["time_given"]) == 1)
+                    if "time_given" in r.keys()
+                    else bool(ts_str.strip())
+                )
                 sp = Span(
                     span_id=str(r["span_id"]),
                     msg_id=str(r["msg_id"]),
@@ -1184,10 +1206,11 @@ class SQLiteTrueSpanRepository:
                     session_id=str(r["session_id"]),
                     role=str(r["role"]),
                     speaker=str(r["speaker"]),
-                    timestamp=str(r["timestamp"]),
+                    timestamp=ts_str if tg_bool else "",
                     kind=str(r["kind"]),
                     full_text=str(r["full_text"]),
                     source_kind=str(r["source_kind"]),
+                    time_given=tg_bool,
                 )
                 store.spans.append(sp)
                 store.span_by_id[sp.span_id] = sp

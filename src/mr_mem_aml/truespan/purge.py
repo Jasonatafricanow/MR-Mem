@@ -266,6 +266,12 @@ def _validate_id_list(raw: Sequence[str] | None, name: str) -> set[str] | None:
 def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
     store = TrueSpanStore()
     for r in conn.execute("SELECT * FROM spans ORDER BY span_ord ASC;").fetchall():
+        ts_str = str(r["timestamp"])
+        tg_bool = (
+            bool(int(r["time_given"]) == 1)
+            if "time_given" in r.keys()
+            else bool(ts_str.strip())
+        )
         sp = Span(
             span_id=str(r["span_id"]),
             msg_id=str(r["msg_id"]),
@@ -274,10 +280,11 @@ def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
             session_id=str(r["session_id"]),
             role=str(r["role"]),
             speaker=str(r["speaker"]),
-            timestamp=str(r["timestamp"]),
+            timestamp=ts_str if tg_bool else "",
             kind=str(r["kind"]),
             full_text=str(r["full_text"]),
             source_kind=str(r["source_kind"]),
+            time_given=tg_bool,
         )
         store.spans.append(sp)
         store.span_by_id[sp.span_id] = sp

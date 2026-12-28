@@ -13,19 +13,20 @@ Frozen architectural invariants (`docs/LCE_FROZEN.md` §1, §4, §4.1, §5 & `do
    1-line `SB.text` summary without dumping neighbor raw paragraphs.
 2. Subtraction-First, Zero Synthetic Editorial Stamps (`LCE_FROZEN.md` §4.1 & `LCE_DESIGN.md` §5.2):
    no `[UPDATED_BY: ...]`, `(已被 N<k> 更新)`, `[CONFLICT_WITH: ...]`, `[confirmed; before]`,
-   `(later settled, see ...)`, or verbose `[CONFLICT]` commentary headers are injected.
-   Relevant SBs (including `updates` evolution steps and dual-alive `contradicts` peers)
-   are simply rendered in one clean chronological timeline (`T1 -> T2`), each immediately
-   followed by its indented `[timestamp]` bound raw spans so the answering LLM reads both
-   sides' dated verbatim quotes directly.
+   or `(later settled, see ...)` tags are injected inside SB or span text. Active dual-alive
+   contradicting SBs (`contradicts` clusters with `>= 2` visible peers) are grouped into the
+   first-class `[CONFLICT]` reconciliation section (`T1 -> T2` per connected cluster) so the
+   answering LLM reads both sides' dated verbatim quotes side by side without duplicating them
+   in `[HISTORY]`; all other SBs render in one clean chronological `[HISTORY]` timeline.
 3. Clean Two-Axis Message Time (`LCE_FROZEN.md` §4): only message timestamps (`occurred_at`
    when the message was said; `known_at = now` full-store retrieval stance) are rendered on
-   axes. Missing message timestamps are never fabricated, and no 3rd `event_time` header
-   axis is invented.
+   axes. Missing message timestamps (`timestamp == ""` or `time_given == False`) are never
+   fabricated, and no 3rd `event_time` header axis is invented.
 4. `[FORGET]` tombstones render first whenever matched; `abstained=True` suppresses all
    non-tombstone sections (`0` raw leak).
-5. `[STANDING]` woken standing directives render before `[HISTORY]` without evicting `top_k`
-   history hits, and `[HOT_TAIL]` renders uncompiled recent spans chronologically.
+5. Canonical section order is `[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]`;
+   `[STANDING]` woken standing directives render before `[CONFLICT]` / `[HISTORY]` without
+   evicting `top_k` history hits, and `[HOT_TAIL]` renders uncompiled recent spans chronologically.
 """
 
 from __future__ import annotations
@@ -215,12 +216,14 @@ def format_message_time_range(
     span_timestamps = [
         str(sp.get("timestamp") or "").strip()
         for sp in bound_spans
-        if str(sp.get("timestamp") or "").strip()
+        if sp.get("time_given", True) is not False and str(sp.get("timestamp") or "").strip()
     ]
     if span_timestamps:
         first_ts = span_timestamps[0]
         last_ts = span_timestamps[-1]
         return f"[{first_ts}]" if first_ts == last_ts else f"[{first_ts}..{last_ts}]"
+    if bound_spans and all(sp.get("time_given", True) is False for sp in bound_spans):
+        return ""
     ts = str(sb_timestamp or "").strip()
     return f"[{ts}]" if ts else ""
 
@@ -286,6 +289,9 @@ def _normalize_span_dict(sp: Any) -> dict[str, Any] | None:
             if role.lower() == "assistant"
             else ("User" if role.lower() == "user" else (role.capitalize() if role else "Speaker"))
         )
+    raw_ts = str(_get_field(sp, "timestamp", "") or "").strip()
+    raw_tg = _get_field(sp, "time_given", None)
+    time_given = bool(raw_ts) if raw_tg is None else (bool(raw_tg) and bool(raw_ts))
     return {
         "span_id": sid,
         "msg_idx": _get_field(sp, "msg_idx", None),
@@ -293,7 +299,8 @@ def _normalize_span_dict(sp: Any) -> dict[str, Any] | None:
         "session_id": str(_get_field(sp, "session_id", "") or ""),
         "role": role,
         "speaker": speaker,
-        "timestamp": str(_get_field(sp, "timestamp", "") or "").strip(),
+        "timestamp": raw_ts if time_given else "",
+        "time_given": time_given,
         "source_kind": str(_get_field(sp, "source_kind", "") or "").strip(),
         "full_text": full_text,
         "raw_fallback": bool(_get_field(sp, "raw_fallback", False)),
@@ -375,7 +382,7 @@ def _format_span_line(
     text: str,
     indent: str,
 ) -> str:
-    ts = str(sp.get("timestamp") or "").strip()
+    ts = "" if sp.get("time_given", True) is False else str(sp.get("timestamp") or "").strip()
     speaker = format_speaker_header(
         str(sp.get("speaker") or ""),
         str(sp.get("role") or ""),
@@ -822,8 +829,11 @@ def render_evidence_for_llm(
     if standing_lines:
         sections["STANDING"] = "[STANDING]\n" + "\n".join(standing_lines)
 
-    # 3. [HISTORY] Select SBs (including updates & conflict peers) and render ALL in one clean
-    # chronological timeline (`T1 -> T2`) with indented dated raw spans and ZERO editorial stamps.
+    # 3. [CONFLICT] & [HISTORY]: Select SBs (including updates & conflict peers).
+    # Connected conflict components with >= 2 visible contradicting SBs render side-by-side in
+    # chronological order inside the dedicated [CONFLICT] peer section (ZERO editorial stamps in
+    # SB/span text, ZERO duplication in [HISTORY]); remaining SBs (including orphan conflict SBs
+    # whose peer is absent) render chronologically in [HISTORY].
     raw_conflict_pairs = _get_field(payload, "conflict_pairs", ()) or ()
     ranked_selected_sbs = _select_top_k_sbs_with_dag(
         all_sbs,
@@ -832,6 +842,9 @@ def render_evidence_for_llm(
         top_k=top_k,
     )
 
+    by_gid_selected: dict[str, tuple[int, dict[str, Any]]] = {
+        sb["global_id"]: (idx, sb) for idx, sb in ranked_selected_sbs
+    }
     conflict_peer_map: dict[str, set[str]] = {}
     for pair in raw_conflict_pairs:
         if isinstance(pair, (list, tuple)) and len(pair) >= 2:
@@ -841,8 +854,49 @@ def render_evidence_for_llm(
                 conflict_peer_map.setdefault(b_id, set()).add(a_id)
     for _, sb in ranked_selected_sbs:
         for peer in sb.get("conflict_with", ()):
-            conflict_peer_map.setdefault(sb["global_id"], set()).add(peer)
-            conflict_peer_map.setdefault(peer, set()).add(sb["global_id"])
+            p_str = str(peer).strip()
+            if p_str and p_str != sb["global_id"]:
+                conflict_peer_map.setdefault(sb["global_id"], set()).add(p_str)
+                conflict_peer_map.setdefault(p_str, set()).add(sb["global_id"])
+
+    visible_conflict_adj: dict[str, set[str]] = {}
+    for gid in by_gid_selected:
+        vis_peers = {
+            p for p in conflict_peer_map.get(gid, ()) if p in by_gid_selected and p != gid
+        }
+        if vis_peers:
+            visible_conflict_adj[gid] = vis_peers
+
+    conflict_components: list[list[dict[str, Any]]] = []
+    visited_cf: set[str] = set()
+    for gid in sorted(visible_conflict_adj, key=_gid_num):
+        if gid in visited_cf:
+            continue
+        comp_gids: list[str] = []
+        stack = [gid]
+        visited_cf.add(gid)
+        while stack:
+            cur = stack.pop()
+            comp_gids.append(cur)
+            for nb in visible_conflict_adj.get(cur, ()):
+                if nb not in visited_cf:
+                    visited_cf.add(nb)
+                    stack.append(nb)
+        if len(comp_gids) >= 2:
+            comp_indexed = [by_gid_selected[g] for g in comp_gids]
+            conflict_components.append(sort_sbs_chronologically(comp_indexed, spans_by_id))
+
+    conflict_components.sort(
+        key=lambda comp: _sb_chrono_tuple(
+            comp[0], spans_by_id, by_gid_selected[comp[0]["global_id"]][0]
+        )
+    )
+    conflict_gid_set: set[str] = {
+        sb["global_id"] for comp in conflict_components for sb in comp
+    }
+    history_selected_sbs = [
+        (idx, sb) for idx, sb in ranked_selected_sbs if sb["global_id"] not in conflict_gid_set
+    ]
 
     # Collect uncompiled [HOT_TAIL] spans
     hot_tail_spans: list[dict[str, Any]] = []
@@ -868,8 +922,50 @@ def render_evidence_for_llm(
     guarded_span_total = 0
     conflict_sb_total = 0
 
-    if ranked_selected_sbs:
-        ordered_hist_sbs = sort_sbs_chronologically(ranked_selected_sbs, spans_by_id)
+    if conflict_components:
+        conflict_blocks: list[str] = []
+        for comp_idx, comp_sbs in enumerate(conflict_components):
+            comp_clusters: list[str] = []
+            for sb in comp_sbs:
+                gid = sb["global_id"]
+                c_txt, sids, sp_cnt, gd_cnt = render_sb_cluster(
+                    sb,
+                    spans_by_id,
+                    options=options,
+                )
+                comp_clusters.append(c_txt)
+                nested_span_total += sp_cnt
+                guarded_span_total += gd_cnt
+                conflict_sb_total += 1
+                vis_cf_peers = sorted(visible_conflict_adj.get(gid, ()), key=_gid_num)
+                all_items.append(
+                    RenderedClusterItem(
+                        section="conflict",
+                        item_id=f"conflict:{gid}",
+                        timestamp=sb.get("timestamp", ""),
+                        text=c_txt,
+                        span_ids=sids,
+                        metadata={
+                            "kind": "conflict",
+                            "global_id": gid,
+                            "session_id": sb.get("session_id", ""),
+                            "facets": list(sb.get("facets", ())),
+                            "updates": list(sb.get("updates", ())),
+                            "updated_by": list(sb.get("updated_by", ())),
+                            "after": list(sb.get("after", ())),
+                            "continued_by": list(sb.get("continued_by", ())),
+                            "conflict_with": vis_cf_peers,
+                            "conflict_cluster": comp_idx,
+                            "context_only": bool(sb.get("context_only", False)),
+                            "z_score": sb.get("z_score", 0.0),
+                        },
+                    )
+                )
+            conflict_blocks.append("\n".join(comp_clusters))
+        sections["CONFLICT"] = "[CONFLICT]\n" + "\n\n".join(conflict_blocks)
+
+    if history_selected_sbs:
+        ordered_hist_sbs = sort_sbs_chronologically(history_selected_sbs, spans_by_id)
         hist_clusters: list[str] = []
         for sb in ordered_hist_sbs:
             gid = sb["global_id"]
@@ -882,8 +978,6 @@ def render_evidence_for_llm(
             nested_span_total += sp_cnt
             guarded_span_total += gd_cnt
             cf_peers = sorted(conflict_peer_map.get(gid, ()), key=_gid_num)
-            if cf_peers:
-                conflict_sb_total += 1
             all_items.append(
                 RenderedClusterItem(
                     section="history",
@@ -949,7 +1043,7 @@ def render_evidence_for_llm(
 
     ordered_section_texts = [
         sections[sec_name]
-        for sec_name in ("FORGET", "STANDING", "HISTORY", "HOT_TAIL")
+        for sec_name in ("FORGET", "STANDING", "CONFLICT", "HISTORY", "HOT_TAIL")
         if sec_name in sections
     ]
     full_text = "\n\n".join(ordered_section_texts)
@@ -966,7 +1060,7 @@ def render_evidence_for_llm(
             "total_chars": len(full_text),
             "forget_count": len(forget_items),
             "standing_count": len(standing_items),
-            "history_sb_count": len(ranked_selected_sbs),
+            "history_sb_count": len(history_selected_sbs),
             "conflict_sb_count": conflict_sb_total,
             "hot_tail_span_count": len(hot_tail_spans),
             "nested_span_count": nested_span_total,
@@ -1022,7 +1116,7 @@ def assemble_search_presentation(
     for it in d4_ctx.items:
         meta_d: dict[str, Any] = dict(it.metadata)
         kind = str(meta_d.get("kind") or "")
-        if macro_item is not None and not macro_inserted and kind in ("summary", "hot_tail_span"):
+        if macro_item is not None and not macro_inserted and kind in ("conflict", "summary", "hot_tail_span"):
             data_items.append(macro_item)
             macro_inserted = True
         if it.span_ids:
@@ -1032,7 +1126,7 @@ def assemble_search_presentation(
             st_orig = standing_by_gid.get(str(meta_d.get("global_id") or ""))
             if st_orig is not None and "session_id" in st_orig:
                 meta_d.setdefault("session_id", st_orig["session_id"])
-        elif kind == "summary":
+        elif kind in ("summary", "conflict"):
             s_orig = summary_by_gid.get(str(meta_d.get("global_id") or ""))
             if s_orig is not None:
                 if s_orig.get("occurred_at_hint"):

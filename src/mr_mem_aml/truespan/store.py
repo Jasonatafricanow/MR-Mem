@@ -165,7 +165,8 @@ class StoredSB:
 
 def format_span_text(sp: Span) -> str:
     """Format a span into its canonical index/display line."""
-    return (f"[{sp.timestamp}] " if sp.timestamp else "") + f"{sp.speaker}: {sp.full_text}"
+    ts = sp.timestamp if getattr(sp, "time_given", True) else ""
+    return (f"[{ts}] " if ts else "") + f"{sp.speaker}: {sp.full_text}"
 
 
 def format_sb_display_text(b: StoredSB) -> str:
@@ -336,8 +337,16 @@ class TrueSpanStore:
                 ) or list(cb.spans)
                 gid = self._next_global_id()
                 local_to_global[cb.id] = gid
-                first_sp = self.span_by_id.get(delta_spans[0]) if delta_spans else None
-                ts = first_sp.timestamp if first_sp else existing.timestamp
+                ts = next(
+                    (
+                        self.span_by_id[s].timestamp
+                        for s in delta_spans
+                        if s in self.span_by_id
+                        and getattr(self.span_by_id[s], "time_given", True)
+                        and self.span_by_id[s].timestamp
+                    ),
+                    existing.timestamp,
+                )
                 self_forget_ext = any(r.strip().upper() == "SELF" for r in cb.forgets)
                 g_forgets_ext = [
                     x
@@ -409,8 +418,16 @@ class TrueSpanStore:
 
             gid = self._next_global_id()
             local_to_global[cb.id] = gid
-            first_sp = self.span_by_id.get(cb.spans[0]) if cb.spans else None
-            ts = first_sp.timestamp if first_sp else ""
+            ts = next(
+                (
+                    self.span_by_id[s].timestamp
+                    for s in cb.spans
+                    if s in self.span_by_id
+                    and getattr(self.span_by_id[s], "time_given", True)
+                    and self.span_by_id[s].timestamp
+                ),
+                "",
+            )
 
             g_after = [x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid]
             g_updates = [x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid]

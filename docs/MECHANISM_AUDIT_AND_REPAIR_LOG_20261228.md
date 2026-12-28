@@ -335,3 +335,17 @@
   - **墓碑降噪与零泄漏**：PM2 非遗忘题墓碑污染 **`40/48 → 14/48`（总量 `-70.3%`）**，14 道遗忘题 **`14/14` 精确金标墓碑且 `0/14` 泄漏**（3 处历史漏封全部闭合、`0` `[REDACTED]` 误杀），带动 `pm232k:656 53.33 → 56.67`、`stereotypical_pref 20 → 60`、`anti_stereotypical_pref 54.55 → 63.64`；
   - **`pm232k:689` 零 LLM 回放实证**：经修复后 `store.py` 回放重演，`N1` 保持 `active`（`32/32` 题 `standing` 可见，`therapy_background +33.3%`），且全 32 题被忘子项非墓碑泄漏严格 **`0`**。
   - **下一步 `P4`**：补齐 D4 独立 `[CONFLICT]` 容器（打通已建 15 条矛盾边）、`spans.time_given` 零伪造时间戳、并让 122Q 评测脚手架直接消费 D4 嵌套渲染。
+
+### [2026-12-28 22:16 CST] `P4`（D4 独立 `[CONFLICT]` 容器 + `spans.time_given` 零伪造时间戳 + D4 评测主路径对齐）验收与本地锁底
+- **改动范围**：`context_renderer.py`、`segmenter.py`、`storage_sqlite.py`、`service.py`、`store.py`、`readout.py`、`purge.py`、`sidecar_coordinator.py`（`src/` 净增 `+172` LOC）+ `tests/test_p4_conflict_container_and_time_given.py` + `tests/test_stage5_d4_ordering_delivery.py`；**0 新增正则、0 内部编辑戳泄漏（§4.1）、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`，`spans.time_given` 幂等 `ALTER TABLE` 迁移）、`context_renderer.py` 维持 0 内部导入、`SECURITY.md` 0 违规**。
+- **原生机制**：
+  1. **D4 一等 `[CONFLICT]` 对账容器（`context_renderer.py`）**：确立标准节序 `[FORGET] → [STANDING] → [CONFLICT] → [HISTORY] → [HOT_TAIL]`；将可见矛盾连通分量（`>= 2` 块）按时间序并列于 `[CONFLICT]` 并带 1:1 嵌套原话，零重复打印进 `[HISTORY]`，零正文状态戳；
+  2. **`spans.time_given` 零伪造时间戳（`segmenter/storage_sqlite/service/store/readout/purge/context_renderer`）**：移除 `service.py:_normalize_add_messages` 中 2 处缺时间戳强塞 `_utc_now_iso()` 的伪造逻辑；缺时间消息落盘 `timestamp=""` 且 `time_given=0`，D4 渲染自动省略空 `[ts]`；
+  3. **122Q 评测主路径对齐**：评测脚手架改由直接消费 `service.search()["rendered_context"]`（零旧版 `format_v042_search_to_d_content` 扁平拼接、零 `[SUPERSEDED/UPDATED BY]` 戳）。
+- **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`pytest` **716 passed, 1 skipped**、`smoke_offline.py` PASS、`Mind-Runtime` 64/64、`Agent-WorkBench` 14/14、`LCE` 19/19。
+- **同尺 122Q 免重编实测（5 冻结库，`gemini-4-hydrogen-low`，`\$0.00`）**：
+  - **`ALL 122Q`**：`47.25 (Base) → 52.08 (P1) → 52.94 (P2) → 55.20 (P4)`（**`+2.26` vs P2、`+7.95` vs Base**），均读出仅 **`9.6k` 字**（`v0.1` 的 `1/7.5`、`0fd31e9` 的 `1/2.5`）；
+  - **`BEAM-100K`**：`49.32 → 52.25 (+2.93, +11.18 vs Base)`（三库全涨：`beam2 58.46`, `beam3 48.88`, `beam5 49.42`），其中 `[CONFLICT]` 命中 `4/6` 矛盾题推动 **`contradiction_resolution 0.00 → 12.50 (+12.50)`**、**`information_extraction 94.44`**（反超 `v0.1 91.67` 与 `0fd31e9 86.11`）、**`preference_following 70.83 → 83.33 (+12.50)`**、`instruction_following 50.00`、`summarization 51.25`；
+  - **`PM2-32K`**：`56.45 → 58.06 (+1.61, +4.83 vs Base)`（`pm232k:689 59.38`、`sensitive_info 66.67`、`anti_stereotypical_pref 63.64`、`stereotypical_pref 60.00`）；
+  - **纯度与延迟**：`0/122` 编辑戳、`0` `[REDACTED]`、`0` 封存泄漏，热延迟 `27.0 / 31.4 ms`。
+  - **下一步 `P3(3A)`**：彻底删除 33 行 `MACRO_OVERVIEW_QUERY_RE` 正则路由（严守 `Stretch` 睡眠期灵感/同构边界不侵入线上 RAG），评估并补齐原生轻量会话/SB 脉络骨架对全局总结与事件排序的承接。

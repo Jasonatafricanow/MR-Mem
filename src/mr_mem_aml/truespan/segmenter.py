@@ -61,6 +61,13 @@ class Span:
     source_kind: str = (
         "user_authored"  # "user_authored" | "pasted_external" | "tool_log" | "longform_essay"
     )
+    time_given: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.time_given is None:
+            object.__setattr__(self, "time_given", bool(str(self.timestamp or "").strip()))
+        else:
+            object.__setattr__(self, "time_given", bool(self.time_given))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -191,6 +198,7 @@ def segment_single_message(
     session_id: str = "S1",
     speaker: str = "",
     timestamp: str = "",
+    time_given: bool | None = None,
     doc_mode: str | None = None,
     source_kind_override: str | None = None,
 ) -> list[Span]:
@@ -359,6 +367,8 @@ def segment_single_message(
                 continue
         merged_pieces.append((kind, piece, sk_cur))
 
+    eff_ts = str(timestamp or "").strip()
+    eff_time_given = bool(eff_ts) if time_given is None else (bool(time_given) and bool(eff_ts))
     return [
         Span(
             span_id=f"{msg_id}.{p_idx}",
@@ -368,10 +378,11 @@ def segment_single_message(
             session_id=session_id,
             role=role,
             speaker=eff_speaker,
-            timestamp=timestamp,
+            timestamp=eff_ts if eff_time_given else "",
             kind=kind,
             full_text=piece,
             source_kind=sk,
+            time_given=eff_time_given,
         )
         for p_idx, (kind, piece, sk) in enumerate(merged_pieces, start=1)
     ]
@@ -387,6 +398,7 @@ def presegment_messages(
     all_spans: list[Span] = []
     for offset, msg in enumerate(messages):
         m_idx = start_msg_idx + offset
+        raw_tg = msg.get("time_given")
         all_spans.extend(
             segment_single_message(
                 str(msg.get("content") or msg.get("text") or ""),
@@ -395,6 +407,7 @@ def presegment_messages(
                 session_id=str(msg.get("session_id") or "S1"),
                 speaker=str(msg.get("speaker") or ""),
                 timestamp=str(msg.get("timestamp") or ""),
+                time_given=None if raw_tg is None else bool(raw_tg),
                 doc_mode=str(msg["doc_mode"]) if msg.get("doc_mode") else doc_mode,
                 source_kind_override=str(msg["source_kind"]) if msg.get("source_kind") else None,
             )
@@ -419,7 +432,7 @@ def render_spans_for_prompt(
     lines: list[str] = []
     for sp in spans:
         meta = f"{sp.span_id} | {sp.role}:{sp.speaker} | {sp.session_id}"
-        if sp.timestamp:
+        if sp.timestamp and sp.time_given:
             meta += f" | {sp.timestamp}"
         if sp.kind == "code":
             meta += " | CODE"

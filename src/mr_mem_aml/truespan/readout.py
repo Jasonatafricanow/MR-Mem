@@ -1107,7 +1107,8 @@ def collect_standing_blocks(
                             "span_id": sp.span_id,
                             "role": sp.role,
                             "speaker": sp.speaker,
-                            "timestamp": sp.timestamp,
+                            "timestamp": sp.timestamp if sp.time_given else "",
+                            "time_given": bool(sp.time_given),
                             "full_text": snippet,
                         }
                     )
@@ -1656,7 +1657,9 @@ def execute_d3_readout(
             sp_entry: dict[str, Any] = {
                 "span_id": sp.span_id, "msg_id": sp.msg_id, "msg_idx": sp.msg_idx, "part_idx": sp.part_idx,
                 "session_id": sp.session_id, "role": sp.role, "speaker": sp.speaker,
-                "timestamp": sp.timestamp, "kind": sp.kind, "source_kind": sp.source_kind,
+                "timestamp": sp.timestamp if sp.time_given else "",
+                "time_given": bool(sp.time_given),
+                "kind": sp.kind, "source_kind": sp.source_kind,
                 "full_text": redact_span_text(sp), "raw_fallback": si in raw_fb_set, "hot_tail": si in hot_tail_set,
             }
             sp_assets = _visible_assets(sp.span_id)

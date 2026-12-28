@@ -1238,11 +1238,18 @@ class TrueSpanV41Service:
             role = str(payload.get("role") or "user").strip()
             if role not in ("user", "assistant", "system", "tool"):
                 raise ValueError(f"unsupported role {role!r}")
+            raw_top_ts = _normalize_timestamp_str(payload.get("timestamp"))
+            top_tg = (
+                bool(payload["time_given"]) and bool(raw_top_ts)
+                if payload.get("time_given") is not None
+                else bool(raw_top_ts)
+            )
             single: dict[str, Any] = {
                 "role": role,
                 "content": content,
                 "session_id": session_id,
-                "timestamp": _normalize_timestamp_str(payload.get("timestamp")) or _utc_now_iso(),
+                "timestamp": raw_top_ts if top_tg else "",
+                "time_given": top_tg,
             }
             raw_top_spk = payload.get("speaker") or payload.get("name") or payload.get("author")
             if raw_top_spk and str(raw_top_spk).strip():
@@ -1309,11 +1316,18 @@ class TrueSpanV41Service:
                 if role == "user"
                 else ("Assistant" if role == "assistant" else role.capitalize())
             )
+            norm_ts = _normalize_timestamp_str(item.get("timestamp"))
+            item_tg = (
+                bool(item["time_given"]) and bool(norm_ts)
+                if item.get("time_given") is not None
+                else bool(norm_ts)
+            )
             msg_obj: dict[str, Any] = {
                 "session_id": str(item.get("session_id") or session_id).strip() or session_id,
                 "role": role,
                 "speaker": str(raw_item_spk or default_role_spk).strip() or default_role_spk,
-                "timestamp": _normalize_timestamp_str(item.get("timestamp")) or _utc_now_iso(),
+                "timestamp": norm_ts if item_tg else "",
+                "time_given": item_tg,
                 "content": content,
             }
             if msg_sk is not None:
