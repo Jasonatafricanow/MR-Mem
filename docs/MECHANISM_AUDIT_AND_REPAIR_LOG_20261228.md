@@ -1,6 +1,6 @@
 # MR-Mem 机制完成度审计与修复日志（2026-12-28）
 
-> **状态**：`ACTIVE / S0_R0_COMPLETED — R1..R5_PENDING_SIGN_OFF`
+> **状态**：`ACTIVE / S0(496823b)_R0(bdd9ad2)_COMMITTED — R1_EVALUATED_AWAITING_SIGN_OFF`
 > **基准快照**：`main @ fac3dae`（本地 clean working tree，基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md)）
 > **核心铁律**：
 > 1. **极端克制 / 奥卡姆剃刀**：拒绝用正则猜意图、拒绝用魔法阈值和特判补丁糊墙（禁止“裱糊匠式迭代”）。
@@ -202,7 +202,7 @@
 |---|---|---|---|---|
 | **S0** | **核心混杂单体按六维边界解耦**（前置结构整备） | 按 `23 → 26` 极简正交蓝图仅新增 `store.py` / `retrieval.py` / `readout.py` 3 模块；下沉 `service.py:search()` 越位纯 D2/D3/D4 算法，统一 `_commit_compiled_window_locked`，将 `extract_tenant_id` 沉入 `security.py` 破环，16 个无关与 D5/D6 侧车文件 0 改动 | 消除 `engine.py`（L1/D2/D3 混杂）、`service.py`（写/读/工厂混杂）跨维改动冲突与 `service ↔ tenant_pool` 导入环，全目录净减 `-13` LOC | **`COMPLETED_VERIFIED`** |
 | **R0** | **宪章与门禁再校准** (`M6`) | 明确哪些合成单测门禁（如拿零 LLM 单尖峰硬卡 OOD 拒答、用总结查询测 0 侧车加载、邻居禁展原文）与 [LCE_FROZEN.md](LCE_FROZEN.md) / [LCE_DESIGN.md](LCE_DESIGN.md) 直接冲突，先修门禁口径再动内核，避免修内核被错门禁绑架；同步净删 C1–C4 零调用死区 | 解除 B1/B2 伪门禁对主链路的反向阉割，净减 `-772` `src/` LOC | **`COMPLETED_VERIFIED`** |
-| **R1** | **双向精准索引闭合** (`M1`) | 还原“以人为主、助手从属但不失明”的真实机制：写入侧不再把 72% 助手实证/代码扔成孤儿，检索/读出侧保证助手不抢占用户主名额、但在命中对应 SB 或直接命中相关助手段落时可精准挂出该段落（回归 `LCE_FROZEN` §5 与 `LCE_DESIGN` §5.5） | 消除 `752K` 助手原文检索黑洞 | `PENDING_SIGN_OFF` |
+| **R1** | **双向精准索引闭合** (`M1`) | 还原“以人为主、助手从属但不失明”的真实机制：写入侧不再把 72% 助手实证/代码扔成孤儿，检索/读出侧保证助手不抢占用户主名额、但在命中对应 SB 或直接命中相关助手段落时可精准挂出该段落（回归 `LCE_FROZEN` §5 与 `LCE_DESIGN` §5.5） | 消除 `752K` 助手原文检索黑洞 | **`EVALUATED_AWAITING_SIGN_OFF`** |
 | **R2** | **跨会话 Line 连线归位** (`M2`) | 修复大窗口 `wakeup_historical_candidates` 仅扫前 6 句与单主题饱和失明；打破 `OPEN_FRONTIER` 纯单 session 隔离盲区；恢复历史候选只读短原话透视（破 12-07 数值盲区）与跨窗/切缝连线，使图结构不再碎成 50%+ 孤岛 | 消除孤岛图与跨会话断链 | `PENDING_SIGN_OFF` |
 | **R3** | **段（Stretch）回到一等局部投影** (`M3`) | 将“段”从 8,756 行断联侧车里解耦为符合 `LCE_FROZEN` §2 的极简一等机制（话题离开即收口、段摘要定位 + 整段局部投影），同时清理空转侧车冗余代码 | 废除 `MACRO_OVERVIEW_QUERY_RE` 等意图猜词正则 | `PENDING_SIGN_OFF` |
 | **R4** | **读出回归减法与局部投影** (`M4`) | 取消拿 `Null-Z` 单尖峰当硬拒答阀（回归 `LCE_DESIGN` §5.4）；统一 `SB → 原文` 1:1 语义（解决 `raw_of_sb="hits"` 与 §1 的自相矛盾）；建立不靠正则猜词的 `standing` 约束读出通道，并集中删除 `~65` 条语义猜词/补丁正则 | 砍掉 `_STANDING_FORMAT_DIRECTIVE_RE`、意图正则及 `Null-Z` 补丁群 | `PENDING_SIGN_OFF` |
@@ -273,3 +273,37 @@
   - 清空付费 API 环境变量运行全量 `pytest -q`：**704 passed, 1 skipped, 0 failed**；
   - 5 个实盘编译库（`beam100k:2/3/5` + `pm232k:656/689`）全量 `122Q` 检索 SHA-256 校验（对照 `S0` 基准 `q_hashes`）：**`122/122` 逐字节一致（0 漂移）**，且遗留 JSON 键（`enable_surface3`、`s3_struct_min_seeds`）宽容忽略与默认输出逐字节一致；
   - 工作树待主协调器复核后统一本地提交锁底，随后推进 `R1`。
+
+### [2026-12-28 19:22 CST] `R0` 本地锁底 (`bdd9ad2`) 与 `R1`（`M1` 双向精准索引闭合）实盘同尺验收（未提交，抓出关键 D1↔D3 交互问题）
+- **`R0` 锁底**：经 `122/122` 逐字节复核、跨仓回归（`Mind-Runtime` 26/26、`Agent-WorkBench` 12/12）与 `SECURITY.md` 扫描 `0` 违规后，已本地提交锁底于 `bdd9ad2`（`src/` 净减 `-772` LOC，未 push）。
+- **`R1` 代码实现与工程门禁（未提交，`src/` 净增 `+388` LOC，0 新增正则，0 新增 SQLite 表）**：
+  - Layer 1（`retrieval.py` / `readout.py` / `context_renderer.py` / `decision_filter.py`）：在 `TrueSpanIndex` 构建 B4 隔离的纯拓扑从属助手索引（S1 同消息兄弟 + S2 紧邻用户轮），在从属池内自标准化 `Null-Z` 打分（`sub_down_z=2.5, sub_up_z=5.15`，`primary_sp_mask` 与主 `z_scores` 100% 逐位不动），实现向下按相关度挂载与向上 O(1) 唤醒宿主 SB（不入 `core_seed_sbs` / 不触发 2-hop DAG 扩散）及 D4 原位缩进嵌套；
+  - Layer 2（`contract.py`）：更新三套静态提示词（严守 `STATIC_SYSTEM_PREFIX_END`）并新增确定性唯一宿主代码块补绑 `_close_single_host_assistant_code_spans()`；
+  - B4 门禁切换 + 新增 `tests/test_r1_bidirectional_assistant_index.py`；
+  - 工程门禁全绿：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、全量 `pytest` **710 passed, 1 skipped**、`Mind-Runtime` 26/26、`Agent-WorkBench` 12/12、`LCE` 17/17、`smoke_offline.py` PASS、`SECURITY.md` 0 违规。
+- **实盘免重编 122Q 端到端 QA 实测（5 冻结库，`gemini-4-hydrogen-low`，`decision=off`，`\$0.00`）**：
+  - **`BEAM-100K:information_extraction`**：`52.78 → 77.78`（**`+25.00`**，Arm D 此前停滞在 `52.78`）；捞回 `+161` 个黑洞代码块，热查询均值 `19.72 ms`；
+  - **`BEAM-100K` 总分**：`41.07 → 43.74`（**`+2.67`**，均读出 `18,990` 字，空读出 `7 → 5`）；
+  - **`PM2-32K` 总分**：`53.23 → 51.61`（`-1.62`，62 题仅 1 道单选翻转；`ask_to_forget` 稳居 **`71.43`**，`[REDACTED]` 误杀 `0/122`，`sealed_leaks=0`）；
+  - **`ALL 122Q`**：`47.25 → 47.74`（`+0.49`）。
+- **单库从零重编验收（`beam100k:2`，16 窗 0 劈窗重试，5/5 SQLite 不变量全 0）——暴露关键设计冲突**：
+  - 写入绑定率大幅跃升：助手代码块 `46/241 (19.09%) → 241/241 (100.0%)`、助手字符 `31.47% → 97.68%`、助手切片 `27.78% → 95.57%`（`884/925`）；
+  - **但重编库 20Q 端到端得分反而回落**：`Base 50.71` / `R1 免重编 51.21` → **`R1 重编 45.96 (-4.75)`**；
+  - **实证根因（复现 `LCE_DESIGN §5.5` 11-05 教训）**：
+    1. Layer 2 提示词将 `95.6%`（`884/925`）助手切片直接编进 `SB.spans`，而 D3 当前仅按“是否未绑定”区分从属，导致命中 SB 时把这 `884` 片已绑定助手长文**100% 无条件倾倒**，均读出暴涨至 `35,832` 字（峰值 `120k–131k` 字，`contradiction_resolution` 与 `knowledge_update` 被长文淹没）；
+    2. `884` 片助手进入 `admitted_span_mask`（占 `primary_sp_mask` `77%`）且新提示词令 SB 变粗（`107 → 91` 块、`standing 4 → 3`），在 `M4` 硬 `Null-Z` 拒答阀尚未拆除前令空读出翻倍至 `4/20`；
+    3. 离线只读验证表明：若在 D3 严格按 **`role == "assistant"` 统一走自标准化相关度挂载**（无论是否已绑进 `SB.spans`），重编库均读出立即从 `32,436c → 12,925c`（`-60.2%`，与旧库 `13,559c` 收敛一致）。
+- **待拍板**：工作树暂未提交 `R1`，待用户决定采用方案 A（D3 改为按 `role` 统一过滤全部助手段落 + 收紧 `contract.py` 防 SB 粗化，复测 `beam100k:2` 达标后再锁底 `R1`）或方案 B（保留已证实正收益的 Layer 1 + 唯一宿主代码块收口，撤回过度宽松的助手提示词，立即锁底 `R1` 进入 `R2`）。
+
+### [2026-12-28 19:48 CST] 考古校准机制完成度审计、回退 `R1` 补丁、并锁底 `P0`（人主助手从属原生机制）
+- **决策转向（从打补丁回归修原生机制）**：完成 `v0.1-aml2026`（`6.00/18 = 33.3%`，同尺 `60.78` / `72.1k` 字）、`v0.1.0-gen1`（`16.50/18 = 91.7%`，同尺 `63.02` / `24.6k` 字）与 `bdd9ad2`（`8.70/18 = 48.3%`，同尺 `47.25` / `8.0k` 字）的 18 项 Path A 原语考古校准审计；确认未提交 `R1` 的 `sub_down_z / sub_up_z` 与 `kind=='code'` 单宿主补丁属于外层补丁而非原生机制，遂**全量回退未提交 `R1` 至干净 `bdd9ad2`**，改按 **`P0 → P1 → P2 → P4 → P3(3A) → P5`** 顺序逐项实施原生机制修复。
+- **`P0`（支柱 2：人主助手从属，不抢名额 + 不失明）实现与验证**：
+  - **改动范围**：仅 `retrieval.py`、`readout.py`（`src/` 净增 `+169` LOC）+ `tests/test_p0_assistant_subordination.py` + `tests/test_stage4_d2_d3_retrieval_readout.py`（2 处合成 n-gram 校准）；**0 新增魔法 Z 阈值、0 新增正则、0 `kind=='code'` 特判、0 新增 SQLite 表（`11` 被动表 / `18` `CREATE TABLE`）、`contract.py` 0 改动**。
+  - **原生机制**：
+    1. `TrueSpanIndex` 中 `admitted_span_mask` 与 `primary_sp_mask` 严格排除 `role == "assistant"`，建立 `bound_user_sidxs_per_sb`（驱动 `z_sb_bound` / `zc_sb_bound` / 锚点评分）与 `subordinate_asst_sidxs_per_sb`（统一覆盖已绑助手片 + 同 `(session_id, msg_idx)` 未绑兄弟片 + 未被他块占用的紧邻 `(session_id, m+1)` 回复片）；
+    2. `expand_and_deref_d3` 对命中 SB 1:1 展开全部用户片，对其从属助手片（已绑与未绑一视同仁）按全库 `unified_sp = max(z_sp_all, z_sp_opt_max_all)` 纯排名前 `30` 且 `> 0` 挂至多 `2` 段，并嵌套挂回对应 SB；`raw_fallback` 严禁泄漏历史未绑助手闲聊。
+  - **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`pytest` **707 passed, 1 skipped**、`smoke_offline.py` PASS、`Mind-Runtime` 132/132、`Agent-WorkBench` 16/16、`LCE` 17/17。
+  - **同尺 122Q 免重编实测（5 冻结库，`gemini-4-hydrogen-low`，`\$0.00`）**：
+    - `BEAM:information_extraction`：**`52.78 → 75.00 (+22.22)`**（免重编捞回 `+186` 未绑助手片与 `30` 个代码块）；`BEAM:summarization` `10.42 → 24.31 (+13.89)`；`BEAM:preference_following` `75.00 → 83.33 (+8.33)`；`PM2:neutral_preferences` `50.00 → 57.14 (+7.14)`；`pm232k:689` `46.88 → 50.00 (+3.12)`；`ask_to_forget` 稳居 **`71.43`**（`0` 封存泄漏、`0` `[REDACTED]`）；
+    - 角色占比与防膨胀实证：BEAM 均字数 **`11,320 → 7,534 (-33.4%)`**（助手片 `-57.0%`，用户字数占比 `50.3% → 66.4%`）；PM2 均字数 **`4,712 → 3,759 (-20.2%)`**（助手字数 `-39.2%`）；在 `95.6%` 高绑定重编库（此前 `R1` 暴涨至 `35,832c` 均 / `131k` 峰）上稳定收敛于 **`7,912c` 均 / `20,460c` 峰（`-77.9%` 膨胀消除）**，证明高绑定场景彻底免疫倾倒；
+    - 暴露待 `P1` 拆除的耦合瓶颈：因移除助手对 `primary_sp_mask` 抬分，尚未拆除的 `M4` 15 道硬 `Null-Z` 拒答/跨会话封杀阀令 `event_ordering` 1 题翻空（`9,639c → 0c`）及 2 题欠召回，整体 `122Q` 暂为 `46.85`（`BEAM 40.26 / PM2 53.23`），下一步直接推进 `P1` 拆除此阈值汤与跨会话封杀。

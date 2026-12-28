@@ -593,9 +593,6 @@ class TrueSpanIndex:
         self.active_sb_mask = np.array(
             [1.0 if b.lifecycle == "active" else 0.0 for b in store.blocks], dtype=np.float32
         )
-        active_bound_sids = {
-            sid for b in store.blocks if b.lifecycle == "active" for sid in b.spans
-        }
         any_bound_sids = {sid for b in store.blocks for sid in b.spans}
         noop_sids = getattr(store, "noop_span_ids", set())
         max_compiled_msg_by_sess: dict[str, int] = {}
@@ -611,7 +608,7 @@ class TrueSpanIndex:
                 if (
                     sp.span_id in store.sealed_span_ids
                     or sp.span_id in noop_sids
-                    or (sp.role == "assistant" and sp.span_id not in active_bound_sids)
+                    or sp.role == "assistant"
                 )
                 else 1.0
                 for sp in store.spans
@@ -651,6 +648,56 @@ class TrueSpanIndex:
             ]
             for b in store.blocks
         ]
+        self.bound_user_sidxs_per_sb: list[list[int]] = [
+            [
+                si
+                for si in sidxs
+                if store.spans[si].span_id not in noop_sids
+                and store.spans[si].role != "assistant"
+            ]
+            for sidxs in self.bound_sidxs_per_sb
+        ]
+        asst_sidxs_by_turn: dict[tuple[str, int], list[int]] = {}
+        for si, sp in enumerate(store.spans):
+            if (
+                sp.role == "assistant"
+                and sp.span_id not in store.sealed_span_ids
+                and sp.span_id not in noop_sids
+            ):
+                asst_sidxs_by_turn.setdefault((sp.session_id, sp.msg_idx), []).append(si)
+        active_sbs_by_asst_turn: dict[tuple[str, int], set[int]] = {}
+        for bi, b in enumerate(store.blocks):
+            if b.lifecycle != "active":
+                continue
+            for si in self.bound_sidxs_per_sb[bi]:
+                sp = store.spans[si]
+                if sp.role == "assistant" and sp.span_id not in noop_sids:
+                    active_sbs_by_asst_turn.setdefault((sp.session_id, sp.msg_idx), set()).add(bi)
+        self.subordinate_asst_sidxs_per_sb: list[list[int]] = [[] for _ in store.blocks]
+        for bi, b in enumerate(store.blocks):
+            if b.lifecycle != "active":
+                continue
+            sub_set: set[int] = set()
+            bound_asst_turns: set[tuple[str, int]] = set()
+            bound_user_turns: set[tuple[str, int]] = set()
+            for si in self.bound_sidxs_per_sb[bi]:
+                sp = store.spans[si]
+                if sp.span_id in noop_sids:
+                    continue
+                if sp.role == "assistant":
+                    sub_set.add(si)
+                    bound_asst_turns.add((sp.session_id, sp.msg_idx))
+                else:
+                    bound_user_turns.add((sp.session_id, sp.msg_idx))
+            for turn_key in bound_asst_turns:
+                sub_set.update(asst_sidxs_by_turn.get(turn_key, ()))
+            for sess_u, m_u in bound_user_turns:
+                reply_turn = (sess_u, m_u + 1)
+                owners = active_sbs_by_asst_turn.get(reply_turn)
+                if not owners or owners == {bi}:
+                    sub_set.update(asst_sidxs_by_turn.get(reply_turn, ()))
+            if sub_set:
+                self.subordinate_asst_sidxs_per_sb[bi] = sorted(sub_set)
         self.parent_sbs_per_span: list[list[int]] = [[] for _ in store.spans]
         for bi, b in enumerate(store.blocks):
             if b.lifecycle == "active":
@@ -846,6 +893,7 @@ class D2RetrievalResult:
     raw_cos_sp: np.ndarray
     b_sb: np.ndarray
     b_sp: np.ndarray
+    z_sp_opt_max_all: np.ndarray | None = None
     bg_med_sb_cos: float = 0.0
     bg_med_sp_cos_all: float = 0.0
     eff_z_sig: float = 3.5
@@ -910,10 +958,7 @@ def retrieve_d2_seeds(
     else:
         q_iso = q_raw
 
-    primary_sp_elig = np.where(
-        (index.admitted_span_mask > 0) | (index.pending_span_mask > 0), 1.0, 0.0
-    ).astype(np.float32)
-    primary_sp_mask = eff_sp_mask * primary_sp_elig
+    primary_sp_mask = eff_sp_mask * index.admitted_span_mask
     if float(np.sum(primary_sp_mask > 0)) <= 0:
         primary_sp_mask = eff_sp_mask
 
@@ -947,15 +992,22 @@ def retrieve_d2_seeds(
     )
 
     z_sp_opt_max: np.ndarray | None = None
+    z_sp_opt_max_all: np.ndarray | None = None
     if opt_clean and opt_vecs is not None:
         if n_valid_sp > 0 and len(index.v_spans_iso) == len(store.spans):
             z_sp_opt_max = np.full(len(store.spans), -999.0, dtype=np.float32)
+            same_sp_mask = np.array_equal(primary_sp_mask, eff_sp_mask)
+            z_sp_opt_max_all = (
+                None if same_sp_mask else np.full(len(store.spans), -999.0, dtype=np.float32)
+            )
             for op_txt, op_raw in zip(opt_clean, opt_vecs, strict=True):
                 if op_raw.shape[0] == index.corpus_mean_vec.shape[1]:
                     op_c = op_raw - index.corpus_mean_vec[0]
                     op_iso = (op_c / (float(np.linalg.norm(op_c)) + 1e-12)).astype(np.float32)
                 else:
                     op_iso = op_raw
+                op_c_sp = (index.v_spans_iso @ op_iso).astype(np.float32)
+                op_b_sp = index.sat_bm_spans.raw_score(op_txt)
                 op_raw_sp = (
                     (index.v_spans @ op_raw).astype(np.float32)
                     if (
@@ -965,12 +1017,22 @@ def retrieve_d2_seeds(
                     else None
                 )
                 z_sp_k, _, _ = _compute_whitened_null_z_detailed(
-                    (index.v_spans_iso @ op_iso).astype(np.float32),
-                    index.sat_bm_spans.raw_score(op_txt),
+                    op_c_sp,
+                    op_b_sp,
                     primary_sp_mask,
                     c_raw=op_raw_sp,
                 )
                 z_sp_opt_max = np.maximum(z_sp_opt_max, z_sp_k)
+                if z_sp_opt_max_all is not None:
+                    z_sp_k_all, _, _ = _compute_whitened_null_z_detailed(
+                        op_c_sp,
+                        op_b_sp,
+                        eff_sp_mask,
+                        c_raw=op_raw_sp,
+                    )
+                    z_sp_opt_max_all = np.maximum(z_sp_opt_max_all, z_sp_k_all)
+            if same_sp_mask:
+                z_sp_opt_max_all = z_sp_opt_max
 
     base_set: set[int] = set()
     standing_woken: set[int] = set()
@@ -1004,7 +1066,7 @@ def retrieve_d2_seeds(
                     (float(z_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
                     default=float(z_sb_direct[bi]),
                 )
-                for bi, sidxs in enumerate(index.bound_sidxs_per_sb)
+                for bi, sidxs in enumerate(index.bound_user_sidxs_per_sb)
             ],
             dtype=np.float32,
         )
@@ -1014,7 +1076,7 @@ def retrieve_d2_seeds(
                     (float(zc_sp[si]) for si in sidxs if eff_sp_mask[si] > 0),
                     default=float(zc_sb[bi]),
                 )
-                for bi, sidxs in enumerate(index.bound_sidxs_per_sb)
+                for bi, sidxs in enumerate(index.bound_user_sidxs_per_sb)
             ],
             dtype=np.float32,
         )
@@ -1076,7 +1138,7 @@ def retrieve_d2_seeds(
             )
 
             def _has_semantic_margin_or_lexical(bi_chk: int) -> bool:
-                sidxs_chk = index.bound_sidxs_per_sb[bi_chk]
+                sidxs_chk = index.bound_user_sidxs_per_sb[bi_chk]
                 if float(b_sb[bi_chk]) > 1e-6 or any(
                     float(b_sp[si_c]) > 1e-6 for si_c in sidxs_chk if eff_sp_mask[si_c] > 0
                 ):
@@ -1123,10 +1185,10 @@ def retrieve_d2_seeds(
                     ):
                         base_set.add(bi)
             if not base_set:
-                n_nz_sp = int(np.sum(b_sp[eff_sp_mask > 0] > 0))
+                n_nz_sp = int(np.sum(b_sp[primary_sp_mask > 0] > 0))
                 n_nz_sb = int(np.sum(b_sb[eff_sb_mask > 0] > 0))
                 if 1 <= n_nz_sp <= 4 or 1 <= n_nz_sb <= 2:
-                    for bi, sidxs in enumerate(index.bound_sidxs_per_sb):
+                    for bi, sidxs in enumerate(index.bound_user_sidxs_per_sb):
                         if eff_sb_mask[bi] <= 0:
                             continue
                         max_b_sp_bi = max(
@@ -1195,7 +1257,7 @@ def retrieve_d2_seeds(
                                 (float(z_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
                                 default=float(z_dir_k[bi]),
                             )
-                            for bi, sidxs in enumerate(index.bound_sidxs_per_sb)
+                            for bi, sidxs in enumerate(index.bound_user_sidxs_per_sb)
                         ],
                         dtype=np.float32,
                     )
@@ -1205,7 +1267,7 @@ def retrieve_d2_seeds(
                                 (float(zc_sp_k[si]) for si in sidxs if eff_sp_mask[si] > 0),
                                 default=float(zc_sb_k[bi]),
                             )
-                            for bi, sidxs in enumerate(index.bound_sidxs_per_sb)
+                            for bi, sidxs in enumerate(index.bound_user_sidxs_per_sb)
                         ],
                         dtype=np.float32,
                     )
@@ -1242,7 +1304,7 @@ def retrieve_d2_seeds(
                             k_sp = max(
                                 sum(
                                     1
-                                    for si in index.bound_sidxs_per_sb[bi]
+                                    for si in index.bound_user_sidxs_per_sb[bi]
                                     if eff_sp_mask[si] > 0
                                 ),
                                 1,
@@ -1344,7 +1406,7 @@ def retrieve_d2_seeds(
                         for t in tokenize_mixed(index.sb_index_texts[bi])
                         if len(t) >= 2 and not t.startswith("~")
                     }
-                    for si in index.bound_sidxs_per_sb[bi]:
+                    for si in index.bound_user_sidxs_per_sb[bi]:
                         if eff_sp_mask[si] > 0:
                             best_c = max(best_c, float(p_cos_sp[si]))
                             best_bm = max(best_bm, float(bm_sp_norm_sc[si]))
@@ -1374,7 +1436,7 @@ def retrieve_d2_seeds(
                 bg_med_cos = float(np.median(raw_cos_sb[eff_sb_mask > 0]))
                 for bi in elig_standing_bis:
                     k_sp = max(
-                        sum(1 for si in index.bound_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
+                        sum(1 for si in index.bound_user_sidxs_per_sb[bi] if eff_sp_mask[si] > 0),
                         1,
                     )
                     z_st = max(
@@ -1396,7 +1458,7 @@ def retrieve_d2_seeds(
                         if len(t) >= 2 and not t.startswith("~")
                     }
                     best_st_cos = float(raw_cos_sb[bi])
-                    for si in index.bound_sidxs_per_sb[bi]:
+                    for si in index.bound_user_sidxs_per_sb[bi]:
                         if eff_sp_mask[si] > 0:
                             best_st_cos = max(best_st_cos, float(raw_cos_sp[si]))
                             st_toks.update(
@@ -1443,18 +1505,19 @@ def retrieve_d2_seeds(
     hot_tail_seeds: set[int] = set()
     if cfg.enable_hot_tail and n_valid_sp > 0:
         pending_elig = (index.pending_span_mask > 0) & (eff_sp_mask > 0)
+        n_prim_ht = int(np.sum(primary_sp_mask > 0))
         if np.any(pending_elig):
-            if n_valid_sp >= 24:
+            if n_prim_ht >= 24:
                 eff_sp_z_sig = (
                     cfg.z_sig
-                    * (0.86 + 0.14 * (math.log(min(n_valid_sp, SMALL_CORPUS_N_THRESHOLD)) / math.log(float(SMALL_CORPUS_N_THRESHOLD))))
-                    if n_valid_sp < SMALL_CORPUS_N_THRESHOLD
+                    * (0.86 + 0.14 * (math.log(min(n_prim_ht, SMALL_CORPUS_N_THRESHOLD)) / math.log(float(SMALL_CORPUS_N_THRESHOLD))))
+                    if n_prim_ht < SMALL_CORPUS_N_THRESHOLD
                     else cfg.z_sig
                 )
-                bg_med_sp_cos = float(np.median(raw_cos_sp[eff_sp_mask > 0]))
-                n_nz_ht_sp = int(np.sum(b_sp[eff_sp_mask > 0] > 0))
+                bg_med_sp_cos = float(np.median(raw_cos_sp[primary_sp_mask > 0]))
+                n_nz_ht_sp = int(np.sum(b_sp[primary_sp_mask > 0] > 0))
                 sem_ht_z_thr = 3.15 + max(
-                    0.0, math.sqrt(2.0 * math.log(max(n_valid_sp, 2))) - math.sqrt(2.0 * math.log(120.0))
+                    0.0, math.sqrt(2.0 * math.log(max(n_prim_ht, 2))) - math.sqrt(2.0 * math.log(120.0))
                 )
                 for si in np.flatnonzero(pending_elig):
                     idx_i = int(si)
@@ -1487,6 +1550,7 @@ def retrieve_d2_seeds(
         active_sb_count=n_active_sbs, valid_span_count=n_valid_sp,
         z_scores=z_scores, z_sp=z_sp, z_sp_all=z_sp_all, z_sp_opt_max=z_sp_opt_max,
         raw_cos_sb=raw_cos_sb, raw_cos_sp=raw_cos_sp, b_sb=b_sb, b_sp=b_sp,
+        z_sp_opt_max_all=z_sp_opt_max_all,
         bg_med_sb_cos=bg_med_sb_cos, bg_med_sp_cos_all=bg_med_sp_cos_all,
         eff_z_sig=eff_z_sig, global_single_spike=global_single_spike,
         base_seed_bis=tuple(sorted(base_set)), standing_woken_bis=tuple(sorted(standing_woken)),

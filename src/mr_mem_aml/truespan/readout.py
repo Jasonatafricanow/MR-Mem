@@ -291,6 +291,7 @@ def expand_and_deref_d3(
             "visible_note_sb_indices": [],
             "raw_deref_sb_indices": [],
             "span_indices": [],
+            "attached_asst_by_sb": {},
             "hot_tail_span_indices": [],
             "raw_fallback_span_indices": [],
             "standing_woken_sb_indices": [],
@@ -356,7 +357,7 @@ def expand_and_deref_d3(
                     float(b_sp[si_n]) > 1e-6
                     or float(raw_cos_sp[si_n]) >= bg_med_sp_cos_all + 0.06
                 )
-                for si_n in index.bound_sidxs_per_sb[rbi_chk]
+                for si_n in index.bound_user_sidxs_per_sb[rbi_chk]
             )
 
         upd_hop_z = min(1.6, float(sup_deref_z)) if sup_deref_z is not None else 1.6
@@ -527,9 +528,53 @@ def expand_and_deref_d3(
             )
             if (not has_active_updater) or sup_ok:
                 raw_deref_sbs.add(bi)
-                for si in index.bound_sidxs_per_sb[bi]:
+                for si in index.bound_user_sidxs_per_sb[bi]:
                     if eff_sp_mask[si] > 0:
                         deref_spans.add(si)
+
+    attached_asst_by_sb: dict[int, list[int]] = {}
+    if raw_deref_sbs and n_valid_sp > 0:
+        z_sp_opt_all = (
+            d2_result.z_sp_opt_max_all
+            if d2_result.z_sp_opt_max_all is not None
+            else z_sp_opt_max
+        )
+        unified_sp = (
+            np.maximum(z_sp_all, z_sp_opt_all)
+            if (z_sp_opt_all is not None and len(z_sp_opt_all) == len(z_sp_all))
+            else z_sp_all
+        )
+        valid_pos_sidxs = [
+            int(si)
+            for si in np.flatnonzero(eff_sp_mask > 0)
+            if float(unified_sp[int(si)]) > 0.0
+        ]
+        valid_pos_sidxs.sort(key=lambda si: (-float(unified_sp[si]), si))
+        top_k_hit_set = set(valid_pos_sidxs[:30])
+
+        for bi in sorted(raw_deref_sbs):
+            sub_cands = [
+                si
+                for si in index.subordinate_asst_sidxs_per_sb[bi]
+                if eff_sp_mask[si] > 0
+            ]
+            if not sub_cands:
+                continue
+            ranked_hits = sorted(
+                (si for si in sub_cands if si in top_k_hit_set),
+                key=lambda si: (-float(unified_sp[si]), si),
+            )[:2]
+            if not ranked_hits and not any(
+                eff_sp_mask[si] > 0 for si in index.bound_user_sidxs_per_sb[bi]
+            ):
+                ranked_hits = sorted(
+                    sub_cands,
+                    key=lambda si: (-float(unified_sp[si]), si),
+                )[:2]
+            if ranked_hits:
+                chosen = sorted(ranked_hits)
+                attached_asst_by_sb[bi] = chosen
+                deref_spans.update(chosen)
 
     hot_tail_spans: set[int] = set(d2_result.hot_tail_sidxs) if enable_hot_tail else set()
     if enable_hot_tail and hot_tail_spans and n_valid_sp > 0:
@@ -562,6 +607,7 @@ def expand_and_deref_d3(
         for si in range(len(store.spans)):
             if (
                 si not in deref_spans and si not in all_active_bound and eff_sp_mask[si] > 0
+                and (store.spans[si].role != "assistant" or index.pending_span_mask[si] > 0)
                 and (float(z_sp_all[si]) >= raw_fallback_z or (z_sp_opt_max is not None and float(z_sp_opt_max[si]) >= raw_fallback_z + 0.35))
             ):
                 deref_spans.add(si)
@@ -572,6 +618,9 @@ def expand_and_deref_d3(
         "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
         "raw_deref_sb_indices": sorted(bi for bi in raw_deref_sbs if full_sb_vis[bi] > 0),
         "span_indices": sorted(deref_spans),
+        "attached_asst_by_sb": {
+            bi: sidxs for bi, sidxs in attached_asst_by_sb.items() if full_sb_vis[bi] > 0
+        },
         "hot_tail_span_indices": sorted(hot_tail_spans),
         "raw_fallback_span_indices": sorted(set(raw_fallback_spans)),
         "standing_woken_sb_indices": sorted(standing_woken),
@@ -848,9 +897,15 @@ def project_event_window_readout(
                     proj_sbs.add(prev_bi)
                     if edge_kind == "updates" and cur_hit:
                         proj_raw_deref_sbs.add(prev_bi)
-                        for si_p in index.bound_sidxs_per_sb[prev_bi]:
+                        user_added = False
+                        for si_p in index.bound_user_sidxs_per_sb[prev_bi]:
                             if masks.full_sp_mask[si_p] > 0 and _sp_in_win(si_p):
                                 proj_spans.add(si_p)
+                                user_added = True
+                        if not user_added:
+                            for si_a in index.subordinate_asst_sidxs_per_sb[prev_bi][:2]:
+                                if masks.full_sp_mask[si_a] > 0 and _sp_in_win(si_a):
+                                    proj_spans.add(si_a)
                 else:
                     back_queue.append((prev_bi, cur_hit if edge_kind == "updates" else False))
 
@@ -1157,6 +1212,7 @@ def execute_d3_readout(
         raw_fb_set: set[int] = set()
         hot_tail_set: set[int] = set()
         standing_woken_set: set[int] = set()
+        attached_asst_by_sb: dict[int, list[int]] = {}
         fallback_argmax_used = False
     else:
         cfg = request.preset_cfg
@@ -1208,6 +1264,9 @@ def execute_d3_readout(
         visible_sb_indices = list(res["visible_note_sb_indices"])
         raw_deref_sb_set = set(res.get("raw_deref_sb_indices", visible_sb_indices))
         selected_span_indices = list(res["span_indices"])
+        attached_asst_by_sb = {
+            int(bi): list(sidxs) for bi, sidxs in (res.get("attached_asst_by_sb") or {}).items()
+        }
         if request.event_window_ep is not None:
             (
                 visible_sb_indices, raw_deref_sb_set, selected_span_indices,
@@ -1217,6 +1276,18 @@ def execute_d3_readout(
                 visible_sb_indices, raw_deref_sb_set, selected_span_indices,
                 hot_tail_set, raw_fb_set, standing_woken_set, conflict_notes, conflict_pairs_raw,
             )
+            sel_sp_set = set(selected_span_indices)
+            proj_attached: dict[int, list[int]] = {}
+            for bi_p in raw_deref_sb_set:
+                if bi_p in attached_asst_by_sb:
+                    kept_a = [si for si in attached_asst_by_sb[bi_p] if si in sel_sp_set]
+                else:
+                    kept_a = [
+                        si for si in index.subordinate_asst_sidxs_per_sb[bi_p] if si in sel_sp_set
+                    ]
+                if kept_a:
+                    proj_attached[bi_p] = kept_a
+            attached_asst_by_sb = proj_attached
 
     eff_standing_vis = masks.eff_full_sb_vis
     if request.event_window_ep is not None:
@@ -1249,6 +1320,13 @@ def execute_d3_readout(
             return []
         return [a.to_dict(abstract_only=False) for a in store.span_assets.get(sid, ()) if not a.is_sealed]
 
+    if request.include_spans:
+        suppressed_sids, redact_span_text = build_forget_safe_span_accessor(
+            store, build_colocated_span_redactor(store)
+        )
+    else:
+        suppressed_sids, redact_span_text = frozenset(), None
+
     summaries: list[dict[str, Any]] = []
     dag_neighbors: dict[str, set[str]] = {}
     top_asset_refs: list[dict[str, Any]] = []
@@ -1259,8 +1337,30 @@ def execute_d3_readout(
         nbs = set(b.updates) | set(b.updated_by) | set(b.after) | set(b.continued_by) | set(cf_peers)
         if nbs:
             dag_neighbors[b.global_id] = nbs
+        if not request.has_time_window and bi in raw_deref_sb_set:
+            deref_sidxs_bi: list[int] = [
+                si
+                for si in index.bound_user_sidxs_per_sb[bi]
+                if si < len(masks.eff_sp_mask)
+                and masks.eff_sp_mask[si] > 0
+                and store.spans[si].span_id not in suppressed_sids
+            ]
+            seen_bi = set(deref_sidxs_bi)
+            for si_a in attached_asst_by_sb.get(bi, ()):
+                if (
+                    si_a not in seen_bi
+                    and si_a < len(masks.eff_sp_mask)
+                    and masks.eff_sp_mask[si_a] > 0
+                    and store.spans[si_a].span_id not in suppressed_sids
+                ):
+                    seen_bi.add(si_a)
+                    deref_sidxs_bi.append(si_a)
+            deref_sidxs_bi.sort()
+            sum_span_ids = [store.spans[si].span_id for si in deref_sidxs_bi]
+        else:
+            sum_span_ids = list(b.spans)
         sb_assets: list[dict[str, Any]] = []
-        for sid in b.spans:
+        for sid in dict.fromkeys((*b.spans, *sum_span_ids)):
             for ad in _visible_assets(sid):
                 sb_assets.append(ad)
                 akey = (ad["span_id"], ad["sha256"], int(ad["asset_ord"]))
@@ -1271,7 +1371,7 @@ def execute_d3_readout(
             "global_id": b.global_id, "session_id": b.session_id,
             "text": format_bitemporal_text(b.text, b.timestamp, b.occurred_at_hint),
             "timestamp": b.timestamp, "occurred_at_hint": b.occurred_at_hint,
-            "facets": list(b.facets), "spans": list(b.spans),
+            "facets": list(b.facets), "spans": sum_span_ids,
             "raw_deref": bi in raw_deref_sb_set, "context_only": bi not in raw_deref_sb_set,
             "updates": list(b.updates), "updated_by": list(b.updated_by),
             "after": list(b.after), "continued_by": list(b.continued_by),
@@ -1285,9 +1385,8 @@ def execute_d3_readout(
         summaries.append(sum_item)
 
     spans_out: list[dict[str, Any]] = []
-    if request.include_spans:
+    if request.include_spans and redact_span_text is not None:
         noop_sids_out = getattr(store, "noop_span_ids", set())
-        suppressed_sids, redact_span_text = build_forget_safe_span_accessor(store, build_colocated_span_redactor(store))
         for si in selected_span_indices:
             sp = store.spans[si]
             if sp.span_id in suppressed_sids:
