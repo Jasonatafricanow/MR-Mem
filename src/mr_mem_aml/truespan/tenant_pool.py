@@ -32,6 +32,7 @@ from .security import (
     ForbiddenRequest,
     InvalidRequest,
     PrivacyPolicy,
+    extract_tenant_id,
     project_search_abstract_only,
     scrub_ingest_payload,
     set_secure_permissions,
@@ -68,42 +69,6 @@ def tenant_dir(data_dir: Path | str, user_id: str) -> Path:
 def tenant_sqlite_path(data_dir: Path | str, user_id: str) -> Path:
     """Return the physical SQLite database path for a tenant in ``per_user`` mode."""
     return tenant_dir(data_dir, user_id) / "truespan_v41.sqlite"
-
-
-def extract_tenant_id(
-    payload: Mapping[str, Any],
-    *,
-    tenant_isolation: str = "shared",
-) -> str:
-    """Extract target tenant identifier with strict ``per_user`` fail-closed validation.
-
-    Priority:
-    1. Explicit ``user_id`` or ``tenant_id`` (conflicting values raise ``InvalidRequest``).
-    2. If omitted in ``per_user`` mode (even when ``scope`` is supplied), raise ``InvalidRequest``
-       (HTTP 400) so requests never silently fall into a shared default store.
-    3. In ``shared`` mode, default to ``"default"`` for backward compatibility.
-    """
-    if not isinstance(payload, Mapping):
-        raise InvalidRequest("JSON object required")
-    raw_uid = payload.get("user_id")
-    raw_tid = payload.get("tenant_id")
-    if raw_uid is not None and not isinstance(raw_uid, str):
-        raise InvalidRequest("user_id must be a string")
-    if raw_tid is not None and not isinstance(raw_tid, str):
-        raise InvalidRequest("tenant_id must be a string")
-
-    uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
-    tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
-    if uid and tid and uid != tid:
-        raise InvalidRequest("conflicting user_id and tenant_id in request")
-
-    resolved = uid or tid
-    if resolved:
-        return resolved
-
-    if tenant_isolation == "per_user":
-        raise InvalidRequest("user_id (or tenant_id) is required in per_user tenant isolation mode")
-    return "default"
 
 
 @dataclass

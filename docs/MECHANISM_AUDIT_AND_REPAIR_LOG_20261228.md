@@ -1,0 +1,257 @@
+# MR-Mem 机制完成度审计与修复日志（2026-12-28）
+
+> **状态**：`ACTIVE / S0_COMPLETED — R0..R5_PENDING_SIGN_OFF`
+> **基准快照**：`main @ fac3dae`（本地 clean working tree，基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md)）
+> **核心铁律**：
+> 1. **极端克制 / 奥卡姆剃刀**：拒绝用正则猜意图、拒绝用魔法阈值和特判补丁糊墙（禁止“裱糊匠式迭代”）。
+> 2. **先核机制完成度，再查错因，最后定修法**：一切修复必须对齐冻结机制本身，同时做代码减法。
+> 3. **合规红线**：严格遵守 [SECURITY.md](../SECURITY.md)，本文档仅记录仓库相对路径、Commit SHA、公开基准聚合统计、库结构遥测与机制诊断，不收录任何原始语料、题干正文、私有本地路径或凭据。
+
+---
+
+## 1. 审计起点：代码膨胀与同尺能力倒退总览
+
+在统一 122 题主实验室标尺（`BEAM-100K` 60 题 + `PM2-32K` 62 题；同一答题与裁判模型 `gemini-4-hydrogen-low`、`decision=off`）下，对照代码体量与真实端到端能力，系统出现了严重的**“体量暴涨、单测全绿、核心能力大幅倒退”**背离：
+
+| 里程碑 / 锚点 | `src/mr_mem_aml/` 规模 | `BEAM-100K` (`n=60`) | `PM2-32K` (`n=62`) | `ALL 122Q` | BEAM / PM2 均读出字符 | 说明 |
+|---|---:|---:|---:|---:|---:|---|
+| `v0.1-aml2026` (`99a2645`) | 14 文件，**9,340 LOC** | **58.58** (2P) | **62.90** (2P) | **60.78** | 91,452 / 53,444 | 早期冻结基线（384d `bge-small-en-v1.5`） |
+| `v0.1.0-gen1` (`Arm 10b`, 12-08) | 18 文件，**19,041 LOC** | **60.64** (2P) | **65.32** (2P) | **63.02** | 31,379 / 18,018 | 第一代封板基线（`elastic` 有向弹性 + 段完整投影） |
+| `v0.3.0-truespan-v41.1` (12-12) | 27 文件，**28,088 LOC** | — | — | — | — | Gen-2 中文 SLQ-60 达到 `82.76%`（含 `FastLibraryBuilder` + 助手孤儿闭合） |
+| `v0.4.4` (Dec16 Phase 2, `qwen37`) | — | **52.17** (2P) | 42.74 (2P) | 47.38 | 27,574 / — | 12-16 未入 DEVLOG 的 244/244 实测基线 |
+| **`main @ fac3dae` (默认 Base)** | **42 文件，53,175 LOC** | **41.07** (1P) | **53.23** (1P) | **47.25** | **11,320 / 4,712** | 当前默认主线（全量 `pytest` 绿、5 条反熵棘轮绿，但 122Q 崩塌） |
+| `main @ fac3dae` (Arm D 全开开关) | 同上（无重编） | **49.54** (1P) | — | — | 14,805 / 4,836 | 全开 4 开关且炸穿 OOD 门禁，仍距 `v0.1` 差 `-9.04` 分、距 `v0.1.0-gen1` 差 `-11.10` 分 |
+
+**结论前置**：仅靠还原开关或微调正则/阈值，无法弥合 `-9` 至 `-19` 分的能力鸿沟；病根在于 **`main @ fac3dae` 对冻结核心机制的完成度严重残缺，甚至在若干关键点上与冻结设计南辕北辙**。
+
+---
+
+## 2. 核心机制完成度审计矩阵（`M1`–`M6`）
+
+以 [LCE_FROZEN.md](LCE_FROZEN.md)（§1–§5）和 [LCE_DESIGN.md](LCE_DESIGN.md)（§1–§5）为唯一标尺，逐项核查 `main @ fac3dae` 的源码接线与 5 个真实编译落盘库（`beam100k:2/3/5` + `pm232k:656/689`）的物理遥测：
+
+| ID | 冻结核心机制 | 规范出处 | 当前完成度 | 判定 | 核心缺口一句话定位 |
+|---|---|---|---:|---|---|
+| **M1** | **双向精准索引 & 以人为主、助手从属但不失明** | `LCE_FROZEN` §1, §5；`LCE_DESIGN` §5.5 | **~45%** | `BROKEN` | D1 扔掉 `71.2%` 助手原文字符（`86.5%` 助手代码块），D2 `primary_sp_mask` 又永久屏蔽历史未绑定助手切片，两头夹死导致全库 59% 原文失明 |
+| **M2** | **Line 跨会话连线与演进图（`after`/`updates`/`contradicts`）** | `LCE_FROZEN` §2；`LCE_DESIGN` §4.2–4.4.1 | **~15%** | `SEVERELY_FRACTURED` | 实盘 `40%–76%` SB 为 0 边孤岛，每 100K 库跨会话 `after` 仅 `0–2` 条、`updates` 仅 `0–1` 条；跨窗补边管线被删、唤醒只扫前 6 句、读出侧再切跨会话展开 |
+| **M3** | **段（Stretch）收口与局部投影** | `LCE_FROZEN` §2, §5；`KERNEL_REALIGN` §3.2 | **0%** | `DISCONNECTED` | 写了 `8,756` LOC 侧车，但主写入 `add()` 与主检索 `search()` 零接入；5 个实盘库 `stretches = 0`、`stretch_links = 0`，架构退化为扁平散点 SB |
+| **M4** | **读出机制：减法 + 局部投影（非分数硬卡拒答、不砍细节原文）** | `LCE_FROZEN` §1, §5；`LCE_DESIGN` §5.2–5.5 | **~30%** | `INVERTED` | 违背 §5.4 把单尖峰 `Null-Z` 硬做成零 LLM 拒答阀；违背 §1/§5 自洽用 `raw_of_sb="hits"` 砍掉邻居原文；再用硬编码正则猜意图兜底 |
+| **M5** | **双时间轴、隐藏晨昏线内部戳、遗忘物理隔离** | `LCE_FROZEN` §3, §4, §4.1 | **~80%** | `PARTIAL_OK` | 双时间轴、D4 去内部戳、遗忘物理封存（PM2 `ask_to_forget = 71.43`）基本成型；遗留 1 处粒度冲突：`forgets` 整块归档连坐多属性 `standing` |
+| **M6** | **奥卡姆克制与无补丁工程纪律** | `LCE_DESIGN` §1, §5.2 | **FAIL** | `BLOATED` | `truespan/` 达 `32,767` LOC、`124` 条 `re.compile`（其中 `~65` 条为语义猜意图/硬纠偏补丁正则）、`9,686` LOC 主路径断联侧车 |
+
+---
+
+## 3. 逐项机制源码与落盘实证定位
+
+### 3.1 `M1`：双向精准索引残缺 —— `71.2%` 助手原文写入悬空 + 检索永久失明
+
+**设计要求**：
+- [LCE_FROZEN.md](LCE_FROZEN.md) §1 & §5：原文是唯一权威，SB 写主干理解不抄细节；切 SB 与切原文块同步完成，向上命中原文直达 SB，向下由 SB 带出原文；助手话术从属、不抢占用户检索名额，但相关助手段落必须能挂在已选中的 SB 之下。
+- [LCE_DESIGN.md](LCE_DESIGN.md) §5.5（11-09）：按结构读出时，选中 SB 下面，助手消息里被问题命中的段落照样挂出。
+- [TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md](TRUESPAN_V411_SEALED_HANDOVER_AND_V42_EXPERIMENT_REPORT_20261212.md) §2.2：`v4.0 → v4.1` 单靠修复 `69.4%` 助手实证切片悬空，即实现 `+9.27 pp`（`73.50% → 82.76%`）真跨越。
+
+**当前代码断点**：
+1. **写入侧主动丢弃助手实证**：
+   - `acff3e1`（D1）在 [src/mr_mem_aml/truespan/contract.py](../src/mr_mem_aml/truespan/contract.py#L806) 直接停用了孤儿助手闭合参数（`del max_asst_bound_ratio, max_spans_per_sb, auto_close_orphan_evidence`）；
+   - 同时 [src/mr_mem_aml/truespan/contract.py](../src/mr_mem_aml/truespan/contract.py#L1353-L1354) 提示词强压“不要把多段助手回复整条绑定”，仅要求 `>= 92%` 用户覆盖、对助手覆盖零下限；
+   - `close_orphan_assistant_evidence` 目前只剩 `body_proposal.py:1249/1253`（inline fast-path）引用，在线编译主路径彻底不运行。
+2. **检索侧永久屏蔽历史未绑定助手切片**：
+   - `b3ce467`（D2）在 [src/mr_mem_aml/truespan/engine.py](../src/mr_mem_aml/truespan/engine.py#L1264-L1283) 构造 `pending_span_mask`（成熟库仅允许 `msg_idx > max_compiled_msg_by_sess` 的未编译热尾），并在 [src/mr_mem_aml/truespan/engine.py](../src/mr_mem_aml/truespan/engine.py#L2117-L2127) 用 `primary_sp_mask = eff_sp_mask * ((admitted_span_mask > 0) | (pending_span_mask > 0))` 过滤主检索空间。
+   - **结果**：任何在编译窗内未被绑定进 SB 的助手切片，既不在 `admitted_span_mask`，也不在 `pending_span_mask`，且不在任何 SB 的 `bound_sidxs_per_sb`——**物理落盘在 `spans` 表里，但检索与读出永久不可见**。
+
+**5 库实盘落盘证据（`main @ fac3dae`）**：
+
+| 落盘库 | 用户切片绑定率（字符） | 助手切片绑定率（片数） | 助手未绑定字符占比 | 助手代码块未绑定数 |
+|---|---:|---:|---:|---:|
+| `beam100k:2` | `257/261` (`100.0%` 字符) | `257/925` (`27.8%`) | **`259,626 / 378,856` (`68.5%`)** | **`195 / 241` (`80.9%`)** |
+| `beam100k:3` | `279/280` (`100.0%` 字符) | `265/953` (`27.8%`) | **`286,252 / 395,587` (`72.4%`)** | **`220 / 239` (`92.1%`)** |
+| `beam100k:5` | `120/120` (`100.0%` 字符) | `226/891` (`25.4%`) | **`206,628 / 282,925` (`73.0%`)** | **`8 / 9` (`88.9%`)** |
+| `pm232k:656` | `156/156` (`73.4%` 活跃字符) | `208/401` (`51.9%`) | `62,413 / 128,561` (`48.5%`) | `0 / 0` |
+| `pm232k:689` | `169/169` (`48.7%` 活跃字符) | `252/415` (`60.7%`) | `48,459 / 124,259` (`39.0%`) | `0 / 0` |
+
+**直接后果**：`BEAM:information_extraction` 从 `v0.1` 的 `93.06` 暴跌至 `52.78`（`-40.28` 分），且 4 臂检索开关全开一动不动（`52.78 → 52.78`）——被屏蔽在黑洞里的 `752,506` 字符助手内容根本不可能被任何检索开关捞出来。
+
+---
+
+### 3.2 `M2`：跨会话 Line 断链 —— `40%–76%` 孤岛点、跨会话边趋近于零
+
+**设计要求**：
+- [LCE_FROZEN.md](LCE_FROZEN.md) §2 & [LCE_DESIGN.md](LCE_DESIGN.md) §4.4.1：“session 不是 Line 的边界”；新 SB 先在向量空间找位置，再和历史相邻结构比对连线；`updates` / `contradicts` / `after` 构成事件与思想推进的图。
+
+**当前代码断点**：
+1. **历史唤醒盲区**：[src/mr_mem_aml/truespan/runtime_modes.py](../src/mr_mem_aml/truespan/runtime_modes.py#L316-L327) 中 `wakeup_historical_candidates` 仅取本窗前 **6** 条用户切片（`probe_texts = list(user_queries[:6])`）去唤醒历史 SB；对于几十轮的大窗口，第 7 轮之后的话题根本没有机会唤醒对应跨会话历史候选。
+2. **唤醒期也受单主题 `Null-Z` 饱和影响**：[src/mr_mem_aml/truespan/runtime_modes.py](../src/mr_mem_aml/truespan/runtime_modes.py#L332-L380) 在 `blocks >= 24` 时对候选唤醒直接跑 `compute_whitened_null_z`（`wakeup_z_sig = 2.8`），单主题长库中位数偏高导致历史同类 SB 唤醒稀疏。
+3. **`OPEN_FRONTIER` 严格按 session 隔离且缺冷启动跨窗补边**：[src/mr_mem_aml/truespan/runtime_modes.py](../src/mr_mem_aml/truespan/runtime_modes.py#L259) 限制 `b.session_id == current_session_id`；`1b34d3b` 脱水彻底删除了 `FastLibraryBuilder`（跨窗/同场切缝补边，当前代码库 `0 refs`）。
+4. **`ACTIVE_STEPS` 仍存在 12-07 已定位的数值盲区**：历史候选只给剥离数值后的抽象句干（无短原话只读透视），导致跨窗细粒度 `updates` / `contradicts` 漏判。
+5. **读出侧二次切断跨会话边**：`72514da` 在 [src/mr_mem_aml/truespan/engine.py](../src/mr_mem_aml/truespan/engine.py#L2734-L2759) 对成熟库禁止 `continued_by` 跨 session 自动展开，并对跨 session `after` 加严门槛（`max(2.75, eff_z_sig - 1.05)`）。
+
+**5 库图拓扑实盘证据**：
+
+| 落盘库 | 活跃 SB | 连通分量数 | 0 边孤岛 SB（占比） | 最大 5 分量规模 | `after` 总边（跨会话） | `updates` | `contradicts` | `facets` 非空 |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| `beam100k:2` | 107 | 72 | **`51` (`47.7%`)** | `[6, 5, 5, 4, 3]` | `33` (**`1`**) | **`0`** | `2` | **`0/107`** |
+| `beam100k:3` | 106 | 68 | **`42` (`39.6%`)** | `[7, 3, 3, 3, 3]` | `33` (**`2`**) | **`1`** | `4` | **`0/106`** |
+| `beam100k:5` | 98 | 61 | **`44` (`44.9%`)** | `[10, 6, 5, 5, 3]` | `29` (**`0`**) | **`1`** | `9` | **`0/98`** |
+| `pm232k:656` | 70 | 58 | **`48` (`68.6%`)** | `[3, 3, 2, 2, 2]` | `14` (`0`) | **`0`** | `0` | **`0/70`** |
+| `pm232k:689` | 72 | 63 | **`55` (`76.4%`)** | `[3, 2, 2, 2, 2]` | `10` (`0`) | **`0`** | `0` | **`0/72`** |
+
+---
+
+### 3.3 `M3`：段（Stretch）在主路径 `0%` 空转
+
+**设计要求**：
+- [LCE_FROZEN.md](LCE_FROZEN.md) §2：段是 Line 在话题自然截断处切出的一截；段摘要用于辅助检索和局部投影；编译至多 2 次调用（SB 一次、段一次）。
+- [KERNEL_REALIGN_AND_READOUT_PARETO_1207.md](KERNEL_REALIGN_AND_READOUT_PARETO_1207.md) §3.2 #7：实证证伪“读出侧切段”，钉死“段是承载局部状态演进的最小完整投影单元”。
+
+**当前代码断点与实盘证据**：
+- 静态引用审计证明：`build_stretches_from_store`、`consolidate_sleep_stretches`、`SQLiteStretchStore`、`build_emergent_project_trees`、`BitemporalA4RRuntime`、`discover_sleep_inspirations` **100% 仅被 `sidecar_coordinator.py` / `sleep_protocol.py` 调用**，`service.py:add()`、`engine.py:retrieve_pure_mechanism()` 与默认 `service.py:search()` 引用数为 **`0`**。
+- 12-26 脱水提交 `1b34d3b` 新增 [scripts/check_anti_entropy_ratchet.py](../scripts/check_anti_entropy_ratchet.py#L140-L185)，强制要求默认 `add()` + `search()` 期间 `sys.modules` 不得加载 `stretch` / `project_tree` / `sidecar_coordinator`（甚至测试探针查询是 `"按时间顺序总结网关巡检"`），从而倒逼 `overview_mode` 默认改为 `"off"`、把 `Stretch` 彻底逐出主链路。
+- 实盘 5 库 SQLite 表行数：`stretches = 0`、`stretch_links = 0`、`rejected_stretch_pairs = 0`、`sb_facets = 0`（PM2 两库连 `stretches` 表均未创建）。
+- **结果**：仓库里躺着 **9,686 LOC** 断联侧车代码（`stretch.py` 2,629 + `project_tree.py` 1,874 + `inspiration_trigger.py` 2,831 + `bitemporal_a4r.py` 930 + `sidecar_coordinator.py` 1,422），但主系统退化成了没有任何“段”概念的扁平散点检索。
+
+---
+
+### 3.4 `M4`：读出机制倒置 —— 违背 §5.4/§5.5 的单尖峰硬拒答与邻居原文裁剪
+
+**设计要求**：
+- [LCE_DESIGN.md](LCE_DESIGN.md) §5.4：**“向量余弦、通用重排都分不开‘答得上’和‘该拒答’：它们判断的是‘是不是同一件事’，不是‘这个具体事实在不在’。所以不用相关度分数逐题做门槛。”**
+- [LCE_DESIGN.md](LCE_DESIGN.md) §5.5：**“探针：检索到 SB，读出时就直接带出它的原文，作为补充证据，对应关系交给答题模型自己理解。不再加别的判断。”**
+- [LCE_FROZEN.md](LCE_FROZEN.md) §1 + §5：SB 不抄具体细节，细节靠原文挂在对应 SB 下面。
+
+**当前代码断点（集中引入于 `b3ce467` 与 `1b34d3b`）**：
+1. **单尖峰 `Null-Z` 被硬用作零 LLM 拒答分类器（直接违背 §5.4）**：
+   - `b3ce467` 为通过合成单测 [tests/test_stage4_d2_d3_retrieval_readout.py](../tests/test_stage4_d2_d3_retrieval_readout.py#L387)（`test_local_nullz_ood_abstention_f1_ge_090_and_zero_small_store_cliff`），将 `allow_fallback_argmax` 改为 `False`，在 [src/mr_mem_aml/truespan/service.py](../src/mr_mem_aml/truespan/service.py#L3389-L3401) 强制空集 `abstained=True`（并一并清空 `standing_blocks`），同时在 [src/mr_mem_aml/truespan/engine.py](../src/mr_mem_aml/truespan/engine.py#L618-L623) 增加 `zc = min(zc_iso, zc_raw)` 压分、删掉 `pre-b3ce467` 的 starved-seed continuity 分支、收紧多块 `obs_tail` 扩展（`2.20/2.75 → 2.35/2.85`）。
+   - **数学失效证明**：`Null-Z` 假设全库中位数代表无关噪声、目标只是 1–2 个极端右尾尖峰。在单主题长对话（例如 `beam100k:3` 里 `39/106` 块都在聊同一框架）或多轮散落事实时，信号本身把全库背景中位数抬到 `sb_cos_median = 0.56–0.68`（而同库 OOD 探针仅 `0.36–0.48`），`(x - median) / MAD` 直接把真信号当背景减掉——结果 `maxZ` 被压到 `2.33–3.05 < 3.80`，造成：
+     - 6 道纯域内题直接空读出误拒答；
+     - 非空读出也被大幅掐瘦（BEAM `31.4k → 11.3k`，PM2 `18.0k → 4.7k`）。
+2. **`raw_of_sb="hits"` 与 §1 自相矛盾**：
+   - `b3ce467` 在 [src/mr_mem_aml/truespan/engine.py](../src/mr_mem_aml/truespan/engine.py#L2790-L2825) 令沿 `after` / `continued_by` 拉出的邻居 SB 不解引用原文（`raw_deref=False`），只输出 1 行 `SB.text`。但按 §1，SB 本身剥离了具体数字、细节和代码，邻居 SB 不带原文等于把叙事链里的细节砍成空壳。
+3. **用硬编码正则修补机制断链（违背奥卡姆原则）**：
+   - 缺段与全局骨架 → 写 30 行正则 `MACRO_OVERVIEW_QUERY_RE`（[sidecar_coordinator.py](../src/mr_mem_aml/truespan/sidecar_coordinator.py#L65-L96)）猜用户是否在问总结/排序，差 5 个字符或换个介词就失效；
+   - 缺常驻约束统一读出机制 → 写 `_STANDING_FORMAT_DIRECTIVE_RE`（[service.py](../src/mr_mem_aml/truespan/service.py#L208-L221)）猜哪条 `standing` 是格式指令，且 `service.py:3399` 在空集时又把已命中的 `standing_blocks` 清空。
+
+---
+
+### 3.5 `M5`：双时间轴、隐藏晨昏线与遗忘物理隔离（基本完整，1 处粒度冲突）
+
+- **已跑通**：
+  - 双时间轴（`occurred_at` / `known_at`）+ 事后时间投影（避免 `as_of` 截断分布）；
+  - D4 [src/mr_mem_aml/truespan/context_renderer.py](../src/mr_mem_aml/truespan/context_renderer.py) 按 §4.1 隐藏晨昏线状态戳、按嵌套时间序呈现；
+  - `forgets` 物理封存 + `fac3dae` 修复英文共置脱敏误杀后，`PM2-32K` `ask_to_forget = 71.43`（历史新高，`[REDACTED]` 误杀 `0/62`）。
+- **遗留结构缺口**：
+  - `forgets` 仍以**整块 SB 粒度**执行归档（`lifecycle = "archived"`）。当单个 `standing=True` 块打包了多项长期人设属性、而用户仅要求遗忘其中一项时（实证案例：`pm232k:689` `N1` 被 `N18.forgets=['N1']` 整块归档，导致该库活跃 `standing = 0`、得分跌至 `46.88` vs `pm232k:656` `60.00`），整块归档会连坐误杀未要求遗忘的合法属性。
+  - **修复红线（已锁定）**：严禁写“禁止遗忘 `standing=True` 块”的粗暴特判（会击穿 B4 零泄漏）；必须走外科手术式拆分/派生（归档原块的同时，将未命中遗忘条件的其余 span / 剥离该子项后的属性派生为新的活跃 `standing` 块）。
+
+---
+
+### 3.6 `M6`：奥卡姆体量与 `124` 条正则清单（减法审计靶标）
+
+`src/mr_mem_aml/truespan/` 全部 **23 文件 / 32,767 LOC / 124 条 `re.compile`** 按用途拆解：
+
+| 类别 | 正则数量 | 主要落点 | 奥卡姆审计定性 |
+|---|---:|---|---|
+| **结构协议 / 物理安全** | **~59** | `security.py` (13), `body_proposal.py` (11), `contract.py` ID/指针/日期 (~10), `segmenter.py` 格式切分 (6), `session_search.py` (5), `colocated_redaction.py` (4), `project_tree.py` (3), `inspiration_trigger.py` 泄漏守卫 (3), `purge.py` (2), `context_renderer.py` ID 解析 (2) | **保留（基础设施）** |
+| **语义纠偏 / 意图猜测 / 补丁正则** | **~65** | `contract.py` 36 条（数值/度量禁令与洗词正则 25 条 + 问候/第一人称/好奇问句/NOOP/续写确认等语义猜测 11 条）；`context_renderer.py` 7 条（6 条事后剥离编辑戳 + `_RECENCY_QUERY_RE`）；`segmenter.py` 4 条；`engine.py` 3 条（含 `_RETROSPECTIVE_HORIZON_QUERY_RE`）；`service.py` 2 条（`_STANDING_FORMAT_DIRECTIVE_RE`, `_TEMPORAL_EVOLUTION_QUERY_RE`）；`sidecar_coordinator.py` 1 条（`MACRO_OVERVIEW_QUERY_RE`）；`decision_filter.py` 2 条；`stretch.py` 2 条；`runtime_modes.py` 1 条；`inspiration_trigger.py` 1 条 | **重构减法靶标（逐项随机制归位删除，禁止继续新增）** |
+
+**断联重模块清点（`9,686 LOC`）**：
+- `inspiration_trigger.py` (`2,831` LOC)、`stretch.py` (`2,629` LOC)、`project_tree.py` (`1,874` LOC)、`sidecar_coordinator.py` (`1,422` LOC)、`bitemporal_a4r.py` (`930` LOC)——当前与主 `add()`/`search()` 链路完全断联，却背着 4 条合成门禁反向约束主路径。
+
+---
+
+## 4. 已验证的实证基线快照（供后续修复前后严格同尺对照）
+
+### 4.1 122Q 细分题型对照（`v0.1-aml2026` vs `v0.1.0-gen1` vs `v0.4.4` vs `main @ fac3dae`）
+
+| 题型 | `v0.1` (2P) | `v0.1.0-gen1` (2P) | `v0.4.4` (2P) | `main` Base (1P) | `main` Arm D (1P) | 对应残缺机制 |
+|---|---:|---:|---:|---:|---:|---|
+| **BEAM-100K 总分** | **58.58** | **60.64** | **52.17** | **41.07** | **49.54** | M1 + M2 + M3 + M4 |
+| └ `information_extraction` | 93.06 | 86.11 | 56.94 | **52.78** | **52.78** | **M1（71% 助手失明）** + M4 |
+| └ `summarization` | 59.23 | 59.24 | 44.24 | **10.42** | 43.75 | **M3（0 段）** + M2 + M4 |
+| └ `event_ordering` | 57.50 | 57.92 | 48.61 | **18.33** | 44.72 | **M3（0 段）** + M2 + M4 |
+| └ `instruction_following` | 50.00 | 50.00 | 50.00 | **16.67** | 33.33 | **M4（standing 正则+空集清空）** |
+| └ `preference_following` | 100.00 | 93.75 | 91.67 | **75.00** | 83.33 | M1 + M4 |
+| └ `temporal_reasoning` | 41.67 | 45.83 | 33.33 | **33.33** | **33.33** | M1 + M2 + M4 |
+| └ `contradiction_resolution` | 0.00 | 16.67 | 3.12 | 16.67 | 0.00 | M2 + M4（Arm C 噪音下拉） |
+| └ `multi_session_reasoning` | 34.38 | 38.54 | 43.75 | 37.50 | 54.17 | M2 |
+| └ `knowledge_update` | 100.00 | 100.00 | 100.00 | 100.00 | 100.00 | 单尖峰未受影响 |
+| └ `abstention` | 50.00 | 58.33 | 50.00 | 50.00 | 50.00 | — |
+| **PM2-32K 总分** | **62.90** | **65.32** | 42.74 | **53.23** | — | M4 + M5 (`N1` 归档) |
+| └ `health_and_medical` | 100.00 | 90.00 | — | **60.00** | — | M4（读出仅 4.7k）+ M5 |
+| └ `stereotypical_pref` | 60.00 | 60.00 | — | **40.00** | — | M4 + M5 |
+| └ `anti_stereotypical_pref` | 45.45 | 50.00 | — | **27.27** | — | M4 + M5 |
+| └ `neutral_preferences` | 64.29 | 75.00 | — | **50.00** | — | M4 + M5 |
+| └ `ask_to_forget` | 64.29 | 64.29 | 42.86 | **71.43** | — | M5 遗忘封存有效 |
+
+### 4.2 零重编 4 臂开关消融与门禁冲突实证（证明“开关修补论”已证伪）
+
+| 臂 | 开关变更 | BEAM | 空读出 | OOD 拒答 `F1>=0.90` | 被动 D5 去污 | Tier-C 零噪 | 反熵棘轮 | PM2 检索变更 |
+|---|---|---:|---:|---|---|---|---|---|
+| Base | 默认 | 41.07 | 7/60 | PASS (1.00) | PASS | PASS | PASS | 0/62 |
+| Arm A | `overview_mode="auto"` | 44.85 | 5/60 | PASS (1.00) | PASS | PASS | FAIL (载 4 侧车) | 0/62 |
+| Arm B | `+ stage_d_z=2.30, s3=3` | 44.85 | 5/60 | PASS (1.00) | PASS | PASS | FAIL | 0/62 |
+| Arm C | `+ allow_tier_c_standing=True` | 46.10 | 5/60 | PASS (1.00) | PASS | FAIL (无关=9) | FAIL | 0/62 |
+| Arm D | `+ allow_fallback_argmax=True` | 49.54 | 0/60 | **FAIL (0.00)** | PASS | FAIL (无关=9) | FAIL | 2/62 (1 遗忘取消拒答) |
+
+---
+
+## 5. 分阶段机制修复台账（待确认优先级后按阶段逐一执行）
+
+> **原则**：每个阶段只攻克一个底座机制，严禁混改、严禁加意图正则；每阶段完成后必须在本日志第 6 节落盘实测验收数据（122Q 同尺 + SLQ/B4 回归 + 代码/正则净减量），达标才推进下一阶段。
+
+| 阶段 | 目标机制 | 核心动作（机制级，非补丁） | 预期消除的补丁 / 债务 | 状态 |
+|---|---|---|---|---|
+| **S0** | **核心混杂单体按六维边界解耦**（前置结构整备） | 按 `23 → 26` 极简正交蓝图仅新增 `store.py` / `retrieval.py` / `readout.py` 3 模块；下沉 `service.py:search()` 越位纯 D2/D3/D4 算法，统一 `_commit_compiled_window_locked`，将 `extract_tenant_id` 沉入 `security.py` 破环，16 个无关与 D5/D6 侧车文件 0 改动 | 消除 `engine.py`（L1/D2/D3 混杂）、`service.py`（写/读/工厂混杂）跨维改动冲突与 `service ↔ tenant_pool` 导入环，全目录净减 `-13` LOC | **`COMPLETED_VERIFIED`** |
+| **R0** | **宪章与门禁再校准** (`M6`) | 明确哪些合成单测门禁（如拿零 LLM 单尖峰硬卡 OOD 拒答、用总结查询测 0 侧车加载、邻居禁展原文）与 [LCE_FROZEN.md](LCE_FROZEN.md) / [LCE_DESIGN.md](LCE_DESIGN.md) 直接冲突，先修门禁口径再动内核，避免修内核被错门禁绑架 | 解除伪门禁对主链路的反向阉割 | `PENDING_SIGN_OFF` |
+| **R1** | **双向精准索引闭合** (`M1`) | 还原“以人为主、助手从属但不失明”的真实机制：写入侧不再把 72% 助手实证/代码扔成孤儿，检索/读出侧保证助手不抢占用户主名额、但在命中对应 SB 或直接命中相关助手段落时可精准挂出该段落（回归 `LCE_FROZEN` §5 与 `LCE_DESIGN` §5.5） | 消除 `752K` 助手原文检索黑洞 | `PENDING_SIGN_OFF` |
+| **R2** | **跨会话 Line 连线归位** (`M2`) | 修复大窗口 `wakeup_historical_candidates` 仅扫前 6 句与单主题饱和失明；打破 `OPEN_FRONTIER` 纯单 session 隔离盲区；恢复历史候选只读短原话透视（破 12-07 数值盲区）与跨窗/切缝连线，使图结构不再碎成 50%+ 孤岛 | 消除孤岛图与跨会话断链 | `PENDING_SIGN_OFF` |
+| **R3** | **段（Stretch）回到一等局部投影** (`M3`) | 将“段”从 8,756 行断联侧车里解耦为符合 `LCE_FROZEN` §2 的极简一等机制（话题离开即收口、段摘要定位 + 整段局部投影），同时清理空转侧车冗余代码 | 废除 `MACRO_OVERVIEW_QUERY_RE` 等意图猜词正则 | `PENDING_SIGN_OFF` |
+| **R4** | **读出回归减法与局部投影** (`M4`) | 取消拿 `Null-Z` 单尖峰当硬拒答阀（回归 `LCE_DESIGN` §5.4）；统一 `SB → 原文` 1:1 语义（解决 `raw_of_sb="hits"` 与 §1 的自相矛盾）；建立不靠正则猜词的 `standing` 约束读出通道，并集中删除 `~65` 条语义猜词/补丁正则 | 砍掉 `_STANDING_FORMAT_DIRECTIVE_RE`、意图正则及 `Null-Z` 补丁群 | `PENDING_SIGN_OFF` |
+| **R5** | **多属性 `standing` 外科手术遗忘拆分** (`M5`) | 当 `forgets` 命中多属性 `standing` 块且仅针对单一子项时，归档原块并派生保留未遗忘子项的新活跃 `standing` 块（复用 `colocated_redaction` 思路，严守 B4 零泄漏） | 解决 `pm232k:689` `N1` 整块连坐归档 | `PENDING_SIGN_OFF` |
+
+---
+
+## 6. 变更与验收执行日志（Append-Only）
+
+### [2026-12-28 13:45 CST] `AUDIT-00` 机制完成度初版建档
+- **范围**：只读审计 `main @ fac3dae` 源码（`src/mr_mem_aml/truespan/` 23 文件）+ 5 个真实编译落盘 SQLite 库 + 122Q 同尺基线 + 4 臂开关消融 + 4 门禁实测矩阵。
+- **关键结论**：确认当前能力塌方由 `M1`（71% 助手失明）、`M2`（跨会话 0–2 边 / 40%–76% 孤岛）、`M3`（Stretch 0% 接入）、`M4`（违背 §5.4 的 `Null-Z` 硬拒答阀 + `raw_of_sb="hits"` 砍原文）四项机制残缺/倒置造成；否决此前提出的正则与阈值补丁方案，零代码改动。
+
+### [2026-12-28 14:26 CST] `S0` 六大混杂单体按功能域物理拆分解耦（零行为漂移）
+- **拆分清单（移出 `8,093` 行至 9 个单一职责功能模块，全目录已无 >2,000 LOC 文件）**：
+  1. `engine.py` (`3,090 → 1,980` LOC) → 拆出 `lexical_scoring.py` (`555` LOC，纯 D2 BM25/白化 Null-Z 数学) + `canonical_store.py` (`649` LOC，规范内存图与 `forgets` 安全访问器)；`engine.py` 聚焦 `TrueSpanReadout` 并保留全部重导出。
+  2. `contract.py` (`1,602 → 1,225` LOC) → 拆出 `compile_prompts.py` (`396` LOC，D1 静态 KV 前缀编译提示词模板与 profile 解析)；`contract.py` 聚焦解析/指针校验并保留重导出。
+  3. `service.py` (`3,735 → 858` LOC，`-77.0%`) → 拆出 `providers.py` (`905` LOC，编码器/编译器/睡眠 LLM 工厂与预设) + `service_ingest.py` (`991` LOC，D1 `add()` 写入、提案上下文与在线编译管线) + `service_read.py` (`1,272` LOC，D2–D4 `search()`、standing 与墓碑读出管线)；`service.py` 收敛为薄门面与锁管理层。
+  4. `stretch.py` (`2,629 → 1,400` LOC) → 拆出 `stretch_store.py` (`1,277` LOC，Stretch 模型、确定性切段与 3 表 SQLite 存储)。
+  5. `inspiration_trigger.py` (`2,831 → 1,237` LOC) → 拆出 `inspiration_store.py` (`1,664` LOC，模型、谱系根、3 表 SQLite 存储、H1–H4 硬门禁与反馈结算)。
+  6. `sidecar_coordinator.py` (`1,422 → 820` LOC) → 拆出 `timeline_export.py` (`688` LOC，D5 只读宏观概览与时间线导出投影)。
+- **全量验证结果（100% 行为等价）**：
+  - `ruff check src/ tests/`：**0 告警通过**；
+  - `scripts/check_anti_entropy_ratchet.py`：**5/5 全通过**（SQLite 精确 18 表、0 考题词、0 `BLE001`/静默吞异常、0 被动侧车加载、`do_POST` `C901 <= 20`）；
+  - 全仓 `pytest -q`：**699 passed, 1 skipped, 0 failed**；
+  - 全部 32 个 `truespan/*.py` 模块独立导入 **0 循环依赖**，24 项跨仓/门面重导出全通，被动 `add()+search()` 加载侧车模块 **`0`**；
+  - 冻结 `BEAM-100K`（60 题）检索读出 SHA-256 校验：**`60/60` 逐字节一致（`0` 漂移）**。
+### [2026-12-28 14:38 CST] `S0` 已全量回退至 `fac3dae` 干净 23 文件基线
+- **回退原因**：前次 `S0` 偏离了“按六维功能边界解耦”的初衷，退化为追逐“单文件 `<2,000` LOC”的水平切香肠（23 → 32 文件、净增 `+608` 行转发胶水），横切了主路径 0% 接入的 3 个 D5/D6 侧车与 `contract.py`，反而没有把 `engine.py` 内真正混杂的 **D2 检索 vs D3 读出** 拆开。
+- **当前仓库状态**：`git checkout -- src/` + 删除 9 个未跟踪 `.py`，工作树回归 `fac3dae`（`truespan/` 精确 23 文件 / `32,767` LOC，0 代码 diff，仅保留本日志）。
+- **下一步**：先提交极简、边界清晰的解耦设计方案供确认，审批后再动代码。
+
+### [2026-12-28 15:51 CST] `S0` 按 `23 → 26` 极简正交蓝图完成解耦并全门禁验收（100% 行为等价）
+- **结构改动清单（`src/mr_mem_aml/truespan/` 精确 `23 → 26` 文件，总规模 `32,767 → 32,754` LOC，净变化 **`-13` LOC**；16 个无关及休眠 D5/D6 侧车文件 `0 diff`）**：
+  1. **新增 `store.py` (`544` LOC，L1 规范内存图底座)**：承接 `SpanAssetRef` / `normalize_span_asset` / `StoredSB` / `TrueSpanStore` / 纯文本格式化（`format_span_text` / `format_sb_display_text` / `format_sb_index_text` / `format_bitemporal_text`）及 `snapshot_truespan_store`（零 `numpy`、零 BM25、零锁）。
+  2. **新增 `retrieval.py` (`1,603` LOC，D2 检索与索引)**：承接 `SimpleBM25` / `SaturatedBM25` / 白化 `Null-Z` / `dewrap_query` / `TrueSpanIndex` 与显式冻结契约 `D2QueryMasks` / `D2ScoringParams` / `D2RetrievalResult` + `retrieve_d2_seeds()`。
+  3. **新增 `readout.py` (`1,395` LOC，D3 纯无状态读出投影)**：零 `service` 引用、零锁、零 D5/D6 侧车导入；承接 `build_forget_safe_span_accessor`、`expand_and_deref_d3()`（图闭包 + 1:1 原文解引用 + 热尾配对 + `raw_fallback`）以及自 `service.py:search()` 下沉的 5 块纯 D2/D3 逻辑（ACL/`replay_known_at`/`as_of` 掩码、`time_window`、`as_of` 因果回溯、`standing`/`forget` 墓碑收集与读出物化/本地拒答），封装为冻结契约 `D3ReadoutRequest` → `D3ReadoutBundle` + `execute_d3_readout()`。
+  4. **瘦身门面与接触面微调（7 文件）**：
+     - `engine.py` (`3,090 → 556` LOC，`-2,534`)：薄兼容门面 + `TrueSpanReadout(TrueSpanIndex)` 组合壳 + 完整重导出历史符号 + 原样隔离 449L 旧 `tau` 预算打包链路待 `R0/R4` 切除；
+     - `service.py` (`3,735 → 2,682` LOC，`-1,053`)：保留工厂/4 锁/D1 `add()`，提取共享 `_commit_compiled_window_locked` 并与 `defer_compile.py` (`1,086 → 1,029` LOC，`-57`) 共用，`search()` 收敛为薄锁调度器，改从 `security.py` 导入 `extract_tenant_id` 彻底断开 `service ↔ tenant_pool` 导入环；
+     - `context_renderer.py` (`993 → 1,074` LOC，`+81`)：吸纳 `assemble_search_presentation()`（`data_items` + 可选 `macro_overview` 拼装），保持 0 内部 `truespan` 导入（L0 纯度）；
+     - `security.py` (`1,328 → 1,364` LOC，`+36`) 与 `tenant_pool.py` (`1,161 → 1,126` LOC，`-35`)：`extract_tenant_id` 下沉 `security.py`，`tenant_pool.py` 重导出兼容；
+     - `storage_sqlite.py` (`1,632 → 1,639` LOC，`+7`) 与 `defer_compile.py`：改从 `store.py` 导入 `format_span_text` / `format_sb_index_text`，破除 12 处对 `TrueSpanReadout._format_*` 的反向依赖。
+  5. **新增契约隔离单测**：`tests/test_s0_d2_d3_contract_decoupling.py` (`291` LOC，5 项测试覆盖 `store.py` 零 `numpy`、`context_renderer.py` 零内部导入、`service.py` 零顶层 `tenant_pool` 导入、D2 独立契约不可变性与 D3 绕过 D2 独立消费冻结 `D2RetrievalResult`）。
+- **全量验证结果（100% 通过、0 行为漂移）**：
+  - `ruff check src/ tests/`：**0 错误**；
+  - `scripts/check_anti_entropy_ratchet.py`：**5/5 全通过**（SQLite 精确 18 表、0 考题词、0 `BLE001`/静默吞异常、0 急加载 `mr_mem.memory` 或被动 D5/D6 侧车加载、`server.py:do_POST` `C901 <= 20`）；
+  - 全部 26 个 `src/mr_mem_aml/truespan/*.py` 独立子进程导入：**26/26 通过（0 循环依赖）**；`truespan/__init__.py` 全部 105 个 `_LAZY_EXPORTS` + 跨仓白名单符号全通；
+  - 清空付费 API 环境变量运行全量 `pytest -q`：**704 passed, 1 skipped, 0 failed**；
+  - 冻结 `BEAM-100K` 60 题 `search()` 逐字节 SHA-256 校验：**`60/60` 逐字节一致（`0` 漂移）**；
+  - 独立 `fac3dae`（解耦前）vs `S0`（解耦后）隔离对照基准复验：全量 `122Q`（`BEAM-100K` 60Q + `PM2-32K` 62Q）全字段 SHA-256 **`122/122` 逐字节一致**、16 项下沉路径专项查询 **`16/16` 一致**、真实消息写入/延迟编译/多租户 HTTP 往返 **`8/8` 一致**；122Q 热查询均值 `21.34 ms → 21.97 ms`（无性能退化）；跨仓真实联调全绿（`Mind-Runtime` 68/68、`Agent-WorkBench` 12/12、`LCE` 17/17、`smoke_offline.py` PASS）；
+  - 本次 `S0` 独立本地提交锁底（不 push），随后推进 `R0`。

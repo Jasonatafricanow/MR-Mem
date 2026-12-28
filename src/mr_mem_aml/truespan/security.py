@@ -57,6 +57,42 @@ class ForbiddenRequest(PermissionError):
     """Authorization or read-tier policy violation mapped to HTTP 403."""
 
 
+def extract_tenant_id(
+    payload: Mapping[str, Any],
+    *,
+    tenant_isolation: str = "shared",
+) -> str:
+    """Extract target tenant identifier with strict ``per_user`` fail-closed validation.
+
+    Priority:
+    1. Explicit ``user_id`` or ``tenant_id`` (conflicting values raise ``InvalidRequest``).
+    2. If omitted in ``per_user`` mode (even when ``scope`` is supplied), raise ``InvalidRequest``
+       (HTTP 400) so requests never silently fall into a shared default store.
+    3. In ``shared`` mode, default to ``"default"`` for backward compatibility.
+    """
+    if not isinstance(payload, Mapping):
+        raise InvalidRequest("JSON object required")
+    raw_uid = payload.get("user_id")
+    raw_tid = payload.get("tenant_id")
+    if raw_uid is not None and not isinstance(raw_uid, str):
+        raise InvalidRequest("user_id must be a string")
+    if raw_tid is not None and not isinstance(raw_tid, str):
+        raise InvalidRequest("tenant_id must be a string")
+
+    uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+    tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+    if uid and tid and uid != tid:
+        raise InvalidRequest("conflicting user_id and tenant_id in request")
+
+    resolved = uid or tid
+    if resolved:
+        return resolved
+
+    if tenant_isolation == "per_user":
+        raise InvalidRequest("user_id (or tenant_id) is required in per_user tenant isolation mode")
+    return "default"
+
+
 def set_secure_permissions(path: Path | str, *, is_dir: bool = False) -> None:
     """Apply restrictive POSIX permissions (0o700 dirs / 0o600 files) where supported."""
     if os.name == "nt":

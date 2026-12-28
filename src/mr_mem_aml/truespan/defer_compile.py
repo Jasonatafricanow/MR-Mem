@@ -40,14 +40,12 @@ import numpy as np
 
 from mr_mem.contracts.compile_profile import CompileProfile, parse_compile_profile
 from mr_mem_aml.truespan.contract import CompiledSB, build_window_prompt
-from mr_mem_aml.truespan.engine import SpanAssetRef, TrueSpanReadout, normalize_span_asset
 from mr_mem_aml.truespan.security import (
     InvalidRequest,
-    redact_pii_text,
-    redact_secrets,
     sanitize_log_text,
 )
 from mr_mem_aml.truespan.segmenter import Span, presegment_messages
+from mr_mem_aml.truespan.store import SpanAssetRef, format_span_text, normalize_span_asset
 
 log = logging.getLogger(__name__)
 
@@ -237,7 +235,7 @@ def backfill_missing_span_vectors(
             if target_set is not None and sp.span_id not in target_set:
                 continue
             if sp.span_id not in present:
-                missing_items.append((sp.span_id, TrueSpanReadout._format_span_text(sp)))
+                missing_items.append((sp.span_id, format_span_text(sp)))
 
     if not missing_items:
         return 0
@@ -549,73 +547,18 @@ def compile_deferred_job(
 
         with service._state_lock:
             if getattr(service, "_closed", False):
-                return {
-                    "status": "aborted_closed",
-                    "touched_ids": [],
-                    "compiler_llm_calls": compiler_llm_calls,
-                }
-
-            if compiler_llm_calls > 0:
-                service._proposal_telemetry["compiler_llm_calls"] += compiler_llm_calls
-
-            for cb in compiled_sbs:
-                if cb.facets:
-                    normed: list[str] = []
-                    for fc in cb.facets:
-                        nf = service.runtime.normalize_facet_label(fc)
-                        if nf and nf not in normed:
-                            normed.append(nf)
-                    cb.facets = normed
-
-            service.runtime.resolve_orphan_self_forgets(compiled_sbs, consumed_spans)
-
-            safe_raw_out = redact_secrets(raw_out)
-            if service.privacy.ingest_mode == "strict_pii":
-                safe_raw_out = redact_pii_text(safe_raw_out)
-
-            # Commit SBs against ALREADY-persisted spans (window_spans=[] -> 0 duplicate spans)
-            commit_res = service.repo.commit_window(
-                service.runtime.store,
-                [],
-                compiled_sbs,
-                noop_span_ids=noop_sids,
-                window_id=compile_wid,
-                window_sha256=compile_sha,
-                mode="dynamic",
-                compile_profile=job.engine_profile,
-                raw_compiler_response=safe_raw_out,
-                max_cumulative_spans=None,
-                encode_fn=service.encode_fn,
+                return {"status": "aborted_closed", "touched_ids": [], "compiler_llm_calls": compiler_llm_calls}
+            commit_res, _ = service._commit_compiled_window_locked(
+                commit_spans=(), compiled_sbs=compiled_sbs, noop_span_ids=noop_sids,
+                consumed_spans=consumed_spans, carried_spans=carried_spans,
+                prior_pending_spans=(online_prep.get("pending_spans", ()) if online_prep is not None else ()),
+                window_id=compile_wid, window_sha256=compile_sha,
+                compile_profile=job.compile_profile, engine_profile=job.engine_profile, eff_domain=job.eff_domain,
+                raw_compiler_response=raw_out, sessions_in_batch=sessions_in_batch,
+                compiler_llm_calls=compiler_llm_calls, user_id=job.user_id, session_id=job.session_id,
+                scope=job.scope, facets=job.facets, contradicts=job.contradicts,
+                occurred_at_hint=job.occurred_at_hint, replace_pending_job_sha=job.window_sha256,
             )
-            service.runtime.settle_compiled_spans(
-                list(online_prep.get("pending_spans", ())) + consumed_spans,
-                carried_spans,
-            )
-            service.repo.save_runtime_state(
-                service.runtime,
-                sync_store=False,
-                touched_sessions=sessions_in_batch,
-            )
-            if carried_spans:
-                rem_sids = tuple(sp.span_id for sp in carried_spans)
-                rem_sha = _sha256_text(f"{job.window_sha256}:carry:{','.join(rem_sids)}")
-                rem_job = dc_replace(
-                    job,
-                    window_id=f"W_CARRY_{rem_sha[:12]}",
-                    window_sha256=rem_sha,
-                    span_ids=rem_sids,
-                )
-                with service.repo.write_transaction() as conn:
-                    existing_jobs = [
-                        j
-                        for j in _read_pending_jobs_conn(conn)
-                        if str(j.get("window_sha256") or "") != job.window_sha256
-                    ]
-                    if not any(str(j.get("window_sha256") or "") == rem_sha for j in existing_jobs):
-                        existing_jobs.append(rem_job.to_dict())
-                    _write_pending_jobs_conn(conn, existing_jobs)
-            else:
-                _remove_pending_job(service.repo, job.window_sha256)
 
     # Backfill span embed_vectors outside _compile_lock / _state_lock so restart hydration stays intact
     backfill_missing_span_vectors(service, job.span_ids)

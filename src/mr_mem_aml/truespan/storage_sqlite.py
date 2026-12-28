@@ -19,11 +19,18 @@ from typing import Any
 
 import numpy as np
 
-from .contract import CompiledSB
-from .engine import SpanAssetRef, StoredSB, TrueSpanReadout, TrueSpanStore, tokenize_mixed
+from .contract import CompiledSB, tokenize_mixed
+from .engine import TrueSpanReadout
 from .runtime_modes import DynamicSessionRuntime
 from .security import set_secure_permissions
 from .segmenter import Span
+from .store import (
+    SpanAssetRef,
+    StoredSB,
+    TrueSpanStore,
+    format_sb_index_text,
+    format_span_text,
+)
 
 SCHEMA_VERSION = "v4.1.1"
 
@@ -282,13 +289,13 @@ class SQLiteTrueSpanRepository:
         conn.execute("DELETE FROM token_df;")
         sp_df: Counter[str] = Counter()
         for sp in store.spans:
-            txt = TrueSpanReadout._format_span_text(sp)
+            txt = format_span_text(sp)
             for tok in set(tokenize_mixed(txt)):
                 if len(tok) >= 2:
                     sp_df[tok] += 1
         sb_df: Counter[str] = Counter()
         for b in store.blocks:
-            txt = TrueSpanReadout._format_sb_index_text(b)
+            txt = format_sb_index_text(b)
             for tok in set(tokenize_mixed(txt)):
                 if len(tok) >= 2:
                     sb_df[tok] += 1
@@ -643,8 +650,8 @@ class SQLiteTrueSpanRepository:
 
         if encode_fn is not None:
             for kind, entities, id_attr, fmt_fn in (
-                ("span", store.spans, "span_id", TrueSpanReadout._format_span_text),
-                ("sb", store.blocks, "global_id", TrueSpanReadout._format_sb_index_text),
+                ("span", store.spans, "span_id", format_span_text),
+                ("sb", store.blocks, "global_id", format_sb_index_text),
             ):
                 cached_hashes = {
                     r["entity_id"]: r["text_sha256"]
@@ -729,7 +736,7 @@ class SQLiteTrueSpanRepository:
                 is_sealed=is_sealed,
                 window_id=window_id,
             )
-            fmt_t = TrueSpanReadout._format_span_text(sp)
+            fmt_t = format_span_text(sp)
             for tok in set(tokenize_mixed(fmt_t)):
                 if len(tok) >= 2:
                     sp_df_delta[tok] += 1
@@ -797,7 +804,7 @@ class SQLiteTrueSpanRepository:
             else:
                 c_wid = window_id
                 ext_wid = window_id
-            for tok in set(tokenize_mixed(TrueSpanReadout._format_sb_index_text(b))):
+            for tok in set(tokenize_mixed(format_sb_index_text(b))):
                 if len(tok) >= 2:
                     sb_df_delta[tok] += 1
 
@@ -874,12 +881,12 @@ class SQLiteTrueSpanRepository:
         # Incrementally encode & persist only new spans and changed SBs
         if encode_fn is not None:
             sp_items = [
-                (prev_span_count + offset, sp.span_id, TrueSpanReadout._format_span_text(sp))
+                (prev_span_count + offset, sp.span_id, format_span_text(sp))
                 for offset, sp in enumerate(new_spans)
             ]
             new_sp_vecs = self._encode_and_upsert_vectors(conn, "span", sp_items, encode_fn)
             sb_items = [
-                (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
+                (sb_ord, b.global_id, format_sb_index_text(b))
                 for sb_ord, b, _ in changed_sbs
             ]
             self._encode_and_upsert_vectors(conn, "sb", sb_items, encode_fn)
@@ -995,7 +1002,7 @@ class SQLiteTrueSpanRepository:
                                 (b.global_id, dst, e_ord, now),
                             )
                     reembed_items.append(
-                        (sb_ord, b.global_id, TrueSpanReadout._format_sb_index_text(b))
+                        (sb_ord, b.global_id, format_sb_index_text(b))
                     )
                 if encode_fn is not None:
                     self._encode_and_upsert_vectors(conn, "sb", reembed_items, encode_fn)
@@ -1378,8 +1385,8 @@ class SQLiteTrueSpanRepository:
                 parts.append(np.asarray(encode_fn(chunk), dtype="<f4"))
             return np.vstack(parts)
 
-        sp_texts = [TrueSpanReadout._format_span_text(sp) for sp in store.spans]
-        sb_texts = [TrueSpanReadout._format_sb_index_text(b) for b in store.blocks]
+        sp_texts = [format_span_text(sp) for sp in store.spans]
+        sb_texts = [format_sb_index_text(b) for b in store.blocks]
 
         v_sp = _batched_encode(sp_texts)
         v_sb = _batched_encode(sb_texts)

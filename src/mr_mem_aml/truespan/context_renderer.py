@@ -975,6 +975,85 @@ def render_evidence_for_llm(
     )
 
 
+@dataclass(frozen=True)
+class SearchPresentation:
+    """Final D4 presentation output combining rendered text, sections, `data` items, and hot-tail spans."""
+
+    rendered_context: str
+    rendered_sections: dict[str, str]
+    data_items: list[dict[str, Any]]
+    hot_tail_spans: list[dict[str, Any]]
+
+
+def assemble_search_presentation(
+    *, abstained: bool, include_spans: bool, query: str,
+    summaries: Sequence[Mapping[str, Any]], spans: Sequence[Mapping[str, Any]],
+    standing_blocks: Sequence[Mapping[str, Any]], forget_tombstones: Sequence[Mapping[str, Any]],
+    conflict_pairs: Sequence[Sequence[str]], macro_overview: Mapping[str, Any] | None = None,
+    top_k: int | None = None,
+) -> SearchPresentation:
+    """Render D3 evidence into D4 LLM context, structured sections, and OpenAI/MCP `data` items."""
+    hot_tail_spans_out = [dict(sp_d) for sp_d in spans if sp_d.get("hot_tail")] if (include_spans and not abstained) else []
+    d4_ctx = render_evidence_for_llm(
+        {
+            "abstained": abstained, "forget_tombstones": forget_tombstones, "standing_blocks": standing_blocks,
+            "summaries": summaries, "spans": spans if include_spans else [],
+            "hot_tail_spans": hot_tail_spans_out if include_spans else [], "conflict_pairs": conflict_pairs,
+        },
+        query=query.strip(),
+        top_k=top_k,
+    )
+    summary_by_gid = {str(s["global_id"]): s for s in summaries}
+    standing_by_gid = {str(sb_st["global_id"]): sb_st for sb_st in standing_blocks}
+    data_items: list[dict[str, Any]] = []
+    macro_inserted = False
+    macro_item: dict[str, Any] | None = None
+    if not abstained and macro_overview is not None and macro_overview.get("rendered_text"):
+        macro_txt = str(macro_overview["rendered_text"])
+        macro_item = {
+            "id": "macro:overview", "text": macro_txt, "content": macro_txt, "timestamp": "",
+            "metadata": {
+                "kind": "macro_overview",
+                "tree_count": len(macro_overview.get("trees") or ()),
+                "stretch_count": len(macro_overview.get("stretches") or ()),
+                "timeline_count": len(macro_overview.get("timeline") or ()),
+            },
+        }
+    for it in d4_ctx.items:
+        meta_d: dict[str, Any] = dict(it.metadata)
+        kind = str(meta_d.get("kind") or "")
+        if macro_item is not None and not macro_inserted and kind in ("summary", "hot_tail_span"):
+            data_items.append(macro_item)
+            macro_inserted = True
+        if it.span_ids:
+            meta_d["span_ids"] = list(it.span_ids)
+        if kind == "standing":
+            meta_d["pinned_standing"] = True
+            st_orig = standing_by_gid.get(str(meta_d.get("global_id") or ""))
+            if st_orig is not None and "session_id" in st_orig:
+                meta_d.setdefault("session_id", st_orig["session_id"])
+        elif kind == "summary":
+            s_orig = summary_by_gid.get(str(meta_d.get("global_id") or ""))
+            if s_orig is not None:
+                if s_orig.get("occurred_at_hint"):
+                    meta_d["occurred_at_hint"] = s_orig["occurred_at_hint"]
+                if "decision_prob" in s_orig:
+                    meta_d["decision_prob"] = s_orig["decision_prob"]
+        elif kind == "hot_tail_span":
+            meta_d["hot_tail"] = True
+        data_items.append({"id": it.item_id, "text": it.text, "content": it.text, "timestamp": it.timestamp, "metadata": meta_d})
+    if macro_item is not None and not macro_inserted:
+        data_items.append(macro_item)
+
+    rendered_sections = dict(d4_ctx.sections)
+    rendered_context = d4_ctx.text
+    if macro_item is not None:
+        macro_sec = f"[MACRO_OVERVIEW]\n{macro_item['text']}"
+        rendered_sections["MACRO_OVERVIEW"] = macro_sec
+        rendered_context = f"{macro_sec}\n\n{rendered_context}" if rendered_context else macro_sec
+    return SearchPresentation(rendered_context, rendered_sections, data_items, hot_tail_spans_out)
+
+
 __all__ = [
     "BENCHMARK_STRUCTURED_OPTIONS",
     "D4RenderOptions",
@@ -982,6 +1061,8 @@ __all__ = [
     "NATIVE_UNBOUNDED_OPTIONS",
     "RenderedClusterItem",
     "RenderedEvidenceContext",
+    "SearchPresentation",
+    "assemble_search_presentation",
     "clean_sb_summary_text",
     "format_message_time_range",
     "format_speaker_header",
