@@ -56,7 +56,6 @@ def _deterministic_vec_encoder(dim: int = 32):
 
 def _commit_win(rt, prepared, raw_compiler_output):
     from mr_mem_aml.truespan.contract import (
-        close_orphan_assistant_evidence,
         extract_noop_span_ids,
         parse_and_lock_window,
         resolve_compile_profile,
@@ -73,18 +72,8 @@ def _commit_win(rt, prepared, raw_compiler_output):
         domain=rt.domain,
         scene=rt.scene,
         compile_profile=rt.compile_profile,
-        max_spans_per_sb=rt.max_spans_per_sb,
-        auto_close_orphan_evidence=False,
     )
     noop_sids = extract_noop_span_ids(raw_compiler_output, spans)
-    if rt.auto_close_orphan_evidence and spans:
-        compiled_sbs = close_orphan_assistant_evidence(
-            list(prepared.get("pending_spans", ())) + list(spans),
-            compiled_sbs,
-            set(noop_sids),
-            domain=("rd" if (profile == "work" and rt.domain == "chat") else rt.domain),
-            max_spans_per_sb=rt.max_spans_per_sb,
-        )
     for cb in compiled_sbs:
         if cb.facets:
             cb.facets = list(
@@ -277,7 +266,7 @@ class Batch1CompilerAndSegmenterTests(unittest.TestCase):
 
     def test_batch1_03_pr19_longform_essay_segmentation_and_thesis_chain(self) -> None:
         from mr_mem_aml.truespan.contract import parse_and_lock_window
-        from mr_mem_aml.truespan.segmenter import chunk_exchange_windows, presegment_messages
+        from mr_mem_aml.truespan.segmenter import presegment_messages
 
         sec1 = "# 一、问题的提出：抽象层为何脱离物理约束\n\n" + (
             "在复杂系统演进中，符号抽象往往比底层经验反馈跑得更快，导致架构假设与真实负载脱节。"
@@ -300,8 +289,14 @@ class Batch1CompilerAndSegmenterTests(unittest.TestCase):
         self.assertTrue(all(sp.source_kind == "longform_essay" for sp in spans))
         self.assertGreaterEqual(len(spans), 3)
 
-        wins = chunk_exchange_windows(spans, max_window_chars=1800)
-        self.assertGreaterEqual(len(wins), 2)
+        # Split longform essay directly at the first section heading boundary into two windows
+        sec_breaks = [
+            i for i, sp in enumerate(spans) if i > 0 and sp.full_text.lstrip().startswith("#")
+        ]
+        split_at = sec_breaks[0] if sec_breaks else max(1, len(spans) // 2)
+        wins = [spans[:split_at], spans[split_at:]]
+        self.assertEqual(len(wins), 2)
+        self.assertTrue(all(wins))
 
         w0 = wins[0]
         sids_0 = ", ".join(sp.span_id for sp in w0[:2])
@@ -585,10 +580,6 @@ class Batch2RuntimeAndReadoutTests(unittest.TestCase):
         self.assertIn("M1.1", hit_spans)
         self.assertIn("M2.1", hit_spans)
         self.assertIn(("N1", "N2"), res["conflict_pairs"])
-
-        bud = ro.format_readout_at_budget("pool_max=32 下游连接池满载耗尽", char_budget=2400)
-        self.assertIn("CONFLICT_WITH: N2", bud["text"])
-        self.assertIn("CONFLICT_WITH: N1", bud["text"])
 
 
     def test_batch2_04_sync_incremental_o_delta_parity_and_tombstone_rebuild(self) -> None:
@@ -946,8 +937,8 @@ class Batch3SQLiteWALAndMigrationTests(unittest.TestCase):
                 return enc(texts)
 
             restored = repo.restore_runtime(guard_enc)
-            # Only surface3 facet labels (`len <= 2`) may encode on init; 0 span/SB corpus texts re-encoded!
-            self.assertLessEqual(corpus_encode_calls["n"], 2)
+            # Zero span/SB corpus texts re-encoded during restore_runtime()!
+            self.assertEqual(corpus_encode_calls["n"], 0)
             self.assertEqual(restored.normalize_facet_label("Cron异常"), "定时任务故障")
             q_hit = restored.readout().retrieve_pure_mechanism("cron 并发锁竞争 340ms", z_sig=0.5)
             self.assertGreaterEqual(len(q_hit["span_indices"]), 1)

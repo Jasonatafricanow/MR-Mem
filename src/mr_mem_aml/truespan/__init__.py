@@ -24,7 +24,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "allows_state_mutation": ("mr_mem_aml.truespan.contract", "allows_state_mutation"),
     "build_repair_prompt": ("mr_mem_aml.truespan.contract", "build_repair_prompt"),
     "build_window_prompt": ("mr_mem_aml.truespan.contract", "build_window_prompt"),
-    "close_orphan_assistant_evidence": ("mr_mem_aml.truespan.contract", "close_orphan_assistant_evidence"),
     "extract_noop_span_ids": ("mr_mem_aml.truespan.contract", "extract_noop_span_ids"),
     "lint_sb_text": ("mr_mem_aml.truespan.contract", "lint_sb_text"),
     "parse_and_lock_window": ("mr_mem_aml.truespan.contract", "parse_and_lock_window"),
@@ -49,7 +48,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # segmenter
     "VALID_SOURCE_KINDS": ("mr_mem_aml.truespan.segmenter", "VALID_SOURCE_KINDS"),
     "Span": ("mr_mem_aml.truespan.segmenter", "Span"),
-    "chunk_exchange_windows": ("mr_mem_aml.truespan.segmenter", "chunk_exchange_windows"),
     "classify_piece_source_kind": ("mr_mem_aml.truespan.segmenter", "classify_piece_source_kind"),
     "is_longform_essay_text": ("mr_mem_aml.truespan.segmenter", "is_longform_essay_text"),
     "presegment_messages": ("mr_mem_aml.truespan.segmenter", "presegment_messages"),

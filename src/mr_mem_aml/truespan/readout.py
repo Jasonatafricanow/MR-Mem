@@ -277,10 +277,8 @@ def expand_and_deref_d3(
     sup_deref_z: float | None = 1.8,
     raw_fallback_z: float | None = 5.3,
     dag_hop2_z: float | None = 2.1,
-    s3_struct_min_seeds: int | None = None,
     stage_d_siblings: dict[int, set[int]] | None = None,
     stage_d_z: float | None = None,
-    enable_surface3: bool = False,
     enable_hot_tail: bool = True,
     raw_fallback: bool | None = None,
 ) -> dict[str, Any]:
@@ -329,54 +327,6 @@ def expand_and_deref_d3(
         base_set = set(d2_result.base_seed_bis)
         base_sbs = sorted(base_set)
         admitted_sbs = set(base_sbs) | set(standing_woken)
-
-        if (
-            (enable_surface3 or s3_struct_min_seeds is not None)
-            and not d2_result.global_single_spike
-        ):
-            for g in index.surface3_groups:
-                act_members = [bi for bi in g["member_bis"] if eff_sb_mask[bi] > 0]
-                if len(act_members) < 3:
-                    continue
-                m_z = sorted([float(z_scores[bi]) for bi in act_members], reverse=True)
-                if len(m_z) >= 2 and (m_z[0] - m_z[1]) >= 1.25:
-                    continue
-                cand_labels = g.get("all_labels") or [g["label"]]
-                best_lbl_ov = max(
-                    len(
-                        d2_result.q_toks_core
-                        & {
-                            t
-                            for t in tokenize_mixed(lbl)
-                            if len(t) >= 2 and not t.startswith("~")
-                        }
-                    )
-                    / max(
-                        len(
-                            {
-                                t
-                                for t in tokenize_mixed(lbl)
-                                if len(t) >= 2 and not t.startswith("~")
-                            }
-                        ),
-                        1,
-                    )
-                    for lbl in cand_labels
-                )
-                sig_members = sum(1 for zv in m_z if zv >= 2.0)
-                struct_seeds = (
-                    sum(
-                        1
-                        for bi in act_members
-                        if bi in base_set and float(z_scores[bi]) >= 3.0
-                    )
-                    if (s3_struct_min_seeds is not None and len(act_members) <= 28)
-                    else 0
-                )
-                if (best_lbl_ov >= 0.50 and sig_members >= 2) or (
-                    s3_struct_min_seeds is not None and struct_seeds >= s3_struct_min_seeds
-                ):
-                    admitted_sbs.update(act_members)
 
         core_seed_sbs = set(base_set)
         q_seed = list(core_seed_sbs)
@@ -645,8 +595,6 @@ class D3ReadoutRequest:
     standing_max_chars: int = 1200
     allow_tier_c_standing: bool = False
     allow_fallback_argmax: bool = False
-    enable_surface3: bool = False
-    s3_struct_min_seeds: int | None = None
     small_corpus_min_cos: float = 0.50
     req_scope: str | None = None
     filter_session_id: str | None = None
@@ -1216,18 +1164,18 @@ def execute_d3_readout(
             res = expand_and_deref_d3(
                 store, index, precomputed_d2,
                 sup_deref_z=cfg.get("sup_deref_z"), raw_fallback_z=cfg.get("raw_fallback_z"),
-                dag_hop2_z=cfg.get("dag_hop2_z"), s3_struct_min_seeds=request.s3_struct_min_seeds,
+                dag_hop2_z=cfg.get("dag_hop2_z"),
                 stage_d_siblings=stage_d_siblings, stage_d_z=cfg.get("stage_d_z"),
-                enable_surface3=request.enable_surface3, enable_hot_tail=True,
+                enable_hot_tail=True,
             )
         elif hasattr(index, "retrieve_pure_mechanism"):
             res = index.retrieve_pure_mechanism(
                 request.query.strip(),
                 z_sig=float(cfg["z_sig"]), z_span_or=cfg.get("z_span_or"), z_dir_or=cfg.get("z_dir_or"),
                 sup_deref_z=cfg.get("sup_deref_z"), raw_fallback_z=cfg.get("raw_fallback_z"),
-                dag_hop2_z=cfg.get("dag_hop2_z"), s3_struct_min_seeds=request.s3_struct_min_seeds,
+                dag_hop2_z=cfg.get("dag_hop2_z"),
                 stage_d_siblings=stage_d_siblings, stage_d_z=cfg.get("stage_d_z"),
-                enable_surface3=request.enable_surface3, allow_fallback_argmax=request.allow_fallback_argmax,
+                allow_fallback_argmax=request.allow_fallback_argmax,
                 small_corpus_min_cos=request.small_corpus_min_cos,
                 active_sb_mask=masks.active_sb_mask, visible_span_mask=masks.visible_span_mask,
                 sb_full_visible_mask=masks.sb_full_visible_mask,
@@ -1245,9 +1193,9 @@ def execute_d3_readout(
             res = expand_and_deref_d3(
                 store, index, d2_res,
                 sup_deref_z=cfg.get("sup_deref_z"), raw_fallback_z=cfg.get("raw_fallback_z"),
-                dag_hop2_z=cfg.get("dag_hop2_z"), s3_struct_min_seeds=request.s3_struct_min_seeds,
+                dag_hop2_z=cfg.get("dag_hop2_z"),
                 stage_d_siblings=stage_d_siblings, stage_d_z=cfg.get("stage_d_z"),
-                enable_surface3=request.enable_surface3, enable_hot_tail=True,
+                enable_hot_tail=True,
             )
         query_vecs = res.get("query_vecs")
         z_scores = res.get("z_scores", np.zeros(0, dtype=np.float32))

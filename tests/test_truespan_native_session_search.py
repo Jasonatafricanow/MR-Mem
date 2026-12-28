@@ -128,8 +128,7 @@ def test_session_search_recalls_noop_and_orphan_spans_across_modes_and_merges_co
         )
         assert r2["status"] == "committed"
 
-        # Verify assistant span from turn 4 is NOT bound by any active SB and NOT noop
-        # (detach if auto-closed by close_orphan_assistant_evidence).
+        # Verify assistant span from turn 4 is NOT bound by any active SB and NOT noop.
         for blk in svc.runtime.store.blocks:
             blk.spans = [sid for sid in blk.spans if sid != "M4.1"]
         bound_sids = {

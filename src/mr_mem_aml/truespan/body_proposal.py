@@ -1245,12 +1245,10 @@ def admit_or_fallback(
 
     1. Fast-Path (`admission_path="body_inline_zero_llm"`, 0 LLM calls):
        Passes full `contract.py` static validation, `_NOOP_FORBIDDEN_COMMIT_RE` anti-omission guard,
-       `allows_state_mutation` general-curiosity guard, and `updates`/`contradicts` disjointness;
-       then runs `close_orphan_assistant_evidence` automatically.
+       `allows_state_mutation` general-curiosity guard, and `updates`/`contradicts` disjointness.
     2. Auto-Repair (`admission_path="body_inline_repaired_zero_llm"`, 0 LLM calls):
        Structurally & edge-valid proposal whose ONLY violations are lossless-scrubbable forbidden
-       numeric/line-number/date/SHA/currency literals in `SB.text`; scrubbed deterministically and
-       closed via `close_orphan_assistant_evidence`.
+       numeric/line-number/date/SHA/currency literals in `SB.text`; scrubbed deterministically.
     3. Fail-Safe Compiler Fallback (`admission_path="compiler_fallback"`, 1 compiler call when wired):
        Missing proposal or violation of any core state/structural guardrail; falls back to
        `fallback_compile_fn` (when supplied) or returns `admitted=False` with telemetry `fallback_reason`.

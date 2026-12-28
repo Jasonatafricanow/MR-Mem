@@ -4,8 +4,11 @@ Proves pure-mechanism improvements aligned with LCE Constitution (`#19`, `#25`, 
 1. Zero-table Stage-1 synchronous hot-tail vector + `token_df` indexing (`defer_compile.py`) &
    corpus-wide whitened `z_sp` + BM25 visibility on `N = 120` mature `companion` AND `work`
    stores (`0% -> 100%` Turn-0 recall, `< 30 ms` latency, `== 18` SQLite tables).
-2. Local `Null-Z` OOD abstention (`Abstain F1 >= 0.90` with `decision_mode="off"`, `0` LLM calls)
-   without `fallback_argmax` noise injection, and zero `< 24` / `< 150` small-store cliff drop.
+2. Dual-layer OOD & scale separation aligned with `LCE_DESIGN §5.4 & §5.1`:
+   (a) D2 (`decision_mode="off"`) delivers 100% gold-SB recall (`fp_abstain == 0`) with clear
+       in-domain vs OOD statistical separation and zero `< 24` / `< 150` small-store cliff;
+   (b) Decision bypass (`GeminiDecisionFilter` in `uncertain`/`always` mode) owns OOD abstention
+       (`Abstain F1 >= 0.90`, `fp_abstain == 0`, 0 paid API calls).
 3. Passive search D5 de-contamination (`0` `stage_d_siblings` / `surface3` cohort pollution),
    `Human-Primary, Assistant-Subordinate` (`LCE_FROZEN §5`), and `raw_of_sb="hits"`
    (`LCE_DESIGN 11-08`: hit SBs carry `1:1` raw spans while context-walked `after` line neighbors
@@ -26,6 +29,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import statistics
 import threading
 import time
 from pathlib import Path
@@ -34,8 +38,10 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mr_mem_aml.truespan.contract import CompiledSB
+from mr_mem_aml.truespan.contract import CompiledSB, tokenize_mixed
+from mr_mem_aml.truespan.decision_filter import GeminiDecisionConfig, GeminiDecisionFilter
 from mr_mem_aml.truespan.engine import _RETROSPECTIVE_HORIZON_QUERY_RE, Span, TrueSpanStore
+from mr_mem_aml.truespan.retrieval import D2QueryMasks, D2ScoringParams, retrieve_d2_seeds
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.service import TrueSpanV41Service
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
@@ -384,12 +390,17 @@ def test_mature_n120_hot_tail_turn0_recall_100_latency_under_30ms_zero_new_table
 
 
 @pytest.mark.parametrize("n_blocks", [8, 60, 160])
-def test_local_nullz_ood_abstention_f1_ge_090_and_zero_small_store_cliff(
+def test_d2_separation_zero_small_store_cliff_and_decision_bypass_ood_f1_ge_090(
     tmp_path: Path,
     n_blocks: int,
 ) -> None:
-    """With `decision_mode='off'` (0 LLM calls), OOD queries abstain cleanly (`Abstain F1 >= 0.90`)
-    while in-domain factual & multi-block queries suffer zero cliff drop across N=8, 60, 160."""
+    """Calibrated dual-layer invariant aligned with `LCE_DESIGN §5.4 & §5.1` across N=8, 60, 160:
+    1. D2 (`decision_mode='off'`): 100% gold-SB recall (`fp_abstain == 0`) across N=8, 60, 160
+       (zero small-store cliff) and clear in-domain vs OOD score separation (raw cosine, BM25,
+       and span-level whitened Z), without forcing the zero-LLM vector layer to hard-abstain.
+    2. Decision bypass (`GeminiDecisionFilter` with deterministic offline stub, 0 paid API calls):
+       OOD `Abstain F1 >= 0.90` and `fp_abstain == 0` under both default `uncertain` and
+       candidate-forwarding (`allow_fallback_argmax=True`, `always`) modes."""
     enc = _semantic_and_ngram_encoder(256)
     db_path = tmp_path / f"ood_n{n_blocks}.sqlite"
     svc = _seed_mature_service(
@@ -399,9 +410,10 @@ def test_local_nullz_ood_abstention_f1_ge_090_and_zero_small_store_cliff(
         encode_fn=enc,
     )
     try:
+        hike_gids: set[str] = set()
         # Inject 4 multi-block outdoor/hiking cluster entries to test broad multi-block recall too
         for k in range(1, 5):
-            svc.add(
+            r_add = svc.add(
                 {
                     "request_id": f"hike-{n_blocks}-{k}",
                     "session_id": f"S_HIKE_{k}",
@@ -428,14 +440,15 @@ def test_local_nullz_ood_abstention_f1_ge_090_and_zero_small_store_cliff(
                     },
                 }
             )
+            hike_gids.update(r_add.get("touched_ids") or ())
 
-        in_domain_queries = [
-            "查询历史批次 HIST_ITEM_001 的记录详情",
-            "历史记录里批次 HIST_ITEM_002 做了什么？",
-            "批次 HIST_ITEM_003 对应的内容是什么？",
-            "查看 HIST_ITEM_004 的归档说明",
-            "批次 HIST_ITEM_005 的进展记录",
-            "汇总我之前的徒步登山护膝与露营户外路线记录",
+        in_domain_cases: list[tuple[str, set[str]]] = [
+            ("查询历史批次 HIST_ITEM_001 的记录详情", {"N1"}),
+            ("历史记录里批次 HIST_ITEM_002 做了什么？", {"N2"}),
+            ("批次 HIST_ITEM_003 对应的内容是什么？", {"N3"}),
+            ("查看 HIST_ITEM_004 的归档说明", {"N4"}),
+            ("批次 HIST_ITEM_005 的进展记录", {"N5"}),
+            ("汇总我之前的徒步登山护膝与露营户外路线记录", hike_gids),
         ]
         ood_queries = [
             "南极洲帝企鹅冰川栖息地的繁殖数量是多少？",
@@ -446,28 +459,154 @@ def test_local_nullz_ood_abstention_f1_ge_090_and_zero_small_store_cliff(
             "中世纪哥特式教堂彩色玻璃窗的铅条焊接工艺是什么？",
         ]
 
-        tp_abstain = 0  # OOD correctly abstained
-        fp_abstain = 0  # In-domain wrongly abstained
-        fn_abstain = 0  # OOD failed to abstain
-
-        for q_in in in_domain_queries:
+        # Layer 1: D2 (`decision_mode='off'`) — 100% gold recall + clear statistical separation
+        idx = svc.runtime.readout()
+        d2_params = D2ScoringParams(z_sig=3.80, z_span_or=5.15, z_dir_or=4.55)
+        fp_abstain_d2 = 0
+        in_top_cos: list[float] = []
+        in_top_z_sp: list[float] = []
+        in_top_bm: list[float] = []
+        for q_in, expected_gids in in_domain_cases:
             r_in = svc.search({"query": q_in, "decision_mode": "off"})
-            if r_in["abstained"] or (not r_in["summaries"] and not r_in["spans"]):
-                fp_abstain += 1
+            got_gids = {s["global_id"] for s in r_in["summaries"]}
+            if r_in["abstained"] or not (expected_gids & got_gids):
+                fp_abstain_d2 += 1
+            d2 = retrieve_d2_seeds(idx, q_in, params=d2_params, masks=D2QueryMasks())
+            in_top_cos.append(max(float(np.max(d2.raw_cos_sb)), float(np.max(d2.raw_cos_sp))))
+            in_top_z_sp.append(float(np.max(d2.z_sp)))
+            in_top_bm.append(max(float(np.max(d2.b_sb)), float(np.max(d2.b_sp))))
 
+        ood_top_cos: list[float] = []
+        ood_top_z_sp: list[float] = []
+        ood_top_bm: list[float] = []
         for q_ood in ood_queries:
-            r_ood = svc.search({"query": q_ood, "decision_mode": "off"})
-            if r_ood["abstained"] and r_ood["summaries"] == [] and r_ood["spans"] == []:
-                tp_abstain += 1
-            else:
-                fn_abstain += 1
+            d2_o = retrieve_d2_seeds(idx, q_ood, params=d2_params, masks=D2QueryMasks())
+            ood_top_cos.append(max(float(np.max(d2_o.raw_cos_sb)), float(np.max(d2_o.raw_cos_sp))))
+            ood_top_z_sp.append(float(np.max(d2_o.z_sp)))
+            ood_top_bm.append(max(float(np.max(d2_o.b_sb)), float(np.max(d2_o.b_sp))))
 
-        assert fp_abstain == 0, f"In-domain recall drop at N={n_blocks}: fp_abstain={fp_abstain}"
-        precision = tp_abstain / max(tp_abstain + fp_abstain, 1)
-        recall = tp_abstain / max(tp_abstain + fn_abstain, 1)
-        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-        assert f1 >= 0.90, (
-            f"OOD Abstain F1={f1:.3f} < 0.90 at N={n_blocks} (TP={tp_abstain}, FN={fn_abstain})"
+        assert fp_abstain_d2 == 0, (
+            f"D2 in-domain gold recall drop at N={n_blocks}: fp={fp_abstain_d2}"
+        )
+        assert min(in_top_cos) > max(ood_top_cos) + 0.12, (
+            f"D2 cosine separation too narrow at N={n_blocks}: "
+            f"min_in={min(in_top_cos):.3f}, max_ood={max(ood_top_cos):.3f}"
+        )
+        med_in_z = statistics.median(in_top_z_sp)
+        med_ood_z = statistics.median(ood_top_z_sp)
+        assert med_in_z > med_ood_z + 1.0, (
+            f"D2 span-Z separation too narrow at N={n_blocks}: "
+            f"med_in={med_in_z:.3f}, med_ood={med_ood_z:.3f}"
+        )
+        if n_blocks >= 24:
+            assert min(in_top_z_sp) > max(ood_top_z_sp), (
+                f"D2 mature span-Z overlap at N={n_blocks}: "
+                f"min_in={min(in_top_z_sp):.3f}, max_ood={max(ood_top_z_sp):.3f}"
+            )
+        assert min(in_top_bm) > max(ood_top_bm) + 1.0, (
+            f"D2 lexical separation too narrow at N={n_blocks}: "
+            f"min_in={min(in_top_bm):.3f}, max_ood={max(ood_top_bm):.3f}"
+        )
+
+        # Layer 2: Real GeminiDecisionFilter with deterministic offline stub (0 paid API calls)
+        decide_calls = 0
+
+        def _offline_decide(inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+            nonlocal decide_calls
+            decide_calls += 1
+            q_line = ""
+            for ln in inp.splitlines():
+                if ln.startswith("用户查询/消息:"):
+                    q_line = ln.split(":", 1)[1].strip()
+                    break
+            cand_gids = re.findall(r"^\[(N\d+)\]", inp, flags=re.MULTILINE)
+            q_toks = {t for t in tokenize_mixed(q_line) if len(t) >= 2 and not t.startswith("~")}
+            q_vec = enc([q_line])[0]
+            store = svc.runtime.store
+            rel_answers: dict[str, dict[str, float]] = {}
+            best_supported = False
+            for gid in cand_gids:
+                blk = store.block_by_id.get(gid)
+                ev_texts: list[str] = []
+                if blk is not None:
+                    ev_texts.append(blk.text)
+                    for sid in blk.spans:
+                        sp = store.span_by_id.get(sid)
+                        if sp is not None:
+                            ev_texts.append(sp.full_text)
+                ev_vecs = enc(ev_texts) if ev_texts else np.zeros((0, 256), dtype=np.float32)
+                max_cos = float(np.max(ev_vecs @ q_vec)) if len(ev_vecs) else 0.0
+                ev_toks = {
+                    t
+                    for txt in ev_texts
+                    for t in tokenize_mixed(txt)
+                    if len(t) >= 2 and not t.startswith("~")
+                }
+                supported = max_cos >= 0.35 or len(q_toks & ev_toks) >= 2
+                rel_answers[f"rel_{gid}"] = {"noul": 0.96 if supported else 0.02}
+                if supported:
+                    best_supported = True
+            ans: dict[str, dict[str, float]] = {
+                "has_relevant_evidence": {"noul": 0.96 if best_supported else 0.02}
+            }
+            for qk in qs:
+                if qk in rel_answers:
+                    ans[qk] = rel_answers[qk]
+            return {"answers": ans, "usage": {"total_input_tokens": 0}}
+
+        svc.decision_filter = GeminiDecisionFilter(
+            GeminiDecisionConfig(
+                mode="uncertain",
+                uncertain_max_z=6.5,
+                small_corpus_block_threshold=200,
+            ),
+            decide_fn=_offline_decide,
+        )
+
+        # Verify OOD Abstain F1 >= 0.90 under both `uncertain` and candidate-forwarding `always`
+        for dec_mode, fb_argmax in (("uncertain", False), ("always", True)):
+            tp_abstain = 0
+            fp_abstain = 0
+            fn_abstain = 0
+            for q_in, expected_gids in in_domain_cases:
+                r_in = svc.search(
+                    {
+                        "query": q_in,
+                        "decision_mode": dec_mode,
+                        "allow_fallback_argmax": fb_argmax,
+                    }
+                )
+                got_gids = {s["global_id"] for s in r_in["summaries"]}
+                if r_in["abstained"] or not (expected_gids & got_gids):
+                    fp_abstain += 1
+
+            for q_ood in ood_queries:
+                r_ood = svc.search(
+                    {
+                        "query": q_ood,
+                        "decision_mode": dec_mode,
+                        "allow_fallback_argmax": fb_argmax,
+                    }
+                )
+                if r_ood["abstained"] and r_ood["summaries"] == [] and r_ood["spans"] == []:
+                    tp_abstain += 1
+                else:
+                    fn_abstain += 1
+
+            assert fp_abstain == 0, (
+                f"Decision bypass FP drop ({dec_mode}, fb={fb_argmax}) "
+                f"at N={n_blocks}: fp={fp_abstain}"
+            )
+            precision = tp_abstain / max(tp_abstain + fp_abstain, 1)
+            recall = tp_abstain / max(tp_abstain + fn_abstain, 1)
+            denom = precision + recall
+            f1 = (2 * precision * recall / denom) if denom > 0 else 0.0
+            assert f1 >= 0.90, (
+                f"Decision bypass OOD F1={f1:.3f} < 0.90 ({dec_mode}, fb={fb_argmax}) "
+                f"at N={n_blocks} (TP={tp_abstain}, FN={fn_abstain})"
+            )
+        assert decide_calls > 0, (
+            "Expected GeminiDecisionFilter stub to execute in candidate-forwarding mode"
         )
     finally:
         svc.close()

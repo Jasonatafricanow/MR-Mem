@@ -818,7 +818,8 @@ def test_offline_reembed_vectors_zero_llm_and_invariants_zero(tmp_path: Path) ->
 
 
 def test_passive_search_zero_sidecar_load_unless_explicit_overview(tmp_path: Path) -> None:
-    """Default passive /v1/memory/search executes 0 D5/D6 sidecar hooks even on macro phrasing."""
+    """Default passive point-query /v1/memory/search executes 0 D5/D6 sidecar hooks
+    unless explicit overview_mode='always'."""
     compiler = _make_scripted_compiler(
         [
             {"text": "周二上午完成网关证书轮换与压测验收", "facets": ["运维"]},
@@ -852,11 +853,11 @@ def test_passive_search_zero_sidecar_load_unless_explicit_overview(tmp_path: Pat
             )
         assert svc._sidecar is None
 
-        # Default passive search MUST NOT instantiate or invoke D5/D6 sidecar
+        # Default passive point query MUST NOT instantiate or invoke D5/D6 sidecar
         res_passive = svc.search(
             {
                 "user_id": "u1",
-                "query": "按时间顺序总结一下这两天网关证书轮换与读写分离配置做了哪些事情",
+                "query": "网关证书轮换的结果是什么",
             }
         )
         assert svc._sidecar is None

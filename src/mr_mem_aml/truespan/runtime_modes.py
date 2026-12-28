@@ -85,7 +85,6 @@ class DynamicSessionRuntime:
         wakeup_top_k: int | None = None,
         wakeup_z_sig: float = 2.8,
         canonical_facets: Sequence[str] = (),
-        auto_close_orphan_evidence: bool = True,
     ) -> None:
         self.store = TrueSpanStore()
         self.encode_fn = encode_fn
@@ -101,7 +100,6 @@ class DynamicSessionRuntime:
             dict.fromkeys(fc.strip() for fc in canonical_facets if fc and fc.strip())
         )
         self.facet_alias_map: dict[str, str] = {}
-        self.auto_close_orphan_evidence = auto_close_orphan_evidence
         self.next_msg_idx = 1
         self._session_last_msg_idx: dict[str, int] = {}
         self._rolled_over_by_session: dict[str, list[str]] = defaultdict(list)

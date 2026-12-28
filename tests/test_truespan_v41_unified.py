@@ -30,7 +30,6 @@ from mr_mem_aml.truespan import (
     Span,
     TrueSpanReadout,
     TrueSpanStore,
-    close_orphan_assistant_evidence,
     compute_whitened_null_z,
     local_ngram_encode,
     parse_and_lock_window,
@@ -101,10 +100,9 @@ def test_compile_profile_default_legacy_and_v41_atomic_16_span_ceiling() -> None
     assert len(compiled[0].spans) == 16
 
 
-def test_orphan_assistant_closure_shared_root_guard_and_zero_tombstone_leak() -> None:
+def test_store_ingest_shared_root_bindings_noop_and_self_forget_seal() -> None:
     # Shared root prompt M1.1 is bound to BOTH B1 and B2.
-    # M3.1 is an unbound intermediate empirical assistant span belonging to B1.
-    # M4.1 is a tool_call header, M5.1 is explicit SKIP/NOOP, M6.1 is forgotten, M7.1 is its ack.
+    # M4.1 is a tool_call header, M5.1 is SKIP/NOOP, M9.1 is self-forgotten, M10.1 is its ack.
     spans = [
         Span(
             "M1.1",
@@ -247,25 +245,29 @@ def test_orphan_assistant_closure_shared_root_guard_and_zero_tombstone_leak() ->
         CompiledSB("B3", "S1", ["M9.1"], "用户撤回临时测试密钥路径记录", forgets=["SELF"]),
     ]
 
-    closed = close_orphan_assistant_evidence(
-        spans,
-        sbs,
-        noop_span_ids={"M5.1"},
-        domain="rd",
-        min_idf_gain=1.5,
-        min_cov_ratio=0.05,
+    store = TrueSpanStore()
+    store.ingest_window(spans, sbs, noop_span_ids=["M5.1"], compile_profile="work")
+    assert store.block_by_id["N1"].spans == ["M1.1", "M2.1", "M6.1"]
+    assert store.block_by_id["N2"].spans == ["M1.1", "M7.1", "M8.1"]
+    assert "M4.1" not in store.block_by_id["N1"].spans
+    assert "M5.1" in store.noop_span_ids
+    assert store.block_by_id["N3"].lifecycle == "archived"
+    assert "M9.1" in store.sealed_span_ids
+    assert "M10.1" not in store.block_by_id["N1"].spans
+    assert "M10.1" not in store.block_by_id["N2"].spans
+
+    ro = TrueSpanReadout(
+        store,
+        lambda txts: local_ngram_encode(txts, dim=256),
+        compile_profile="work",
     )
-    # close_orphan_assistant_evidence is now a clean non-mutating backward-compatible stub
-    assert closed[0].spans == ["M1.1", "M2.1", "M6.1"]
-    assert "M4.1" not in closed[0].spans
-    assert "M5.1" not in closed[0].spans
-    assert "M10.1" not in closed[0].spans and "M10.1" not in closed[1].spans
-    assert closed[2].spans == ["M9.1"]
+    res_tomb = ro.retrieve_pure_mechanism("/tmp/secret_vault_991", z_sig=2.0, raw_fallback_z=1.0)
+    assert "M9.1" not in {store.spans[i].span_id for i in res_tomb["span_indices"]}
 
 
 def test_whitened_null_z_bidirectional_or_gate_star_union_and_as_of_gating() -> None:
     # Build a store with:
-    # - N1..N3: Surface-3 cohort ("网关健康探针"); N3 -> N4 DAG edge must NOT cascade!
+    # - N1..N3: recurring "网关健康探针" records; N3 -> N4 DAG edge must NOT cascade!
     # - N5 -> N6 (updates): superseded ancestor N5 + terminal N6
     # - N7: Stage D sibling of N6 gated by as_of (hidden when full_sb_vis[6] == 0)
     # - N8 (forgotten via N9) + unbound empirical span M10.1 + NOOP span M11.1
@@ -494,7 +496,7 @@ def test_whitened_null_z_bidirectional_or_gate_star_union_and_as_of_gating() -> 
     res_noop = ro.retrieve_pure_mechanism("NOOP_PING_771", z_sig=3.5, raw_fallback_z=1.0)
     assert "M11.1" not in {store.spans[i].span_id for i in res_noop["span_indices"]}
 
-    # 4) Non-cascading Star-Union: Surface-3 cohort expansion for N1/N2/N3 does NOT cascade to N4
+    # 4) Non-cascading Star-Union: multi-seed hit on N1/N2/N3 does NOT cascade along N3 -> N4
     res_s3 = ro.retrieve_pure_mechanism(
         "列出所有网关健康探针巡检记录",
         z_sig=2.0,

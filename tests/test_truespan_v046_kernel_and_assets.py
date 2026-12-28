@@ -19,7 +19,6 @@ from mr_mem_aml.truespan.contract import (
     STATIC_SYSTEM_PREFIX_END,
     CompiledSB,
     build_window_prompt,
-    close_orphan_assistant_evidence,
     parse_and_lock_window,
 )
 from mr_mem_aml.truespan.engine import (
@@ -393,7 +392,7 @@ def test_zero_overlap_bound_span_penetration() -> None:
     assert 34 in res["sb_indices"]
 
 
-def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
+def test_english_lightweight_stemming_preserves_code_identifiers_and_cjk() -> None:
     # 1. Morphological pairs share normalized stem tokens
     assert set(tokenize_mixed("therapy")) & set(tokenize_mixed("therapist"))
     assert set(tokenize_mixed("allergies")) & set(tokenize_mixed("allergic"))
@@ -406,43 +405,6 @@ def test_english_lightweight_stemming_and_orphan_1800c_closure() -> None:
     assert "getuserid" in code_toks
     assert "lines.sqlite" in code_toks and "user_id" in code_toks and "v41" in code_toks
     assert "招牌" in code_toks and "牌面" in code_toks
-
-    # 3. Long empirical assistant span (~1,100 chars) attached under new 1800c cap (dropped at 620c)
-    long_asst = (
-        "Here is the detailed calibration breakdown for `gateway_router.py` showing "
-        "latency 450ms and throughput 98.5% across shards: "
-        + ("diagnostics_trace_step " * 42)
-    )
-    assert 620 < len(long_asst) < 1800
-    w_spans = [
-        _mk_span(
-            1,
-            "Please inspect gateway_router.py calibration latency and throughput.",
-            role="user",
-        ),
-        _mk_span(2, long_asst, role="assistant"),
-        _mk_span(
-            3,
-            "Looks solid, let's lock this gateway_router.py calibration plan.",
-            role="user",
-        ),
-    ]
-    for k in range(4, 24):
-        w_spans.append(
-            _mk_span(k, f"Unrelated routine filler message {k} about generic scheduling.")
-        )
-    cbs = [
-        CompiledSB(
-            id="B1",
-            session_id="S1",
-            spans=["M1.1", "M3.1"],
-            text="Locked gateway_router.py calibration latency and throughput plan.",
-        )
-    ]
-    closed_old = close_orphan_assistant_evidence(w_spans, cbs, domain="rd", max_span_chars=620)
-    assert "M2.1" not in closed_old[0].spans
-    closed_new = close_orphan_assistant_evidence(w_spans, cbs, domain="rd")
-    assert closed_new[0].spans == ["M1.1", "M3.1"]
 
 
 def test_standing_three_tier_priority_and_cjk_non_greeting_gate(tmp_path: Path) -> None:

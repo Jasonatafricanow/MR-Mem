@@ -177,7 +177,6 @@ def test_tier1_fast_path_zero_llm_orphan_closure_extend_contradicts_updates_and_
     )
 
     # 1. `new` with anchor `["user"]` + `occurred_at_hint` + `facets`.
-    # Assistant carries decisive outcome -> `close_orphan_assistant_evidence` attaches M2.1.
     r1 = svc.add(
         {
             "user_id": "work:u1",

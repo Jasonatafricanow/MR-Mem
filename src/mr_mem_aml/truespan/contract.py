@@ -45,7 +45,7 @@ _ISO_DATE_OR_DT_RE = re.compile(
     r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
 )
 
-# Retained for retrieval-layer empirical query-signal detection (`engine.py`);
+# Retained for explicit numeric-scrubbing repair (`sanitize_sb_text_numbers`);
 # NOT enforced as bans in `lint_sb_text` so legitimate numbers, versions, SHAs, dates, and metrics survive in SB.text.
 _COMMON_FORBIDDEN: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[$€£¥]\s*\d"), "currency amount"),
@@ -593,33 +593,6 @@ def tokenize_mixed(text: str) -> list[str]:
 _tokenize_for_envelope = tokenize_mixed
 
 
-def close_orphan_assistant_evidence(
-    window_spans: Sequence[Span],
-    compiled_sbs: Sequence[CompiledSB],
-    noop_span_ids: set[str] | Sequence[str] = (),
-    *,
-    domain: str = "rd",
-    max_msg_dist: int = 8,
-    min_idf_gain: float = 9.0,
-    min_cov_ratio: float = 0.10,
-    max_span_chars: int = 1800,
-    max_spans_per_sb: int = 16,
-) -> list[CompiledSB]:
-    """Backward-compatible pass-through stub: Forward Immutable SB JSON binds complete exchanges directly
-    via `M<k>` / `M<k>.<a>-<b>` pointers without post-hoc IDF orphan-closure heuristics."""
-    del (
-        window_spans,
-        noop_span_ids,
-        domain,
-        max_msg_dist,
-        min_idf_gain,
-        min_cov_ratio,
-        max_span_chars,
-        max_spans_per_sb,
-    )
-    return list(compiled_sbs)
-
-
 def _extract_json_payload(text: str) -> tuple[Any, str]:
     """Extract primary JSON object `{"blocks": ...}` or array `[...]` from raw compiler output."""
     fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
@@ -801,11 +774,8 @@ def parse_and_lock_window(
     scene: str = "human_assistant",
     compile_profile: str | None = None,
     min_user_coverage: float | None = None,
-    max_asst_bound_ratio: float | None = None,
     allow_final_retry_numeric_scrub: bool = False,
     atomic_truespan: bool = False,
-    max_spans_per_sb: int | None = None,
-    auto_close_orphan_evidence: bool | None = None,
 ) -> tuple[list[CompiledSB], int | None]:
     """Parse and deterministically validate Forward Immutable SB JSON (plus legacy replay fixtures).
 
@@ -813,7 +783,6 @@ def parse_and_lock_window(
     when `"carry_from": "M<k>"` defers tail messages (`msg_idx >= k`, clamped strictly to `k > first_msg_idx`
     so streaming windows never stall), or `None` when the full window is consumed.
     """
-    del max_asst_bound_ratio, max_spans_per_sb, auto_close_orphan_evidence
     cleaned = strip_reasoning_think_tags(raw_output)
     profile = resolve_compile_profile(compile_profile, domain=domain, scene=scene)
     effective_domain = "rd" if (profile == "work" and domain == "chat") else domain

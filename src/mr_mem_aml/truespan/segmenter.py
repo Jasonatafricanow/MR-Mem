@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -447,101 +446,3 @@ def render_spans_for_prompt(
             body = f"{body[:head].rstrip()}{sep}{body[-tail:].lstrip()}"
         lines.append(f"[{meta}] {body}")
     return "\n".join(lines)
-
-
-DEFAULT_MAX_WINDOW_CHARS: int = 80000
-
-
-def resolve_max_window_chars(max_window_chars: int | None = None) -> int:
-    """Resolve exchange-window soft ceiling (`max_window_chars`, `MR_MEM_TRUESPAN_MAX_WINDOW_CHARS`, or 80K default)."""
-    if max_window_chars is not None:
-        return max(1, int(max_window_chars))
-    raw_env = (os.environ.get("MR_MEM_TRUESPAN_MAX_WINDOW_CHARS") or "").strip()
-    if raw_env:
-        try:
-            return max(1, int(raw_env))
-        except ValueError:
-            pass
-    return DEFAULT_MAX_WINDOW_CHARS
-
-
-def chunk_exchange_windows(
-    spans: Sequence[Span], max_window_chars: int | None = None
-) -> list[list[Span]]:
-    """Split spans into causal sliding windows strictly at user-exchange boundaries (or section boundaries for longform essays).
-    Defaults to an 80K prompt-estimated window ceiling (configurable via `MR_MEM_TRUESPAN_MAX_WINDOW_CHARS`)
-    so multi-turn sessions compile without 32K micro-chopping or ultra-wide multi-topic coarsening."""
-    eff_max_window_chars = resolve_max_window_chars(max_window_chars)
-    has_asst = any(sp.role == "assistant" for sp in spans)
-    is_essay_stream = (
-        bool(spans)
-        and not has_asst
-        and all(getattr(sp, "source_kind", "") == "longform_essay" for sp in spans)
-    )
-    if is_essay_stream:
-        windows: list[list[Span]] = []
-        cur_w: list[Span] = []
-        cur_c = 0
-        for sp in spans:
-            sp_c = len(sp.full_text)
-            is_heading_start = sp.full_text.lstrip().startswith("#")
-            if cur_w and (
-                cur_c + sp_c > eff_max_window_chars
-                or (is_heading_start and cur_c >= int(0.65 * eff_max_window_chars))
-            ):
-                windows.append(cur_w)
-                cur_w = [sp]
-                cur_c = sp_c
-            else:
-                cur_w.append(sp)
-                cur_c += sp_c
-        if cur_w:
-            windows.append(cur_w)
-        return windows
-
-    def _est_prompt_span_chars(s: Span) -> int:
-        header_c = 48 + len(s.session_id) + len(s.timestamp)
-        is_heavy = s.kind == "code" or getattr(s, "source_kind", "user_authored") in (
-            "tool_log",
-            "pasted_external",
-        )
-        body_c = min(len(s.full_text), 1200 if is_heavy else 2000)
-        return header_c + body_c
-
-    exchanges: list[list[Span]] = []
-    cur_ex: list[Span] = []
-    cur_ex_chars = 0
-    burst_cap = max(2400, min(12000, eff_max_window_chars // 4))
-    seen_msg_role: dict[int, str] = {}
-    for sp in spans:
-        is_new_msg = sp.msg_idx not in seen_msg_role
-        seen_msg_role[sp.msg_idx] = sp.role
-        sp_est = _est_prompt_span_chars(sp)
-        if is_new_msg and cur_ex and (
-            (sp.role == "user" and any(x.role == "assistant" for x in cur_ex))
-            or (cur_ex_chars + sp_est > burst_cap)
-        ):
-            exchanges.append(cur_ex)
-            cur_ex = [sp]
-            cur_ex_chars = sp_est
-        else:
-            cur_ex.append(sp)
-            cur_ex_chars += sp_est
-    if cur_ex:
-        exchanges.append(cur_ex)
-
-    windows = []
-    cur_win: list[Span] = []
-    cur_c = 0
-    for ex in exchanges:
-        ex_c = sum(_est_prompt_span_chars(s) for s in ex)
-        if cur_win and cur_c + ex_c > eff_max_window_chars:
-            windows.append(cur_win)
-            cur_win = list(ex)
-            cur_c = ex_c
-        else:
-            cur_win.extend(ex)
-            cur_c += ex_c
-    if cur_win:
-        windows.append(cur_win)
-    return windows

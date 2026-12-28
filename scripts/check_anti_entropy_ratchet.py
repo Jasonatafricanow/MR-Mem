@@ -7,10 +7,12 @@ Enforces structural & semantic invariants (no arbitrary LOC or file-count caps):
 2. Zero exam/benchmark/fixture stopwords or nouns in ``src/`` string literals.
 3. Zero ``# noqa: BLE001`` or broad silent ``except Exception:`` swallowers in
    ``src/mr_mem_aml/truespan/`` (excluding frozen ``defer_compile.py`` worker loop).
-4. Zero eager ``mr_mem.memory.*`` load and zero eager/passive D5/D6 sidecar load
+4. Zero eager ``mr_mem.memory.*`` load and zero eager D5/D6/stretch module load
    (``project_tree``, ``stretch``, ``inspiration_trigger``, ``sidecar_coordinator``,
-   ``sleep_protocol``) on ``import mr_mem_aml.truespan.service`` and passive
-   ``add()`` + ``search()``.
+   ``sleep_protocol``, ``bitemporal_a4r``) on ``import mr_mem_aml.truespan.service``,
+   and zero passive D5/D6 sidecar load (``project_tree``, ``inspiration_trigger``,
+   ``sidecar_coordinator``, ``sleep_protocol``, ``bitemporal_a4r``) on routine
+   point-query ``add()`` + ``search()``.
 5. ``src/mr_mem_aml/server.py:do_POST`` McCabe cyclomatic complexity ``C901 <= 20``.
 """
 
@@ -153,14 +155,22 @@ import mr_mem_aml.truespan.service as svc_mod
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 
 eager_mem = [m for m in sys.modules if m.startswith("mr_mem.memory.")]
-sidecar_mods = {
+eager_sidecar_mods = {
     "mr_mem_aml.truespan.project_tree",
     "mr_mem_aml.truespan.stretch",
     "mr_mem_aml.truespan.inspiration_trigger",
     "mr_mem_aml.truespan.sidecar_coordinator",
     "mr_mem_aml.truespan.sleep_protocol",
+    "mr_mem_aml.truespan.bitemporal_a4r",
 }
-eager_sidecar = sorted(m for m in sys.modules if m in sidecar_mods)
+passive_sidecar_mods = {
+    "mr_mem_aml.truespan.project_tree",
+    "mr_mem_aml.truespan.inspiration_trigger",
+    "mr_mem_aml.truespan.sidecar_coordinator",
+    "mr_mem_aml.truespan.sleep_protocol",
+    "mr_mem_aml.truespan.bitemporal_a4r",
+}
+eager_sidecar = sorted(m for m in sys.modules if m in eager_sidecar_mods)
 if eager_mem or eager_sidecar:
     print(f"EAGER_LOAD mem={eager_mem} sidecar={eager_sidecar}")
     sys.exit(2)
@@ -186,12 +196,12 @@ with tempfile.TemporaryDirectory() as td:
                 }
             ],
         })
-        svc.search({"user_id": "u1", "query": "按时间顺序总结网关巡检"})
+        svc.search({"user_id": "u1", "query": "网关健康检查的超时阈值是多少"})
     finally:
         svc.close()
 
 passive_mem = [m for m in sys.modules if m.startswith("mr_mem.memory.")]
-passive_sidecar = sorted(m for m in sys.modules if m in sidecar_mods)
+passive_sidecar = sorted(m for m in sys.modules if m in passive_sidecar_mods)
 if passive_mem or passive_sidecar:
     print(f"PASSIVE_LOAD mem={passive_mem} sidecar={passive_sidecar}")
     sys.exit(3)

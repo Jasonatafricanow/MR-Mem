@@ -585,7 +585,7 @@ class TrueSpanIndex:
         else:
             self.v_sbs_iso = self.v_sbs
 
-    def _refresh_masks_and_bindings(self, *, rebuild_surface3: bool = True) -> None:
+    def _refresh_masks_and_bindings(self) -> None:
         store = self.store
         self.span_id_to_idx = {sp.span_id: i for i, sp in enumerate(store.spans)}
         self.sb_id_to_idx = {b.global_id: i for i, b in enumerate(store.blocks)}
@@ -657,15 +657,6 @@ class TrueSpanIndex:
                 for si in self.bound_sidxs_per_sb[bi]:
                     self.parent_sbs_per_span[si].append(bi)
 
-        cur_facet_sig = tuple(
-            (b.global_id, tuple(b.facets), b.lifecycle, tuple(b.updated_by))
-            for b in store.blocks
-            if b.facets
-        )
-        if rebuild_surface3 or cur_facet_sig != getattr(self, "_synced_facet_sig", None):
-            self._surface3_groups = None
-            self._synced_facet_sig = cur_facet_sig
-
         self._synced_span_count = len(store.spans)
         self._synced_sb_count = len(store.blocks)
         self._synced_sb_index_texts = list(self.sb_index_texts)
@@ -705,18 +696,7 @@ class TrueSpanIndex:
         self.sat_bm_sbs = SaturatedBM25(self.sb_index_texts, k_sat=6.0)
 
         self._recompute_isotropic_projections()
-        self._surface3_groups: list[dict[str, Any]] | None = None
-        self._refresh_masks_and_bindings(rebuild_surface3=True)
-
-    @property
-    def surface3_groups(self) -> list[dict[str, Any]]:
-        if self._surface3_groups is None:
-            self._surface3_groups = self._build_surface3_groups()
-        return self._surface3_groups
-
-    @surface3_groups.setter
-    def surface3_groups(self, value: list[dict[str, Any]]) -> None:
-        self._surface3_groups = value
+        self._refresh_masks_and_bindings()
 
     def sync_incremental(self) -> dict[str, Any]:
         """O(Delta) Hot-Start Incremental Vector & BM25 Synchronization."""
@@ -818,99 +798,12 @@ class TrueSpanIndex:
             else:
                 self._iso_inc_count = 0
                 self._recompute_isotropic_projections()
-        self._refresh_masks_and_bindings(rebuild_surface3=False)
+        self._refresh_masks_and_bindings()
         return {
             "mode": "full_rebuild" if sealed_changed else "incremental",
             "encoded_spans": delta_sp,
             "encoded_sbs": len(to_encode_sb_texts),
         }
-
-    def _build_surface3_groups(self) -> list[dict[str, Any]]:
-        raw_facet_to_bis: dict[str, list[int]] = {}
-        for bi, b in enumerate(self.store.blocks):
-            if b.lifecycle == "active":
-                for fc in b.facets:
-                    raw_facet_to_bis.setdefault(fc, []).append(bi)
-        if not raw_facet_to_bis:
-            return []
-
-        labels = list(raw_facet_to_bis.keys())
-        f_vecs = self.encode_fn(labels)
-        parent = list(range(len(labels)))
-
-        def find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        bi_toks = [
-            {t for t in tokenize_mixed(lbl) if len(t) >= 2 and not t.startswith("~")}
-            for lbl in labels
-        ]
-        has_cjk = [any("\u4e00" <= c <= "\u9fff" for c in lbl) for lbl in labels]
-        for i in range(len(labels)):
-            for j in range(i + 1, len(labels)):
-                li, lj = labels[i].lower().strip(), labels[j].lower().strip()
-                t1, t2 = bi_toks[i], bi_toks[j]
-                jaccard = len(t1 & t2) / max(len(t1 | t2), 1)
-                cos_ij = float(f_vecs[i] @ f_vecs[j])
-                same_cjk = has_cjk[i] and has_cjk[j]
-                cross_script = has_cjk[i] != has_cjk[j]
-                if (
-                    li == lj
-                    or (jaccard >= 0.55 and cos_ij >= 0.84)
-                    or (not same_cjk and jaccard >= 0.34 and cos_ij >= 0.82)
-                    or (cross_script and cos_ij >= 0.88)
-                ):
-                    parent[find(j)] = find(i)
-
-        merged: dict[int, dict[str, Any]] = {}
-        for idx, lbl in enumerate(labels):
-            root = find(idx)
-            g = merged.setdefault(root, {"label": labels[root], "all_labels": [], "raw_bis": set()})
-            g["all_labels"].append(lbl)
-            g["raw_bis"].update(raw_facet_to_bis[lbl])
-
-        id_to_bi = {b.global_id: i for i, b in enumerate(self.store.blocks)}
-        groups: list[dict[str, Any]] = []
-        for g in merged.values():
-            resolved_heads: set[int] = set()
-            for bi in g["raw_bis"]:
-                cur = bi
-                visited = {cur}
-                while self.store.blocks[cur].updated_by:
-                    nxts = [
-                        id_to_bi[sid]
-                        for sid in self.store.blocks[cur].updated_by
-                        if sid in id_to_bi
-                        and self.store.blocks[id_to_bi[sid]].lifecycle == "active"
-                    ]
-                    if not nxts or nxts[-1] in visited:
-                        break
-                    cur = nxts[-1]
-                    visited.add(cur)
-                if self.store.blocks[cur].lifecycle == "active":
-                    resolved_heads.add(cur)
-            n_active_total = int(np.sum(self.active_sb_mask))
-            max_cohort_heads = (
-                max(12, int(0.08 * n_active_total))
-                if n_active_total >= 50
-                else (n_active_total + 1)
-            )
-            if 3 <= len(resolved_heads) <= max_cohort_heads:
-                ordered_bis = sorted(resolved_heads)
-                desc = " ".join(g["all_labels"])
-                groups.append(
-                    {
-                        "label": min(g["all_labels"], key=len),
-                        "all_labels": list(g["all_labels"]),
-                        "desc": desc,
-                        "member_bis": ordered_bis,
-                        "vec": self.encode_fn([desc])[0],
-                    }
-                )
-        return groups
 
 
 @dataclass(frozen=True)
