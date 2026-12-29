@@ -38,20 +38,35 @@ _CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?\n；;])")
 
 _TOMBSTONE_STOPWORDS: frozenset[str] = frozenset(
     {
+        "to", "in", "of", "on", "at", "by", "as", "an", "is", "it", "be", "do", "or",
+        "if", "so", "up", "no", "my", "we", "me", "us", "he", "she", "his", "her",
+        "its", "our", "am", "not", "but", "all", "out", "any", "one", "get", "got",
+        "did", "does", "don", "doesn", "didn", "won", "own", "off", "new", "now", "too",
         "the", "and", "for", "with", "from", "that", "this", "have", "has", "had",
         "what", "when", "where", "which", "who", "how", "about", "user", "assistant",
-        "asked", "explicitly", "request", "requested", "forget", "forgot", "please",
+        "ask", "asks", "asked", "asking", "explicitly", "request", "requested", "requests",
+        "instruct", "instructs", "instructed", "forget", "forgot", "forgetting", "please",
         "delete", "deleted", "erase", "erased", "remove", "removed", "retract", "retracted",
-        "memory", "remember", "prior", "earlier", "previous", "topic", "details",
+        "memory", "remember", "prior", "earlier", "previous", "topic", "detail", "details",
         "information", "mention", "mentioned", "told", "said", "personal", "preference",
-        "prefer", "recommend", "recommendation", "suggest", "suggestion", "option",
-        "would", "could", "should", "they", "their", "them", "your", "you", "are",
-        "was", "were", "can", "will", "just", "also", "like", "know", "want",
-        "some", "more", "very", "into", "make", "take", "give", "keep", "help",
-        "good", "best", "great", "time", "days", "week", "work", "life", "feel",
-        "feeling", "think", "need", "going", "there", "here", "been", "being",
-        "other", "than", "then", "only", "even", "still", "well", "back", "much",
-        "many", "something", "anything", "really", "maybe", "might", "plan",
+        "prefer", "prefers", "preferred", "recommend", "recommendation", "suggest", "suggestion",
+        "option", "options", "would", "could", "should", "they", "their", "them", "your",
+        "you", "are", "was", "were", "can", "will", "just", "also", "like", "likes", "liked",
+        "love", "loves", "enjoy", "enjoys", "enjoyed", "enjoying", "avoid", "avoids", "without",
+        "know", "want", "wants", "wanted", "some", "more", "most", "less", "very", "pretty",
+        "quite", "into", "make", "makes", "making", "made", "take", "takes", "taking",
+        "give", "gives", "giving", "keep", "keeps", "keeping", "stay", "staying", "help",
+        "good", "best", "great", "nice", "fun", "little", "lot", "lots", "few",
+        "time", "times", "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "work", "life", "feel", "feels", "felt", "feeling", "think", "need", "going",
+        "look", "looks", "looking", "try", "trying", "tried", "use", "uses", "used", "using",
+        "way", "ways", "thing", "things", "people", "person", "others", "someone", "nothing",
+        "there", "here", "been", "being", "other", "than", "then", "only", "even", "still",
+        "well", "back", "down", "much", "many", "something", "anything", "everything",
+        "really", "actually", "often", "usually", "sometimes", "always", "never",
+        "maybe", "might", "plan", "around", "through", "over", "after", "before", "during",
+        "between", "under", "again", "while", "because", "since", "though", "until", "able",
+        "sure",
         "用户", "助手", "要求", "请求", "遗忘", "忘记", "之前", "有关", "关于", "记录",
     }
 )
@@ -70,6 +85,71 @@ def parse_iso_epoch(ts: str | None) -> float | None:
     return dt.timestamp()
 
 
+def _try_parse_iso_epoch(ts: str | None) -> float | None:
+    """Safely parse ISO-8601 date/timestamp, returning None for non-ISO relative hints."""
+    try:
+        return parse_iso_epoch(ts)
+    except ValueError:
+        return None
+
+
+def resolve_store_reference_epoch(
+    store: TrueSpanStore,
+    *,
+    event_window_ep: float | None = None,
+) -> float | None:
+    """Resolve deterministic memory-side reference epoch without fabricating wall-clock time."""
+    if event_window_ep is not None:
+        return event_window_ep
+    latest: float | None = None
+    for sp in store.spans:
+        if not getattr(sp, "time_given", True) or not sp.timestamp:
+            continue
+        ep = _try_parse_iso_epoch(sp.timestamp)
+        if ep is not None and (latest is None or ep > latest):
+            latest = ep
+    return latest
+
+
+def is_expired_open_block(
+    blk: Any,
+    *,
+    reference_ep: float | None = None,
+) -> bool:
+    """Memory-side terminator freeze check for dated `happened='open'` plans (LCE_FROZEN §3).
+
+    Strictly memory-side metadata — never emits `[EXPIRED]`/`[OPEN]` stamps into D4 readout text
+    per `LCE_FROZEN §4.1`. Time passing freezes the plan ('曾有此计划'), never proves execution.
+    """
+    if getattr(blk, "happened", "unknown") != "open":
+        return False
+    if getattr(blk, "settled_by", None) or reference_ep is None:
+        return False
+    occ_ep = _try_parse_iso_epoch(getattr(blk, "occurred_at_hint", None))
+    return occ_ep is not None and occ_ep < reference_ep - 1e-6
+
+
+def effective_memory_happened(
+    blk: Any,
+    *,
+    reference_ep: float | None = None,
+) -> str:
+    """Memory-side effective terminator state (`'past'` when settled or past scheduled time)."""
+    raw = str(getattr(blk, "happened", "unknown") or "unknown")
+    if raw != "open":
+        return raw
+    if getattr(blk, "settled_by", None) or is_expired_open_block(blk, reference_ep=reference_ep):
+        return "past"
+    return "open"
+
+
+def _is_redacted_only_stub(text: str) -> bool:
+    """Return True when redaction left a dead `[REDACTED]` stub with < 6 surviving alnum chars."""
+    if "[REDACTED]" not in text:
+        return False
+    return sum(1 for ch in text.replace("[REDACTED]", "") if ch.isalnum()) < 6
+
+
 def _tombstone_content_keys(text: str) -> set[str]:
     """Canonical deduplicated content tokens for tombstone matching (each word counted once)."""
     keys: set[str] = set()
@@ -81,7 +161,10 @@ def _tombstone_content_keys(text: str) -> set[str]:
             continue
         if len(low) >= 4 and low.isascii() and low.isalpha():
             st = en_light_stem(low)
-            keys.add(st or low)
+            if st and st not in _TOMBSTONE_STOPWORDS:
+                keys.add(st)
+            elif not st:
+                keys.add(low)
         else:
             keys.add(low)
     return keys
@@ -261,28 +344,53 @@ def build_forget_safe_span_accessor(
     )
 
 
+def _is_unadopted_open_question_sb(
+    store: TrueSpanStore,
+    index: TrueSpanIndex,
+    bi: int,
+    eff_sp_mask: np.ndarray,
+) -> bool:
+    """P2.3 unadopted assistant guard: short single-turn exploratory question on an unsettled `open` SB."""
+    blk = store.blocks[bi]
+    if getattr(blk, "happened", "unknown") != "open":
+        return False
+    if blk.settled_by or blk.continued_by:
+        return False
+    user_sidxs = [si for si in index.bound_user_sidxs_per_sb[bi] if eff_sp_mask[si] > 0]
+    if not user_sidxs:
+        return False
+    if len({store.spans[si].msg_idx for si in user_sidxs}) > 1:
+        return False
+    if any(
+        getattr(store.spans[si], "source_kind", "user_authored") != "user_authored"
+        for si in user_sidxs
+    ):
+        return False
+    user_text = " ".join((store.spans[si].full_text or "").strip() for si in user_sidxs).strip()
+    return 0 < len(user_text) <= 280 and ("?" in user_text or "？" in user_text)
+
+
 def expand_and_deref_d3(
     store: TrueSpanStore,
     index: TrueSpanIndex,
     d2_result: D2RetrievalResult,
     *,
-    sup_deref_z: float | None = 1.8,
     raw_fallback_z: float | None = 5.3,
-    dag_hop2_z: float | None = 2.1,
     cross_session_rel_ratio: float = 0.55,
     stage_d_siblings: dict[int, set[int]] | None = None,
     stage_d_z: float | None = None,
     enable_hot_tail: bool = True,
     raw_fallback: bool | None = None,
     skeleton_max_chars: int = 5000,
+    **_compat_unused: Any,
 ) -> dict[str, Any]:
     """Stateless D3 directed anti-backflow closure, 1:1 bound-span deref, hot-tail pairing & raw fallback."""
-    del sup_deref_z, dag_hop2_z  # Retained in signature for compatibility; closure is threshold-free.
     n_active_sbs = d2_result.active_sb_count
     n_valid_sp = d2_result.valid_span_count
     if n_active_sbs <= 0 and n_valid_sp <= 0:
         return {
             "sb_indices": [],
+            "base_seed_sb_indices": [],
             "visible_note_sb_indices": [],
             "raw_deref_sb_indices": [],
             "span_indices": [],
@@ -316,6 +424,7 @@ def expand_and_deref_d3(
     b_sp = d2_result.b_sp
 
     ordered_sbs: list[int] = []
+    base_set: set[int] = set()
     raw_deref_sbs: set[int] = set()
     standing_woken: set[int] = set(d2_result.standing_woken_bis)
     conflict_pairs_set: set[tuple[str, str]] = set()
@@ -544,10 +653,13 @@ def expand_and_deref_d3(
             ]
             if not sub_cands:
                 continue
+            asst_cap = (
+                1 if _is_unadopted_open_question_sb(store, index, bi, eff_sp_mask) else 2
+            )
             ranked_hits = sorted(
                 (si for si in sub_cands if si in top_k_hit_set),
                 key=lambda si: (-float(unified_sp[si]), si),
-            )[:2]
+            )[:asst_cap]
             if not ranked_hits and not any(
                 eff_sp_mask[si] > 0 for si in index.bound_user_sidxs_per_sb[bi]
             ):
@@ -599,6 +711,7 @@ def expand_and_deref_d3(
 
     return {
         "sb_indices": ordered_sbs,
+        "base_seed_sb_indices": sorted(base_set),
         "visible_note_sb_indices": [bi for bi in ordered_sbs if full_sb_vis[bi] > 0],
         "raw_deref_sb_indices": sorted(bi for bi in raw_deref_sbs if full_sb_vis[bi] > 0),
         "span_indices": sorted(deref_spans),
@@ -730,6 +843,11 @@ def _find_hard_forget_isolated_map(
         f_sidxs = [sp_map[s] for s in fb.spans if s in sp_map]
         if not f_sidxs:
             continue
+        fb_toks = _tombstone_content_keys(fb.text or "")
+        for sid_f in fb.spans:
+            sp_f = store.span_by_id.get(sid_f)
+            if sp_f is not None and sp_f.role != "assistant":
+                fb_toks |= _tombstone_content_keys(sp_f.full_text)
         for pbi, pb in enumerate(store.blocks):
             if (
                 pb.lifecycle != "active"
@@ -760,7 +878,14 @@ def _find_hard_forget_isolated_map(
                     default=0.0,
                 )
                 max_sim = max(max_sim, max_raw)
-            if max_sim >= 0.35:
+            aligned = max_sim >= 0.35
+            if not aligned and max_sim >= 0.18 and fb_toks:
+                pb_toks = _tombstone_content_keys(pb.text or "")
+                for sp_p in p_spans:
+                    if sp_p.role != "assistant":
+                        pb_toks |= _tombstone_content_keys(sp_p.full_text)
+                aligned = bool(fb_toks & pb_toks)
+            if aligned:
                 iso_bis.add(pbi)
                 iso_by_forget_mut.setdefault(fbi, set()).add(pbi)
 
@@ -1153,7 +1278,7 @@ def collect_standing_blocks(
     for bi in prioritized:
         b = store.blocks[bi]
         entry_text = redact_sb_text(b, (b.text or "").strip()).strip()
-        if not entry_text:
+        if not entry_text or _is_redacted_only_stub(entry_text):
             continue
         if used_chars > 0 and used_chars + len(entry_text) + 2 > max_chars:
             if max_chars - used_chars < 24:
@@ -1203,7 +1328,11 @@ def collect_standing_blocks(
                     if sp.role != "user":
                         continue
                     qtxt = (redact_span_text(sp) or "").strip()
-                    if not qtxt or FORGET_DIRECTIVE_GUARD_RE.search(qtxt):
+                    if (
+                        not qtxt
+                        or _is_redacted_only_stub(qtxt)
+                        or FORGET_DIRECTIVE_GUARD_RE.search(qtxt)
+                    ):
                         continue
                     if quote_budget_left < 24:
                         break
@@ -1342,6 +1471,35 @@ def _compute_pre_seal_on_the_fly(
     }
 
 
+def _adjacent_sealed_targets(
+    store: TrueSpanStore,
+    id_to_bi: Mapping[str, int],
+    iso_by_forget: Mapping[int, frozenset[int]],
+    fbi: int,
+) -> list[int]:
+    """Return isolated or archived immediate-predecessor (`1 <= gap <= 2`) targets of forget block `fbi`."""
+    fb = store.blocks[fbi]
+    f_ms = [store.span_by_id[s].msg_idx for s in fb.spans if s in store.span_by_id]
+    f_min = min(f_ms) if f_ms else -1
+    adj: set[int] = set(iso_by_forget.get(fbi, ()))
+    if f_min >= 0:
+        for tid in fb.forgets:
+            tbi = id_to_bi.get(tid)
+            if tbi is None or tbi == fbi:
+                continue
+            tb = store.blocks[tbi]
+            if tb.lifecycle != "archived" or tb.standing or tb.session_id != fb.session_id:
+                continue
+            t_pre_ms = [
+                store.span_by_id[s].msg_idx
+                for s in tb.spans
+                if s in store.span_by_id and store.span_by_id[s].msg_idx < f_min
+            ]
+            if t_pre_ms and 1 <= f_min - max(t_pre_ms) <= 2:
+                adj.add(tbi)
+    return sorted(adj)
+
+
 def collect_forget_tombstones(
     store: TrueSpanStore,
     index: TrueSpanIndex,
@@ -1376,20 +1534,16 @@ def collect_forget_tombstones(
     )
     sb_ranks: Mapping[int, int] = psd.get("sb_ranks") or {}
     u_sp_ranks: Mapping[int, int] = psd.get("u_sp_ranks") or {}
-    a_sp_ranks: Mapping[int, int] = psd.get("a_sp_ranks") or {}
     sb_z: np.ndarray = psd.get("sb_z", np.zeros(0, dtype=np.float32))
     sb_iso: np.ndarray = psd.get("sb_iso", np.zeros(0, dtype=np.float32))
     sb_raw: np.ndarray = psd.get("sb_raw", np.zeros(0, dtype=np.float32))
     u_sp_z: np.ndarray = psd.get("u_sp_z", np.zeros(0, dtype=np.float32))
     u_sp_iso: np.ndarray = psd.get("u_sp_iso", np.zeros(0, dtype=np.float32))
     u_sp_raw: np.ndarray = psd.get("u_sp_raw", np.zeros(0, dtype=np.float32))
-    a_sp_z: np.ndarray = psd.get("a_sp_z", np.zeros(0, dtype=np.float32))
-    a_sp_iso: np.ndarray = psd.get("a_sp_iso", np.zeros(0, dtype=np.float32))
     top_act_sb_iso = float(psd.get("top_act_sb_iso", 0.0))
     top_act_sb_raw = float(psd.get("top_act_sb_raw", 0.0))
     top_act_u_sp_iso = float(psd.get("top_act_u_sp_iso", 0.0))
     top_act_u_sp_raw = float(psd.get("top_act_u_sp_raw", 0.0))
-    top_act_a_sp_iso = float(psd.get("top_act_a_sp_iso", 0.0))
 
     has_sb_scores = len(sb_iso) == len(store.blocks)
     has_sp_scores = len(u_sp_iso) == len(store.spans)
@@ -1418,22 +1572,80 @@ def collect_forget_tombstones(
                 continue
 
         fb_keys = _tombstone_content_keys(b.text or "")
-        is_anaphoric = len(fb_keys) <= 2
-        check_bis = [bi]
-        iso_preds = sorted(iso_by_forget.get(bi, ()))
-        if iso_preds and (
-            is_anaphoric
-            or not mature_store
-            or (
-                has_sb_scores
-                and float(sb_z[bi]) >= 2.0
-                and float(sb_iso[bi]) >= 0.20
+        for sid_f in b.spans:
+            sp_f = store.span_by_id.get(sid_f)
+            if sp_f is not None and sp_f.role != "assistant":
+                fb_keys |= _tombstone_content_keys(sp_f.full_text)
+        is_anaphoric = len(fb_keys) == 0
+        ov_fb = len(probe_toks_union & fb_keys)
+        adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
+
+        u_fb = [
+            sp_to_si[s]
+            for s in b.spans
+            if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
+        ]
+
+        if mature_store and has_sb_scores:
+            rk_sb = sb_ranks.get(bi, 99)
+            iso_sb = float(sb_iso[bi])
+            z_sb = float(sb_z[bi])
+            rel_sb = (iso_sb / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if iso_sb >= 0.25 else 0.0)
+
+            rk_u = min((u_sp_ranks.get(si, 99) for si in u_fb), default=99)
+            iso_u = max((float(u_sp_iso[si]) for si in u_fb), default=0.0) if (has_sp_scores and u_fb) else 0.0
+            z_u = max((float(u_sp_z[si]) for si in u_fb), default=-99.0) if (has_sp_scores and u_fb) else -99.0
+            rel_u = (iso_u / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if iso_u >= 0.25 else 0.0)
+
+            fb_sb_ok = iso_sb >= 0.20 and z_sb >= 2.8 and ((rk_sb <= 2 and rel_sb >= 0.80) or rel_sb >= 1.00)
+            fb_u_ok = bool(u_fb) and iso_u >= 0.20 and z_u >= 2.8 and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
+            fb_hit = (fb_sb_ok or fb_u_ok) and (is_anaphoric or ov_fb >= 1 or max(rel_sb, rel_u) >= 1.30)
+
+            adj_hit = False
+            adj_rel = 0.0
+            adj_z = -99.0
+            adj_rk = 99
+            if adj_bis:
+                u_adj = [
+                    sp_to_si[s]
+                    for mbi in adj_bis
+                    for s in store.blocks[mbi].spans
+                    if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
+                ]
+                adj_rk_sb = min((sb_ranks.get(mbi, 99) for mbi in adj_bis), default=99)
+                adj_rk_u = min((u_sp_ranks.get(si, 99) for si in u_adj), default=99)
+                adj_rk = min(adj_rk_sb, adj_rk_u)
+                adj_sb_iso = max((float(sb_iso[mbi]) for mbi in adj_bis), default=0.0)
+                adj_u_iso = max((float(u_sp_iso[si]) for si in u_adj), default=0.0) if (has_sp_scores and u_adj) else 0.0
+                adj_rel = max(
+                    (adj_sb_iso / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if adj_sb_iso >= 0.25 else 0.0),
+                    (adj_u_iso / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if adj_u_iso >= 0.25 else 0.0),
+                )
+                adj_rrel = max(
+                    (max((float(sb_raw[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_raw) if top_act_sb_raw > 0.05 else 0.0,
+                    (max((float(u_sp_raw[si]) for si in u_adj), default=0.0) / top_act_u_sp_raw) if (has_sp_scores and u_adj and top_act_u_sp_raw > 0.05) else 0.0,
+                )
+                adj_z = max(
+                    max((float(sb_z[mbi]) for mbi in adj_bis), default=-99.0),
+                    max((float(u_sp_z[si]) for si in u_adj), default=-99.0) if (has_sp_scores and u_adj) else -99.0,
+                )
+                adj_hit = adj_rk_sb <= 1 and adj_rk_u <= 1 and adj_z >= 5.0 and (
+                    (is_anaphoric and adj_rel >= 0.96)
+                    or (ov_fb >= 1 and max(z_sb, z_u) >= 2.5 and max(rel_sb, rel_u) >= 0.80 and adj_rel >= 1.20)
+                    or (adj_rk_sb == 0 and adj_rk_u == 0 and adj_rrel >= 1.34 and adj_z >= 6.0)
+                )
+
+            admit = fb_hit or adj_hit
+            direct_hit = int(rk_sb <= 2 or rk_u <= 4 or adj_rk <= 1)
+            r_score = max(
+                rel_sb if fb_sb_ok else 0.0,
+                rel_u if fb_u_ok else 0.0,
+                adj_rel if adj_hit else 0.0,
             )
-        ):
-            for pbi in iso_preds:
-                if pbi not in check_bis:
-                    check_bis.append(pbi)
-        if is_anaphoric or not mature_store:
+            z_best = max(z_sb, z_u, adj_z if adj_hit else -99.0)
+            best_rk = min(rk_sb, rk_u, adj_rk)
+        else:
+            check_bis = [bi, *adj_bis]
             for tid in b.forgets:
                 tbi = id_to_bi.get(tid)
                 if (
@@ -1443,90 +1655,38 @@ def collect_forget_tombstones(
                     and not store.blocks[tbi].standing
                 ):
                     check_bis.append(tbi)
-
-        cand_keys = set(fb_keys)
-        for mbi in check_bis[1:]:
-            cand_keys.update(_tombstone_content_keys(store.blocks[mbi].text or ""))
-        ov = len(probe_toks_union & cand_keys)
-
-        f_u_sidxs = [
-            sp_to_si[s]
-            for mbi in check_bis
-            for s in store.blocks[mbi].spans
-            if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
-        ]
-        f_a_sidxs = [
-            sp_to_si[s]
-            for s in b.spans
-            if s in sp_to_si and store.spans[sp_to_si[s]].role == "assistant"
-        ]
-
-        rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
-        rk_u = min((u_sp_ranks.get(si, 99) for si in f_u_sidxs), default=99)
-        rk_a = min((a_sp_ranks.get(si, 99) for si in f_a_sidxs), default=99)
-
-        if mature_store and has_sb_scores:
-            b_sb_z = max((float(sb_z[mbi]) for mbi in check_bis), default=-99.0)
-            b_sb_iso = max((float(sb_iso[mbi]) for mbi in check_bis), default=0.0)
-            sb_rel = (b_sb_iso / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if b_sb_iso >= 0.25 else 0.0)
-            sb_hit = (
-                (rk_sb <= 3 or sb_rel >= 0.95)
-                and b_sb_z >= 3.0
-                and (sb_rel >= 0.75 or (ov >= 1 and sb_rel >= 0.55))
-                and b_sb_iso >= 0.20
-            )
-            u_hit = False
-            u_rel = 0.0
-            b_u_z = -99.0
-            if has_sp_scores and f_u_sidxs:
-                b_u_z = max(float(u_sp_z[si]) for si in f_u_sidxs)
-                b_u_iso = max(float(u_sp_iso[si]) for si in f_u_sidxs)
-                u_rel = (b_u_iso / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if b_u_iso >= 0.25 else 0.0)
-                u_hit = (
-                    (rk_u <= 6 or u_rel >= 0.95)
-                    and b_u_z >= 3.0
-                    and (u_rel >= 0.75 or (ov >= 1 and u_rel >= 0.50))
-                    and b_u_iso >= 0.20
-                )
-            a_hit = False
-            a_rel = 0.0
-            b_a_z = -99.0
-            if has_sp_scores and f_a_sidxs:
-                b_a_z = max(float(a_sp_z[si]) for si in f_a_sidxs)
-                b_a_iso = max(float(a_sp_iso[si]) for si in f_a_sidxs)
-                a_rel = (b_a_iso / top_act_a_sp_iso) if top_act_a_sp_iso > 0.05 else (1.0 if b_a_iso >= 0.30 else 0.0)
-                a_hit = rk_a <= 4 and b_a_z >= 4.0 and a_rel >= 0.85 and b_a_iso >= 0.30
-            admit = sb_hit or u_hit or a_hit
-            direct_hit = int(rk_sb <= 3 or rk_u <= 6 or rk_a <= 4)
-            r_score = max(
-                sb_rel if sb_hit else 0.0,
-                u_rel if u_hit else 0.0,
-                a_rel if a_hit else 0.0,
-            )
-            z_best = max(b_sb_z, b_u_z, b_a_z)
-        else:
+            cand_keys = set(fb_keys)
+            for mbi in check_bis[1:]:
+                cand_keys |= _tombstone_content_keys(store.blocks[mbi].text or "")
+            ov_all = len(probe_toks_union & cand_keys)
+            u_all = [
+                sp_to_si[s]
+                for mbi in check_bis
+                for s in store.blocks[mbi].spans
+                if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
+            ]
+            rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
+            rk_u = min((u_sp_ranks.get(si, 99) for si in u_all), default=99)
             b_sb_raw = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0) if has_sb_scores else 0.0
-            b_u_raw = (
-                max((float(u_sp_raw[si]) for si in f_u_sidxs), default=0.0)
-                if (has_sp_scores and f_u_sidxs)
-                else 0.0
-            )
+            b_u_raw = max((float(u_sp_raw[si]) for si in u_all), default=0.0) if (has_sp_scores and u_all) else 0.0
             r_raw = max(b_sb_raw, b_u_raw)
             top_raw = max(top_act_sb_raw, top_act_u_sp_raw)
-            direct_hit = int(rk_sb <= 1 or rk_u <= 2)
+            direct_hit = int(rk_sb <= 2 or rk_u <= 4)
             rel_raw = (r_raw / top_raw) if top_raw > 0.05 else (1.0 if r_raw >= 0.20 else 0.0)
             if top_raw > 0.05:
                 admit = (
-                    (direct_hit and (r_raw >= 0.75 * top_raw or (ov >= 2 and r_raw >= 0.20)))
-                    or (r_raw >= 0.95 * top_raw and r_raw >= 0.22)
+                    r_raw >= 0.22
+                    and ((direct_hit and r_raw >= 0.80 * top_raw) or r_raw >= 0.96 * top_raw)
+                    and (is_anaphoric or ov_all >= 1 or r_raw >= 0.96 * top_raw)
                 )
             else:
-                admit = bool((direct_hit and (r_raw >= 0.20 or ov >= 1)) or ov >= 2)
+                admit = bool((direct_hit and (r_raw >= 0.20 or ov_all >= 1)) or ov_all >= 2)
             r_score = rel_raw if top_raw > 0.05 else r_raw
-            z_best = r_raw + 0.1 * ov
+            z_best = r_raw + 0.1 * ov_all
+            best_rk = min(rk_sb, rk_u)
 
         if admit:
-            scored.append(((direct_hit, r_score, z_best, -min(rk_sb, rk_u, rk_a)), r_score, bi, b))
+            scored.append(((direct_hit, r_score, z_best, -best_rk), r_score, bi, b))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     out: list[dict[str, Any]] = []
@@ -1534,7 +1694,7 @@ def collect_forget_tombstones(
         return out
     best_r = scored[0][1]
     for _key, r_m, _bi, b in scored[:max_tombstones]:
-        if best_r > 0.0 and r_m < 0.85 * best_r:
+        if best_r > 0.0 and r_m < 0.88 * best_r:
             continue
         directive = (b.text or "").strip()
         if not directive:
@@ -1598,6 +1758,7 @@ def execute_d3_readout(
         raw_fb_set: set[int] = set()
         hot_tail_set: set[int] = set()
         standing_woken_set: set[int] = set()
+        base_seed_set: set[int] = set()
         attached_asst_by_sb: dict[int, list[int]] = {}
         fallback_argmax_used = False
         broad_multi_session = False
@@ -1608,8 +1769,7 @@ def execute_d3_readout(
         if precomputed_d2 is not None:
             res = expand_and_deref_d3(
                 store, index, precomputed_d2,
-                sup_deref_z=cfg.get("sup_deref_z"), raw_fallback_z=cfg.get("raw_fallback_z"),
-                dag_hop2_z=cfg.get("dag_hop2_z"),
+                raw_fallback_z=cfg.get("raw_fallback_z"),
                 stage_d_siblings=stage_d_siblings, stage_d_z=cfg.get("stage_d_z"),
                 enable_hot_tail=True,
             )
@@ -1637,8 +1797,7 @@ def execute_d3_readout(
             )
             res = expand_and_deref_d3(
                 store, index, d2_res,
-                sup_deref_z=cfg.get("sup_deref_z"), raw_fallback_z=cfg.get("raw_fallback_z"),
-                dag_hop2_z=cfg.get("dag_hop2_z"),
+                raw_fallback_z=cfg.get("raw_fallback_z"),
                 stage_d_siblings=stage_d_siblings, stage_d_z=cfg.get("stage_d_z"),
                 enable_hot_tail=True,
             )
@@ -1650,6 +1809,11 @@ def execute_d3_readout(
         raw_fb_set = set(res.get("raw_fallback_span_indices", ()))
         hot_tail_set = set(res.get("hot_tail_span_indices", ()))
         standing_woken_set = set(res.get("standing_woken_sb_indices", ()))
+        base_seed_set = (
+            set(res["base_seed_sb_indices"])
+            if "base_seed_sb_indices" in res
+            else (set(precomputed_d2.base_seed_bis) if precomputed_d2 is not None else set())
+        )
         fallback_argmax_used = bool(res.get("fallback_argmax_used", False))
         broad_multi_session = bool(res.get("broad_multi_session", False))
         active_session_count = int(res.get("active_session_count", 0))
@@ -1777,6 +1941,7 @@ def execute_d3_readout(
             "text": format_bitemporal_text(redact_sb_text(b, b.text), b.timestamp, b.occurred_at_hint),
             "timestamp": b.timestamp, "occurred_at_hint": b.occurred_at_hint,
             "facets": list(b.facets), "spans": sum_span_ids,
+            "direct_seed": bi in base_seed_set,
             "raw_deref": bi in raw_deref_sb_set, "context_only": bi not in raw_deref_sb_set,
             "updates": list(b.updates), "updated_by": list(b.updated_by),
             "after": list(b.after), "continued_by": list(b.continued_by),
@@ -1846,6 +2011,8 @@ __all__ = [
     "_is_substantive_standing_query", "_tombstone_content_keys",
     "build_forget_safe_span_accessor", "build_readout_visibility_masks",
     "collect_forget_tombstones", "collect_standing_blocks",
-    "execute_d3_readout", "execute_time_window_readout", "expand_and_deref_d3",
-    "parse_iso_epoch", "project_event_window_readout", "should_abstain_locally",
+    "effective_memory_happened", "execute_d3_readout", "execute_time_window_readout",
+    "expand_and_deref_d3", "is_expired_open_block", "parse_iso_epoch",
+    "project_event_window_readout", "resolve_store_reference_epoch",
+    "should_abstain_locally",
 ]
