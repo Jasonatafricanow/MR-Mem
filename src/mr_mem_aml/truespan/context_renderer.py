@@ -14,10 +14,12 @@ Frozen architectural invariants (`docs/LCE_FROZEN.md` §1, §4, §4.1, §5 & `do
 2. Subtraction-First, Zero Synthetic Editorial Stamps (`LCE_FROZEN.md` §4.1 & `LCE_DESIGN.md` §5.2):
    no `[UPDATED_BY: ...]`, `(已被 N<k> 更新)`, `[CONFLICT_WITH: ...]`, `[confirmed; before]`,
    or `(later settled, see ...)` tags are injected inside SB or span text. Active dual-alive
-   contradicting SBs (`contradicts` clusters with `>= 2` visible peers) are grouped into the
-   first-class `[CONFLICT]` reconciliation section (`T1 -> T2` per connected cluster) so the
-   answering LLM reads both sides' dated verbatim quotes side by side without duplicating them
-   in `[HISTORY]`; all other SBs render in one clean chronological `[HISTORY]` timeline.
+   contradicting SBs (`contradicts` clusters with `>= 2` visible peers and at least one
+   direct-seed anchor) are grouped into the first-class `[CONFLICT]` reconciliation section
+   with a neutral factual header (`T1 -> T2` per connected cluster, prioritizing user-authored
+   raw spans over bulky assistant boilerplate) so the answering LLM reads both sides' dated
+   verbatim quotes side by side without duplicating them in `[HISTORY]`; non-anchor background
+   conflict pairs and all other SBs render in one clean chronological `[HISTORY]` timeline.
 3. Clean Two-Axis Message Time (`LCE_FROZEN.md` §4): only message timestamps (`occurred_at`
    when the message was said; `known_at = now` full-store retrieval stance) are rendered on
    axes. Missing message timestamps (`timestamp == ""` or `time_given == False`) are never
@@ -32,7 +34,6 @@ Frozen architectural invariants (`docs/LCE_FROZEN.md` §1, §4, §4.1, §5 & `do
 from __future__ import annotations
 
 import heapq
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -106,12 +107,12 @@ _LEADING_BITEMPORAL_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_SECTION_TAG_RE = re.compile(r"^\[(?:STANDING|FORGET)\]\s*", re.IGNORECASE)
+CONFLICT_SECTION_HEADER = (
+    "[CONFLICT] (Unresolved conflicting statements — both sides remain active; "
+    "check dates and wording carefully)"
+)
 _GLOBAL_ID_NUM_RE = re.compile(r"^[A-Za-z]+(\d+)$")
 _SPAN_ID_RE = re.compile(r"^M(\d+)\.(\d+)$", re.IGNORECASE)
-_RECENCY_QUERY_RE = re.compile(
-    r"(?:最新|最近|目前|当前|现在|最后|后来|最终|\b(?:latest|current|currently|now|most\s+recent|finally)\b)",
-    re.IGNORECASE,
-)
 _GENERIC_ROLE_SPEAKERS: frozenset[str] = frozenset(
     {"user", "assistant", "system", "tool", "speaker", "ai", "agent", "bot", "model"}
 )
@@ -351,6 +352,8 @@ def _normalize_sb_dict(sb: Any) -> dict[str, Any] | None:
     context_only = bool(_get_field(sb, "context_only", False)) or (
         _get_field(sb, "dereference_spans", True) is False
     )
+    raw_direct_seed = _get_field(sb, "direct_seed", None)
+    direct_seed = (not context_only) if raw_direct_seed is None else bool(raw_direct_seed)
 
     return {
         "global_id": gid,
@@ -361,6 +364,7 @@ def _normalize_sb_dict(sb: Any) -> dict[str, Any] | None:
         "spans": span_ids,
         "_embedded_spans": embedded_spans,
         "context_only": context_only,
+        "direct_seed": direct_seed,
         "updates": [str(u).strip() for u in (_get_field(sb, "updates", ()) or ()) if str(u).strip()],
         "updated_by": [
             str(u).strip() for u in (_get_field(sb, "updated_by", ()) or ()) if str(u).strip()
@@ -395,6 +399,16 @@ def _format_span_line(
     return f"{indent}{ts_part}{speaker}: {text}{sid_suffix}"
 
 
+def _is_assistant_span(sp: Mapping[str, Any]) -> bool:
+    role = str(sp.get("role") or "").strip().lower()
+    if role:
+        return role == "assistant"
+    source_kind = str(sp.get("source_kind") or "").strip().lower()
+    if source_kind == "assistant":
+        return True
+    return str(sp.get("speaker") or "").strip().lower() == "assistant"
+
+
 def render_sb_cluster(
     sb: Mapping[str, Any],
     spans_by_id: Mapping[str, Mapping[str, Any]],
@@ -402,11 +416,15 @@ def render_sb_cluster(
     options: D4RenderOptions = NATIVE_UNBOUNDED_OPTIONS,
     header_indent: str = "",
     span_indent: str = "    ",
+    conflict_user_primary: bool = False,
 ) -> tuple[str, tuple[str, ...], int, int]:
     """Render one SB summary + its `1:1` bound dated raw spans in chronological order.
 
     Honors `raw_of_sb="hits"` (`LCE_DESIGN.md` 11-08): when `sb["context_only"]` is True,
-    renders the 1-line SB summary without raw spans.
+    renders the 1-line SB summary without raw spans. When `conflict_user_primary=True`,
+    prefers non-assistant user raw spans if any are present so bulky assistant boilerplate
+    does not drown out contradicting user statements (falling back to assistant spans only
+    when the SB has zero user spans).
     """
     resolved_spans: list[dict[str, Any]] = []
     if not sb.get("context_only", False):
@@ -421,6 +439,11 @@ def render_sb_cluster(
             if sid not in seen_sids and sid in spans_by_id:
                 seen_sids.add(sid)
                 resolved_spans.append(dict(spans_by_id[sid]))
+
+    if conflict_user_primary and resolved_spans:
+        user_primary_spans = [sp_d for sp_d in resolved_spans if not _is_assistant_span(sp_d)]
+        if user_primary_spans:
+            resolved_spans = user_primary_spans
 
     def _bound_span_chrono_key(
         item: tuple[int, dict[str, Any]],
@@ -563,17 +586,18 @@ def sort_sbs_chronologically(
 def _select_top_k_sbs_with_dag(
     indexed_sbs: Sequence[tuple[int, dict[str, Any]]],
     *,
-    conflict_pairs: Sequence[ Any ] = (),
-    query: str,
+    conflict_pairs: Sequence[Any] = (),
     top_k: int | None,
 ) -> list[tuple[int, dict[str, Any]]]:
-    """Rank SBs by `z_score` (+ optional recency tie-break) and pull `updates`/conflict/after peers when `top_k` is set."""
+    """Rank SBs by relevance with structural `updates`/`updated_by` terminal priority
+    and pull `updates`/conflict/after peers when `top_k` is set."""
     if not indexed_sbs:
         return []
     by_gid: dict[str, tuple[int, dict[str, Any]]] = {
         sb["global_id"]: (idx, sb) for idx, sb in indexed_sbs
     }
     adj: dict[str, list[str]] = {}
+    upd_succs: dict[str, set[str]] = {gid: set() for gid in by_gid}
 
     def _link(a: str, b: str) -> None:
         if a == b or a not in by_gid or b not in by_gid:
@@ -590,6 +614,12 @@ def _select_top_k_sbs_with_dag(
 
     for _, sb in indexed_sbs:
         gid = sb["global_id"]
+        for prev_id in sb.get("updates", ()):
+            if prev_id != gid and prev_id in by_gid:
+                upd_succs[prev_id].add(gid)
+        for next_id in sb.get("updated_by", ()):
+            if next_id != gid and next_id in by_gid:
+                upd_succs[gid].add(next_id)
         for nb in (
             *sb.get("conflict_with", ()),
             *sb.get("updates", ()),
@@ -600,28 +630,43 @@ def _select_top_k_sbs_with_dag(
             _link(gid, nb)
             _link(nb, gid)
 
-    wants_recency = bool(_RECENCY_QUERY_RE.search(query or ""))
-    epochs: dict[str, float | None] = {}
-    max_ep: float | None = None
-    if wants_recency:
-        for _, sb in indexed_sbs:
-            ep = _parse_ts_epoch(sb.get("timestamp"))
-            epochs[sb["global_id"]] = ep
-            if ep is not None and (max_ep is None or ep > max_ep):
-                max_ep = ep
-
-    def _rank_key(pair: tuple[int, dict[str, Any]]) -> tuple[float, int]:
-        idx, sb = pair
+    own_scores: dict[str, float] = {}
+    for gid, (_, sb) in by_gid.items():
         score = float(sb.get("z_score") or 0.0)
         dec_p = sb.get("decision_prob")
         if isinstance(dec_p, (int, float)) and not isinstance(dec_p, bool):
             score += 1.5 * float(dec_p)
-        if wants_recency and max_ep is not None:
-            ep = epochs.get(sb["global_id"])
-            if ep is not None:
-                age_days = max(0.0, (max_ep - ep) / 86400.0)
-                score += 2.5 * math.exp(-age_days / 3.0)
-        return (score, idx)
+        own_scores[gid] = score
+
+    # Pure structural `updates`/`updated_by` propagation: a visible terminal SB inherits the
+    # peak relevance of its superseded predecessors so latest active states naturally outrank
+    # superseded ones under `top_k` truncation without any query-intent regex.
+    superseded_in_pool: set[str] = {gid for gid, succs in upd_succs.items() if succs}
+    eff_scores: dict[str, float] = dict(own_scores)
+    for start_gid, start_score in own_scores.items():
+        if not upd_succs.get(start_gid):
+            continue
+        stack = list(upd_succs[start_gid])
+        seen_fwd: set[str] = {start_gid}
+        while stack:
+            nxt = stack.pop()
+            if nxt in seen_fwd:
+                continue
+            seen_fwd.add(nxt)
+            if start_score > eff_scores[nxt]:
+                eff_scores[nxt] = start_score
+            stack.extend(upd_succs.get(nxt, ()))
+
+    def _rank_key(pair: tuple[int, dict[str, Any]]) -> tuple[float, int, int, float, int]:
+        idx, sb = pair
+        gid = sb["global_id"]
+        return (
+            eff_scores[gid],
+            0 if gid in superseded_in_pool else 1,
+            0 if sb.get("updated_by") else 1,
+            own_scores[gid],
+            idx,
+        )
 
     ranked = sorted(indexed_sbs, key=_rank_key, reverse=True)
     if top_k is None or top_k <= 0:
@@ -830,15 +875,15 @@ def render_evidence_for_llm(
         sections["STANDING"] = "[STANDING]\n" + "\n".join(standing_lines)
 
     # 3. [CONFLICT] & [HISTORY]: Select SBs (including updates & conflict peers).
-    # Connected conflict components with >= 2 visible contradicting SBs render side-by-side in
-    # chronological order inside the dedicated [CONFLICT] peer section (ZERO editorial stamps in
-    # SB/span text, ZERO duplication in [HISTORY]); remaining SBs (including orphan conflict SBs
-    # whose peer is absent) render chronologically in [HISTORY].
+    # Connected conflict components with >= 2 visible contradicting SBs AND at least one
+    # direct-seed anchor render side-by-side in chronological order inside the dedicated
+    # [CONFLICT] peer section (neutral factual header, user-evidence priority, ZERO editorial
+    # stamps in SB/span text, ZERO duplication in [HISTORY]); non-anchor background conflict
+    # pairs and orphan conflict SBs remain chronologically in [HISTORY].
     raw_conflict_pairs = _get_field(payload, "conflict_pairs", ()) or ()
     ranked_selected_sbs = _select_top_k_sbs_with_dag(
         all_sbs,
         conflict_pairs=raw_conflict_pairs,
-        query=query,
         top_k=top_k,
     )
 
@@ -884,7 +929,11 @@ def render_evidence_for_llm(
                     stack.append(nb)
         if len(comp_gids) >= 2:
             comp_indexed = [by_gid_selected[g] for g in comp_gids]
-            conflict_components.append(sort_sbs_chronologically(comp_indexed, spans_by_id))
+            if any(
+                bool(sb.get("direct_seed", not sb.get("context_only", False)))
+                for _, sb in comp_indexed
+            ):
+                conflict_components.append(sort_sbs_chronologically(comp_indexed, spans_by_id))
 
     conflict_components.sort(
         key=lambda comp: _sb_chrono_tuple(
@@ -932,6 +981,7 @@ def render_evidence_for_llm(
                     sb,
                     spans_by_id,
                     options=options,
+                    conflict_user_primary=True,
                 )
                 comp_clusters.append(c_txt)
                 nested_span_total += sp_cnt
@@ -962,7 +1012,7 @@ def render_evidence_for_llm(
                     )
                 )
             conflict_blocks.append("\n".join(comp_clusters))
-        sections["CONFLICT"] = "[CONFLICT]\n" + "\n\n".join(conflict_blocks)
+        sections["CONFLICT"] = f"{CONFLICT_SECTION_HEADER}\n" + "\n\n".join(conflict_blocks)
 
     if history_selected_sbs:
         ordered_hist_sbs = sort_sbs_chronologically(history_selected_sbs, spans_by_id)
@@ -1150,6 +1200,7 @@ def assemble_search_presentation(
 
 __all__ = [
     "BENCHMARK_STRUCTURED_OPTIONS",
+    "CONFLICT_SECTION_HEADER",
     "D4RenderOptions",
     "D4_RENDER_PROFILES",
     "NATIVE_UNBOUNDED_OPTIONS",
