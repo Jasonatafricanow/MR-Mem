@@ -25,6 +25,7 @@ def _load_entrypoint_module() -> Any:
 def test_load_effective_config_preserves_json_defaults() -> None:
     mod = _load_entrypoint_module()
     cfg = mod.load_effective_config({"MRMEM_CONFIG": str(DEFAULT_CONFIG_PATH)})
+    assert cfg.engine_mode == "truespan_v41"
     assert cfg.tz_minutes == 0
     assert cfg.tenant_isolation == "shared"
     assert cfg.policy_profile == "aml_benchmark"
@@ -77,11 +78,21 @@ def test_decision_off_skips_decision_api_key_requirement(tmp_path: Path) -> None
         "QWEN_PLAN_API_KEY": "qwen-test",
         "DASHSCOPE_API_KEY": "dash-test",
     }
-    cfg_on = mod.load_effective_config({**base_env, "MR_MEM_DECISION": "on"})
+    # Default truespan_v41 mode does not require legacy provider/decision API keys
+    cfg_default = mod.load_effective_config(base_env)
+    assert cfg_default.engine_mode == "truespan_v41"
+    assert mod.missing_required_env(cfg_default, base_env) == []
+
+    # Legacy compatibility mode still enforces decision key when MR_MEM_DECISION=on
+    cfg_on = mod.load_effective_config(
+        {**base_env, "MR_MEM_ENGINE_MODE": "legacy", "MR_MEM_DECISION": "on"}
+    )
     assert cfg_on.decision is not None
     assert mod.missing_required_env(cfg_on, base_env) == ["DECISION_ONLY_API_KEY"]
 
-    cfg_off = mod.load_effective_config({**base_env, "MR_MEM_DECISION": "off"})
+    cfg_off = mod.load_effective_config(
+        {**base_env, "MR_MEM_ENGINE_MODE": "legacy", "MR_MEM_DECISION": "off"}
+    )
     assert cfg_off.decision is None
     assert mod.missing_required_env(cfg_off, base_env) == []
 
@@ -113,16 +124,24 @@ def test_main_checks_keys_after_overrides_and_invokes_serve(
     cfg_path.write_text(json.dumps(raw), encoding="utf-8")
 
     monkeypatch.setenv("MRMEM_CONFIG", str(cfg_path))
-    monkeypatch.setenv("MRMEM_AML_TOKEN", "tok-test")
+    monkeypatch.delenv("MRMEM_AML_TOKEN", raising=False)
     monkeypatch.setenv("QWEN_PLAN_API_KEY", "qwen-test")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "dash-test")
     monkeypatch.delenv("DECISION_ONLY_API_KEY", raising=False)
 
+    # Default truespan_v41 requires auth_token_env (MRMEM_AML_TOKEN)
+    with pytest.raises(SystemExit, match="MRMEM_AML_TOKEN"):
+        mod.main()
+
+    monkeypatch.setenv("MRMEM_AML_TOKEN", "tok-test")
+    # Explicit legacy mode still requires DECISION_ONLY_API_KEY when MR_MEM_DECISION is unset
+    monkeypatch.setenv("MR_MEM_ENGINE_MODE", "legacy")
     monkeypatch.delenv("MR_MEM_DECISION", raising=False)
     with pytest.raises(SystemExit, match="DECISION_ONLY_API_KEY"):
         mod.main()
 
     served: list[Any] = []
+    monkeypatch.delenv("MR_MEM_ENGINE_MODE", raising=False)
     monkeypatch.setenv("MR_MEM_DECISION", "off")
     monkeypatch.setenv("MR_MEM_SCOPE_MODE", "per_user")
     monkeypatch.setenv("MR_MEM_POLICY_PROFILE", "production_assistant")
@@ -131,6 +150,7 @@ def test_main_checks_keys_after_overrides_and_invokes_serve(
 
     mod.main()
     assert len(served) == 1
+    assert served[0].engine_mode == "truespan_v41"
     assert served[0].decision is None
     assert served[0].tenant_isolation == "per_user"
     assert served[0].policy_profile == "production_assistant"

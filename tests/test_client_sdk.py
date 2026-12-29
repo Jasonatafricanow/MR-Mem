@@ -200,71 +200,105 @@ def test_sdk_contracts_profile_tokens_meta_and_proxy_bypass(monkeypatch) -> None
         server.server_close()
 
 
-def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path) -> None:
-    """Verify SDK add() with ISO-8601 vs omitted timestamp round-trips through a real
-    mr-mem-aml server into /v1/export/memories with accurate occurred_at / null semantics."""
-    import re
+def test_sdk_end_to_end_iso_and_omitted_timestamp_roundtrip() -> None:
+    """Verify SDK add() ISO-8601 vs omitted timestamp serialization, X-MRMem-Compile-Profile
+    header passthrough, consolidate_sleep, search_clean, and export_memories/export_evidence."""
+    stored: list[dict] = []
+    seen_headers: list[dict[str, str | None]] = []
 
-    from mr_mem_aml.compiler import SemanticCompiler
-    from mr_mem_aml.config import RuntimeConfig
-    from mr_mem_aml.runtime import MemoryRuntime
-    from mr_mem_aml.server import RuntimeHost, build_server
+    class _ContractHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return None
 
-    new_re = re.compile(r"\nNEW[:：]\n")
-    sbs_re = re.compile(r"\nSBS[:：]\n")
-    msg_re = re.compile(r"^\[M(\d+)[^\]]*?\s(\S+)\] ?(.*)$")
+        def _send(self, code: int, body: dict) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
-    class _StubCompiler:
-        def complete(self, prompt: str) -> str:
-            if sbs_re.search(prompt):
-                body = sbs_re.split(prompt, maxsplit=1)[1]
-                opened = len(re.findall(r"^o\d+\b", body, re.M))
-                sbs = len(re.findall(r"^s\d+\b", body, re.M))
-                return json.dumps(
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            seen_headers.append(
+                {
+                    "path": self.path,
+                    "compile_profile": self.headers.get("X-MRMem-Compile-Profile"),
+                }
+            )
+            if self.path == "/add":
+                for idx, msg in enumerate(body["messages"]):
+                    ts = msg.get("timestamp")
+                    occ = (
+                        datetime.fromtimestamp(ts / 1000, tz=UTC).isoformat()
+                        if ts is not None
+                        else None
+                    )
+                    stored.append(
+                        {
+                            "memory_id": f"mem-{len(stored) + 1}",
+                            "content": msg["content"],
+                            "occurred_at": occ,
+                            "source_refs": [
+                                {
+                                    "record_id": f"{body['request_id']}:{idx}",
+                                    "time_given": ts is not None,
+                                    "fingerprint": f"fp-{len(stored) + 1}",
+                                }
+                            ],
+                        }
+                    )
+                return self._send(
+                    200,
                     {
-                        "stretches": [
+                        "success": True,
+                        "request_id": body["request_id"],
+                        "user_id": body["user_id"],
+                        "session_id": body["session_id"],
+                        "blocks": len(body["messages"]),
+                    },
+                )
+            if self.path == "/admin/flush":
+                return self._send(200, {"status": "ok", "windows": len(stored)})
+            if self.path == "/consolidate_sleep":
+                return self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "user_id": body["user_id"],
+                        "as_of": body.get("as_of"),
+                    },
+                )
+            if self.path == "/v1/export/memories":
+                return self._send(200, {"total": len(stored), "data": list(stored)})
+            if self.path == "/search":
+                q = str(body.get("query", "")).lower()
+                hits = [
+                    {"id": m["memory_id"], "content": m["content"], "score": 0.95}
+                    for m in stored
+                    if any(tok in m["content"].lower() for tok in q.split())
+                ]
+                return self._send(200, {"data": hits})
+            if self.path == "/v1/export/evidence":
+                mem = next(m for m in stored if m["memory_id"] == body["memory_id"])
+                ref = mem["source_refs"][body["ref_index"]]
+                assert ref["fingerprint"] == body["expected_fingerprint"]
+                return self._send(
+                    200,
+                    {
+                        "total": 1,
+                        "data": [
                             {
-                                "sbs": f"{'o1' if opened else 's1'}-s{sbs}",
-                                "from": None,
-                                "closed": False,
+                                "occurred_at": mem["occurred_at"],
+                                "time_given": ref["time_given"],
                             }
                         ],
-                        "settles": {},
-                    }
+                    },
                 )
-            messages = [
-                m
-                for line in new_re.split(prompt, maxsplit=1)[1].split("\n")
-                if (m := msg_re.match(line))
-            ]
-            sbs = [
-                {
-                    "turns": f"M{m.group(1)}",
-                    "text": m.group(3),
-                    "when": "before",
-                    "status": "confirmed",
-                    "standing": False,
-                }
-                for m in messages
-            ]
-            return "JSON:\n" + json.dumps(sbs) + f"\nSTOP: M{messages[-1].group(1)}"
+            return self._send(404, {"error": "not found"})
 
-    cfg = RuntimeConfig(
-        data_dir=tmp_path,
-        compiler={"type": "command", "argv": ["unused"]},
-        host="127.0.0.1",
-        port=0,
-        tenant_isolation="per_user",
-        policy_profile="production_assistant",
-        raw_base=True,
-        line_read={"profile": "elastic", "told_finds": False, "readout_tokens": 110000},
-        compile_window={"soft": 1, "hard": 1, "measure": "messages"},
-    )
-    host = RuntimeHost(
-        lambda c=cfg: MemoryRuntime(c, compiler=SemanticCompiler(_StubCompiler())),
-        config=cfg,
-    )
-    http_server = build_server(cfg, host)
+    http_server = ThreadingHTTPServer(("127.0.0.1", 0), _ContractHandler)
     thread = threading.Thread(target=http_server.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{http_server.server_port}"
@@ -272,9 +306,9 @@ def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path)
     try:
         client = MrMemClient(base_url, user_id="sdk-e2e-user")
 
-        # 1. Message WITH ISO-8601 timestamp (+02:00 -> UTC 11:04:11)
         client.add(
             session_id="sess-ts",
+            compile_profile="work",
             messages=[
                 {
                     "role": "user",
@@ -283,7 +317,8 @@ def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path)
                 }
             ],
         )
-        # 2. Message WITHOUT timestamp (must preserve time_given=False -> occurred_at=None)
+        assert seen_headers[-1]["compile_profile"] == "work"
+
         client.add(
             session_id="sess-nots",
             messages=[
@@ -294,6 +329,8 @@ def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path)
             ],
         )
         client.flush()
+        sleep_res = client.consolidate_sleep(as_of="2026-12-10T00:00:00Z")
+        assert sleep_res["status"] == "ok" and sleep_res["user_id"] == "sdk-e2e-user"
 
         exported = client.export_memories()
         assert exported["total"] == 2
@@ -306,7 +343,6 @@ def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path)
         assert m_undated["occurred_at"] is None
         assert m_undated["source_refs"][0]["time_given"] is False
 
-        # Search + evidence round-trip
         hits = client.search_clean("Berlin office", top_k=5)
         assert any("Berlin" in str(item.get("content", "")) for item in hits["data"])
 
@@ -322,4 +358,3 @@ def test_sdk_end_to_end_iso_and_omitted_timestamp_with_real_export_api(tmp_path)
         http_server.shutdown()
         thread.join(timeout=5)
         http_server.server_close()
-        host.close()

@@ -12,16 +12,18 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mr_mem.client import MrMemClient
 from mr_mem.contracts import (
     PROFILE_POLICIES,
     CompileProfile,
     resolve_scope_compile_profile,
 )
-from mr_mem.mcp_server import MrMemMcpServer, _EmbeddedBackend, _RemoteBackend
+from mr_mem.mcp_server import (
+    MrMemMcpServer,
+    _TrueSpanV41EmbeddedBackend,
+    _TrueSpanV41RemoteBackend,
+)
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.runtime import MemoryRuntime
-from mr_mem_aml.server import RuntimeHost, build_server
+from mr_mem_aml.server import build_truespan_v41_server
 from mr_mem_aml.truespan import (
     BitemporalA4RRuntime,
     BitemporalBlock,
@@ -641,16 +643,13 @@ def test_bitemporal_a4r_wedge_and_mcp_client_consolidate_sleep_end_to_end(
     snap_sep = a4r.snapshot_at("2026-09-05T00:00:00Z")
     assert snap_sep.causal_inversions == 0
 
-    # End-to-end Embedded MCP + HTTP + MrMemClient consolidate_sleep wiring (0 LLM calls)
+    # End-to-end TrueSpan Embedded MCP + HTTP + Remote MCP sleep consolidation wiring (0 LLM calls)
     monkeypatch.delenv("MR_MEM_COMPILER_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("MR_MEM_TRUESPAN_ADD_FALLBACK_MODE", "deterministic")
 
-    emb_backend = _EmbeddedBackend(data_dir=str(tmp_path / "emb"))
-    emb_server = MrMemMcpServer(
-        emb_backend,
-        user_id="alice",
-        enable_sleep_consolidation=True,
-    )
+    emb_backend = _TrueSpanV41EmbeddedBackend(sqlite_path=str(tmp_path / "emb.sqlite"))
+    emb_server = MrMemMcpServer(emb_backend, user_id="alice")
     emb_replies = _run_mcp_stdio(
         emb_server,
         [
@@ -659,50 +658,32 @@ def test_bitemporal_a4r_wedge_and_mcp_client_consolidate_sleep_end_to_end(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "memory_consolidate_sleep", "arguments": {}},
+                "params": {"name": "memory_sleep", "arguments": {}},
             },
         ],
     )
     by_id = {r["id"]: r for r in emb_replies}
-    assert "memory_consolidate_sleep" in [t["name"] for t in by_id[1]["result"]["tools"]]
+    assert "memory_sleep" in [t["name"] for t in by_id[1]["result"]["tools"]]
     assert by_id[2]["result"]["isError"] is False
     emb_res = json.loads(by_id[2]["result"]["content"][0]["text"])
     assert emb_res["status"] == "ok"
-    assert emb_res["user_id"] == "alice"
+    assert emb_res["healthy"] is True
 
-    # Remote HTTP server + MrMemClient + Remote MCP backend
+    # Remote TrueSpan HTTP server + Remote MCP backend
     cfg = RuntimeConfig(
         data_dir=tmp_path / "srv",
         compiler={"type": "command", "argv": ["unused"]},
         host="127.0.0.1",
         port=0,
         tenant_isolation="per_user",
-        policy_profile="production_assistant",
-        raw_base=True,
-        compile_before_search=False,
+        compile_profile="work",
     )
-    host = RuntimeHost(MemoryRuntime, config=cfg)
-    http_server = build_server(cfg, host)
+    http_server, svc = build_truespan_v41_server(cfg)
     thread = threading.Thread(target=http_server.serve_forever, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{http_server.server_port}"
     try:
-        client = MrMemClient(url, user_id="remote-u1")
-        client.add(
-            messages=[
-                {
-                    "role": "user",
-                    "content": "排查 gateway 端口超时问题。",
-                    "timestamp": int(datetime(2026, 9, 1, 10, 0, tzinfo=UTC).timestamp() * 1000),
-                }
-            ],
-            session_id="s-rem",
-        )
-        cli_res = client.consolidate_sleep(as_of="2026-09-10T00:00:00Z")
-        assert cli_res["status"] == "ok"
-        assert cli_res["user_id"] == "remote-u1"
-
-        rem_backend = _RemoteBackend(url=url, user_id="remote-u1")
+        rem_backend = _TrueSpanV41RemoteBackend(url=url)
         rem_server = MrMemMcpServer(rem_backend, user_id="remote-u1")
         rem_replies = _run_mcp_stdio(
             rem_server,
@@ -712,17 +693,34 @@ def test_bitemporal_a4r_wedge_and_mcp_client_consolidate_sleep_end_to_end(
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "memory_consolidate_sleep",
+                        "name": "memory_add",
+                        "arguments": {
+                            "content": "排查 gateway 端口超时问题。",
+                            "timestamp": int(
+                                datetime(2026, 9, 1, 10, 0, tzinfo=UTC).timestamp() * 1000
+                            ),
+                            "session_id": "s-rem",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_sleep",
                         "arguments": {"as_of": "2026-09-10T00:00:00Z"},
                     },
-                }
+                },
             ],
         )
         assert rem_replies[0]["result"]["isError"] is False
-        rem_res = json.loads(rem_replies[0]["result"]["content"][0]["text"])
+        assert rem_replies[1]["result"]["isError"] is False
+        rem_res = json.loads(rem_replies[1]["result"]["content"][0]["text"])
         assert rem_res["status"] == "ok"
+        assert rem_res["healthy"] is True
     finally:
         http_server.shutdown()
         thread.join(timeout=5)
         http_server.server_close()
-        host.close()
+        svc.close()

@@ -155,7 +155,10 @@ def read_mrmem_vector_entries(
     records: list[dict[str, Any]] = []
     conn = _connect_readonly(db_path)
     try:
-        sql = f"SELECT scope, collection, id, metadata FROM entries{where_sql} ORDER BY scope, collection, id;"
+        sql = (
+            f"SELECT scope, collection, id, metadata FROM entries{where_sql} "
+            "ORDER BY scope, collection, id;"
+        )
         for row in conn.execute(sql, params):
             sc = str(row["scope"] or "").strip()
             col = str(row["collection"] or "").strip()
@@ -199,7 +202,11 @@ def read_mrmem_vector_entries(
             record_id = ""
             fingerprint = ""
             for s in sources:
-                if not session_id and isinstance(s.get("session_id"), str) and s["session_id"].strip():
+                if (
+                    not session_id
+                    and isinstance(s.get("session_id"), str)
+                    and s["session_id"].strip()
+                ):
                     session_id = s["session_id"].strip()
                 if (
                     not source_namespace
@@ -225,9 +232,14 @@ def read_mrmem_vector_entries(
                     "SELECT role, content FROM messages WHERE record_id = ? LIMIT 1;",
                     (record_id,),
                 ).fetchone()
-                if srow is not None and isinstance(srow["content"], str) and srow["content"].strip():
+                if (
+                    srow is not None
+                    and isinstance(srow["content"], str)
+                    and srow["content"].strip()
+                ):
                     cand_content = srow["content"]
-                    if not fingerprint or hashlib.sha256(cand_content.encode("utf-8")).hexdigest() == fingerprint:
+                    cand_sha = hashlib.sha256(cand_content.encode("utf-8")).hexdigest()
+                    if not fingerprint or cand_sha == fingerprint:
                         raw_quote = cand_content.strip()
                         r_val = str(srow["role"] or "user").strip()
                         if r_val in ("user", "assistant", "system", "tool"):
@@ -317,7 +329,9 @@ def _build_store_from_conn(conn: sqlite3.Connection) -> TrueSpanStore:
             standing=bool(int(r["standing"]) == 1),
             facets=facets_by_sb.get(gid, []),
             lifecycle=str(r["lifecycle"]),
-            occurred_at_hint=str(r["occurred_at_hint"]) if r["occurred_at_hint"] is not None else None,
+            occurred_at_hint=(
+                str(r["occurred_at_hint"]) if r["occurred_at_hint"] is not None else None
+            ),
             compile_profile=str(r["compile_profile"]),
         )
         store.blocks.append(sb)
@@ -374,8 +388,14 @@ def _verify_integrity_on_conn(conn: sqlite3.Connection) -> dict[str, int]:
 
 def _load_target_readonly(
     target_path: Path,
-) -> tuple[TrueSpanStore, dict[str, dict[str, Any]], dict[str, dict[str, str]], dict[str, Any], dict[str, int]]:
-    """Inspect an existing TrueSpan SQLite store strictly read-only without mutating a single byte."""
+) -> tuple[
+    TrueSpanStore,
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, str]],
+    dict[str, Any],
+    dict[str, int],
+]:
+    """Inspect an existing TrueSpan SQLite store strictly read-only without mutating bytes."""
     conn = _connect_readonly(target_path)
     try:
         store = _build_store_from_conn(conn)
@@ -404,7 +424,7 @@ def cleanup_duplicate_spans(
     dry_run: bool = False,
     vacuum: bool = False,
 ) -> dict[str, Any]:
-    """Physically remove duplicate ``(session_id, role, content_sha256)`` spans and fully-duplicate SBs.
+    """Physically remove duplicate ``(session_id, role, content_sha256)`` spans and duplicate SBs.
 
     Preserves the earliest canonical span for every ``(session_id, role, content_sha256)``,
     protects ``forgets`` command blocks so forgotten memories are never unsealed, trims mixed
@@ -588,7 +608,8 @@ def cleanup_duplicate_spans(
                 )
                 for e_ord, dst in enumerate(new_after):
                     conn.execute(
-                        "INSERT OR IGNORE INTO governance_edges(src_id, dst_id, edge_kind, edge_ord, origin, created_at) "
+                        "INSERT OR IGNORE INTO governance_edges"
+                        "(src_id, dst_id, edge_kind, edge_ord, origin, created_at) "
                         "VALUES (?, ?, 'after', ?, 'migration', ?);",
                         (b.global_id, dst, e_ord, now),
                     )
@@ -629,7 +650,8 @@ def cleanup_duplicate_spans(
             sid = str(r["span_id"])
             conn.execute("UPDATE spans SET span_ord = ? WHERE span_id = ?;", (new_ord, sid))
             conn.execute(
-                "UPDATE embed_vectors SET entity_ord = ? WHERE entity_kind = 'span' AND entity_id = ?;",
+                "UPDATE embed_vectors SET entity_ord = ? "
+                "WHERE entity_kind = 'span' AND entity_id = ?;",
                 (new_ord, sid),
             )
 
@@ -640,9 +662,13 @@ def cleanup_duplicate_spans(
         conn.execute("UPDATE semantic_blocks SET sb_ord = -(sb_ord + 1);")
         for new_ord, r in enumerate(surv_sb_rows):
             gid = str(r["global_id"])
-            conn.execute("UPDATE semantic_blocks SET sb_ord = ? WHERE global_id = ?;", (new_ord, gid))
             conn.execute(
-                "UPDATE embed_vectors SET entity_ord = ? WHERE entity_kind = 'sb' AND entity_id = ?;",
+                "UPDATE semantic_blocks SET sb_ord = ? WHERE global_id = ?;",
+                (new_ord, gid),
+            )
+            conn.execute(
+                "UPDATE embed_vectors SET entity_ord = ? "
+                "WHERE entity_kind = 'sb' AND entity_id = ?;",
                 (new_ord, gid),
             )
 
@@ -670,8 +696,9 @@ def cleanup_duplicate_spans(
                 x for x in json.loads(fr["pending_span_ids_json"]) if x not in dup_span_ids
             ]
             conn.execute(
-                "UPDATE session_frontiers SET open_frontier_ids_json = ?, rolled_over_ids_json = ?, "
-                "pending_span_ids_json = ?, updated_at = ? WHERE session_id = ?;",
+                "UPDATE session_frontiers SET open_frontier_ids_json = ?, "
+                "rolled_over_ids_json = ?, pending_span_ids_json = ?, updated_at = ? "
+                "WHERE session_id = ?;",
                 (
                     json.dumps(open_ids, ensure_ascii=False),
                     json.dumps(rolled_ids, ensure_ascii=False),
@@ -688,7 +715,9 @@ def cleanup_duplicate_spans(
         rt_prof = "companion"
         if prof_row and prof_row["meta_value"]:
             try:
-                rt_prof = str(json.loads(str(prof_row["meta_value"])).get("compile_profile") or "companion")
+                rt_prof = str(
+                    json.loads(str(prof_row["meta_value"])).get("compile_profile") or "companion"
+                )
             except json.JSONDecodeError:
                 pass
         conn.execute(
@@ -759,14 +788,14 @@ def migrate_mrmem_vector_to_truespan(
     dry_run: bool = False,
     vacuum: bool = False,
 ) -> dict[str, Any]:
-    """Formal zero-LLM migration/backflow pipeline from legacy ``mrmem-vector`` into TrueSpan SQLite.
+    """Formal zero-LLM migration/backflow pipeline from legacy ``mrmem-vector`` into TrueSpan.
 
     Executes up to 4 strictly zero-LLM stages:
     1. Optional atomic ``VACUUM INTO`` backup snapshot of ``target_repo``.
-    2. Optional duplicate-span cleanup in ``target_repo`` (e.g. ``12/15..12/19`` sliding-window pollution).
+    2. Optional duplicate-span cleanup in ``target_repo`` (e.g. sliding-window pollution).
     3. Idempotent lossless backflow of ``aml-compiled-v1`` entries from read-only ``vector_db``
        under ``window_commits.mode='migration'`` and ``sb_span_bindings.bind_origin='migration'``.
-    4. Optional local vector recomputation (e.g. ``BAAI/bge-small-zh-v1.5``) + 5-invariant SQLite audit.
+    4. Optional local vector recomputation (e.g. ``BAAI/bge-small-zh-v1.5``) + 5-invariant audit.
     """
     t0 = time.monotonic()
     repo: SQLiteTrueSpanRepository | None = None
@@ -943,7 +972,7 @@ def migrate_mrmem_vector_to_truespan(
         base_span_ord = len(store.spans)
         base_sb_ord = len(store.blocks)
 
-        # Infer default user_id/scope if store already uses scope_index and caller omitted explicit override
+        # Infer default user_id/scope from scope_index when caller omitted explicit override
         eff_uid = target_user_id
         eff_sc = target_scope
         if eff_uid is None and existing_scope_idx:
@@ -968,7 +997,11 @@ def migrate_mrmem_vector_to_truespan(
                 msg_id = f"M{msg_idx}"
                 span_id = f"{msg_id}.1"
                 gid = f"N{max_sb_num + 1 + idx}"
-                role_val = rec["span_role"] if rec["span_role"] in ("user", "assistant", "system", "tool") else "user"
+                role_val = (
+                    rec["span_role"]
+                    if rec["span_role"] in ("user", "assistant", "system", "tool")
+                    else "user"
+                )
                 speaker_val = (
                     "Statebar"
                     if rec["source_namespace"] == "statebar-state"
@@ -1056,7 +1089,8 @@ def migrate_mrmem_vector_to_truespan(
                     """
                     INSERT INTO semantic_blocks(
                         global_id, sb_ord, session_id, text, timestamp, occurred_at_hint,
-                        compile_profile, standing, lifecycle, created_window_id, last_extended_window_id
+                        compile_profile, standing, lifecycle, created_window_id,
+                        last_extended_window_id
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?);
                     """,
                     (
@@ -1093,7 +1127,9 @@ def migrate_mrmem_vector_to_truespan(
 
             # Persist migration ledger & advance runtime_config_json.next_msg_idx
             _write_migration_ledger(conn, ledger)
-            new_next_msg_idx = max(int(rt_cfg.get("next_msg_idx") or 0), max_msg_idx + len(staged) + 1)
+            new_next_msg_idx = max(
+                int(rt_cfg.get("next_msg_idx") or 0), max_msg_idx + len(staged) + 1
+            )
             rt_cfg["next_msg_idx"] = new_next_msg_idx
             if not rt_cfg.get("compile_profile"):
                 rt_cfg["compile_profile"] = eff_profile
@@ -1123,7 +1159,8 @@ def migrate_mrmem_vector_to_truespan(
                     zip(migrated_spans, sp_texts, v_sp, strict=True)
                 ):
                     conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                        "INSERT OR REPLACE INTO embed_vectors"
+                        "(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
                         "VALUES ('span', ?, ?, ?, ?, ?);",
                         (
                             sp.span_id,
@@ -1137,7 +1174,8 @@ def migrate_mrmem_vector_to_truespan(
                     zip(migrated_sbs, sb_texts, v_sb, strict=True)
                 ):
                     conn.execute(
-                        "INSERT OR REPLACE INTO embed_vectors(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
+                        "INSERT OR REPLACE INTO embed_vectors"
+                        "(entity_kind, entity_id, entity_ord, dim, text_sha256, vec_f32) "
                         "VALUES ('sb', ?, ?, ?, ?, ?);",
                         (
                             sb.global_id,
@@ -1149,7 +1187,8 @@ def migrate_mrmem_vector_to_truespan(
                     )
                 if encoder_id:
                     conn.execute(
-                        "INSERT OR REPLACE INTO schema_meta(meta_key, meta_value, meta_blob, updated_at) "
+                        "INSERT OR REPLACE INTO schema_meta"
+                        "(meta_key, meta_value, meta_blob, updated_at) "
                         "VALUES ('encoder_id', ?, NULL, ?);",
                         (str(encoder_id), now),
                     )

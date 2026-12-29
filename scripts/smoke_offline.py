@@ -1,8 +1,9 @@
-"""Offline Add/Search smoke test: synthetic input, temporary storage, no provider calls."""
+"""Offline TrueSpan smoke test: synthetic input, temporary SQLite, zero provider calls."""
+
+from __future__ import annotations
 
 import json
 import os
-import re
 import secrets
 import tempfile
 import threading
@@ -11,86 +12,57 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.runtime import MemoryRuntime
-from mr_mem_aml.server import RuntimeHost, build_server
-
-_NEW = re.compile(r"\nNEW[:：]\n")
-_SBS = re.compile(r"\nSBS[:：]\n")
-_MESSAGE = re.compile(r"^\[M(\d+)[^\]]*?\s(\S+)\] ?(.*)$")
-
-
-class DemoCompiler:
-    """Deterministic protocol fixture, not a semantic model or quality benchmark: it speaks the
-    one compile path (docs/LCE_FROZEN.md 2) in the chat scene, step 1 one SB per message, the
-    stretch layer one open stretch over the window's SBs."""
-
-    def complete(self, prompt: str) -> str:
-        if _SBS.search(prompt):
-            body = _SBS.split(prompt, maxsplit=1)[1]
-            opened = len(re.findall(r"^o\d+\b", body, re.M))
-            sbs = len(re.findall(r"^s\d+\b", body, re.M))
-            return json.dumps(
-                {
-                    "stretches": [
-                        {
-                            "sbs": f"{'o1' if opened else 's1'}-s{sbs}",
-                            "from": None,
-                            "closed": False,
-                        }
-                    ],
-                    "settles": {},
-                }
-            )
-        messages = [
-            m
-            for line in _NEW.split(prompt, maxsplit=1)[1].split("\n")
-            if (m := _MESSAGE.match(line))
-        ]
-        sbs = [
-            {
-                "turns": f"M{m.group(1)}",
-                "text": m.group(3),
-                "when": "before",
-                "status": "confirmed",
-                "standing": False,
-            }
-            for m in messages
-        ]
-        return "JSON:\n" + json.dumps(sbs) + f"\nSTOP: M{messages[-1].group(1)}"
+from mr_mem_aml.server import build_truespan_v41_server
+from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
+from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
 
 
 @contextmanager
-def running(config, token):
-    host = RuntimeHost(
-        lambda: MemoryRuntime(config, compiler=SemanticCompiler(DemoCompiler()))
+def running(config: RuntimeConfig, token: str):
+    pool = TenantTrueSpanPool(
+        data_dir=config.data_dir,
+        tenant_isolation=config.tenant_isolation,
+        compile_profile=config.compile_profile or "work",
+        encode_fn=local_ngram_encode,
+        encoder_id="offline-smoke-ngram",
+        vector_dim=512,
+        compile_fn=None,
+        add_fallback_mode="deterministic",
+        enable_audit=True,
     )
-    server = build_server(config, host)
+    server, svc = build_truespan_v41_server(config, service=pool)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
 
-    def post(route, payload, scheme="Bearer"):
-        headers = {"Content-Type": "application/json"}
+    def post(route: str, payload: dict, scheme: str | None = "Bearer") -> dict:
+        headers = {"Content-Type": "application/json; charset=utf-8"}
         if scheme == "X-Api-Key":
             headers[scheme] = token
         elif scheme:
             headers["Authorization"] = f"{scheme} {token}"
         request = urllib.request.Request(
-            base + route, data=json.dumps(payload).encode(), headers=headers, method="POST")
+            base + route,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
         with urllib.request.urlopen(request, timeout=10) as response:
-            return json.load(response)
+            return json.loads(response.read().decode("utf-8"))
 
     try:
         with urllib.request.urlopen(base + "/health", timeout=5) as response:
-            assert response.status == 200  # public health, no model calls
+            assert response.status == 200
+            health = json.loads(response.read().decode("utf-8"))
+            assert health["status"] == "ok"
+            assert health["engine_mode"] == "truespan_v41"
         yield post
     finally:
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
-        host.close()
+        svc.close()
 
 
 def main() -> None:
@@ -101,39 +73,69 @@ def main() -> None:
     try:
         with tempfile.TemporaryDirectory(prefix="mrmem-smoke-") as tmp:
             config = RuntimeConfig(
-                data_dir=Path(tmp), compiler={"type": "command", "argv": ["unused"]},
-                host="127.0.0.1", port=0,
-                raw_base=True, line_read={"raw_fill": 0, "hit_anchors": True},
-                compile_before_search=True,  # Search compiles the open tail: the compile path runs
+                data_dir=Path(tmp),
+                compiler={"type": "command", "argv": ["unused"]},
+                host="127.0.0.1",
+                port=0,
+                tenant_isolation="per_user",
+                compile_profile="work",
                 auth_token_env=env_name,
             )
             payload = {
-                "request_id": "demo-request", "user_id": "demo-user", "session_id": "demo",
-                "messages": [{"role": "user", "content": "The demo garden has blue flowers.",
-                              "timestamp": 1704067200000}],
+                "user_id": "demo-user",
+                "session_id": "demo",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "The demo garden has blue flowers.",
+                        "timestamp": "2024-01-01T00:00:00Z",
+                    }
+                ],
             }
             with running(config, token) as post:
                 try:
-                    post("/add", payload, scheme=None)
+                    post("/v1/memory/add", payload, scheme=None)
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 401
                 else:
                     raise AssertionError("Unauthenticated Add was accepted")
-                for scheme in ("Bearer", "Token"):
-                    added = post("/add", payload, scheme=scheme)
-                    assert added["success"] is True
-                    assert all(added[k] == payload[k]
-                               for k in ("request_id", "user_id", "session_id"))
-                result = post("/search", {"user_id": "demo-user", "query": "blue flowers",
-                                          "top_k": 1}, scheme="X-Api-Key")
-                assert len(result["data"]) == 1
-                assert all(i["id"] and i["content"] for i in result["data"])
-                assert post("/search", {"user_id": "other-user", "query": "flowers"})["data"] == []
+
+                first = post("/v1/memory/add", payload, scheme="Bearer")
+                assert first["status"] == "committed" and first["idempotent_hit"] is False
+                replay = post("/v1/memory/add", payload, scheme="Token")
+                assert replay["idempotent_hit"] is True
+
+                found = post(
+                    "/v1/memory/search",
+                    {"user_id": "demo-user", "query": "blue flowers", "decision_mode": "off"},
+                    scheme="X-Api-Key",
+                )
+                assert any("blue flowers" in sp["full_text"] for sp in found["spans"])
+                isolated = post(
+                    "/v1/memory/search",
+                    {"user_id": "other-user", "query": "blue flowers", "decision_mode": "off"},
+                )
+                assert isolated["spans"] == []
+
             with running(config, token) as post:
-                result = post("/search", {"user_id": "demo-user", "query": "blue flowers"})
-                assert any("blue flowers" in item["content"] for item in result["data"])
-            print("OFFLINE SMOKE OK: AML envelope, auth, replay, isolation, restart; "
-                  "no model calls.")
+                reloaded = post(
+                    "/v1/memory/search",
+                    {"user_id": "demo-user", "query": "blue flowers", "decision_mode": "off"},
+                )
+                assert any("blue flowers" in sp["full_text"] for sp in reloaded["spans"])
+
+                purged = post("/v1/memory/purge", {"user_id": "demo-user"})
+                assert purged["status"] == "ok" and purged["purged_spans"] >= 1
+                after = post(
+                    "/v1/memory/search",
+                    {"user_id": "demo-user", "query": "blue flowers", "decision_mode": "off"},
+                )
+                assert after["spans"] == []
+
+            print(
+                "OFFLINE SMOKE OK: TrueSpan /health, 401 gate, add/replay, search, "
+                "isolation, restart, purge; zero provider calls."
+            )
     finally:
         if previous is None:
             os.environ.pop(env_name, None)

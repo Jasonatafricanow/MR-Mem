@@ -78,10 +78,17 @@ def test_container_entrypoint_loads_truespan_v41_env_before_api_key_checks(tmp_p
         encoding="utf-8",
     )
 
-    # Default (legacy) preserves v0.2.1 behavior and requires LEGACY_COMPILER_KEY
-    legacy_cfg = mod.load_effective_config({"MRMEM_CONFIG": str(cfg_fp)})
+    # Default engine_mode is truespan_v41 (no legacy compiler keys required)
+    default_cfg = mod.load_effective_config({"MRMEM_CONFIG": str(cfg_fp)})
+    assert default_cfg.engine_mode == "truespan_v41"
+    assert default_cfg.compile_profile is None
+    assert mod.missing_required_env(default_cfg, {"MR_MEM_TOKEN": "tok-1"}) == []
+
+    # Explicit legacy engine_mode remains accepted for old configs and requires LEGACY_COMPILER_KEY
+    legacy_cfg = mod.load_effective_config(
+        {"MRMEM_CONFIG": str(cfg_fp), "MR_MEM_ENGINE_MODE": "legacy"}
+    )
     assert legacy_cfg.engine_mode == "legacy"
-    assert legacy_cfg.compile_profile is None
     assert "LEGACY_COMPILER_KEY" in mod.missing_required_env(
         legacy_cfg, {"MR_MEM_TOKEN": "tok-1"}
     )

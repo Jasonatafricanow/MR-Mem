@@ -1,12 +1,11 @@
 """Zero-dependency UTF-8 JSON-RPC 2.0 stdio MCP Server for MR-Mem.
 
 Supports two operating modes:
-- Remote mode (``--url`` / ``MR_MEM_URL``): proxies via ``MrMemClient`` to an
-  existing ``mr-mem-aml`` HTTP server with dual-token support.
-- Embedded mode (``--config`` / ``MR_MEM_CONFIG`` or ``--data-dir`` /
-  ``MR_MEM_DATA_DIR``, default ``~/.mr-mem``): runs ``RuntimeHost`` in-process.
-  When no compiler API key is configured, raw-base pass-through search works
-  out of the box and uncompiled windows can be backfilled later.
+- Remote mode (``--url`` / ``MR_MEM_URL``): proxies to an existing MR-Mem
+  TrueSpan HTTP server (or Topology-A remote server via ``MrMemClient``).
+- Embedded mode (``--config`` / ``MR_MEM_CONFIG``, ``--sqlite-path`` /
+  ``MR_MEM_SQLITE_PATH``, or ``--data-dir`` / ``MR_MEM_DATA_DIR``, default
+  ``~/.mr-mem``): runs ``TrueSpanV41Service`` in-process over SQLite WAL.
 
 Entrypoints: ``mr-mem-mcp`` and ``python -m mr_mem.mcp_server``.
 """
@@ -14,14 +13,12 @@ Entrypoints: ``mr-mem-mcp`` and ``python -m mr_mem.mcp_server``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import os
 import sys
 import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Any, TextIO
 
 from mr_mem import __version__
@@ -189,173 +186,6 @@ class _RemoteBackend:
         return None
 
 
-class _EmbeddedBackend:
-    mode = "embedded"
-
-    def __init__(
-        self,
-        *,
-        config_path: str | None = None,
-        data_dir: str | None = None,
-        compile_profile: str | None = None,
-    ) -> None:
-        from dataclasses import replace as _replace
-
-        from mr_mem_aml.config import RuntimeConfig
-        from mr_mem_aml.runtime import MemoryRuntime
-        from mr_mem_aml.server import RuntimeHost
-
-        resolved_profile = (
-            parse_compile_profile(compile_profile).value if compile_profile is not None else None
-        )
-        self.compile_profile: str | None = resolved_profile
-
-        if config_path:
-            cfg = RuntimeConfig.load(config_path)
-            if resolved_profile is not None:
-                cfg = _replace(cfg, compile_profile=resolved_profile)
-            self.compiler_configured = True
-        else:
-            root = Path(data_dir).expanduser().resolve() if data_dir else (Path.home() / ".mr-mem")
-            key_env = None
-            for candidate in ("MR_MEM_COMPILER_API_KEY", "OPENAI_API_KEY"):
-                if os.environ.get(candidate, "").strip():
-                    key_env = candidate
-                    break
-            if key_env is not None:
-                compiler_spec: dict[str, Any] = {
-                    "type": "openai",
-                    "base_url": os.environ.get(
-                        "MR_MEM_COMPILER_BASE_URL", "https://api.openai.com/v1"
-                    ),
-                    "api_key_env": key_env,
-                    "model": os.environ.get("MR_MEM_COMPILER_MODEL", "gpt-4o-mini"),
-                }
-                self.compiler_configured = True
-            else:
-                compiler_spec = {
-                    "type": "command",
-                    "argv": [sys.executable, "-c", "import sys; sys.exit(1)"],
-                    "timeout": 5,
-                }
-                self.compiler_configured = False
-
-            cfg = RuntimeConfig(
-                data_dir=root,
-                compiler=compiler_spec,
-                search_mode="path_a",
-                policy_profile="production_assistant",
-                tenant_isolation="per_user",
-                raw_base=True,
-                raw_pieces=True,
-                line_read={
-                    "profile": "elastic",
-                    "told_finds": False,
-                    "readout_tokens": 110000,
-                },
-                keep_raw_on_compile_failure=True,
-                defer_failed_windows=True,
-                compile_before_search=False,
-                compile_profile=resolved_profile,
-            )
-        self.host = RuntimeHost(MemoryRuntime, config=cfg)
-
-    def add(
-        self,
-        *,
-        user_id: str,
-        session_id: str,
-        messages: list[dict[str, Any]],
-        request_id: str | None = None,
-        compile_profile: str | None = None,
-    ) -> dict[str, Any]:
-        req_id = request_id
-        if req_id is None:
-            canonical = json.dumps(
-                {"user_id": user_id, "session_id": session_id, "messages": messages},
-                sort_keys=True,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            req_id = "req-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
-        payload: dict[str, Any] = {
-            "request_id": req_id,
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": messages,
-        }
-        if compile_profile is not None:
-            payload["compile_profile"] = compile_profile
-        return self.host.add(payload)
-
-    def search(
-        self,
-        *,
-        user_id: str,
-        query: str,
-        top_k: int = 8,
-        as_of: str | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "query": query,
-            "top_k": int(top_k),
-            "profile": "elastic",
-        }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        res = self.host.search(payload, "path_a", policy_profile="production_assistant")
-        return _filter_empty_meta(res)
-
-    def discover(
-        self,
-        *,
-        user_id: str,
-        query: str,
-        top_k: int = 3,
-        as_of: str | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "user_id": user_id,
-            "query": query,
-            "top_k": int(top_k),
-        }
-        if as_of is not None:
-            payload["as_of"] = as_of
-        return self.host.discover(payload)
-
-    def consolidate_sleep(
-        self,
-        *,
-        user_id: str,
-        as_of: str | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"user_id": user_id}
-        if as_of is not None:
-            payload["as_of"] = as_of
-        return self.host.consolidate_sleep(payload)
-
-    def purge(
-        self,
-        *,
-        user_id: str,
-        session_id: str | None = None,
-        record_ids: list[str] | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"user_id": user_id}
-        if session_id is not None:
-            payload["session_id"] = session_id
-        if record_ids is not None:
-            payload["record_ids"] = list(record_ids)
-        return self.host.purge(payload)
-
-    def health(self) -> dict[str, Any]:
-        return self.host.health()
-
-    def close(self) -> None:
-        self.host.close()
-
-
 class _TrueSpanV41BackendBase:
     """Shared payload normalization for Embedded and Remote TrueSpan v4.1.1 MCP backends."""
 
@@ -448,6 +278,29 @@ class _TrueSpanV41BackendBase:
         payload = {k: v for k, v in kwargs.items() if v is not None}
         return self._exec_post("session_search", payload)
 
+    def purge(
+        self,
+        *,
+        user_id: str,
+        session_id: str | None = None,
+        record_ids: list[str] | None = None,
+        span_ids: list[str] | None = None,
+        msg_ids: list[str] | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"user_id": user_id}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if scope is not None:
+            payload["scope"] = scope
+        if span_ids is not None:
+            payload["span_ids"] = list(span_ids)
+        elif record_ids is not None:
+            payload["span_ids"] = list(record_ids)
+        if msg_ids is not None:
+            payload["msg_ids"] = list(msg_ids)
+        return self._exec_post("purge", payload)
+
 
 class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
     """Embedded TrueSpan v4.1.1 backend over SQLiteTrueSpanRepository + DynamicSessionRuntime."""
@@ -457,6 +310,7 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
     def __init__(
         self,
         *,
+        config_path: str | None = None,
         sqlite_path: str | None = None,
         data_dir: str | None = None,
         compile_profile: str | None = None,
@@ -464,7 +318,19 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
     ) -> None:
         from mr_mem_aml.truespan.service import TrueSpanV41Service
 
-        self.compiler_configured: bool | None = False
+        if config_path:
+            from mr_mem_aml.config import RuntimeConfig
+
+            cfg = RuntimeConfig.load(config_path)
+            if sqlite_path is None:
+                sqlite_path = cfg.sqlite_path
+            if data_dir is None:
+                data_dir = str(cfg.data_dir)
+            if compile_profile is None:
+                compile_profile = cfg.compile_profile
+            if scope_compile_profiles is None:
+                scope_compile_profiles = cfg.scope_compile_profiles
+
         self.compile_profile = None
         if sqlite_path:
             self.service = TrueSpanV41Service(
@@ -478,6 +344,9 @@ class _TrueSpanV41EmbeddedBackend(_TrueSpanV41BackendBase):
                 compile_profile=compile_profile,
                 scope_compile_profiles=scope_compile_profiles,
             )
+        self.compiler_configured: bool | None = bool(
+            self.service.health().get("compiler_configured", False)
+        )
 
     def _exec_add(self, payload: dict[str, Any], *, defer_compile: bool) -> dict[str, Any]:
         return self.service.add(payload, defer_compile=defer_compile)
@@ -554,7 +423,6 @@ class MrMemMcpServer:
         self,
         backend: (
             _RemoteBackend
-            | _EmbeddedBackend
             | _TrueSpanV41EmbeddedBackend
             | _TrueSpanV41RemoteBackend
         ),
@@ -628,7 +496,7 @@ class MrMemMcpServer:
             }
 
         if self._is_truespan_v41:
-            return [
+            ts_tools: list[dict[str, Any]] = [
                 _tool_spec(
                     "memory_add",
                     (
@@ -908,6 +776,32 @@ class MrMemMcpServer:
                     },
                 ),
             ]
+            if self.enable_purge:
+                ts_tools.append(
+                    _tool_spec(
+                        "memory_purge",
+                        (
+                            "Irreversible physical cascade purge by session_id, scope, "
+                            "span_ids/msg_ids, or entire user "
+                            "(requires confirm_entire_user=true)."
+                        ),
+                        {
+                            "session_id": {"type": "string"},
+                            "scope": {"type": "string"},
+                            "span_ids": {"type": "array", "items": {"type": "string"}},
+                            "msg_ids": {"type": "array", "items": {"type": "string"}},
+                            "record_ids": {"type": "array", "items": {"type": "string"}},
+                            "confirm_entire_user": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "Must be true when purging all data for a user.",
+                            },
+                        },
+                        read_only=False,
+                        destructive=True,
+                    )
+                )
+            return ts_tools
 
         tools: list[dict[str, Any]] = [
             _tool_spec(
@@ -1186,12 +1080,30 @@ class MrMemMcpServer:
             uid = self._resolve_user(arguments)
             session_id = arguments.get("session_id")
             record_ids = arguments.get("record_ids")
+            span_ids = arguments.get("span_ids")
+            msg_ids = arguments.get("msg_ids")
+            scope = arguments.get("scope")
             confirm_entire_user = arguments.get("confirm_entire_user", False)
-            if session_id is None and not record_ids:
+            if (
+                session_id is None
+                and not record_ids
+                and not span_ids
+                and not msg_ids
+                and scope is None
+            ):
                 if confirm_entire_user is not True:
                     raise MrMemValidationError(
                         "purging an entire user requires confirm_entire_user=true"
                     )
+            if self._is_truespan_v41:
+                return self.backend.purge(
+                    user_id=uid,
+                    session_id=session_id,
+                    record_ids=record_ids,
+                    span_ids=span_ids,
+                    msg_ids=msg_ids,
+                    scope=scope,
+                )
             return self.backend.purge(
                 user_id=uid,
                 session_id=session_id,
@@ -1456,8 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--engine-mode",
         choices=("legacy", "truespan_v41"),
-        default=(os.environ.get("MR_MEM_ENGINE_MODE") or "legacy").strip().lower(),
-        help="Engine mode: legacy (default v0.2.1) or truespan_v41 (env: MR_MEM_ENGINE_MODE)",
+        default=(os.environ.get("MR_MEM_ENGINE_MODE") or "truespan_v41").strip().lower(),
+        help="Engine mode: truespan_v41 (default) or legacy remote (env: MR_MEM_ENGINE_MODE)",
     )
     parser.add_argument(
         "--sqlite-path",
@@ -1478,38 +1390,29 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("MR_MEM_SCOPE_PROFILES_JSON must be a JSON object")
         scope_profiles = {str(k): str(v) for k, v in parsed_sp.items()}
 
-    if args.engine_mode == "truespan_v41":
-        if args.url:
-            backend: (
-                _RemoteBackend
-                | _EmbeddedBackend
-                | _TrueSpanV41EmbeddedBackend
-                | _TrueSpanV41RemoteBackend
-            ) = _TrueSpanV41RemoteBackend(
+    backend: _RemoteBackend | _TrueSpanV41EmbeddedBackend | _TrueSpanV41RemoteBackend
+    if args.url:
+        if args.engine_mode == "legacy":
+            backend = _RemoteBackend(
+                url=args.url,
+                user_id=args.user_id,
+                token_env=args.token_env,
+                admin_token_env=args.admin_token_env,
+                compile_profile=args.compile_profile,
+            )
+        else:
+            backend = _TrueSpanV41RemoteBackend(
                 url=args.url,
                 token_env=args.token_env,
                 compile_profile=args.compile_profile,
             )
-        else:
-            backend = _TrueSpanV41EmbeddedBackend(
-                sqlite_path=args.sqlite_path,
-                data_dir=args.data_dir,
-                compile_profile=args.compile_profile,
-                scope_compile_profiles=scope_profiles,
-            )
-    elif args.url:
-        backend = _RemoteBackend(
-            url=args.url,
-            user_id=args.user_id,
-            token_env=args.token_env,
-            admin_token_env=args.admin_token_env,
-            compile_profile=args.compile_profile,
-        )
     else:
-        backend = _EmbeddedBackend(
+        backend = _TrueSpanV41EmbeddedBackend(
             config_path=args.config,
+            sqlite_path=args.sqlite_path,
             data_dir=args.data_dir,
             compile_profile=args.compile_profile,
+            scope_compile_profiles=scope_profiles,
         )
 
     server = MrMemMcpServer(

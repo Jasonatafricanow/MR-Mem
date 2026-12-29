@@ -40,7 +40,9 @@ def estimate_usd(
             pi, pc, po = rates
             break
     uncached_in = max(0, int(prompt_tokens) - int(cached_tokens))
-    return (uncached_in * pi + max(0, int(cached_tokens)) * pc + max(0, int(output_tokens)) * po) / 1e6
+    return (
+        uncached_in * pi + max(0, int(cached_tokens)) * pc + max(0, int(output_tokens)) * po
+    ) / 1e6
 
 
 class PaidApiBudgetGuard:
@@ -62,8 +64,9 @@ class PaidApiBudgetGuard:
         }
         if not unlocked:
             raise RuntimeError(
-                "BLOCKED: Paid synchronous cloud API is locked by default to prevent accidental billing. "
-                "Switch to subscription mode (MRMEM_EVAL_BACKEND=agy_sub) or GeminiBatchCompilerBackend, "
+                "BLOCKED: Paid synchronous cloud API is locked by default to prevent "
+                "accidental billing. Switch to subscription mode "
+                "(MRMEM_EVAL_BACKEND=agy_sub) or GeminiBatchCompilerBackend, "
                 "or stop and report to the owner."
             )
         raw_cap = (os.environ.get("MRMEM_PAID_MAX_USD") or "").strip()
@@ -73,8 +76,8 @@ class PaidApiBudgetGuard:
             cap = 0.0
         if cap <= 0.0:
             raise RuntimeError(
-                "BLOCKED: Paid cloud API requires an explicit positive USD budget cap configured by the owner. "
-                "Stop and report to the owner."
+                "BLOCKED: Paid cloud API requires an explicit positive USD budget cap "
+                "configured by the owner. Stop and report to the owner."
             )
         return cap
 
@@ -83,7 +86,8 @@ class PaidApiBudgetGuard:
             if self.spent_usd >= self.max_usd:
                 raise RuntimeError(
                     f"CIRCUIT BREAKER TRIPPED ({self.label}): cumulative paid API spend reached "
-                    f"${self.spent_usd:.4f} >= cap ${self.max_usd:.2f}. Execution halted; report to the owner."
+                    f"${self.spent_usd:.4f} >= cap ${self.max_usd:.2f}. "
+                    "Execution halted; report to the owner."
                 )
 
     def record_usage(

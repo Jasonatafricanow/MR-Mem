@@ -129,10 +129,10 @@ class RuntimeConfig:
     # Optional per-scope / per-user_id compile profile map supporting exact keys or "prefix*"
     # globs (e.g. {"work:*": "work", "coding:*": "work", "companion:*": "companion"}).
     scope_compile_profiles: dict[str, str] | None = None
-    # Engine mode: "legacy" (default v0.2.1) or "truespan_v41" (SQLiteTrueSpanRepository
-    # + DynamicSessionRuntime exposing /v1/memory/{add,search,sleep}).
-    engine_mode: str = "legacy"
-    # Optional SQLite WAL path when engine_mode == "truespan_v41".
+    # Engine mode: "truespan_v41" (default; SQLiteTrueSpanRepository + DynamicSessionRuntime
+    # exposing /v1/memory/*). "legacy" is still accepted for backwards-compatible JSON configs.
+    engine_mode: str = "truespan_v41"
+    # Optional SQLite WAL path for TrueSpan stores.
     sqlite_path: str | None = None
 
     def __post_init__(self) -> None:
@@ -164,9 +164,11 @@ class RuntimeConfig:
         if needs_raw_base and not self.raw_base:
             object.__setattr__(self, "raw_base", True)
         if self.line_read is not None:
-            from mr_mem_aml.line_read import LineReadPolicy
-
-            LineReadPolicy.of(self.line_read)
+            if not isinstance(self.line_read, dict):
+                raise ValueError("line_read must be a JSON object")
+            profile = self.line_read.get("profile")
+            if profile is not None and profile not in ("aml", "compact", "elastic"):
+                raise ValueError("line_read profile must be 'aml', 'compact' or 'elastic'")
             if not self.raw_base:
                 raise ValueError("line_read needs raw_base")
         if self.decision is not None and (

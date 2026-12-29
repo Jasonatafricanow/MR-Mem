@@ -38,13 +38,13 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
-from mr_mem_aml.truespan.service import (
+from mr_mem_aml.truespan.runtime_modes import local_ngram_encode  # noqa: E402
+from mr_mem_aml.truespan.service import (  # noqa: E402
     _make_bge_onnx_encoder,
     _make_fastembed_encoder,
 )
-from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
-from scripts._legacy_migration import (
+from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository  # noqa: E402
+from scripts._legacy_migration import (  # noqa: E402
     cleanup_duplicate_spans,
     migrate_mrmem_vector_to_truespan,
 )
