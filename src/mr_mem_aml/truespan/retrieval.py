@@ -886,7 +886,7 @@ class D2ScoringParams:
     enable_hot_tail: bool = True
     small_corpus_min_cos: float = 0.50
     elastic_pool_size: int = 12
-    elastic_rel_ratio: float = 0.72
+    elastic_rel_ratio: float = 0.55
     elastic_lex_ratio: float = 0.55
 
 
@@ -1441,6 +1441,7 @@ def retrieve_d2_seeds(
                         ):
                             opt_standing_hits.add(bi)
 
+        core_rel_sb = rel_sb
         eff_rel = (
             np.maximum(rel_sb, rel_opt_max) if rel_opt_max is not None else rel_sb
         )
@@ -1530,16 +1531,6 @@ def retrieve_d2_seeds(
 
         admitted_uncov_new_sess = 0
         admitted_rescued_new_sess = 0
-        top1_z_all = max(
-            (
-                max(
-                    float(z_scores[bi_a]),
-                    float(z_opt_max[bi_a]) if z_opt_max is not None else -999.0,
-                )
-                for bi_a in active_bis
-            ),
-            default=0.0,
-        )
 
         if admitted:
             df_pool: dict[str, int] = {}
@@ -1589,21 +1580,21 @@ def retrieve_d2_seeds(
                 )
                 if use_bg_med:
                     if max_admitted_rel > 0.0:
+                        has_cand_sig = (
+                            float(eff_b[bi]) > 0.0
+                            or z_cand >= 1.0
+                            or float(eff_cos[bi]) >= cfg.small_corpus_min_cos
+                        )
                         cond_a = (
-                            (
+                            float(eff_rel[bi]) >= 0.04
+                            and has_cand_sig
+                            and (
                                 float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
                                 or (
-                                    top1_z_all >= 4.0
-                                    and z_cand >= 2.0
-                                    and float(eff_rel[bi]) >= max(0.10, 0.40 * max_admitted_rel)
-                                )
-                                or (
-                                    is_new_sess
-                                    and float(z_scores[bi]) >= cfg.z_sig
-                                    and float(eff_rel[bi]) >= 0.55 * max_admitted_rel
+                                    z_cand >= 1.50
+                                    and float(eff_rel[bi]) >= 0.22 * max_admitted_rel
                                 )
                             )
-                            and _has_signal(bi)
                         )
                     else:
                         cond_a = (
@@ -1761,12 +1752,12 @@ def retrieve_d2_seeds(
             if full_sb_vis[bi] <= 0:
                 continue
             sid_b = store.blocks[bi].session_id
-            r_b = float(eff_rel[bi])
+            r_b = float(core_rel_sb[bi])
             if sid_b not in sess_peak_rel or r_b > sess_peak_rel[sid_b]:
                 sess_peak_rel[sid_b] = r_b
         active_session_count = len(sess_peak_rel)
         if base_set and active_session_count >= 2:
-            rels_sorted = sorted((float(eff_rel[bi]) for bi in active_bis), reverse=True)
+            rels_sorted = sorted((float(core_rel_sb[bi]) for bi in active_bis), reverse=True)
             top1_r = rels_sorted[0] if rels_sorted else 0.0
             top2_r = rels_sorted[1] if len(rels_sorted) > 1 else top1_r
             top1_z = max((float(z_scores[bi]) for bi in active_bis), default=0.0)
@@ -1795,13 +1786,13 @@ def retrieve_d2_seeds(
                     base_sessions = {
                         store.blocks[bi].session_id for bi in base_set if full_sb_vis[bi] > 0
                     }
-                    max_base_rel = max((float(eff_rel[bi]) for bi in base_set), default=0.0)
+                    max_base_rel = max((float(core_rel_sb[bi]) for bi in base_set), default=0.0)
                     hi_rel_sessions = {
                         store.blocks[bi].session_id
                         for bi in base_set
                         if full_sb_vis[bi] > 0
                         and max_base_rel > 0.0
-                        and float(eff_rel[bi]) >= 0.45 * max_base_rel
+                        and float(core_rel_sb[bi]) >= 0.45 * max_base_rel
                     }
                     explicit_multi_spread = (
                         len(base_sessions) >= 3

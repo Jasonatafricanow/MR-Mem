@@ -245,6 +245,72 @@ def test_broad_multi_session_triggers_on_explicit_multi_event_spread_with_high_t
     assert d2_one_sess.broad_multi_session is False
 
 
+def test_scale_free_cond_a_rescues_high_bg_matches_and_rejects_low_ratio_chatter() -> None:
+    """Scale-free `cond_a` (`eff_rel >= 0.55 * max_rel` OR `z >= 1.50 & eff_rel >= 0.22 * max_rel`
+    with `eff_rel >= 0.04`) admits genuine secondary anchors even on compressed high-`bg_med`
+    stores (`top1_rel ~ 0.12`) and mid-`top1_z` (`< 4.0`) queries, while still rejecting
+    near-background chatter (`eff_rel < 0.04` or `rel_r < 0.22`)."""
+    store = TrueSpanStore()
+    spans: list[Span] = []
+    cbs: list[CompiledSB] = []
+
+    docs = [
+        ("N1", "Primary solar microgrid inverter target calibrated to 65 percent baseline."),
+        ("N2", "Follow-up microgrid calibration update raised efficiency target to 78 percent."),
+        ("N3", "Routine warehouse shipping manifest unrelated to microgrid calibration."),
+    ]
+    for idx in range(4, 29):
+        docs.append(
+            (f"N{idx}", f"General daily operations log {idx} covering office scheduling.")
+        )
+
+    for m_idx, (_, txt) in enumerate(docs, start=1):
+        spans.append(_mk_span(m_idx, txt, sess="S1", ts=f"2026-08-02T10:{m_idx:02d}:00Z"))
+        cbs.append(CompiledSB(id=f"B{m_idx}", session_id="S1", spans=[f"M{m_idx}.1"], text=txt))
+    store.ingest_window(spans, cbs, compile_profile="companion")
+
+    # High-bg_med (~0.69) compressed cone simulating real BGE single-topic stores:
+    # - top1_rel ~ 0.14 (so an old hardcoded 0.10 floor would kill secondary matches!).
+    # - N2 sits at eff_rel ~ 0.075 (rel_r ~ 0.54, z >= 2.0) -> MUST be admitted!
+    # - N3 sits at eff_rel ~ 0.025 (rel_r ~ 0.18, even if slight overlap) -> MUST be rejected!
+    def _compressed_cone_enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, raw in enumerate(texts):
+            low = raw.lower()
+            if "latest microgrid efficiency" in low:
+                v = np.array([0.83, 0.55, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "65 percent baseline" in low:
+                # Primary match: cos ~ 0.85 -> eff_rel ~ 0.15
+                v = np.array([0.83, 0.29, 0.47, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "78 percent" in low:
+                # Genuine secondary update: cos ~ 0.77 -> eff_rel ~ 0.075 (< 0.10, z >= 2.0)
+                v = np.array([0.83, 0.14, 0.0, 0.54, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "warehouse shipping manifest" in low:
+                # Low-ratio chatter: cos ~ 0.72 -> eff_rel ~ 0.02 (< 0.04 & rel_r < 0.22)
+                v = np.array([0.83, 0.04, 0.0, 0.0, 0.55, 0.0, 0.0, 0.0], dtype=np.float32)
+            else:
+                h = (sum(ord(c) for c in low) % 7) * 0.008
+                v = np.array(
+                    [0.83, 0.01 + h, 0.0, 0.0, 0.0, 0.40, 0.38 - h, 0.10],
+                    dtype=np.float32,
+                )
+            out[i] = v / (float(np.linalg.norm(v)) + 1e-12)
+        return out
+
+    ro = TrueSpanReadout(store, _compressed_cone_enc, compile_profile="companion")
+    d2 = retrieve_d2_seeds(
+        ro,
+        "What is the latest microgrid efficiency percentage?",
+        params=D2ScoringParams(z_sig=3.80),
+    )
+    admitted_gids = {store.blocks[bi].global_id for bi in d2.base_seed_bis}
+    assert d2.bg_med_sb_cos >= 0.68
+    assert "N1" in admitted_gids
+    assert "N2" in admitted_gids
+    assert "N3" not in admitted_gids
+    assert len(admitted_gids) <= 3
+
+
 def test_dead_retrospective_horizon_regex_deleted() -> None:
     """`_RETROSPECTIVE_HORIZON_QUERY_RE` is removed from `retrieval.py` and `engine.py`."""
     assert not hasattr(retrieval, "_RETROSPECTIVE_HORIZON_QUERY_RE")
