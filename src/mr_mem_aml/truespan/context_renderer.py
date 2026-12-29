@@ -111,6 +111,11 @@ CONFLICT_SECTION_HEADER = (
     "[CONFLICT] (Unresolved conflicting statements — both sides remain active; "
     "check dates and wording carefully)"
 )
+FORGET_SECTION_HEADER = (
+    "[FORGET] (Each request below covers ONLY the specific item it names — "
+    "do not mention, assume, or suggest that forgotten item; other unforgotten details still hold)"
+)
+PASTED_SPAN_SPEAKER_LABEL = "[Attached / pasted text]"
 _GLOBAL_ID_NUM_RE = re.compile(r"^[A-Za-z]+(\d+)$")
 _SPAN_ID_RE = re.compile(r"^M(\d+)\.(\d+)$", re.IGNORECASE)
 _GENERIC_ROLE_SPEAKERS: frozenset[str] = frozenset(
@@ -387,10 +392,14 @@ def _format_span_line(
     indent: str,
 ) -> str:
     ts = "" if sp.get("time_given", True) is False else str(sp.get("timestamp") or "").strip()
-    speaker = format_speaker_header(
-        str(sp.get("speaker") or ""),
-        str(sp.get("role") or ""),
-    )
+    source_kind = str(sp.get("source_kind") or "").strip().lower()
+    if source_kind == "pasted_external":
+        speaker = PASTED_SPAN_SPEAKER_LABEL
+    else:
+        speaker = format_speaker_header(
+            str(sp.get("speaker") or ""),
+            str(sp.get("role") or ""),
+        )
     sid = str(sp.get("span_id") or "").strip()
     ts_part = f"[{ts}] " if ts else ""
     sid_suffix = ""
@@ -739,7 +748,7 @@ def render_evidence_for_llm(
 
     sections: dict[str, str] = {}
     if forget_lines:
-        sections["FORGET"] = "[FORGET]\n" + "\n".join(forget_lines)
+        sections["FORGET"] = f"{FORGET_SECTION_HEADER}\n" + "\n".join(forget_lines)
 
     if abstained:
         txt_abs = sections.get("FORGET", "")

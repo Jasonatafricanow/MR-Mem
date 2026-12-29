@@ -511,14 +511,6 @@ def expand_and_deref_d3(
                 nxt = id_to_bi.get(ref_id)
                 if nxt is not None and eff_sb_mask[nxt] > 0:
                     _enqueue(nxt, "rel", is_strong=True)
-            for peer_id in (*blk_cur.contradicts, *blk_cur.contradicted_by):
-                pbi = id_to_bi.get(peer_id)
-                if pbi is not None and eff_sb_mask[pbi] > 0 and full_sb_vis[pbi] > 0:
-                    _enqueue(pbi, "rel", is_strong=True)
-                    pair = tuple(
-                        sorted((blk_cur.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
-                    )
-                    conflict_pairs_set.add((pair[0], pair[1]))
             if mode in ("both", "rel", "up"):
                 for ref_id in blk_cur.after:
                     nxt = id_to_bi.get(ref_id)
@@ -529,6 +521,34 @@ def expand_and_deref_d3(
                     nxt = id_to_bi.get(ref_id)
                     if nxt is not None and eff_sb_mask[nxt] > 0 and _can_follow_after(cur, nxt):
                         _enqueue(nxt, "down")
+
+        # Bounded 1-hop primary-anchor conflict closure (only primary strong-chain anchors
+        # `rel >= cross_session_rel_ratio * max_admitted_rel` expand up to top-2 direct peers —
+        # prevents 2-hop conflict stars and stops tail seeds from hijacking unrelated queries).
+        conflict_origins = set(strong_closure_bis)
+        for bi in sorted(conflict_origins):
+            if eff_sb_mask[bi] <= 0 or full_sb_vis[bi] <= 0:
+                continue
+            if has_dense_rel and float(rel_sb[bi]) < cross_session_rel_ratio * max_admitted_rel:
+                continue
+            blk_cf = store.blocks[bi]
+            direct_peers = [
+                (pid, id_to_bi[pid])
+                for pid in dict.fromkeys((*blk_cf.contradicts, *blk_cf.contradicted_by))
+                if pid in id_to_bi
+                and eff_sb_mask[id_to_bi[pid]] > 0
+                and full_sb_vis[id_to_bi[pid]] > 0
+            ]
+            direct_peers.sort(
+                key=lambda item: (-float(rel_sb[item[1]]), -float(z_scores[item[1]]), item[1])
+            )
+            for peer_id, pbi in direct_peers[:2]:
+                admitted_sbs.add(pbi)
+                strong_closure_bis.add(pbi)
+                pair = tuple(
+                    sorted((blk_cf.global_id, peer_id), key=lambda gid: id_to_bi.get(gid, 0))
+                )
+                conflict_pairs_set.add((pair[0], pair[1]))
 
         eff_stage_d_z = (
             2.3 if (stage_d_siblings is not None and stage_d_z is None) else stage_d_z
@@ -609,7 +629,10 @@ def expand_and_deref_d3(
             peers = [
                 pid
                 for pid in dict.fromkeys(blk.contradicts + blk.contradicted_by)
-                if pid in id_to_bi and id_to_bi[pid] in admitted_set_final
+                if pid in id_to_bi
+                and id_to_bi[pid] in admitted_set_final
+                and tuple(sorted((blk.global_id, pid), key=lambda gid: id_to_bi.get(gid, 0)))
+                in conflict_pairs_set
             ]
             if peers:
                 conflict_notes[bi] = peers
@@ -1234,6 +1257,16 @@ def collect_standing_blocks(
         ):
             continue
         if not (b.text or "").strip():
+            continue
+        bound_non_asst = [
+            store.span_by_id[s]
+            for s in b.spans
+            if s in store.span_by_id and store.span_by_id[s].role != "assistant"
+        ]
+        if bound_non_asst and all(
+            getattr(sp, "source_kind", "user_authored") == "pasted_external"
+            for sp in bound_non_asst
+        ):
             continue
         eligible_bis.append(bi)
 

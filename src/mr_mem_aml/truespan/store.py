@@ -350,7 +350,23 @@ class TrueSpanStore:
                 return r
             return None
 
+        span_idx_by_id = {sp.span_id: i for i, sp in enumerate(self.spans)}
+
+        def _mark_pasted_spans(pasted_ids: Sequence[str]) -> None:
+            for psid in pasted_ids:
+                sp_cur = self.span_by_id.get(psid)
+                if sp_cur is None or sp_cur.source_kind == "pasted_external":
+                    continue
+                updated_sp = dc_replace(sp_cur, source_kind="pasted_external")
+                self.span_by_id[psid] = updated_sp
+                sp_pos = span_idx_by_id.get(psid)
+                if sp_pos is not None:
+                    self.spans[sp_pos] = updated_sp
+
         for cb in compiled_blocks:
+            cb_pasted = list(getattr(cb, "pasted", ()) or ())
+            if cb_pasted:
+                _mark_pasted_spans(cb_pasted)
             cb_occ = getattr(cb, "occurred_at_hint", None)
             cb_contra = list(getattr(cb, "contradicts", ()) or ())
             cb_happened = normalize_happened(getattr(cb, "happened", "unknown"))
@@ -407,8 +423,9 @@ class TrueSpanStore:
                         and x != gid
                         and x not in g_updates
                         and x not in g_retracts
+                        and not self.block_by_id[x].contradicts
                     )
-                )
+                )[:2]
                 g_after_base = (
                     []
                     if (
@@ -513,8 +530,9 @@ class TrueSpanStore:
                     and x != gid
                     and x not in g_updates
                     and x not in g_retracts
+                    and not self.block_by_id[x].contradicts
                 )
-            )
+            )[:2]
             self_forget = any(r.strip().upper() == "SELF" for r in cb.forgets)
             g_forgets = [
                 x

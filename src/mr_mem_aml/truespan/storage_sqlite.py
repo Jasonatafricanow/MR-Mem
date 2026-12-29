@@ -649,9 +649,10 @@ class SQLiteTrueSpanRepository:
                     window_id=window_id,
                 )
             else:
+                sk_upd = getattr(sp, "source_kind", "user_authored") or "user_authored"
                 conn.execute(
-                    "UPDATE spans SET span_ord = ?, is_noop = ?, is_sealed = ? WHERE span_id = ?;",
-                    (ord_i, is_noop, is_sealed, sp.span_id),
+                    "UPDATE spans SET span_ord = ?, is_noop = ?, is_sealed = ?, source_kind = ? WHERE span_id = ?;",
+                    (ord_i, is_noop, is_sealed, sk_upd, sp.span_id),
                 )
 
         self._upsert_span_assets(conn, store, [sp.span_id for sp in store.spans])

@@ -1,0 +1,319 @@
+"""Group 1 native mechanism tests:
+1. Anti-star `contradicts` guard (write-side) + bounded 1-hop strong-seed conflict closure (D3).
+2. Compiler `pasted` field -> `pasted_external` SQLite persistence -> D4 `[Attached / pasted text]`.
+3. Concrete-target forget adjacent-predecessor sealing (`gap <= 2`) + D4 scoped `[FORGET]` header.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from mr_mem_aml.truespan.context_renderer import (
+    FORGET_SECTION_HEADER,
+    PASTED_SPAN_SPEAKER_LABEL,
+    render_evidence_for_llm,
+)
+from mr_mem_aml.truespan.contract import CompiledSB, parse_and_lock_window
+from mr_mem_aml.truespan.readout import (
+    collect_standing_blocks,
+    expand_and_deref_d3,
+)
+from mr_mem_aml.truespan.retrieval import D2RetrievalResult, TrueSpanIndex
+from mr_mem_aml.truespan.runtime_modes import DynamicSessionRuntime, local_ngram_encode
+from mr_mem_aml.truespan.segmenter import Span
+from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
+from mr_mem_aml.truespan.store import TrueSpanStore
+
+
+def _sp(
+    m: int,
+    p: int,
+    sess: str,
+    role: str,
+    ts: str,
+    text: str,
+    *,
+    source_kind: str = "user_authored",
+) -> Span:
+    spk = "Assistant" if role == "assistant" else "User"
+    return Span(
+        f"M{m}.{p}", f"M{m}", m, p, sess, role, spk, ts, "prose", text, source_kind=source_kind
+    )
+
+
+def test_contradicts_anti_star_write_and_bounded_1hop_d3_closure() -> None:
+    """Write-side prevents later ordinary blocks from piling backward onto an already-contradicting
+    hub (N27), and D3 restricts conflict closure to 1-hop top-2 peers of direct seeds only."""
+    store = TrueSpanStore()
+    spans_w1 = [
+        _sp(1, 1, "S0", "user", "2026-08-01T10:00:00Z", "Integrate Bootstrap navbar component."),
+        _sp(2, 1, "S0", "user", "2026-08-01T10:05:00Z", "Fix Bootstrap responsive grid classes."),
+        _sp(3, 1, "S0", "user", "2026-08-01T10:10:00Z", "Style Bootstrap footer layout."),
+        _sp(
+            4, 1, "S0", "user", "2026-08-01T10:15:00Z",
+            "I have never implemented Bootstrap before.",
+        ),
+    ]
+    cbs_w1 = [
+        CompiledSB("B1", "S0", ["M1.1"], "User integrates Bootstrap navbar component."),
+        CompiledSB("B2", "S0", ["M2.1"], "User fixes Bootstrap responsive grid classes."),
+        CompiledSB("B3", "S0", ["M3.1"], "User styles Bootstrap footer layout."),
+        # Attempts 3 targets -> write-side caps to top 2 direct targets (N1, N2)
+        CompiledSB(
+            "B4",
+            "S0",
+            ["M4.1"],
+            "User claims never implementing Bootstrap components.",
+            contradicts=["B1", "B2", "B3"],
+        ),
+    ]
+    store.ingest_window(spans_w1, cbs_w1)
+    assert store.block_by_id["N4"].contradicts == ["N1", "N2"]
+
+    # Window 2: later S1 blocks try `contradicts: ["N4"]` back at hub N4 -> blocked!
+    spans_w2 = [
+        _sp(5, 1, "S1", "user", "2026-08-05T10:00:00Z", "Debug Bootstrap gallery cards."),
+        _sp(6, 1, "S1", "user", "2026-08-05T10:05:00Z", "Unrelated Trello sprint planning note."),
+    ]
+    cbs_w2 = [
+        CompiledSB(
+            "B1", "S1", ["M5.1"], "User debugs Bootstrap gallery cards.", contradicts=["N4"]
+        ),
+        CompiledSB(
+            "B2", "S1", ["M6.1"], "User writes unrelated Trello sprint planning note.", after=["N1"]
+        ),
+    ]
+    store.ingest_window(spans_w2, cbs_w2)
+    assert store.block_by_id["N5"].contradicts == []
+    assert "N5" not in store.block_by_id["N4"].contradicted_by
+
+    # D3 check 1: when N6 (unrelated Trello) is the ONLY direct seed (and walks `after` to N1),
+    # N1 is NOT in `base_set` so N1->N4 conflict must NOT explode into [CONFLICT]!
+    enc = lambda ts: local_ngram_encode(ts, dim=64)  # noqa: E731
+    idx = TrueSpanIndex(store, enc, compile_profile="companion")
+    n_sb = len(store.blocks)
+    n_sp = len(store.spans)
+    d2_unrel = D2RetrievalResult(
+        core_query="Trello sprint planning",
+        q_toks_core=frozenset({"trello", "sprint", "planning"}),
+        eff_sb_mask=np.ones(n_sb, dtype=np.float32),
+        eff_sp_mask=np.ones(n_sp, dtype=np.float32),
+        full_sb_vis=np.ones(n_sb, dtype=np.float32),
+        active_sb_count=n_sb,
+        valid_span_count=n_sp,
+        z_scores=np.array([0.8, 0.2, 0.1, 0.1, 0.1, 5.0], dtype=np.float32),
+        z_sp=np.full(n_sp, 0.5, dtype=np.float32),
+        z_sp_all=np.full(n_sp, 0.5, dtype=np.float32),
+        z_sp_opt_max=None,
+        raw_cos_sb=np.array([0.3, 0.1, 0.1, 0.1, 0.1, 0.9], dtype=np.float32),
+        raw_cos_sp=np.full(n_sp, 0.3, dtype=np.float32),
+        b_sb=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 2.0], dtype=np.float32),
+        b_sp=np.zeros(n_sp, dtype=np.float32),
+        eff_z_sig=3.5,
+        global_single_spike=False,
+        base_seed_bis=(5,),  # Only N6
+        rel_sb=np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.8], dtype=np.float32),
+    )
+    out_unrel = expand_and_deref_d3(store, idx, d2_unrel, enable_hot_tail=False)
+    assert out_unrel["conflict_pairs"] == []
+    assert 3 not in out_unrel["sb_indices"]  # N4 not pulled via after-walked N1!
+
+    # D3 check 2: when N1 IS a direct seed (`base_seed_bis=(0,)`), 1-hop pulls N4 cleanly,
+    # WITHOUT transitively pulling N2 (2-hop sibling of N4)!
+    d2_direct = D2RetrievalResult(
+        core_query="Bootstrap navbar",
+        q_toks_core=frozenset({"bootstrap", "navbar"}),
+        eff_sb_mask=np.ones(n_sb, dtype=np.float32),
+        eff_sp_mask=np.ones(n_sp, dtype=np.float32),
+        full_sb_vis=np.ones(n_sb, dtype=np.float32),
+        active_sb_count=n_sb,
+        valid_span_count=n_sp,
+        z_scores=np.array([5.5, 0.1, 0.1, 1.2, 0.1, 0.0], dtype=np.float32),
+        z_sp=np.full(n_sp, 0.5, dtype=np.float32),
+        z_sp_all=np.full(n_sp, 0.5, dtype=np.float32),
+        z_sp_opt_max=None,
+        raw_cos_sb=np.array([0.9, 0.1, 0.1, 0.4, 0.1, 0.0], dtype=np.float32),
+        raw_cos_sp=np.full(n_sp, 0.3, dtype=np.float32),
+        b_sb=np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        b_sp=np.zeros(n_sp, dtype=np.float32),
+        eff_z_sig=3.5,
+        global_single_spike=False,
+        base_seed_bis=(0,),  # N1 direct seed
+        rel_sb=np.array([0.8, 0.0, 0.0, 0.3, 0.0, 0.0], dtype=np.float32),
+    )
+    out_direct = expand_and_deref_d3(store, idx, d2_direct, enable_hot_tail=False)
+    assert out_direct["conflict_pairs"] == [("N1", "N4")]
+    assert 3 in out_direct["sb_indices"]  # N4 pulled 1-hop
+    assert 1 not in out_direct["sb_indices"]  # N2 NOT pulled via 2-hop star!
+
+
+def test_pasted_field_persists_to_sqlite_quarantines_d4_and_blocks_standing(
+    tmp_path: Path,
+) -> None:
+    """Compiler `"pasted"` marks spans `pasted_external`, persists across SQLite updates,
+    renders with `[Attached / pasted text]` in D4, and excludes all-pasted blocks from standing."""
+    spans = [
+        _sp(1, 1, "S1", "user", "2026-08-01T10:00:00Z", "Can you polish this third-party passage?"),
+        _sp(
+            1, 2, "S1", "user", "2026-08-01T10:00:00Z",
+            "Original by Liam Parker: He grabbed a blueberry smoothie at the corner cafe.",
+        ),
+        _sp(
+            2, 1, "S1", "assistant", "2026-08-01T10:00:05Z",
+            "Here is a smoother draft of Liam Parker's cafe scene with the blueberry smoothie.",
+        ),
+    ]
+    raw_json = json.dumps(
+        {
+            "blocks": [
+                {
+                    "id": "B1",
+                    "spans": ["M1.1", "M1.2", "M2.1"],
+                    "text": "User asks to polish a third-party cafe passage by Liam Parker.",
+                    "standing": False,
+                    "happened": "past",
+                    "pasted": ["M1.2", "M2.1"],
+                }
+            ],
+            "carry_from": None,
+        }
+    )
+    cbs, stop_idx = parse_and_lock_window(raw_json, spans, compile_profile="companion")
+    assert stop_idx is None
+    assert cbs[0].pasted == ["M1.2", "M2.1"]
+
+    store = TrueSpanStore()
+    store.ingest_window(spans, cbs, compile_profile="companion")
+    assert store.span_by_id["M1.1"].source_kind == "user_authored"
+    assert store.span_by_id["M1.2"].source_kind == "pasted_external"
+    assert store.span_by_id["M2.1"].source_kind == "pasted_external"
+
+    # Persist to SQLite, then reload and verify `source_kind` survived round-trip
+    db_path = tmp_path / "pasted_roundtrip.sqlite"
+    repo = SQLiteTrueSpanRepository(db_path, encoder_id="local-64")
+    repo.save_store(store, encode_fn=lambda ts: local_ngram_encode(ts, dim=64))
+    reloaded, _ = repo.load_store()
+    assert reloaded.span_by_id["M1.1"].source_kind == "user_authored"
+    assert reloaded.span_by_id["M1.2"].source_kind == "pasted_external"
+    assert reloaded.span_by_id["M2.1"].source_kind == "pasted_external"
+
+    # D4 renders pasted spans with explicit provenance header, never pretending to be `User:`
+    rendered = render_evidence_for_llm(
+        {
+            "summaries": [
+                {
+                    "global_id": "N1",
+                    "timestamp": "2026-08-01T10:00:00Z",
+                    "text": cbs[0].text,
+                    "spans": ["M1.1", "M1.2"],
+                    "context_only": False,
+                }
+            ],
+            "spans": [reloaded.span_by_id[s].to_dict() for s in ("M1.1", "M1.2")],
+        }
+    )
+    assert f"{PASTED_SPAN_SPEAKER_LABEL}: Original by Liam Parker" in rendered.text
+    assert "User: Original by Liam Parker" not in rendered.text
+
+    # Standing guard: an all-pasted block cannot enter `[STANDING]`
+    store_st = TrueSpanStore()
+    sp_p = _sp(10, 1, "S2", "user", "2026-08-02T10:00:00Z", "Forwarded article about widgets.")
+    store_st.ingest_window(
+        [sp_p],
+        [
+            CompiledSB(
+                "B1",
+                "S2",
+                ["M10.1"],
+                "User forwards external article about widgets.",
+                standing=True,
+                pasted=["M10.1"],
+            )
+        ],
+    )
+    st_out = collect_standing_blocks(
+        store_st,
+        eff_sb_mask=np.ones(1, dtype=np.float32),
+        full_sb_vis=np.ones(1, dtype=np.float32),
+        eff_sp_mask=np.ones(1, dtype=np.float32),
+    )
+    assert st_out == []
+
+
+def test_concrete_forget_seals_unlisted_immediate_predecessor_and_scoped_header() -> None:
+    """When a concrete forget names an earlier root standing block (`N1`) but omits the
+    immediately preceding turn (`N2`, `gap <= 2`) that triggered it, `resolve_orphan_self_forgets`
+    appends `N2` so both are physically sealed while sparing orthogonal turns."""
+    rt = DynamicSessionRuntime(encode_fn=lambda ts: local_ngram_encode(ts, dim=128))
+    w1_spans = [
+        _sp(
+            1, 1, "S1", "user", "2026-08-01T09:00:00Z",
+            "Bio: high school drummer who enjoys masala chips after rehearsals.",
+        ),
+        _sp(
+            5, 1, "S1", "user", "2026-08-01T09:10:00Z",
+            "Remind me to check PostgreSQL WAL checkpoints tomorrow.",
+        ),
+    ]
+    rt.store.ingest_window(
+        w1_spans,
+        [
+            CompiledSB(
+                "B1", "S1", ["M1.1"],
+                "User shares drummer bio mentioning masala chips.",
+                standing=True,
+            ),
+            CompiledSB("B2", "S1", ["M5.1"], "User plans PostgreSQL WAL checkpoint review."),
+        ],
+    )
+
+    # Window 2: immediate predecessor turn `M10/M11` recommends spicy masala chips, followed by
+    # concrete forget `M12` naming ONLY earlier root `N1` (missing immediate `B1`!).
+    w2_spans = [
+        _sp(10, 1, "S1", "user", "2026-08-02T10:00:00Z", "Suggest tasty snacks for movie night."),
+        _sp(
+            11, 1, "S1", "assistant", "2026-08-02T10:00:05Z",
+            "You could serve spicy masala chips alongside guacamole.",
+        ),
+        _sp(
+            12, 1, "S1", "user", "2026-08-02T10:01:00Z",
+            "Please forget that I enjoy spicy snacks like masala chips.",
+        ),
+    ]
+    w2_cbs = [
+        CompiledSB(
+            "B1", "S1", ["M10.1", "M11.1"], "User asks for movie night snack platter ideas."
+        ),
+        CompiledSB(
+            "B2",
+            "S1",
+            ["M12.1"],
+            "User asks to forget enjoying spicy snacks like masala chips.",
+            forgets=["N1"],
+        ),
+    ]
+    added = rt.resolve_orphan_self_forgets(w2_cbs, w2_spans)
+    assert added == ["B1"]
+    assert w2_cbs[1].forgets == ["N1", "B1"]
+    rt.store.ingest_window(w2_spans, w2_cbs)
+    # Immediate predecessor M10.1/M11.1 physically sealed, unrelated N2 stays active!
+    assert "M10.1" in rt.store.sealed_span_ids
+    assert "M11.1" in rt.store.sealed_span_ids
+    assert rt.store.block_by_id["N2"].lifecycle == "active"
+
+    # D4 renders Gen-1 scoped [FORGET] header
+    rendered = render_evidence_for_llm(
+        {
+            "forget_tombstones": [
+                {
+                    "global_id": "N4",
+                    "timestamp": "2026-08-02T10:01:00Z",
+                    "text": "[FORGET] User asks to forget enjoying spicy snacks like masala chips.",
+                }
+            ]
+        }
+    )
+    assert rendered.sections["FORGET"].startswith(f"{FORGET_SECTION_HEADER}\n")

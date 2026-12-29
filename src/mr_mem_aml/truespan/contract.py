@@ -41,6 +41,7 @@ class CompiledSB:
     happened: str = "unknown"  # Memory-side terminator: "past" | "open" | "unknown"
     settles: list[str] = field(default_factory=list)
     retracts: list[str] = field(default_factory=list)
+    pasted: list[str] = field(default_factory=list)  # Span IDs of third-party/external pasted text
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -990,6 +991,12 @@ def parse_and_lock_window(
                 f"{local_bid} cannot simultaneously `updates`/`retracts` and `contradicts` (keep dual-alive) the same target {sorted(overlap_upd_con)}."
             )
 
+        raw_pasted = item.get("pasted")
+        pasted_sids: list[str] = []
+        if raw_pasted:
+            p_resolved, _ = expand_span_pointers(raw_pasted, active_span_map)
+            pasted_sids = [sid for sid in p_resolved if sid in active_span_map]
+
         win_sids_in_blk = [s for s in sids if s in {sp.span_id for sp in active_spans}]
         first_sp = active_span_map[(win_sids_in_blk or sids)[0]]
         compiled_sbs.append(
@@ -1009,6 +1016,7 @@ def parse_and_lock_window(
                 happened=happened_val,
                 settles=edges["settles"],
                 retracts=edges["retracts"],
+                pasted=pasted_sids,
             )
         )
         valid_local_so_far.add(local_bid)
@@ -1185,7 +1193,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
 1. **SB Is the Specific Matter Being Discussed (Append-Only Immutable, Cohesive Granularity)**:
    - Every block `B1`, `B2`, ... is an append-only immutable semantic unit (`op="new"`). Never overwrite or re-emit earlier `N<x>` IDs.
    - Keep back-and-forth turns around the SAME specific claim, question-and-answer, direct agreement/objection, or micro-event in ONE `B<j>`. Start a new `B<j>` whenever the conversation moves to a new independent argument, concrete case/experience, causal explanation, decision, or incidental personal/health/preference disclosure.
-   - Spans tagged `SRC=PASTED_EXTERNAL` are quoted/forwarded external text rather than the user's own views: summarize what the forwarded text is about in one concise line noting it is forwarded/quoted (never treat pasted walls of text as user commitments or trigger `updates`). For `SRC=LONGFORM_ESSAY`, compile section-level thesis progression blocks.
+   - **Pasted / Third-Party Material (`pasted`)**: text pasted in, forwarded, or handed to the assistant to polish/rewrite/translate that is **someone else's** draft, story, article, log, or rule (including `SRC=PASTED_EXTERNAL` spans or third-party originals repeated by the assistant such as `"Original by <other person>"`) is NOT the user's own preference or account: list those span IDs in `"pasted": ["M<k>.<p>"]` (`[]` otherwise), summarize in one concise line noting it is third-party/forwarded material (e.g. `"User asks to polish a third-party passage by <Name> about ..."`), and never mark it `standing: true` or emit `updates`. **Exception**: if a draft to polish is explicitly about the user's own life, experience, health, or plans, it IS the user's own account — leave `"pasted": []`. For `SRC=LONGFORM_ESSAY`, compile section-level thesis progression blocks.
 2. **Human-Primary, Assistant-Subordinate Span Binding (`>= 92%` Substantive User Coverage)**:
    - Readout dereferences `SB.spans` 1:1 with zero adjacent-turn expansion. Bind `>= 92%` of substantive `user_authored` spans (omitting only pure one-word greetings or empty filler).
    - Assistant speech is subordinate: do NOT lazily bind entire multi-paragraph assistant walls of chatter or tutorials via whole-message `"M<k>"` when `"M<k>"` has multiple sub-spans; bind the user's spans (`"M<u>"` or `"M<u>.<p>"`) plus ONLY the specific relevant assistant conclusion, answer, or decisive result paragraph (`"M<k>.<p>"` or `"M<k>.<a>-<b>"`).
@@ -1198,9 +1206,9 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project or course (unrelated remarks and distinct sub-topics MUST leave `"after": []`).
    - `updates` vs `retracts`: emit `"updates": ["N<x>"]` when real-world state, preference, plan, diagnosis, or rule evolved over time (e.g. moved or switched from A to B); emit `"retracts": ["N<x>"]` when an earlier claim or assumption is explicitly withdrawn or corrected as mistaken (e.g. "actually I misspoke earlier, it was not X" — keeps history active rather than sealing it like `forgets`).
    - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"`). Use `"past"` as the DEFAULT for almost all blocks — including already-uttered requests, questions, decisions, completed actions, reported experiences, facts, preferences, and narrative present-tense summaries of what occurred in this turn (`"User asks..."`, `"User implements..."`, `"User prefers..."` are ALL `"past"`). Reserve `"open"` STRICTLY for uncompleted future plans, pending intentions, or unexecuted commitments explicitly awaiting a future outcome (e.g. `"User plans to visit Kyoto next month"`, `"User intends to migrate database after Q3"`). Emit `"settles": ["N<x>"]` when a block records that an earlier `[open]` plan or intent was completed, cancelled, or resolved.
-   - `contradicts`: emit `"contradicts": ["N<x>"]` or `["B<y>"]` whenever a new statement directly conflicts with an earlier un-retracted active `N<x>` from `RETRIEVED_HISTORY_CANDIDATES` / `ACTIVE_STEPS` (or earlier `B<y>`) while both conflicting claims remain unresolved and dual-alive.
-   - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted by the user — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
-   - `standing`: set `"standing": true` for durable cross-session personal or operational constraints — including durable personal preferences, tastes, dislikes, hobbies, personal boundaries, chronic health/medical conditions or history, therapy/family/cultural background traits, dietary/lifestyle taboos, and persistent schedule/communication/formatting rules — even when disclosed incidentally inside an episodic request; set `"standing": false` for one-off episodic events or transient tasks.
+   - `contradicts`: emit `"contradicts": ["N<x>"]` or `["B<y>"]` ONLY when this turn itself directly conflicts with an earlier un-retracted active fact (link to the `1-2` most direct contradicting block(s)). NEVER emit `contradicts` from ordinary later work/continuation turns back onto an earlier denial block.
+   - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted by the user — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks AND the immediately preceding turn block if that turn prompted the forget request); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
+   - `standing`: set `"standing": true` STRICTLY for explicit durable cross-session instructions, core persona/identity declarations, chronic medical conditions/allergies/dietary taboos, or persistent communication/formatting rules meant to hold across future sessions (`"always..."`, `"whenever..., do..."`, `"never..."`, `"I prefer..."`); set `"standing": false` for episodic tasks, proofreading/translation drafts, casual Q&A, repeated anecdotes, or transient plans.
    - `facets`: `0-2` short category labels only for countable recurring episode classes (reusing `EXISTING_CANONICAL_FACETS` when matching; `[]` otherwise).
 5. **Streaming Frontier Cursor (`carry_from`)**:
    - {carry_rule}
@@ -1221,6 +1229,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }},
     {{
@@ -1236,6 +1245,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }}
   ],
@@ -1287,7 +1297,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
 1. **Append-Only Immutable Blocks Along Two Work Axes (Cohesive Per-Matter Granularity)**:
    - Every block `B1`, `B2`, ... is append-only immutable (`op="new"`). Never mutate earlier `N<x>` blocks in-place.
    - **Axis A (Work Progression)**: compile each distinct concrete investigation matter, root-cause diagnosis, falsified hypothesis, architectural/config fix, or manuscript section into its own cohesive `B<j>` (never merge a multi-phase session into one giant mega-block).
-   - **Axis B (Human Decisions & Provenance)**: split distinct human decisions, standing engineering/editorial redlines, and incidental personal/workflow disclosures into standalone `B<j>` blocks. For `SRC=PASTED_EXTERNAL`, summarize what the forwarded text is about in one concise line noting it is quoted/forwarded rather than treating pasted walls of text as user speech or `updates`.
+   - **Axis B (Human Decisions & Provenance)**: split distinct human decisions, standing engineering/editorial redlines, and incidental personal/workflow disclosures into standalone `B<j>` blocks. For pasted/forwarded third-party material (`SRC=PASTED_EXTERNAL`, someone else's document/draft/log/article, or an external original repeated by the assistant), list those span IDs in `"pasted": ["M<k>.<p>"]` (`[]` otherwise) and summarize in one concise line noting it is quoted/forwarded rather than treating pasted text as user speech, `standing`, or `updates`.
 2. **Human-Primary + Autonomous-Step Evidence Binding (`>= 92%` Substantive Turn Coverage)**:
    - Readout dereferences `SB.spans` 1:1 with zero adjacent-turn expansion. Bind `>= 92%` of substantive `user_authored` spans and substantive turns (omitting only bare one-word greetings or empty filler).
    - Conversational replies: do NOT lazily bind huge multi-paragraph assistant messages in full via `"M<k>"` when `"M<k>"` contains tutorials, chatter, or bulky intermediate dumps; bind the user's spans (`"M<u>"` or `"M<u>.<p>"`) plus ONLY the specific decisive assistant diagnosis, conclusion, or result sub-span(s) (`"M<k>.<p>"` or `"M<k>.<a>-<b>"`).
@@ -1300,8 +1310,8 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["N<x>"]` or `["B<y>"]` ONLY when advancing or revisiting the EXACT SAME concrete task/matter (e.g. executing a prior decision or falsifying a specific prior hypothesis). NEVER link `after` merely because turns are adjacent, overlap in time, or belong to the same broad project (project-level grouping belongs to Tree; independent tasks and side-remarks MUST keep `"after": []`).
    - `updates` vs `retracts`: emit `"updates": ["N<x>"]` when real-world state, parameter, schema, draft thesis, or decision evolved over time (e.g. moved or switched from A to B); emit `"retracts": ["N<x>"]` when an earlier claim or assumption is explicitly withdrawn or corrected as mistaken (e.g. "actually I misspoke earlier, it was not X" — keeps history active rather than sealing it like `forgets`).
    - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"`). Use `"past"` as the DEFAULT for almost all blocks — including already-uttered requests, questions, decisions, completed actions, reported experiences, facts, preferences, and narrative present-tense summaries of what occurred in this turn (`"User asks..."`, `"User implements..."`, `"User prefers..."` are ALL `"past"`). Reserve `"open"` STRICTLY for uncompleted future plans, pending intentions, or unexecuted commitments explicitly awaiting a future outcome (e.g. `"User plans to visit Kyoto next month"`, `"User intends to migrate database after Q3"`). Emit `"settles": ["N<x>"]` when a block records that an earlier `[open]` plan or intent was completed, cancelled, or resolved.
-   - `contradicts`: emit `"contradicts": ["N<x>"]` or `["B<y>"]` whenever a new statement or evidence directly conflicts with an earlier un-retracted active `N<x>` from `RETRIEVED_HISTORY_CANDIDATES` / `ACTIVE_STEPS` (or earlier `B<y>`) while both conflicting claims remain unresolved and dual-alive.
-   - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted from memory — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
+   - `contradicts`: emit `"contradicts": ["N<x>"]` or `["B<y>"]` ONLY when this turn itself directly conflicts with an earlier un-retracted active fact or evidence (link to the `1-2` most direct contradicting block(s)). NEVER emit `contradicts` from ordinary later work/continuation turns back onto an earlier denial block.
+   - `forgets`: earlier `N<x>` or `B<y>` explicitly ordered forgotten or deleted from memory — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks AND the immediately preceding turn block if that turn prompted the forget request); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
    - `standing`: set `"standing": true` only for durable cross-session architectural invariants, engineering/review/release redlines, editorial mandates, or persistent personal/workflow rules; set `"standing": false` for single build steps or episodic debugging runs.
    - `facets`: `0-2` short category tags for countable recurring episode classes (reusing `EXISTING_CANONICAL_FACETS` when matching; `[]` otherwise).
 5. **Streaming Frontier Cursor (`carry_from`)**:
@@ -1323,6 +1333,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }},
     {{
@@ -1338,6 +1349,7 @@ Output ONLY a valid JSON object matching the Forward Immutable SB schema below (
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }}
   ],
@@ -1361,12 +1373,12 @@ def _build_atomic_truespan_prompt(
         'review/release/safety redlines, editorial/formatting mandates, or persistent personal/workflow rules; '
         'set `"standing": false` for episodic investigations, single task steps, or transient status.'
         if profile == "work"
-        else 'Set `"standing": true` for durable cross-session personal profile constraints — '
-        'including chronic health/medical conditions or history, allergies/intolerances, therapy/psychological '
-        'or family/cultural background traits, dietary/lifestyle taboos, durable personal preferences, tastes, '
-        'dislikes, hobbies, interpersonal boundaries, and persistent schedule/communication/work-formatting rules '
-        '(even when revealed incidentally inside an episodic request); '
-        'set `"standing": false` for one-off episodic events, transient plans, or superseded states.'
+        else 'Set `"standing": true` STRICTLY for explicit durable cross-session instructions, '
+        'core persona/identity declarations, chronic medical conditions/allergies/dietary taboos, '
+        'or persistent communication/formatting rules meant to hold across future sessions '
+        '("always...", "whenever..., do...", "never...", "I prefer..."); '
+        'set `"standing": false` for episodic tasks, proofreading/translation drafts, casual Q&A, '
+        'repeated anecdotes, transient plans, or superseded states.'
     )
     incidental_rule = (
         ""
@@ -1391,7 +1403,7 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
 
 1. **Cohesive Per-Matter Granularity (Split Independent Arguments, Cases, Decisions & Side-Facts)**:
    - Keep turns around the SAME specific claim, question-and-answer, direct agreement/objection, or micro-event in ONE `B<j>`. Whenever the conversation advances to a new independent argument, new concrete case/experience, new causal explanation, or new action decision — or whenever the user incidentally discloses an ongoing personal state, health/medical or therapy background, or durable workflow/formatting preference inside a task or draft — start a new standalone `B<j>` (never collapse an entire multi-phase session into one mega-block).
-   - For `SRC=PASTED_EXTERNAL`, summarize what the forwarded/pasted text is about in one concise line noting it is quoted/forwarded rather than treating pasted walls of text as user commitments or `updates`. For `SRC=LONGFORM_ESSAY` manuscripts, compile section-level thesis progression blocks.
+   - **Pasted / Third-Party Material (`pasted`)**: for `SRC=PASTED_EXTERNAL` or any pasted/forwarded third-party draft, story, article, or log handed to the assistant to polish/rewrite (including `"Original by <other person>"` repeated by the assistant) that is NOT about the user themselves, list those span IDs in `"pasted": ["M<k>.<p>"]` (`[]` otherwise), summarize in one concise line noting it is third-party/forwarded material, and never mark it `standing: true` or emit `updates` (drafts explicitly about the user's own life/experience/health leave `"pasted": []`). For `SRC=LONGFORM_ESSAY` manuscripts, compile section-level thesis progression blocks.
 
 2. **Human-Primary + Autonomous-Step Turn Coverage (`>= 92%` of Substantive `user` AND `assistant` Turns Bound)**:
    - Bind `>= 92%` of ALL substantive messages (`M<k>`, both `user` and `assistant`) across `WINDOW_SPANS` (omitting only pure one-word greetings or empty protocol headers).
@@ -1407,8 +1419,8 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
    - **Rule 9 (`after` Anti-Greedy-Snake)**: emit `"after": ["B<y>"]` or `["N<x>"]` ONLY when advancing or revisiting the EXACT SAME concrete matter. NEVER link `after` merely because turns are adjacent in dialogue, overlap in time, or belong to the same broad project or course (project-level grouping belongs to Tree; independent matters and standalone remarks MUST keep `"after": []`).
    - `updates` vs `retracts`: emit `"updates": ["N<x>"]` (or `["B<y>"]`) when real-world state, parameter, todo, diagnosis, or rule evolved over time (e.g. moved or switched from A to B); emit `"retracts": ["N<x>"]` (or `["B<y>"]`) when an earlier claim or assumption is explicitly withdrawn or corrected as mistaken (e.g. "actually I misspoke earlier, it was not X" — keeps history active rather than sealing it like `forgets`).
    - `happened` / `settles`: memory-side terminator fields (`"happened": "past" | "open" | "unknown"`). Use `"past"` as the DEFAULT for almost all blocks — including already-uttered requests, questions, decisions, completed actions, reported experiences, facts, preferences, and narrative present-tense summaries of what occurred in this turn (`"User asks..."`, `"User implements..."`, `"User prefers..."` are ALL `"past"`). Reserve `"open"` STRICTLY for uncompleted future plans, pending intentions, or unexecuted commitments explicitly awaiting a future outcome (e.g. `"User plans to visit Kyoto next month"`, `"User intends to migrate database after Q3"`). Emit `"settles": ["B<y>"]` or `["N<x>"]` when a block records that an earlier `[open]` plan or intent was completed, cancelled, or resolved.
-   - `contradicts`: emit `"contradicts": ["B<y>"]` or `["N<x>"]` whenever a new statement or evidence directly conflicts with an earlier un-retracted active `N<x>` from `RETRIEVED_HISTORY_CANDIDATES` / `ACTIVE_STEPS` (or earlier `B<y>`) while both conflicting claims remain unresolved and dual-alive.
-   - `forgets`: earlier `B<y>` or `N<x>` explicitly ordered forgotten, deleted, or retracted from memory — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
+   - `contradicts`: emit `"contradicts": ["B<y>"]` or `["N<x>"]` ONLY when this turn itself directly conflicts with an earlier un-retracted active fact or evidence (link to the `1-2` most direct contradicting block(s)). NEVER emit `contradicts` from ordinary later work/continuation turns back onto an earlier denial block.
+   - `forgets`: earlier `B<y>` or `N<x>` explicitly ordered forgotten, deleted, or retracted from memory — list concrete same-window `B<y>` or prior `N<x>` IDs directly (including `standing: true` blocks AND the immediately preceding turn block if that turn prompted the forget request); use `["SELF"]` strictly when no block holds the forgotten item; bind ONLY the forget sub-span and assistant forget-confirmation sub-span onto the `forgets` block without sweeping co-located unrelated sibling facts.
    - `standing`: {standing_rule}
    - `facets`: `0-2` concrete recurring subsystem/event category names only for countable recurring episodes (reusing `EXISTING_CANONICAL_FACETS` below when matching; `[]` otherwise).
    - Set `"carry_from": null` to compile the entire batch window.
@@ -1429,6 +1441,7 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }},
     {{
@@ -1444,6 +1457,7 @@ At query time, readout outputs ONLY the exact `M<k>.<p>` spans bound to each ret
       "retracts": [],
       "forgets": [],
       "contradicts": [],
+      "pasted": [],
       "occurred_at_hint": null
     }},
     {{

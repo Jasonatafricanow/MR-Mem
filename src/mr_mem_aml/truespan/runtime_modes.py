@@ -946,8 +946,8 @@ class DynamicSessionRuntime:
         window_spans: Sequence[Span],
     ) -> list[str]:
         """Resolve orphan `forgets: ["SELF"]` directives back to the single concrete active
-        same-session target block (allowing `standing=True` immediate predecessors since
-        `TrueSpanStore` already protects multi-attribute personas via partial redaction)."""
+        same-session target block AND seal unlisted immediately preceding non-standing turns
+        that prompted concrete-target forgets (`1 <= gap <= 2`)."""
         resolved_targets: list[str] = []
         sp_by_id = {sp.span_id: sp for sp in window_spans}
         active_by_sess: dict[str, list[int]] = defaultdict(list)
@@ -959,8 +959,7 @@ class DynamicSessionRuntime:
         for idx_cb, cb in enumerate(compiled_sbs):
             if cb.op != "new" or not cb.forgets:
                 continue
-            if not all(r.strip().upper() in ("SELF", cb.id.upper()) for r in cb.forgets):
-                continue
+            is_self_only = all(r.strip().upper() in ("SELF", cb.id.upper()) for r in cb.forgets)
             cb_spans = [sp_by_id[sid] for sid in cb.spans if sid in sp_by_id]
             user_txt = " ".join(sp.full_text for sp in cb_spans if sp.role == "user").strip()
             full_cb_txt = " ".join(sp.full_text for sp in cb_spans).strip()
@@ -978,6 +977,86 @@ class DynamicSessionRuntime:
                     return False
                 pre_ms = [sp.msg_idx for sp in spans_c if sp.msg_idx < cur_f_min]
                 return bool(pre_ms) and (1 <= cur_f_min - max(pre_ms) <= 2)
+
+            if not is_self_only:
+                # Concrete-target forget: check whether the immediately preceding same-session
+                # non-standing turn (1 <= gap <= 2) prompted this forget and was left unlisted
+                # (e.g. compiler named earlier root standing bio `N35`, omitting preceding `N37`).
+                # Never touch co-located sibling blocks sharing a message/span with an already-listed
+                # target (or when an already-listed target itself occupies the immediate turn).
+                listed_upper = {r.strip().upper() for r in cb.forgets}
+                prev_cb_map = {p.id.upper(): p for p in compiled_sbs[:idx_cb]}
+                listed_target_spans: list[Span] = []
+                for ref_id in listed_upper:
+                    if ref_id in prev_cb_map:
+                        listed_target_spans.extend(
+                            sp_by_id[s] for s in prev_cb_map[ref_id].spans if s in sp_by_id
+                        )
+                    elif ref_id in self.store.block_by_id:
+                        listed_target_spans.extend(
+                            self.store.span_by_id[s]
+                            for s in self.store.block_by_id[ref_id].spans
+                            if s in self.store.span_by_id
+                        )
+                if _is_imm_pred(listed_target_spans):
+                    continue
+                listed_msg_keys = {(sp.session_id, sp.msg_idx) for sp in listed_target_spans}
+                imm_cands: list[tuple[str, str]] = []
+                for prev_cb in reversed(compiled_sbs[:idx_cb]):
+                    if (
+                        prev_cb.session_id != cb.session_id
+                        or prev_cb.forgets
+                        or prev_cb.op != "new"
+                        or prev_cb.standing
+                        or prev_cb.id.upper() in listed_upper
+                    ):
+                        continue
+                    p_spans = [sp_by_id[sid] for sid in prev_cb.spans if sid in sp_by_id]
+                    if any((sp.session_id, sp.msg_idx) in listed_msg_keys for sp in p_spans):
+                        continue
+                    if _is_imm_pred(p_spans):
+                        p_txt = " ".join(sp.full_text for sp in p_spans)
+                        imm_cands.append((prev_cb.id, f"{prev_cb.text} {p_txt}".strip()))
+                for bi in reversed(active_by_sess.get(cb.session_id, [])[-4:]):
+                    b = self.store.blocks[bi]
+                    if b.standing or b.forgets or b.global_id.upper() in listed_upper:
+                        continue
+                    b_spans = [
+                        self.store.span_by_id[sid]
+                        for sid in b.spans
+                        if sid in self.store.span_by_id
+                    ]
+                    if any((sp.session_id, sp.msg_idx) in listed_msg_keys for sp in b_spans):
+                        continue
+                    if _is_imm_pred(b_spans):
+                        span_txt = " ".join(sp.full_text for sp in b_spans)
+                        imm_cands.append((b.global_id, f"{b.text} {span_txt}".strip()))
+                if not imm_cands:
+                    continue
+                # Include text of already-listed concrete target(s) in matching context
+                target_parts = [probe_txt]
+                for ref_id in listed_upper:
+                    if ref_id in prev_cb_map:
+                        target_parts.append(prev_cb_map[ref_id].text)
+                    elif ref_id in self.store.block_by_id:
+                        target_parts.append(self.store.block_by_id[ref_id].text)
+                aug_probe = " ".join(p for p in target_parts if p).strip()
+                probe_keys_c = self._self_forget_content_keys(aug_probe)
+                vecs_c = self.encode_fn([probe_txt, aug_probe] + [c[1] for c in imm_cands])
+                qv1, qv2 = vecs_c[0], vecs_c[1]
+                best_imm: tuple[float, str] | None = None
+                for ci, (cid, ctext) in enumerate(imm_cands):
+                    cv = vecs_c[ci + 2] if len(vecs_c) > ci + 2 else None
+                    cos_c = max(float(cv @ qv1), float(cv @ qv2)) if cv is not None else 0.0
+                    ov_c = len(probe_keys_c & self._self_forget_content_keys(ctext))
+                    if ov_c >= 1 or cos_c >= 0.35:
+                        sc_c = cos_c + 0.18 * ov_c
+                        if best_imm is None or sc_c > best_imm[0]:
+                            best_imm = (sc_c, cid)
+                if best_imm is not None:
+                    cb.forgets = list(cb.forgets) + [best_imm[1]]
+                    resolved_targets.append(best_imm[1])
+                continue
 
             cand_entries: list[tuple[str, str, int, bool]] = []
             for offset, prev_cb in enumerate(reversed(compiled_sbs[:idx_cb])):
