@@ -1,6 +1,8 @@
 # WorkBench 接入 MR-Mem 的设计推导、整体框架及实施逻辑
 
-> **状态：集成设计草案，非生产已接线。** MR-Mem 的 [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md) 是已冻结的真实架构权威；本文不得修改其定义。
+> **双拓扑生产状态说明（2026-12-29，对齐 [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)）**：
+> - 本文正文论述的是 **拓扑 A（进程内 `SourceRef` 零复制库模式，`HostMemoryEngine` / `WorkbenchEventSourceReader`）** 的架构推导与离线验收契约，正文保持原貌不动；
+> - 跨进程生产部署中，`Agent-WorkBench` 现网采用 **拓扑 B（全托管 TrueSpan SQLite WAL HTTP 侧车）**：通过 `/v1/memory/{add,search,session_search,sleep,export_timeline,purge}` 对接，在线由干活 Agent 当轮顺带输出 Mode A `<mr_mem_proposal>`（零额外编译 LLM 调用）并按授权作用域拉回 `1:1` 原始 `spans` 原话与 `task_memory_links` 关联。两种拓扑严格共享同一条底线：**单向同步，MR-Mem 绝不反向篡改 WorkBench 业务 SQL、任务状态、审批或授权策略。**
 > 
 > 场景：不同 Agent 在 WorkBench 中协作处理同一个用户的项目与任务，同时需要召回过往讨论、决策理由、偏好和长期关系语境。
 

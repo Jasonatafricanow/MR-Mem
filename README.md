@@ -15,7 +15,7 @@
 
 Most agent memory tools rewrite your conversations into lossy summaries. Over time, numbers drift, assistant plans get misremembered as decisions you made, conflicts disappear silently, and forgotten facts leak out of adjacent chunks.
 
-**MR-Mem keeps your original words authoritative in local SQLite WAL.** Compiled semantic blocks act only as a lightweight, traceable index with bidirectional pointers back to exact original quotes.
+**MR-Mem keeps your original words authoritative in local SQLite WAL** (Topology B managed service/MCP) or inside your host's native ledger via `SourceRef` (Topology A library; see [ADR-0003](docs/ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)). Compiled append-only semantic blocks act only as a lightweight, traceable index with bidirectional pointers back to exact original quotes.
 
 ---
 
@@ -36,70 +36,76 @@ Wire into **Claude Desktop**, **Cursor**, **Claude Code**, or **Gemini CLI**:
     "mr-mem": {
       "command": "uvx",
       "args": ["--from", "mr-mem", "mr-mem-mcp"],
-      "env": { "MR_MEM_DATA_DIR": "~/.mr-mem" }
+      "env": {
+        "MR_MEM_ENGINE_MODE": "truespan_v41",
+        "MR_MEM_DATA_DIR": "~/.mr-mem"
+      }
     }
   }
 }
 ```
 
-Runs 100% locally in embedded SQLite WAL mode with zero API keys needed for raw persistence and `memory_session_search`. Configure a compiler model only if you also want background semantic compilation.
+Runs 100% locally in embedded SQLite WAL mode with zero API keys needed for raw persistence and `memory_session_search`. Configure a compiler backend only if you also want semantic compilation.
 
 ---
 
 ## What Makes MR-Mem Different
 
-| Problem in Typical Agent Memory | How **MR-Mem (`v0.4.6`)** Handles It |
+| Problem in Typical Agent Memory | How **MR-Mem (`v0.4.6+` TrueSpan)** Handles It |
 | --- | --- |
-| **Lossy summaries overwrite facts** | **Raw text stays the authority.** Numbers, code, and dates are never paraphrased into summaries; compiled blocks pull back exact original spans via bidirectional pointers. |
-| **Silent overwrites & hidden conflicts** | **Explicit temporal & conflict governance.** Newer statements win without deleting history (**D1**); genuine self-contradictions surface **both original quotes** with a disagreement note (**D2**). |
-| **Assistant plans pollute user memory** | **Strict speaker isolation.** Assistant verbosity is down-weighted before retrieval truncation and never promoted as user fact. |
-| **Forgetting leaks in adjacent chunks** | **Physical sealing & co-located redaction.** Forgotten spans are sealed (`is_sealed=1`) with inline `[REDACTED]` redaction (`18/18` zero-leak probes) and cascading byte-zeroing `/v1/memory/purge`. |
-| **Black-box cloud lock-in & high LLM bills** | **100% local SQLite WAL (`per_user` isolated), zero search-time compiler calls.** Compiled once at natural breakpoints — full AML 2026 benchmark (~300M tokens) cost **¥135** total. |
+| **Lossy summaries overwrite facts** | **Raw text stays the authority.** Measurements, code, and exact dates stay in immutable raw spans (`time_given` prevents fabricated timestamps); append-only SBs keep proper-noun anchors and pull back `1:1` original spans via bidirectional pointers. |
+| **Silent overwrites & hidden conflicts** | **Explicit lifecycle governance (`updates` / `retracts` / `settles` / `contradicts`).** Newer state wins without deleting history (**D1**); unresolved self-contradictions render side by side in D4 `[CONFLICT]` with both dated original quotes (**D2**); memory-side terminator state (`happened`) never leaks editorial stamps into readout (`LCE_FROZEN §4.1`). |
+| **Assistant verbosity pollutes user memory** | **Human-primary, assistant-subordinate indexing.** Bound and unbound assistant spans never enter the primary user retrieval pool; up to `2` top-relevant subordinate assistant spans nest cleanly under each selected SB. |
+| **Forgetting leaks or wipes out unrelated persona** | **Physical sealing + surgical protection + on-demand tombstones.** Forgotten spans are physically sealed (`is_sealed=1`) with co-located `[REDACTED]` readout redaction (`18/18` zero-leak probes), multi-attribute `standing` surgical protection, `pre_seal_hits` on-demand `[FORGET]` tombstones, and six-layer byte-zeroing `/v1/memory/purge`. |
+| **Cloud lock-in, regex hacks & heavy online sidecars** | **100% local SQLite WAL (`per_user` isolated, 11 passive core tables), zero passive sidecar load (`overview_mode="off"`).** Mode A `<mr_mem_proposal>` (0 extra LLM calls) or Mode B natural-breakpoint compilation (1 call/window), zero intent/format regexes, offline/sleep `Stretch` (`Surface-2`), and 23–29 ms hot search latency. |
 
 ### One Concrete Example (End to End)
 
 ```text
 raw      r12 [2026-03-02 10:05 User] Test coverage is at 65% now.
          r87 [2026-03-20 16:40 User] Up to 78% after the refactor.
-compile  SB = CompiledBlock(content="User tracks the project's test coverage",
-                            source_record_ids=("r12", "r87"))    # numbers stay in raw text
-ask      "What is my test coverage now?" → hits r12, r87 → returns both quotes with timestamps
-D1       answer "78%": newer statement wins; r12 remains stored and auditable
+compile  SB1 = StoredSB(text="User reports baseline test coverage", spans=("r12",), happened="past")
+         SB2 = StoredSB(text="User reports updated test coverage after refactor", spans=("r87",), updates=("SB1",))
+ask      "What is my test coverage now?" → hits SB2 + directed closure → [HISTORY] renders both dated quotes
+D1       answer "78%": newer statement wins; r12 remains stored and auditable (zero fabricated timestamps)
 
 ask      "Have I ever set up CI?" → r40 "I set up CI last week" · r95 "I've never set up CI"
-D2       readout opens with "[Note from the memory search: … the person's own messages disagree]"
-         + both quotes; memory surfaces the conflict instead of guessing a winner
+D2       D4 renders both dated quotes side by side inside [CONFLICT] (zero editorial winner-picking)
 ```
+
+Canonical D4 readout order: `[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]`.
 
 ---
 
 ## Measured Results (Summary)
 
-Full tables, methodology, ablations, billing math, and honest open boundaries are archived in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. For trade-offs vs. Mem0, Zep, and plain local RAG, see **[docs/COMPARISON.md](docs/COMPARISON.md)**.
+Full tables, methodology, ablations, billing math, and honest open boundaries live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** and **[docs/MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md](docs/MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md)**. For trade-offs vs. Mem0, Zep, and local RAG, see **[docs/COMPARISON.md](docs/COMPARISON.md)**.
 
 | Benchmark / Audit | Key Measured Result |
 | --- | --- |
 | **Official AML 2026 Round 2 (Full Track)** | **59.78** overall (rank **#26**, 2.5 pts from top 5); memory governance **D1 `77.6` & D2 `76.4` both tied #4**; **¥135** total spend across ~300M tokens ([`feat/aml-20261013`](https://github.com/Jasonatafricanow/MR-Mem/tree/feat/aml-20261013)) |
-| **Verbatim Source Recovery (Post-AML)** | BEAM 100K gold raw delivery `51.8% →` **`89.4%`**; PersonaMem-v2 32K `65.9% →` **`98.2%`** |
+| **122Q Same-Ruler Baseline (`14e98d9`, 5-store fresh recompile, 2P avg)** | **`55.97`** (`Pass 1 57.70 / Pass 2 54.23`; BEAM **`56.29`**, PM2 **`55.64`**, **`+8.72`** over pre-repair `bdd9ad2` `47.25`) at `19.0k / 9.7k` chars (`23–29 ms` hot search, `0` passive sidecars, `0` fabricated timestamps, `517/517 happened`) |
 | **Double-Blind QA (`SLQ-60`, `n=60`)** | **`82.76%`** vs `P1+ 69.64%` (`+13.12 ± 4.19 pp`), `0/60` stale-claim errors |
 | **Zero-Leak Forgetting & Concurrency (`v0.4.4–v0.4.6`)** | **`18/18` (`100%`)** co-located `[REDACTED]` zero-leak probes; **`17.8×`** concurrent search P50 speedup under `sleep()` load; **`93.36%`** context compression on `Real-30` |
 | **Optional Abstention Gate (`gemini-decision-1`, default `off`)** | **`Abstain F1 = 0.957`** on `Companion-18`; **`-32.3%`** downstream readout tokens on `SLQ-60` at **`$0.00038`/query** |
 
-> **Honest boundaries**: Default local embeddings (`BAAI/bge-small-zh-v1.5`) are tuned for Chinese and mixed ZH/EN corpora — pure-English stores should re-embed with `BAAI/bge-m3`. Path B proactive inspiration remains in silent observation. See [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-path-a--path-b-maturity--unverified-open-boundaries).
+> **Honest boundaries**: Default local embeddings (`BAAI/bge-small-zh-v1.5`) target Chinese and mixed ZH/EN corpora — pure-English stores should re-embed with `BAAI/bge-m3` or `BAAI/bge-small-en-v1.5`. Two micro-items remain open on `14e98d9` (`[REDACTED]`-only standing stub cleanup and 1/14 cross-block forget leak in PM2). Path B offline/sleep inspiration remains in silent observation. See [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-path-a--path-b-maturity--unverified-open-boundaries).
 
 ---
 
 ## MCP Tools, SDKs & Sidecar Server
 
-`mr-mem-mcp` exposes a compact stdio MCP surface (works embedded with local SQLite or proxied to a remote `mr-mem-aml` HTTP sidecar):
+`mr-mem-mcp` exposes a compact stdio MCP surface (works embedded with local SQLite WAL or proxied to a remote `mr-mem-aml` HTTP sidecar):
 
-| Tool | Role |
+| Tool (`truespan_v41` default) | Role |
 | --- | --- |
-| `memory_add` | Persist conversation turns or notes (supports `< 50ms` zero-LLM `defer_compile` fast WAL write) |
-| `memory_search` | Retrieve compiled blocks + exact verbatim source spans, with bitemporal `as_of` & time-window replay |
-| `memory_session_search` | Zero-LLM verbatim / keyword / regex / time-window search over unsealed raw session history with surrounding turns |
-| `memory_sleep` | Run zero-LLM consolidation, SQLite WAL persistence, and 5 SQL integrity invariants |
+| `memory_add` | Persist conversation turns or notes (supports Mode A `<mr_mem_proposal>` and `< 50 ms` zero-LLM `defer_compile` WAL write) |
+| `memory_search` | Stateless D2/D3/D4 readout with exact verbatim source spans, bitemporal `as_of` / `occurred_before`, and episodic `time_from`/`time_to` |
+| `memory_session_search` | Zero-LLM verbatim / hybrid / regex search over unsealed raw session history (fail-closed on `is_sealed=1` & `abstract_only`) |
+| `memory_sleep` | Run offline consolidation (`Stretch` `Surface-2`, `ProjectTree`, `Inspiration`) and 5 SQL integrity invariants |
 | `memory_status` | Inspect active mode, tenant scope, and SQLite health |
+
+*(Opt-in destructive `memory_purge` requires `--enable-purge`; legacy mode exposes `memory_discover` and opt-in `memory_consolidate_sleep`.)*
 
 ### Python & JavaScript SDKs + Docker Sidecar
 
@@ -109,12 +115,15 @@ Zero-dependency official clients ship in `src/mr_mem/client.py` (Python) and `sd
 from mr_mem.client import MrMemClient
 
 client = MrMemClient("http://127.0.0.1:8882", user_id="default", token="<token>")
-client.add_turn("We moved the release window to Friday.", "Noted.", session_id="s-1")
+client.add(
+    session_id="s-1",
+    messages=[{"role": "user", "content": "We moved the release window to Friday."}],
+)
 hits = client.search("When is the release window?", top_k=5)
 ```
 
 <details>
-<summary><strong>Docker sidecar, HTTP API & environment variables (expand)</strong></summary>
+<summary><strong>Docker sidecar, HTTP API & offline verification (expand)</strong></summary>
 
 ```bash
 pip install "mr-mem[aml]"            # standalone HTTP server (mr-mem-aml)
@@ -135,14 +144,14 @@ docker run -d --name mrmem-truespan \
   ghcr.io/jasonatafricanow/mr-mem:0.4.6
 ```
 
-Full HTTP routes (`/v1/memory/{add,search,session_search,sleep,purge,export_timeline}`), JS SDK examples, and environment variable reference live in [docs/CONFIG_GUIDE_V41.md](docs/CONFIG_GUIDE_V41.md) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Full HTTP routes (`/v1/memory/{add,search,session_search,sleep,purge,export_timeline}`), JS SDK examples, and environment variable reference live in [docs/PRODUCT_QUICKSTART.md](docs/PRODUCT_QUICKSTART.md), [docs/CONFIG_GUIDE_V41.md](docs/CONFIG_GUIDE_V41.md), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Offline development smoke check (zero model calls, zero charges):
 
 ```bash
 git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
 pip install -e ".[dev,aml,lce]"
-ruff check src tests && python -m pytest && python scripts/smoke_offline.py
+ruff check src tests && python scripts/check_anti_entropy_ratchet.py && python -m pytest && python scripts/smoke_offline.py
 ```
 
 </details>
@@ -151,13 +160,13 @@ ruff check src tests && python -m pytest && python scripts/smoke_offline.py
 
 ## Deep Dive & Research Archive (`docs/`)
 
-All paper-style methodology, internal mechanics (`V_matter` / `V_logic`, `Mode A / B`, `Stage 1–7`), ablation tables, and negative results are preserved in full under `docs/`:
+All paper-style methodology, internal mechanics, ablation tables, and negative results are preserved in full under `docs/`:
 
-- **[Benchmarks, Economics & Open Boundaries](docs/BENCHMARKS.md)** — Full AML 2026, `SLQ-60`, `122Q`, `Companion-18`, `Real-30`, concurrency audits & billing break-even math
+- **[Benchmarks, Economics & Open Boundaries](docs/BENCHMARKS.md)** — AML 2026, `SLQ-60`, `122Q` same-ruler (`S0+R0+P0–P5.1`), `Companion-18`, `Real-30`, concurrency audits & billing math
 - **[Comparison vs. Mem0 / Zep / Local RAG](docs/COMPARISON.md)** — Objective trade-offs, FAQ, and when *not* to use MR-Mem
-- **[One-Page Architecture Map](ARCHITECTURE.md)** & **[Sidecar Boundary Spec](docs/ARCHITECTURE.md)**
-- **[Research & Engineering DEVLOG](docs/DEVLOG.md)** — Everything tried, kept, and dropped (including rejected rewrites)
-- **[Frozen LCE Definitions](docs/LCE_FROZEN.md)** · **[Gen-2 Config Guide](docs/CONFIG_GUIDE_V41.md)** · **[Technical Report (ZH)](docs/TECHNICAL_REPORT.md)** · **[Full Documentation Map](docs/README.md)** · **[Security & Privacy](SECURITY.md)**
+- **[One-Page Architecture Map](ARCHITECTURE.md)** · **[Sidecar Boundary Spec](docs/ARCHITECTURE.md)** · **[ADR-0003 Dual Deployment Topologies](docs/ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)**
+- **[Research & Engineering DEVLOG](docs/DEVLOG.md)** & **[Mechanism Audit & Repair Log](docs/MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md)**
+- **[Frozen LCE Definitions](docs/LCE_FROZEN.md)** · **[LCE Design v9](docs/LCE_DESIGN.md)** · **[Gen-2 Config Guide](docs/CONFIG_GUIDE_V41.md)** · **[Storage Schema](docs/STORAGE_SCHEMA_AND_MIGRATION_V41.md)** · **[Full Documentation Map](docs/README.md)** · **[Security & Privacy](SECURITY.md)** · **[Contributor & Agent Rules](AGENTS.md)**
 
 ---
 

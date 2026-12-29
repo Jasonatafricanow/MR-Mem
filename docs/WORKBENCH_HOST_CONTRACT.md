@@ -2,11 +2,11 @@
 
 > Detailed rationale, state authority and full flow: [WORKBENCH_DESIGN_RATIONALE.md](WORKBENCH_DESIGN_RATIONALE.md).
 
-Status: in-process host seam and multi-namespace adapter implemented (offline
-verified), **not yet connected to a live production Agent Host or WorkBench SQL
-deployment**.
-Aligns with MR-Mem ADR-0001 (source authority stays with the host) and
-Mind-Runtime ADR-0036 Decision 3 & Step P (in-process unified seam).
+Status:
+- **Topology A (In-Process `SourceRef` Library Seam — defined below)**: `HostMemoryEngine`, `UserContextBinder`, and `WorkbenchEventSourceReader` are implemented and offline-verified (`tests/test_workbench_host.py`, `tests/test_host_seam_tools_1207.py`), not yet connected directly to a live in-process WorkBench SQL resolver.
+- **Topology B (Production Cross-Process Managed HTTP Sidecar — [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md))**: Live `Agent-WorkBench` deployments integrate with MR-Mem over authenticated HTTP (`POST /v1/memory/{add,search,session_search,sleep,export_timeline,purge}`) using Mode A `<mr_mem_proposal>` zero-LLM writes, `task_memory_links`, and verbatim `spans` hydration (`include_spans=true` under authorized scope). Both topologies enforce the exact same three-state ownership invariant below: MR-Mem never mutates WorkBench business SQL, task statuses, approvals, or delegation policies.
+
+Aligns with [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md), [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md), and Mind-Runtime ADR-0036 Decision 3 & Step P.
 
 ## Three-state ownership
 

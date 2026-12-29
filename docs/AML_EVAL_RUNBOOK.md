@@ -1,5 +1,7 @@
 # MR-Mem Path A 对照评测执行指南
 
+> **历史归档（仅对应 Gen-1 冻结参考）**：本指南仅适用于第一代 AML 冻结分支 `feat/aml-20261013`，予以原样留存。现行主线 TrueSpan 同尺 122Q 评测与机制验收记录请参见 [MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md](MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md) 与 [BENCHMARKS.md](BENCHMARKS.md)。
+
 > 适用分支：`feat/aml-20261013`（AML 专属）。本指南写给执行评测的 agent，按顺序执行，遇到"停止条件"必须停下来向用户报告，不要自行变通。
 
 ## 0. 目标与原则

@@ -1,7 +1,7 @@
 # MR-Mem 机制完成度审计与修复日志（2026-12-28）
 
-> **状态**：`ACTIVE / S0(496823b)_R0(bdd9ad2)_COMMITTED — R1_EVALUATED_AWAITING_SIGN_OFF`
-> **基准快照**：`main @ fac3dae`（本地 clean working tree，基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md)）
+> **状态**：`COMPLETED_VERIFIED @ 14e98d9 (S0 + R0 + P0–P5.1 COMMITTED & 5-STORE FRESH-RECOMPILE 2P 122Q VERIFIED)`
+> **基准快照**：起点 `main @ fac3dae` → 验收锁底 `14e98d9`（基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md) v9）
 > **核心铁律**：
 > 1. **极端克制 / 奥卡姆剃刀**：拒绝用正则猜意图、拒绝用魔法阈值和特判补丁糊墙（禁止“裱糊匠式迭代”）。
 > 2. **先核机制完成度，再查错因，最后定修法**：一切修复必须对齐冻结机制本身，同时做代码减法。
@@ -202,11 +202,12 @@
 |---|---|---|---|---|
 | **S0** | **核心混杂单体按六维边界解耦**（前置结构整备） | 按 `23 → 26` 极简正交蓝图仅新增 `store.py` / `retrieval.py` / `readout.py` 3 模块；下沉 `service.py:search()` 越位纯 D2/D3/D4 算法，统一 `_commit_compiled_window_locked`，将 `extract_tenant_id` 沉入 `security.py` 破环，16 个无关与 D5/D6 侧车文件 0 改动 | 消除 `engine.py`（L1/D2/D3 混杂）、`service.py`（写/读/工厂混杂）跨维改动冲突与 `service ↔ tenant_pool` 导入环，全目录净减 `-13` LOC | **`COMPLETED_VERIFIED`** |
 | **R0** | **宪章与门禁再校准** (`M6`) | 明确哪些合成单测门禁（如拿零 LLM 单尖峰硬卡 OOD 拒答、用总结查询测 0 侧车加载、邻居禁展原文）与 [LCE_FROZEN.md](LCE_FROZEN.md) / [LCE_DESIGN.md](LCE_DESIGN.md) 直接冲突，先修门禁口径再动内核，避免修内核被错门禁绑架；同步净删 C1–C4 零调用死区 | 解除 B1/B2 伪门禁对主链路的反向阉割，净减 `-772` `src/` LOC | **`COMPLETED_VERIFIED`** |
-| **R1** | **双向精准索引闭合** (`M1`) | 还原“以人为主、助手从属但不失明”的真实机制：写入侧不再把 72% 助手实证/代码扔成孤儿，检索/读出侧保证助手不抢占用户主名额、但在命中对应 SB 或直接命中相关助手段落时可精准挂出该段落（回归 `LCE_FROZEN` §5 与 `LCE_DESIGN` §5.5） | 消除 `752K` 助手原文检索黑洞 | **`EVALUATED_AWAITING_SIGN_OFF`** |
-| **R2** | **跨会话 Line 连线归位** (`M2`) | 修复大窗口 `wakeup_historical_candidates` 仅扫前 6 句与单主题饱和失明；打破 `OPEN_FRONTIER` 纯单 session 隔离盲区；恢复历史候选只读短原话透视（破 12-07 数值盲区）与跨窗/切缝连线，使图结构不再碎成 50%+ 孤岛 | 消除孤岛图与跨会话断链 | `PENDING_SIGN_OFF` |
-| **R3** | **段（Stretch）回到一等局部投影** (`M3`) | 将“段”从 8,756 行断联侧车里解耦为符合 `LCE_FROZEN` §2 的极简一等机制（话题离开即收口、段摘要定位 + 整段局部投影），同时清理空转侧车冗余代码 | 废除 `MACRO_OVERVIEW_QUERY_RE` 等意图猜词正则 | `PENDING_SIGN_OFF` |
-| **R4** | **读出回归减法与局部投影** (`M4`) | 取消拿 `Null-Z` 单尖峰当硬拒答阀（回归 `LCE_DESIGN` §5.4）；统一 `SB → 原文` 1:1 语义（解决 `raw_of_sb="hits"` 与 §1 的自相矛盾）；建立不靠正则猜词的 `standing` 约束读出通道，并集中删除 `~65` 条语义猜词/补丁正则 | 砍掉 `_STANDING_FORMAT_DIRECTIVE_RE`、意图正则及 `Null-Z` 补丁群 | `PENDING_SIGN_OFF` |
-| **R5** | **多属性 `standing` 外科手术遗忘拆分** (`M5`) | 当 `forgets` 命中多属性 `standing` 块且仅针对单一子项时，归档原块并派生保留未遗忘子项的新活跃 `standing` 块（复用 `colocated_redaction` 思路，严守 B4 零泄漏） | 解决 `pm232k:689` `N1` 整块连坐归档 | `PENDING_SIGN_OFF` |
+| **R1 → P0** | **人主助手从属原生闭合** (`M1`) | 回退外层 `R1` 补丁，改以 `admitted_span_mask` 排除助手 + `subordinate_asst_sidxs_per_sb` 统一 top-30 挂 `<= 2` 段原生机制闭合 | 消除 `752K` 助手黑洞并免疫高绑定倾倒 | **`COMPLETED_VERIFIED (c52a105)`** |
+| **R2 → P1** | **弹性多锚点与跨会话闭合** (`M2/M4`) | 拆 15 道硬 Z 阈值汤，回归弹性 Top-12（`cond_a/b/c`）、有向防倒灌跨会话解封与全窗+稀缺词唤醒 | 消除孤岛断链与单主题误拒答 | **`COMPLETED_VERIFIED (2f00f0d)`** |
+| **R5 → P2** | **去正则 `standing` + 多属性防连坐 + 按需墓碑** (`M4/M5`) | 删 `_STANDING_FORMAT_DIRECTIVE_RE`，句干/原话分离、外科保护多属性 `standing`、`pre_seal_hits` 门控墓碑 | 解决 `N1` 整块连坐与非遗忘墓碑污染 | **`COMPLETED_VERIFIED (2cd2ac7)`** |
+| **R4 → P4** | **D4 `[CONFLICT]` 容器与零伪造时间戳** (`M4/M5`) | 确立 `[FORGET]->[STANDING]->[CONFLICT]->[HISTORY]->[HOT_TAIL]` 节序（0 §4.1 戳）+ `spans.time_given` | 打通双活矛盾读出并消除 `_utc_now_iso()` 伪造 | **`COMPLETED_VERIFIED (905d45d)`** |
+| **R3 → P3(3A)** | **去宏观意图正则与分布脉络骨架** (`M3/M4`) | 删 33 行 `MACRO_OVERVIEW_QUERY_RE`，严守 `Stretch` 离线睡眠边界，以 `broad_multi_session` 驱动 `context_only` 骨架 | 废除意图猜词正则并保持 0 被动侧车 | **`COMPLETED_VERIFIED (66c6660)`** |
+| **P5 / P5.1** | **记忆侧晨昏线、`contract.py` 脱水与 4 项重编根因修复** (`M5/M6`) | `happened/settles/retracts` 原生落盘（§4.1 零外露）、删 `sanitize_sb_text_numbers` 及 27 条正则、补 Schema 键/纯语义 `cond_a`/`SELF` 前驱隔离/同会话日期继承 | 消除数字破坏性洗词与首轮重编 4 项根因 | **`COMPLETED_VERIFIED (e9ed1be → 14e98d9)`** |
 
 ---
 
@@ -384,3 +385,14 @@
   - **改动范围**：`contract.py`、`retrieval.py`、`readout.py`、`runtime_modes.py`、`defer_compile.py`、`service.py`（`src/` `+256/-81`）+ `tests/test_p5_1_compiler_schema_and_recall_fixes.py`；**0 新增正则（`contract.py` 保持 `19`）、0 新增 SQLite 表（`11`/`18`）、0 考题词、`STATIC_SYSTEM_PREFIX_END` 100% 恒等、`SECURITY.md` 0 违规**。
   - **工程门禁**：`ruff` 0 错、`check_anti_entropy_ratchet.py` 5/5、`smoke_offline.py` PASS、`MR-Mem pytest` **`728 passed, 1 skipped`**、`Mind-Runtime` **144/144**、`Agent-WorkBench` **18/18**、`LCE` **17/17**。
   - **免重编只读 5 库前验**：`pm232k:4859` 泄漏 **`1 → 0`** 且墓碑 **`0 → 1`**；PM2 非遗忘题金标进读出 **`19/42 → 30/42 (+11, 0 回归)`**（均 `7.7k` 字）；BEAM 金标进读出 **`25/36 → 28/36 (+3, 0 回归)`**（均 `18.3k` 字）；随即启动第二轮 5 库干净重编 + 2-Pass 122Q 验收。
+
+### [2026-12-29 03:30 CST] `14e98d9`（`P5.1`）第二轮 5 库干净重编 + 2-Pass 122Q 终验与全仓文档同步收官
+- **同尺 122Q 5 库干净重编 2-Pass 实测（`gemini-4-hydrogen-low`，`fastembed:BAAI/bge-small-en-v1.5` 384d，D4 原生，`decision_mode="off"`，`overview_mode="off"`）**：
+  - **`ALL 122Q` 2-Pass 均值**：**`55.97`**（Pass 1 **`57.70`** / Pass 2 **`54.23`**；较 `bdd9ad2` Base `47.25` **`+8.72`**，较 `e9ed1be` 首轮重编 `54.39` **`+1.58`**，较 `e9ed1be` 免重编 `55.31` **`+0.66`**）；
+  - **`BEAM-100K`（`n=60`）2-Pass**：**`56.29`**（Pass 1 `57.32` / Pass 2 `55.26`，均读出 **`19.0k`** 字；`knowledge_update 100.0`、`IE 88.89`、`preference_following 87.50`、`summarization 58.47`、`temporal_reasoning 41.67`、`event_ordering 44.73`、`beam2 61.83`）；
+  - **`PM2-32K`（`n=62`）2-Pass**：**`55.64`**（Pass 1 `58.06` / Pass 2 `53.23`，均读出 **`9.7k`** 字，较首轮重编 **`+2.41`**；`health_and_medical 80.00`、`stereotypical_pref 80.00`、`therapy_background 64.28`、`anti_stereotypical_pref 54.55`、`pm232k:656 58.34 (+8.34)`）；
+  - **结构与纯度遥测**：`517/517` 活跃 SB 完整落盘 `happened` 晨昏线字段、`48/48` 具体遗忘闭环、`0` 伪造时间戳、`[]` 被动侧车加载、`0` §4.1 编辑戳泄漏、热查询延迟 **`23–29 ms`**；对标历史参考尺 `v0.1-aml2026` 2P `60.77`（`91.5k / 53.4k`）与 `v0.1.0-gen1` 2P `63.02`（`31.4k / 18.0k`）。
+- **坦诚记录的 2 项遗留微问题（留待下一轮微修）**：
+  1. 局部遗忘遮罩后，若某条 `standing` 片段内容全部变为 `[REDACTED]`，需清理纯 `[REDACTED]` 残桩避免无意义占位；
+  2. `PM2-32K` `ask_to_forget` 存在 `1/14` 跨未关联独立 `SB` 的遗忘残留待补强。
+- **全仓文档同步刷新（2026-12-29）**：依据历史考古与 `14e98d9` 实盘代码，经授权刷新 [LCE_FROZEN.md](LCE_FROZEN.md)，原样归档 v8 至 [docs/archive/LCE_DESIGN_V8_ANNOTATED_202610_202612.md](archive/LCE_DESIGN_V8_ANNOTATED_202610_202612.md) 并定稿干净 [LCE_DESIGN.md](LCE_DESIGN.md)（v9），新增 [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md) 与 [AGENTS.md](../AGENTS.md)，并全面对齐 `ARCHITECTURE.md`、`docs/ARCHITECTURE.md`、`STORAGE_SCHEMA_AND_MIGRATION_V41.md`、`CONFIG_GUIDE_V41.md`、`DEPLOYMENT.md`、`PRODUCT_QUICKSTART.md`、`WORKBENCH_*`、`BENCHMARKS.md`、`DEVLOG.md`、`README*`、`llms.txt` 与 Gen-1 归档横幅。

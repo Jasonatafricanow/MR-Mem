@@ -1,199 +1,195 @@
 # Architecture and boundaries
 
-[Back to README](../README.md)
+[Back to README](../README.md) · [One-Page Map](../ARCHITECTURE.md)
 
-The authority boundary of MR-Mem as a sidecar memory runtime (`v0.4.3`): what it owns, what stays with the host, how dual integration modalities (Stage 5 host-inline admission vs. full-managed `TrueSpan` engine) map onto the same authority rules, and how concurrency lock isolation, system dynamics, three-signal decoupling, and multi-agent boundaries are formalized. The frozen decision record is [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md); the LCE definitions are in [LCE_FROZEN.md](LCE_FROZEN.md).
+The authority boundary of MR-Mem as a sidecar memory runtime (`v0.4.6+`, aligned with `14e98d9`):
+what it owns, what stays with the host, how dual physical deployment topologies (**Topology A**
+in-process `SourceRef` vs. **Topology B** managed SQLite WAL TrueSpan HTTP/MCP service) map onto
+the same authority rules, and how orthogonal `D1–D4` decoupling, three-lock concurrency isolation,
+system dynamics, and multi-agent boundaries are formalized.
+
+Normative references: [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md),
+[ADR-0002](ADR-0002-SEMANTIC-DELTA-V1-SOURCE-ADMISSION.md),
+[ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md), and [LCE_FROZEN.md](LCE_FROZEN.md).
 
 ## Overview
 
-Standalone sidecar semantic-memory runtime extracted from Mind Runtime.
+MR-Mem is a standalone sidecar semantic-memory runtime originally extracted from Mind Runtime.
 
-MR-Mem does **not** replace an Agent's native session/history database. When the
-host already has durable conversation storage, that store remains the raw source
-of truth. MR-Mem owns compiled semantic memory plus Thread/LCE-derived cognition
-and retrieval products.
+MR-Mem does **not** replace an Agent's business/task SQL database or host session scheduler. Under
+**[ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)**, MR-Mem operates in two production
+deployment topologies that share the exact same one-way authority invariant:
 
-See [ADR-0001](ADR-0001-SIDECAR-MEMORY-BOUNDARY.md) for the frozen
-authority boundary.
+- **Topology A (Embedded `SourceRef` Zero-Copy Host Mode, `src/mr_mem/`)**: When a coupled host
+  already owns an immutable, ACL-guarded session/event ledger and runs in-process, raw text stays
+  strictly in the host store. MR-Mem persists only compiled semantic records, `SourceRef` pointers,
+  lifecycle transition times, and Thread/LCE projections.
+- **Topology B (Managed SQLite WAL TrueSpan Service & MCP Mode, `src/mr_mem_aml/truespan/` +
+  `mr-mem-mcp`)**: For cross-process multi-agent hosts, context-compacting gateways, and standalone
+  MCP clients, the host delegates long-term raw span custody (`spans`) and immutable compiled semantic
+  projections (`semantic_blocks`, `sb_span_bindings`, `governance_edges`) to MR-Mem's local SQLite
+  WAL vault (`per_user` physically isolated), enabling `< 50 ms` `defer_compile` WAL ingestion,
+  zero-LLM `session_search`, `is_sealed = 1` physical forgetting, co-located `[REDACTED]` readout
+  redaction, and `1:1` verbatim span hydration after host compaction.
 
 ## Current boundary
 
-MR-Mem owns:
+### Topology A (`mr_mem` core, zero mandatory dependencies)
 
-- provider-neutral source references and ingestion/recovery metadata
-- semantic-memory admission and canonical identity
-- structured provenance back to host-native records
-- canonical semantic-memory persistence
-- semantic retrieval and rebuildable indexes
-- BM25 lexical retrieval
-- RRF hybrid retrieval
-- HyDE as an optional sparse-recall fallback
-- provider-neutral semantic reranking seam
-- embedding identity/contracts
-- optional FastEmbed and Qdrant providers
-- attention + bounded Thread product state
-- automatic Thread maintenance from accepted semantic output
-- the reusable MemoryCore boundary
+- provider-neutral `SourceRef` identity and ingestion/recovery metadata
+- `SemanticAdmissionService.admit` and immutable compiler/source-versioned canonical identity
+- structured provenance back to host-native records and `invalidate_source` first-wins transitions
+- `CanonicalMemoryStore`, lexical BM25 / optional vector RRF retrieval (`FastEmbed` / `Qdrant` extras)
+- bounded `Thread` maintenance and Path A `LCE` projections (`src/mr_mem/lce/`)
+- `HostMemoryEngine` and `WorkbenchEventSourceReader` with per-access reauthorization (`host_seam.py`, `workbench_host.py`)
 
-MR-Mem must not require a second authoritative copy of the host's complete raw
-conversation history.
+*(Historical optional HyDE and semantic reranking adapters in legacy `mr_mem.memory` are not part of the active TrueSpan retrieval pipeline.)*
 
-## Source boundary
+### Topology B (`mr_mem_aml/truespan/`, 26 orthogonally decoupled modules)
 
-A host integrates through a narrow source adapter. The adapter may expose:
+- **L1 Canonical Graph & WAL (`store.py`, `segmenter.py`, `storage_sqlite.py`)**: Zero-`numpy`
+  append-only `StoredSB` (`happened`, `settles`, `retracts`, `updates`, `contradicts`, `forgets`),
+  deterministic `Span` segmentation with `time_given` (zero fabricated timestamps), and **11 passive
+  core SQLite WAL tables** verified by 5 SQL invariants (`verify_integrity()`).
+- **D1 Ingest & Dual-Track Compilation (`contract.py`, `body_proposal.py`, `compiler_backends.py`,
+  `runtime_modes.py`, `defer_compile.py`)**: Mode A inline `<mr_mem_proposal>` fast path (0 extra
+  LLM calls) and Mode B Session-Native natural-breakpoint forward immutable JSON compilation
+  (`STATIC_SYSTEM_PREFIX_END` KV cache invariant, `19` structural regexes, zero destructive numeric
+  rewriting), plus `< 50 ms` `defer_compile` hot-tail WAL settled by real compiler backends
+  (`agy_sub`, `gemini_batch`, or stateless API).
+- **D2 Elastic Retrieval (`retrieval.py`, `session_search.py`)**: Human-primary `admitted_span_mask`
+  and `bound_user_sidxs_per_sb` (assistant spans never crowd primary user slots), uniform
+  `subordinate_asst_sidxs_per_sb`, whitened `Null-Z` + `SaturatedBM25` elastic Top-12 (`cond_a`
+  pure-semantic, `cond_b` corpus-wide, `cond_c` strong kernel), `pre_seal_data`, `broad_multi_session`,
+  and zero-LLM raw `session_search`.
+- **D3 Stateless Readout & Privacy (`readout.py`, `colocated_redaction.py`, `decision_filter.py`)**:
+  Lock-free `execute_d3_readout()`, directed anti-backflow graph closure (unblocking cross-session
+  `after`/`continued_by`), `<= 2` top-30 subordinate assistant spans nested under selected SBs,
+  regex-free standing stems + on-demand raw quotes, multi-attribute `standing` surgical forget
+  protection, `pre_seal_hits` on-demand `[FORGET]` tombstones, distribution-driven `context_only`
+  timeline skeleton, and optional calibrated OOD abstention bypass (`GeminiDecisionFilter`, default
+  `off`).
+- **D4 Canonical Rendering (`context_renderer.py`, 0 internal imports)**: Canonical order
+  `[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]` with `NATIVE_UNBOUNDED_OPTIONS`
+  and strict `LCE_FROZEN §4.1` zero memory-side stamp hygiene.
+- **D5/D6 Offline/Sleep Sidecars (0 passive load on routine `add()` / `search()`)**:
+  `sidecar_coordinator.py` (dispersion-gated opt-in `overview_mode="auto"`, zero `MACRO_OVERVIEW_QUERY_RE`),
+  `stretch.py` (offline/sleep `Stretch`/`StretchLinks` for `Surface-2` cross-domain isomorphism &
+  inspiration discovery, not synchronous online RAG), `project_tree.py` (vectorized emergent trees),
+  `inspiration_trigger.py` (`H1–H4` hard filters + atomic wake lease), `sleep_protocol.py`
+  (`/v1/memory/sleep/{prepare,commit}`), and `bitemporal_a4r.py`.
 
-- incremental source discovery
-- stable SourceRef identity
-- native-record resolution when raw text is needed
-- optional raw/source retrieval for RAG
-- revision/deletion visibility
+## Source & semantic boundary (Topology A detail)
 
-Raw bodies remain in the host-native store whenever that store exists.
-
-For hosts without durable history, an optional RawSource implementation may
-supply the missing source layer. That is an adapter concern, not a mandatory
-MemoryCore substrate.
-
-## Semantic boundary
-
-Semantic Authority belongs to the host:
+In Topology A, a host integrates through a narrow `SourceRefReader` adapter exposing incremental
+discovery, stable `SourceRef` identity, live-authorized native record resolution, and
+revision/deletion visibility:
 
 ```text
 host-native source
         |
 Body LLM / host model / offline compiler
         |
-canonical semantic memory
+canonical semantic memory (CommittedMemory)
         |
    +----+----+
    |         |
  Thread     LCE
 ```
 
-MR-Mem does not silently introduce a second default online semantic model.
-
-The native admission entry point is `SemanticAdmissionService.admit`. A host
-supplies an already accepted `SemanticMemoryCandidate` and a `SourceRefReader`
-that verifies exact current, scoped source metadata. Neither capability requires
-MR Evidence/Observation rows or transfers raw text. `MemoryAdmissionService`
-and `DurableFactReader` remain a legacy compatibility adapter only.
-
-`CommittedMemory.content` and `attributes` contain accepted semantic output.
-Its provenance carries native SourceRefs; `occurred_at` is the earliest supporting
-source event time, while `known_at` aliases the persisted semantic commit time.
-Compiler version and source versions participate in immutable semantic identity.
-Replaying a changed interpretation under the same identity fails closed.
-
-After receiving a native revision or deletion, the host calls
-`canonical.invalidate_source(scope, current_ref, deleted=...)`. An indexed
-SourceRef lookup invalidates only affected semantic records. Old support and
-contradiction/supersession links remain inspectable. Retrieval and Thread
-surfacing revalidate canonical lifecycle, and projection intents are requeued.
-Recompilation is host-owned; this API neither rescans nor reads raw history.
-Hosts must serialize source deltas against their current metadata and pass
-deletion tombstones explicitly.
-
-Thread consumes committed semantic records directly. Independent support is
-counted by native event identity (namespace/session/record), so revisions or
-multiple semantic fragments of one event cannot manufacture maturity.
-
-Thread and LCE consume the same semantic substrate and retain traceability
-through semantic IDs to SourceRefs.
-
-## Retrieval
-
-The intended retrieval surface combines three lanes:
-
-1. raw/source retrieval for exact evidence
-2. canonical semantic retrieval for meaning
-3. Thread/LCE structural retrieval for active and longitudinal context
-
-Fusion/reranking happens before selective raw hydration.
-
-A raw-search index may cache identifiers, embeddings, lexical features and
-revision metadata, but it must not become a second authoritative transcript.
-
-## Canonical vs projection state
-
-Canonical MR-Mem state means **compiled semantic memory**, not raw chat history.
-
-Thread and LCE are stateful materialized projections over that semantic
-substrate. They may persist evolution state and stable identities, but they do
-not become independent semantic authorities.
-
-## Quick start
-
-```python
-from pathlib import Path
-
-from mr_mem import MemoryCore
-
-with MemoryCore(Path("memory.sqlite")) as memory:
-    rows = memory.load_all()
-```
+- `SemanticAdmissionService.admit` validates exact current scoped source metadata; `CommittedMemory`
+  stores accepted semantics and `SourceRef` provenance. Compiler and source versions participate in
+  immutable semantic identity; conflicting replays fail closed.
+- `canonical.invalidate_source(scope, current_ref, deleted=...)` invalidates only affected semantic
+  records with first-wins `transition_known_at` while keeping historical links auditable.
+- Thread and LCE consume the same canonical substrate; independent support is counted by native
+  event identity (`namespace/session/record`), never by duplicate fragments (`Repetition != Evidence`).
 
 ## Outside MR-Mem core
 
-These remain host/integration concerns:
+These remain host/integration concerns across both topologies:
 
-- host interaction lifecycle
-- host-native session/history storage
+- host interaction lifecycle, timers, and Run scheduling
+- host business SQL (tasks, approvals, delegation policies, delivery receipts)
 - Body/Host online inference
-- affect, appraisal, intent, policy, StateBar
-- concrete SourceAdapter implementations
-- host-specific context assembly
-- AML HTTP/benchmark protocol
+- affect, appraisal, short-lived biological-day state (`Statebar-mcp`)
+- host-specific policy decisions and execution credentials
 
-## System Dynamics Assumptions, Three-Signal Partial Decoupling & Multi-Agent Boundary Contract (v0.4.2) / 系统动力学假设、三信号部分解耦与多主体边界契约（v0.4.2）
+## System Dynamics Assumptions, Three-Signal Decoupling & Multi-Agent Boundary Contract
 
-To make the operational limits of `MR-Mem v0.4.2` explicit for architecture reviewers, this section formalizes the three structural boundaries separating **architecture design choices**, **verified runtime invariants**, and **unverified or explicitly unsupported open boundaries**.
+### 1. Maintenance Timing & Temporal Poisoning Boundary
 
-### 1. Maintenance Timing & Temporal Poisoning Boundary（维护时序与防时间投毒边界）
+- **Synchronous Path A admission settlement vs. offline/sleep Path B derivation**:
+  - **Path A admission-time settlement**: In Mode A host-inline (`<mr_mem_proposal>`), `updates`,
+    `retracts`, `settles`, `contradicts` dual-active tagging, `forgets` physical sealing
+    (`is_sealed = 1` + multi-attribute `standing` surgical protection), and `O(Δ)` incremental
+    index updates execute synchronously within the committing turn (`τ_settle ≈ 0`). In Mode B
+    managed streaming, `defer_compile` persists raw turns to SQLite WAL in `< 50 ms` (immediately
+    visible in `[HOT_TAIL]` and `session_search`) and settles immutable `SB`s at natural breakpoints
+    via a real compiler backend (`allow_deterministic_fallback=False` by default so governance edges
+    are never starved by mechanical truncation).
+  - **Path B offline/sleep derivation**: `sleep()` and `sleep/{prepare,commit}` run offline with
+    zero impact on passive search latency to refresh `Stretch` 4-slot cards (`Surface-2`),
+    `StretchLink`s, emergent `ProjectTree`s, and `Inspiration` candidates. Every inspiration must
+    pass live **`H1` Canonical Support revalidation** (`lifecycle == 'active'`, unsealed, not
+    superseded, `known_at <= as_of`) before wake delivery.
+- **Temporal poisoning condition**: Freshness holds while **`λ_correction · τ_settle << 1`** and
+  upstream compilation / Mode A proposals capture state changes. While raw turns sit in the
+  uncompiled `[HOT_TAIL]` buffer (`τ_settle > 0`), raw quotes remain visible chronologically alongside
+  compiled history until the natural-breakpoint compile commits their governance edges.
 
-- **Synchronous Path A admission settlement vs. sleep-time Path B derivation (design choice & implemented contract)**:
-  - **Path A admission-time synchronous state settlement**: State-mutating edges do **not** wait for nightly batch jobs. In host-inline mode (`<mr_mem_proposal>`), `updates` forward-folding, `contradicts` dual-active tagging, `forgets` physical sealing (`is_sealed = 1` on user source spans and adjacent assistant echoes), and `O(Δ)` incremental vector/BM25 indexing execute synchronously within the committing turn (`τ_settle ≈ 0`). In full-managed `DynamicSessionRuntime` mode, settlement executes on each micro-window (`1–3` turns) or on explicit pre-compaction `flush` (`compile_before_search=true` or host compactor handshake).
-  - **Path B sleep-time derivation**: `consolidate_sleep()` runs offline with zero LLM calls for canonical facet alignment, `BitemporalA4RRuntime` trajectory refresh, `Stretch` four-slot card derivation, and `Inspiration` discovery. Before any `Path B` inspiration can be delivered to a host, it must pass real-time **`H1` Live Canonical Support revalidation** (`lifecycle == 'active'`, unsealed, not superseded, `known_at <= as_of`).
-- **Stability assumption against temporal poisoning**:
-  - Let `λ_correction` be the arrival rate of state-superseding corrections and `τ_settle` be the settlement delay from message arrival to committed `updates` / `forgets` admission. Freshness without temporal poisoning holds under the joint prerequisite that **`λ_correction · τ_settle << 1`** **and** upstream `source_kind` slicing plus compiler state-correction / `NOOP` classification do not miss the correction (if an implicit correction is misclassified upstream as `NOOP`, `Path A` still synchronously admits and serves the stale state over incomplete input).
-- **Residual open boundaries (`v0.4.2` known limits)**:
-  - During the uncommitted micro-window buffer in non-inline `DynamicSessionRuntime` mode (`τ_settle > 0` until window close or explicit `flush`), uncompiled raw turns have not yet emitted `updates` or `forgets` edges.
-  - Long-range cross-session implicit conflicts whose historical counterpart falls below the micro-window wakeup threshold (`wakeup_z_sig = 2.80`) are not resolved synchronously at turn admission and remain bounded by periodic `consolidate_sleep()` drift reconciliation.
+### 2. Single-Agent Dual-Active Conflicts vs. Multi-Agent Isolation Boundary
 
-### 2. Single-Agent Dual-Active Conflicts vs. Multi-Agent False Consensus Boundary（单主体双活冲突 vs 多 Agent 伪共识边界）
+- **Single-agent / single-tenant reconciliation**: `contradicts` keeps both sides `active` and
+  surfaces both dated verbatim quote sets side by side inside D4 `[CONFLICT]` without writing
+  `updated_by`. `Span.source_kind` prevents `pasted_external` quotes and `tool_log` traces from
+  independently overriding user state via `updates`.
+- **Mandatory multi-agent write isolation**: MR-Mem does **not** run Byzantine quorum voting over a
+  shared writable memory pool. Multi-agent deployments must isolate write domains per agent
+  (`agent:<id>:*` scope or physically disjoint `per_user` SQLite files via `TenantTrueSpanPool`).
+  Cross-agent sharing must traverse read-only grants or `read_tier="abstract_only"` projections.
 
-- **Single-agent / single-tenant reconciliation scope (design choice)**:
-  - `contradicts` dual-active reconciliation (`[CONFLICT_WITH: N<k>]`, keeping both sides `active` and surfacing both raw span sets to downstream reasoning) is scoped strictly to **unresolved factual disagreement within a single agent or single tenant**.
-  - `Span.source_kind` enforces write-authority provenance: `pasted_external` quotes and `tool_log` diagnostics are blocked from independently triggering `updates` state overrides (downgraded to `after` unless accompanied by `user_authored` confirmation), preventing unverified external text from poisoning canonical state.
-- **Explicit non-goal for shared writable multi-agent pools (`v0.4.2` boundary)**:
-  - `MR-Mem v0.4.2` does **not** implement independent-observation quorum voting, Byzantine consensus, or a machine-enforced `GLOBAL_UNRESOLVED` consumer lock over a shared writable memory pool written concurrently by multiple autonomous agents.
-  - **Mandatory multi-agent deployment constraint**: Multi-agent deployments must isolate write domains per agent (`agent:<id>:*` namespace scoping or physically disjoint `per_user` SQLite files via `TenantTrueSpanPool`). Any cross-agent memory sharing must traverse a **read-only** grant or `read_tier="abstract_only"` projection so one agent cannot silently overwrite or manufacture consensus inside another agent's canonical store.
+### 3. Salience / Ranking / Metabolism Decoupling (Zero Read-Count Self-Reinforcement)
 
-### 3. Salience / Ranking / Metabolism Partial Decoupling (Without Read-Count Self-Reinforcement) & Residual Boundaries（三信号无读计数自强化的部分解耦与残余边界）
+- **Zero hit-count positive feedback**: Repeated retrieval never boosts a memory's future rank or
+  survival weight.
+- **Three orthogonal signals**:
+  1. **Salience (`standing`, `source_kind`)**: Frozen at write/compile time; `standing` renders
+     without format regexes via woken full quotes + compact 1-line stems (`<= 12` non-woken stems,
+     `spans=[]`) in dedicated `[STANDING]` slots without evicting `[HISTORY]`.
+  2. **Ranking (`retrieval.py` + `readout.py`)**: Pure stateless query-time scoring over
+     human-primary masks, elastic Top-12 multi-anchor expansion (`cond_a/b/c`), and directed
+     anti-backflow closure.
+  3. **Metabolism (`updates`, `retracts`, `forgets` / `is_sealed`)**: Explicit event-driven
+     lifecycle governance — no passive wall-clock decay tables or read-frequency counters; dormant
+     memories simply remain unretrieved until a relevant query wakes them (`LCE_DESIGN §3`).
 
-- **Zero read-count positive feedback loop (design choice & invariant)**:
-  - MR-Mem intentionally contains **no access-frequency / hit-count reinforcement counter**. Repeatedly retrieving a memory never boosts its future rank or survival probability, preventing runaway popularity bias and self-reinforcing hallucination loops.
-- **Partial decoupling of the three signals**:
-  1. **Salience (`standing`, `source_kind`)**: Determined and frozen at compile/admission time; never mutated by retrieval counts.
-  2. **Ranking (`compute_whitened_null_z` + Star-Union DAG closure)**: A pure, stateless query-time function of corpus-centered cosine similarity, high-DF-filtered linear BM25, and `< 150`-block continuous variance-floor scaling (`max(1.0, b_floor * ln(max(N, 2)) / ln(150))`).
-  3. **Metabolism (`updated_by`, `is_sealed`, `is_noop`)**: Explicit retirement is driven strictly by event edges and admission provenance, not by wall-clock hit statistics.
-  - Write-time salience freezing, stateless query-time ranking, and explicit-event-driven retirement are decoupled, and `standing_blocks` are served in a dedicated low-budget slot (`standing_max_chars = 1200`) rather than competing in query-similarity ranking.
-- **Residual coupling / open boundary (`v0.4.2` known limit)**:
-  - Passive aging without an explicit `updates` or `forgets` override has **no independent wall-clock decay or retirement schedule** yet; when accumulated active `standing=True` blocks exceed the `1,200c` budget, passive pruning still relies on query-time recency ordering and `decision_filter` (`rel_standing`) trimming (clearing non-tombstone items when `abstained = True`).
+### 4. Empirical Evaluation Variance & Mode A / B Equivalence (`v0.4.3`)
 
-### 4. Empirical Evaluation Variance & Mode A / B Equivalence (`v0.4.3`)（评测方差与模式 A/B 等价性审计）
+- Pre-compilation span boundaries are purely deterministic (`segmenter.py`, `span_identity_jaccard = 1.0000` across 4 independent `SLQ-60` compilations of 18,898 spans, 5/5 SQL invariants = 0).
+- **Cross-run compiler structural variance (`SLQ-60`, `K = 3` at `T = 0.0` + `1` at `T = 0.2`)**:
+  Macro co-binding ARI stays high (`0.8027 ± 0.0309` at `T = 0.0`; `0.8133 ± 0.0324` vs `T = 0.2`),
+  confirming cloud non-determinism dominates `ΔT = 0.2` and retrieval ablations must be compared on a
+  frozen compiled store before fresh-recompile confirmation.
+- **Mode A vs. Mode B equivalence (48-turn open fixture)**: On `tests/fixtures/truespan_v043_mode_ab_48turns.json`,
+  Mode A (`<mr_mem_proposal>` + `admit_or_fallback`) and Mode B achieved `108/108` (`100.0%`) probe
+  agreement, `12/12` (`100.0%`) recall on explicit and euphemistic updates, `6/6` (`100.0%`) terminal
+  `forgets` physical sealing, `0` tag leaks, and `96.3%` (`52/54`) fast-path compiler LLM savings.
 
-- Pre-compilation span boundaries are produced purely deterministically by `segmenter.py` (`span_identity_jaccard = 1.0000` across all 4 independent `SLQ-60` full-corpus compilations of 18,898 spans, 5/5 SQL invariants = 0).
-- **Cross-run compiler structural variance (`SLQ-60`, `K = 3` at `T = 0.0` + `1` at `T = 0.2`)**: Across 4 cold-start compilations (`gemini-4-hydrogen-low`), macro cluster co-binding ARI stays high (`0.8027 ± 0.0309` for `K = 3 T = 0.0`; `0.8383` same-day pair; `0.8133 ± 0.0324` for `T = 0.0 vs T = 0.2`), while strict pair-level co-binding Jaccard (`0.3550 ± 0.0620`) and downstream cold-start `SpRec` (`67.54% ± 3.77 pp`, `FullQ = 25.33 ± 1.15 / 60`, `perturb_t02 = 65.97%` inside the `T = 0.0` envelope) confirm that cloud non-determinism at `T = 0.0` dominates a `ΔT = 0.2` perturbation and that retrieval ablations must always be evaluated on a frozen compiled SQLite store.
-- **Mode A vs. Mode B equivalence & euphemistic correction persistence (48-turn open fixture)**: On `tests/fixtures/truespan_v043_mode_ab_48turns.json`, Mode A (`<mr_mem_proposal>` + `admit_or_fallback`) and Mode B (full-managed micro-window) achieved `108/108` (`100.0%`) downstream probe agreement, `12/12` (`100.0%`) recall on both explicit and zero-hard-verb euphemistic updates, `6/6` (`100.0%`) terminal `forgets` physical sealing, `0` tag leaks, and `96.3%` (`52/54`) fast-path compiler LLM savings. In controlled Guardrail-1 NOOP-leak injection (`6/6` euphemistic turns forced to `action="noop"`), stale state persisted across `+1/+3/+6` (`100%`) until a natural follow-up re-statement healed `6/6` (`100%`).
+### 5. Fine-Grained Concurrency Isolation & Atomic Inspiration Delivery Interlock
 
-### 5. Fine-Grained Concurrency Isolation & Atomic Inspiration Delivery Interlock (`v0.4.3`)（细粒度三锁并发与灵感投递原子闭锁）
-
-- `TrueSpanV41Service` separates synchronization into three orthogonal locks: `_state_lock` (`RLock`, strictly memory snapshots and short local SQLite WAL commits with zero outbound network/LLM I/O), `_compile_lock` (`Lock`, serializes `add()` window commits without blocking `search()`), and `_sleep_lock` (`Lock`, serializes `sleep()` without blocking `search()` or `add()`).
-- `sleep(discover_inspirations=True)` executes external LLM verification outside `_state_lock` and revalidates live `H1` canonical support inside `_state_lock` before committing any derived `Stretch` or `InspirationMaterial`; `SQLiteInspirationStore.consume_for_wake(..., store=..., verify_only=...)` revalidates live `H1` support inside `BEGIN IMMEDIATE` before transitioning `RESERVED -> CONSUMED`, atomically flipping stale records to `INVALIDATED_BY_SUPPORT` (`consumed=False, invalidated_by_support=True`).
-- `GET /health` exposes structured `telemetry.inline_proposal` (`admitted_fast_path`, `admitted_auto_repair`, `fallback_total`, `fast_path_rate`, and `by_reason`) so upstream Mode A degradation is directly observable. See [TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md](TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md).
+- `TrueSpanV41Service` isolates concurrency with three orthogonal locks: `_state_lock` (`RLock`,
+  strictly in-memory snapshots and short local SQLite WAL commits with zero outbound network/LLM I/O),
+  `_compile_lock` (`Lock`, serializes `add()` commits without blocking `search()`), and `_sleep_lock`
+  (`Lock`, serializes `sleep()` without blocking `search()` or `add()`).
+- Read-only inspection tools open SQLite with zero disk side effects; `consume_for_wake(..., store=...,
+  verify_only=...)` revalidates live `H1` support inside `BEGIN IMMEDIATE` before transitioning
+  `RESERVED -> CONSUMED`, atomically flipping stale records to `INVALIDATED_BY_SUPPORT`.
+- `GET /health` reports 5-invariant `verify_integrity()` status and structured `telemetry.inline_proposal`
+  metrics. See [TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md](TRUESPAN_V043_CONCURRENCY_VARIANCE_EQUIVALENCE_AUDIT_20261215.md).
 
 ## Extraction provenance
 
 The standalone subsystem originated from Mind Runtime
-`main@18d9275175ed6781962164e530efe4433e29ac7f`. Historical identities should
-only be preserved where they remain semantically valid under ADR-0001.
+`main@18d9275175ed6781962164e530efe4433e29ac7f`. Historical identities are preserved where
+semantically valid under ADR-0001 and ADR-0003.

@@ -1,5 +1,7 @@
 # MR-Mem Path A（核心能力）
 
+> **历史归档（仅对应 Gen-1 冻结参考 / 拓扑 A 早期集成）**：本文档描述早期 Gen-1 `mr_mem.integrations` Path A 接入方式（对应 `feat/aml-20261013` 时期），予以原样留存。现行主线架构与双拓扑权属请参见 [ARCHITECTURE.md](ARCHITECTURE.md)、[ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md) 与 [LCE_DESIGN.md](LCE_DESIGN.md)（v9）。
+
 本文说明 MR-Mem 的 Path A 核心：Canonical SemanticBlock → Thread → LCE（Line / Worktree / Baseline）的编译路径，以及统一读出口。核心与宿主无关，可并入 `main`，供 agent 集成和评测适配层共用。
 
 依据：Mind-Runtime ADR-0033（`e12ec94`）、MEMORY_ARCHITECTURE_V1、lce-binding.md、MR-Mem ADR-0001/0002、LCE `SEMANTIC_BLOCK_DESIGN_FREEZE_2026-09-25`。LCE 锁定在 `5228475`。

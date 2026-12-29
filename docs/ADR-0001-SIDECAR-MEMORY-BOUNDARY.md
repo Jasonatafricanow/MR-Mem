@@ -1,6 +1,6 @@
 # ADR-0001 — Sidecar memory boundary and native-source integration
 
-- Status: ACCEPTED / FROZEN
+- Status: ACCEPTED (2026-10-01); AMENDED BY ADR-0003 FOR DUAL DEPLOYMENT TOPOLOGIES (2026-12-29)
 - Date: 2026-10-01
 - Scope: MR-Mem, Mind Runtime integration, Thread/LCE projections, retrieval, AML adapter
 
@@ -301,3 +301,13 @@ native source -> semantic compilation -> canonical semantic memory -> Thread/LCE
 The existing recovery, idempotence, projection and retrieval work remains useful, but its authority must be attached to semantic-memory identities and SourceRefs rather than to a mirrored host transcript.
 
 This ADR is the architecture authority for the sidecar-memory boundary until explicitly superseded by another accepted ADR.
+
+---
+
+## 2026-12-29 Status & Topology Clarification
+
+The 2026-10-01 body above remains preserved verbatim as the historical boundary contract for **Topology A (In-Process `SourceRef` Zero-Copy Host Mode)** (`mr_mem` core library / `HostMemoryEngine`).
+
+In production deployments across independent processes, context-compacting gateways, and standalone MCP clients, MR-Mem also operates under **Topology B (Managed SQLite WAL TrueSpan Service / MCP Mode)**, where MR-Mem acts as the delegated local vault for raw `spans` and compiled `semantic_blocks` to support `< 50 ms` `defer_compile`, zero-LLM `session_search`, `is_sealed = 1` physical forgetting, co-located `[REDACTED]` redaction, and `1:1` verbatim span hydration after host compaction.
+
+Both topologies are formally governed under **[ADR-0003 — Dual Deployment Source Authority](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)** and share the same non-negotiable invariant: **one-way authority flow and zero writeback into host business SQL or task state.**

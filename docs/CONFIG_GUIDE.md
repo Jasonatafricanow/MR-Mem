@@ -1,5 +1,7 @@
 # 配置说明：每项开不开、效果、成本
 
+> **历史归档（仅对应 Gen-1 冻结参考）**：本文记录的是第一代 AML 管线（冻结分支 `feat/aml-20261013` 与 `v0.1.0-gen1`）的配置与实测账本，予以原样留存。现行主线 Gen-2 TrueSpan 生产配置请参见 [CONFIG_GUIDE_V41.md](CONFIG_GUIDE_V41.md)。
+
 这份说明讲 `mr_mem_aml` 的每个配置项：建不建议开、实测效果、成本，以及数字的出处。
 
 **开发基线**是 `deploy/runtime.server.json`，内容与 `examples/runtime.aml-lce.json`、`examples/runtime.personal-local.json` 的 `line_read` 预设一致（12-09 第一代封板起统一默认启用 `"profile": "elastic"`，并显式保留 `"told_finds": false` 与 `"readout_tokens": 110000`，开箱即对应 `Arm 10b = 63.02 / 70.47`）。代码里的默认值和这份基线不完全一样，下文的"基线"一栏指配置文件（含 `elastic` 预设展开后）的取值。

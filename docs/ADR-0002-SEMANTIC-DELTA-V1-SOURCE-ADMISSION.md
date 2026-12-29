@@ -1,5 +1,5 @@
 # ADR-0002 — Semantic Delta V1 native source admission
-- Status: ACCEPTED / FROZEN
+- Status: ACCEPTED / FROZEN (Topology A); COMPLEMENTED BY ADR-0003 (2026-12-29)
 - Date: 2026-10-02 (Asia/Shanghai)
 - Authority: explicit user decision in the Semantic Delta V1 implementation assignment
 - Supersedes: the earlier PROPOSED source-contract draft; SOURCE_PROVENANCE_AND_ADMISSION_CONTRACT is resolved
@@ -30,3 +30,11 @@ Source-route selection is closed. Do not reopen native versus factual-pair compa
 
 ## Provenance
 The original frozen work order SHA-256 is F271014A998A9BB90AAED837694350BBDDD62DC0BDEF6D5E73EE266883E9733E. This decision narrowly replaces its mandatory factual pair/native admission ownership assumptions in sections 22-24. All other frozen requirements remain in force.
+
+---
+
+## 2026-12-29 Scope Note
+
+The decision above continues to govern **Topology A** (in-process `SourceRef` admission via `SemanticAdmissionService` over a host-owned native store).
+
+Under **Topology B** (managed SQLite WAL TrueSpan service/MCP mode; see [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)), the identical architectural principle—"one Body inference produces the response and current semantic delta as sibling outputs without a second online compiler pass"—is realized by **Mode A inline `<mr_mem_proposal>` admission** (`src/mr_mem_aml/truespan/body_proposal.py`), with deterministic contract validation and automatic fallback to Mode B window compilation only on missing or malformed proposals.

@@ -370,6 +370,25 @@ MR-Mem 起源于 Mind Runtime 的记忆子系统（`main@18d9275`）。第一天
      - **溪月库 `:8883`**：真实非日常结构卡 `37 → 390`（`10.5×`）、`ROUTINE_LINEAR` `1,499 → 1,959`、活跃假卡 `1,009 → 0`；跨领域 `SURFACE2_ANALOGY` **`1 → 16`（`16.0×`**，挖出如“编码代理暗改验收标准 ↔ 伴侣助手记忆缺失迎合编造”“睡眠主观评分偏差 ↔ 量化理想移动止损滞后偏差”等深度跨域同构）、`CROSS_SESSION_BRIDGE` `14 → 32`（`2.3×`）、`PENDING` 灵感 `14 → 29`（`+15`）。
    - **高缓存 Agent 编排实测基准（可复用范式）**：5 名清洗子代理（`gemini-4-neon-xhigh`，共 `249` 次调用）API 实报仅消耗 **`2,057,891` 未缓存新增输入 + `979,090` 输出 Token**，前缀缓存命中 **`45,366,295` Token（缓存命中率 `95.7%`）**；DeepSeek API 现金花费 **`$0.00`**（0 次调用，NAS `model-gateway` 核验）。核心编排三要素：① 固定系统前缀与工具 Schema、用 `commit-next` 合并提交与拉新批并纯追加会话；② 按中等轮次（6–15 轮）切片换手，吃满前缀缓存红利且在触发上下文压缩改写历史前主动收口，避免缓存归零失血；③ 鉴权/SSH/拆包/校验全下沉本地与 NAS 确定性脚本，模型上下文零噪音字节。
 
+### 12-28 – 12-29 机制完成度审计、正交解耦（`S0`）、门禁校准（`R0`）与六项 Path A 原生机制回归（`P0–P5.1`）
+
+对照 `v0.1-aml2026`（`60.77`）与 `v0.1.0-gen1`（`63.02`）的统一 122Q 主实验室标尺（`BEAM-100K` 60 题 + `PM2-32K` 62 题，`gemini-4-hydrogen-low`，`decision_mode="off"`，`overview_mode="off"`），审计暴露此前默认主干因 `primary_sp_mask` 助手黑洞、15 道硬 `Null-Z` 阈值汤、跨会话封杀与意图/格式正则修补导致端到端掉至 **`47.25`**（`BEAM 41.07 / PM2 53.23`）。本阶段彻底放弃“打补丁/调开关”，按全历史设计脉络逐项完成正交解耦与原生机制回归（完整逐阶段台账见 [MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md](MECHANISM_AUDIT_AND_REPAIR_LOG_20261228.md)）：
+
+1. **前置结构整备与门禁校准（`S0: 496823b` → `R0: bdd9ad2`）**：
+   - 将 `src/mr_mem_aml/truespan/` 按六维边界极简正交拆分为 `26` 模块（新增 `store.py` 0 `numpy`、`retrieval.py` 纯 D2、`readout.py` 无锁纯 D3，`context_renderer.py` 维持 0 内部导入，`service.py` 断除 `tenant_pool` 循环导入），122Q 逐字节 0 漂移；
+   - `R0` 净删 `-772` LOC 零调用死区（旧 `tau` 预算链、旧 facet Surface-3、`close_orphan_assistant_evidence` 空壳、`chunk_exchange_windows`），并将违背 `LCE_DESIGN §5.4` 的零 LLM 硬拒答门禁校准为 D2 分离 + 可选 `GeminiDecisionFilter` 旁路。
+2. **六项原生机制逐一归位（`P0: c52a105` → `P1: 2f00f0d` → `P2: 2cd2ac7` → `P4: 905d45d` → `P3(3A): 66c6660` → `P5: e9ed1be` → `P5.1: 14e98d9`）**：
+   - **`P0` 人主助手从属**：`admitted_span_mask` 与 `bound_user_sidxs_per_sb` 严格排除助手，所有已绑与未绑助手切片统一走 `subordinate_asst_sidxs_per_sb`，选定 SB 下按全库 top-30 相关性精准挂 `<= 2` 段（彻底免疫高绑定倾倒）；
+   - **`P1` 弹性多锚点与有向防倒灌闭包**：拆除 15 道硬 Z 阈值，回归弹性 Top-12 三条件扩锚（`cond_a/b/c`）、跨会话 `after`/`continued_by` 解封与全窗+稀缺词历史唤醒；
+   - **`P2` 去正则 `standing` + 多属性防连坐 + 按需墓碑**：删除 `_STANDING_FORMAT_DIRECTIVE_RE`，确立句干/原话分离、窄遗忘保护多属性 `standing` 与 `pre_seal_hits` 按需 `[FORGET]` 墓碑；
+   - **`P4` D4 `[CONFLICT]` 容器与 `spans.time_given`**：确立 `[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]` 规范节序（0 §4.1 编辑戳），彻底移除缺时间戳伪造 `_utc_now_iso()`；
+   - **`P3(3A)` 去宏观意图正则与脉络骨架**：彻底删除 33 行 `MACRO_OVERVIEW_QUERY_RE`，坚守 `Stretch` 离线/睡眠期 `Surface-2` 边界（被动 `overview_mode="off"` 加载 `0` 侧车），以纯数学 `broad_multi_session` 色散驱动 `context_only` 跨会话脉络骨架；
+   - **`P5 / P5.1` 记忆侧晨昏线、契约脱水与写入根因修复**：`semantic_blocks.happened` 与 `governance_edges`（`settles/retracts`）原生落盘且 D4 严守 §4.1 零外露；删除 `sanitize_sb_text_numbers` 与 27 条过度正则（`contract.py` 降至 `19` 条结构正则）；`P5.1` 补齐 JSON Schema 晨昏线键、纯语义 `cond_a`、`"SELF"` 遗忘前驱隔离与同会话真实日期继承。
+3. **验证与 122Q 同尺实测结果（`14e98d9`）**：
+   - **工程与跨仓门禁全绿**：`MR-Mem pytest` **`728 passed, 1 skipped`**、`ruff` **`0`**、`check_anti_entropy_ratchet.py` **`5/5 PASS`**（11 被动核心表 / 18 `CREATE TABLE` 锁定、0 考题词、0 被动侧车）、`smoke_offline.py` **PASS**；跨仓 `Mind-Runtime 144/144`、`Agent-WorkBench 18/18`、`LCE 17/17`。
+   - **122Q 同尺进展**：`bdd9ad2` Base `47.25` → `e9ed1be` 免重编 `55.31` → `e9ed1be` 5 库重编 2P `54.39` → **`14e98d9` (`P5.1`) 5 库干净重编 2P 均值 `55.97`**（Pass 1 `57.70` / Pass 2 `54.23`；BEAM **`56.29`**，PM2 **`55.64`**，较基线 **`+8.72`**；均读出 `19.0k / 9.7k` 字、`517/517 happened`、`48/48` 具体遗忘、`0` 伪造时间戳、`[]` 被动侧车、`23–29 ms` 热延迟）。
+   - **坦诚记录两项遗留微问题**：① 局部遗忘遮罩后纯 `[REDACTED]` 常驻残桩待清理；② PM2 `ask_to_forget` 存在 `1/14` 跨未关联块的遗忘残留。同步完成全仓宪法/设计/架构/部署文档（`LCE_FROZEN`、`LCE_DESIGN v9`、`ADR-0003`、`CONFIG_GUIDE_V41`、`STORAGE_SCHEMA` 等）全面刷新与 v8 历史归档。
+
 ## 没有合入的 PR
 
 这些 PR 没有合进任何保留下来的分支。它们的方向、做法和放弃的原因都是这个项目的一部分，所以逐个记下。

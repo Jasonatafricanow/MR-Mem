@@ -1,40 +1,48 @@
-# MR-Mem v0.2 Product Quickstart
+# MR-Mem Product Quickstart (`v0.4.6+` TrueSpan SQLite WAL)
 
-MR-Mem v0.2 ships as a standalone, zero-dependency Python package (`mr-mem`) with:
+[Back to README](../README.md) · [Deployment Guide](DEPLOYMENT.md) · [Configuration Guide](CONFIG_GUIDE_V41.md) · [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md)
 
-- **Built-in vendored LCE Path A slice** (`mr_mem._vendor.lce`, pinned to `5228475`): no `git+https` dependency, PyPI-wheel compliant.
-- **Official zero-dependency Client SDKs**: Python (`mr_mem.client.MrMemClient`) and Node.js/TypeScript (`@mr-mem/client` in `sdk/js/`).
-- **Standard stdio MCP Server** (`mr-mem-mcp`): Remote or zero-config Embedded mode for Claude Desktop, Claude Code, Cursor, Codex, and Obsidian.
-- **Read-only Multi-Tenant Export API** (`/v1/export/memories`, `/v1/export/segments`, `/v1/export/evidence`): replaces direct SQLite file reads with bitemporal (`as_of`), `production_assistant` forget-edge, and SHA-256 fingerprint enforcement.
+MR-Mem ships as a standalone, local-first Python package (`mr-mem`, Python 3.12+) supporting both
+**Topology A** (zero-dependency in-process `SourceRef` library) and **Topology B** (managed SQLite WAL
+TrueSpan HTTP sidecar & stdio MCP server):
+
+- **Zero-dependency core & stdio MCP server** (`mr-mem-mcp`): Embedded SQLite WAL or remote HTTP proxy for Claude Desktop, Cursor, Claude Code, and Gemini CLI.
+- **Official zero-dependency Client SDKs**: Python (`mr_mem.client.MrMemClient`) and Node.js/TypeScript (`@mr-mem/client` in `sdk/js/index.mjs`, Node.js 20+).
+- **Orthogonal TrueSpan engine (`truespan_v41`)**: Immutable append-only SBs, `1:1` verbatim source pointers, human-primary / assistant-subordinate retrieval, physical `is_sealed = 1` forgetting + co-located `[REDACTED]`, bitemporal `as_of` / `occurred_before`, zero fabricated timestamps (`time_given`), and zero passive sidecar load.
 
 ---
 
-## 1. Install
+## 1. Install or Run Directly
 
 ```bash
-# Zero-dependency client SDK + MCP server (pure Python >= 3.12 stdlib)
-pip install mr-mem
+# Instant stdio MCP run via uvx (zero cloud keys required for WAL + session_search)
+uvx --from mr-mem mr-mem-mcp
 
-# Full AML HTTP server runtime
-pip install "mr-mem[aml]"
+# Or install via pip
+pip install mr-mem                  # core library + stdio MCP + Python SDK (0 mandatory deps)
+pip install "mr-mem[aml]"           # standalone TrueSpan / AML HTTP server (mr-mem-aml)
+pip install "mr-mem[vector]"        # optional local vector adapters (qdrant-client + fastembed)
 ```
 
 ---
 
 ## 2. MCP Server (`mr-mem-mcp`)
 
-### Embedded Mode (zero-config, first-minute usable)
+### Embedded Mode (Local SQLite WAL, Zero Cloud Required)
 
-No API key is required to start: raw messages are stored and searchable immediately via `raw_base`, and can be compiled later with `mr-mem-aml backfill` once `MR_MEM_COMPILER_API_KEY` or `OPENAI_API_KEY` is configured.
-
-**Claude Desktop / Cursor (`mcp.json`)**:
+**Claude Desktop / Cursor / Gemini CLI (`mcp.json`)**:
 
 ```json
 {
   "mcpServers": {
     "mr-mem": {
-      "command": "mr-mem-mcp",
-      "args": ["--data-dir", "~/.mr-mem", "--user-id", "default"]
+      "command": "uvx",
+      "args": ["--from", "mr-mem", "mr-mem-mcp"],
+      "env": {
+        "MR_MEM_ENGINE_MODE": "truespan_v41",
+        "MR_MEM_DATA_DIR": "~/.mr-mem",
+        "MR_MEM_COMPILE_PROFILE": "companion"
+      }
     }
   }
 }
@@ -43,18 +51,19 @@ No API key is required to start: raw messages are stored and searchable immediat
 **Claude Code**:
 
 ```bash
-claude mcp add mr-mem -- mr-mem-mcp --data-dir ~/.mr-mem --user-id default
+claude mcp add mr-mem -- uvx --from mr-mem mr-mem-mcp --engine-mode truespan_v41 --data-dir ~/.mr-mem --user-id default
 ```
 
-### Remote Mode (connect to an existing `mr-mem-aml` container)
+### Remote Mode (Proxy to a Running `mr-mem-aml` HTTP Sidecar)
 
 ```json
 {
   "mcpServers": {
     "mr-mem": {
-      "command": "mr-mem-mcp",
+      "command": "uvx",
       "args": [
-        "--url", "http://127.0.0.1:8765",
+        "--from", "mr-mem", "mr-mem-mcp",
+        "--url", "http://127.0.0.1:8882",
         "--user-id", "alice",
         "--token-env", "MR_MEM_TOKEN",
         "--admin-token-env", "MR_MEM_ADMIN_TOKEN"
@@ -64,59 +73,56 @@ claude mcp add mr-mem -- mr-mem-mcp --data-dir ~/.mr-mem --user-id default
 }
 ```
 
-### Security Defaults
+### MCP Tool Surface & Security Defaults
 
-- **Single-tenant lock**: `--user-id` is locked by default; `user_id` is not exposed in tool schemas and cross-tenant overrides are rejected unless `--allow-multi-user` is explicitly passed.
-- **4+1 tool surface**: exposes `memory_search`, `memory_add`, `memory_discover`, and `memory_status` by default. Irreversible six-layer physical erasure (`memory_purge`) is hidden and rejected unless `--enable-purge` (or `MR_MEM_MCP_ENABLE_PURGE=1`) is passed, and whole-user purge requires `confirm_entire_user=true`.
+- **Single-tenant lock**: `--user-id` is locked by default (`user_id` is omitted from tool schemas and cross-tenant overrides are rejected unless `--allow-multi-user` is explicitly passed).
+- **`truespan_v41` default tool surface (5 tools)**:
+  - `memory_add`: Idempotent WAL commit (supports Mode A `<mr_mem_proposal>` and `< 50 ms` `defer_compile`)
+  - `memory_search`: Stateless D2/D3/D4 readout with `as_of`, `time_from`/`time_to`, and `include_spans`
+  - `memory_session_search`: Zero-LLM verbatim / hybrid / regex search over unsealed raw session spans (fail-closed on `is_sealed=1` & `abstract_only`)
+  - `memory_sleep`: Offline consolidation and 5-invariant SQLite integrity verification
+  - `memory_status`: Engine mode, tenant scope, and SQLite health report
+- **Opt-in / legacy tools**: Destructive `memory_purge` is hidden and rejected unless `--enable-purge` (`MR_MEM_MCP_ENABLE_PURGE=1`) is passed. Legacy mode (`--engine-mode legacy`) exposes `memory_discover` and opt-in `memory_consolidate_sleep` (`MR_MEM_MCP_ENABLE_SLEEP_CONSOLIDATION=1`).
 
 ---
 
-## 3. Official Client SDKs
+## 3. Official Client SDKs (Python & Node.js)
 
-### Python (`mr_mem.client`)
+### Python (`src/mr_mem/client.py`)
 
 ```python
-from datetime import datetime, timezone
 from mr_mem.client import MrMemClient
 
 client = MrMemClient(
-    "http://127.0.0.1:8765",
+    "http://127.0.0.1:8882",
     user_id="alice",
     token_env="MR_MEM_TOKEN",
     admin_token_env="MR_MEM_ADMIN_TOKEN",
-    policy_profile="production_assistant",
-    read_profile="elastic",
 )
 
-# Timestamps accept Unix ms, timezone-aware datetime, or ISO-8601 strings;
-# omit timestamp to preserve time_given=False.
+# Timestamps accept ISO-8601 strings, aware datetimes, or Unix ms;
+# omit timestamp to preserve time_given=0 (never fabricated).
 client.add(
     session_id="sess-1",
     messages=[
         {
             "role": "user",
-            "content": "We switched the database from Postgres to SQLite.",
-            "timestamp": "2026-12-09T13:04:11+02:00",
+            "content": "We switched the database from Postgres to SQLite WAL.",
+            "timestamp": "2026-12-20T10:15:00+00:00",
         }
     ],
 )
 
-# Frontier read (as_of=None) with profile="elastic" under path_a
-hits = client.search_clean("What database do we use?", top_k=8)
-
-# Orthogonal V_logic discovery (never injects "profile")
-logic = client.discover("database migration tradeoff", top_k=3)
-
-# Privileged operations prefer admin_token and fall back to token
-client.flush()
+# Retrieve compiled blocks + verbatim source spans
+hits = client.search("What database are we using?", top_k=8)
 ```
 
-### Node.js / TypeScript (`@mr-mem/client`)
+### Node.js / TypeScript (`sdk/js/index.mjs`, `@mr-mem/client`)
 
 ```js
 import { MrMemClient } from "@mr-mem/client";
 
-const client = new MrMemClient("http://127.0.0.1:8765", {
+const client = new MrMemClient("http://127.0.0.1:8882", {
   userId: "alice",
   tokenEnv: "MR_MEM_TOKEN",
   adminTokenEnv: "MR_MEM_ADMIN_TOKEN",
@@ -125,24 +131,38 @@ const client = new MrMemClient("http://127.0.0.1:8765", {
 await client.addTurn(
   "I prefer dark roast coffee.",
   "Noted — dark roast coffee.",
-  { sessionId: "sess-1", occurredAt: "2026-12-09T13:04:11+02:00" },
+  { sessionId: "sess-1", occurredAt: "2026-12-20T10:15:00+00:00" },
 );
 
-const res = await client.searchClean("coffee preference", { topK: 8 });
+const res = await client.search("coffee preference", { topK: 8 });
 ```
 
 ---
 
-## 4. Migrating Downstream SQLite Readers to `/v1/export/*`
+## 4. Direct HTTP Endpoints (TrueSpan `/v1/memory/*` & Read-Only `/v1/export/*`)
 
-Downstream tools (`facetide-mcp`, `Atlas`, dashboards) should **never** open `memory.sqlite` or `aml_source.sqlite` directly. Direct reads break under `tenant_isolation="per_user"` (`tenants/<slug>_<hash>/`) and bypass `tree.tense.forgotten_edges`.
+Downstream readers (`facetide-mcp`, dashboards, audit scripts) should **never** bypass HTTP access
+control to read raw tenant SQLite files directly, because direct reads break `per_user` isolation
+and risk bypassing `is_sealed = 1` / `abstract_only` enforcement.
 
-Use the read-only HTTP endpoints (all require `memory.read` and are recorded in `audit.sqlite`):
+- **TrueSpan primary HTTP endpoints**:
+  - `POST /v1/memory/add` — ingest turns, `<mr_mem_proposal>`, or `defer_compile=true` hot-tail WAL
+  - `POST /v1/memory/search` — D2/D3/D4 canonical readout (`[FORGET] -> [STANDING] -> [CONFLICT] -> [HISTORY] -> [HOT_TAIL]`)
+  - `POST /v1/memory/session_search` — zero-LLM verbatim/regex raw-span search
+  - `POST /v1/memory/sleep` & `/v1/memory/sleep/{prepare,commit}` — offline consolidation & `Stretch` / `ProjectTree` / `Inspiration`
+  - `POST /v1/memory/export_timeline` — zero-LLM, non-truncated structured timeline export (scrubbed spans; empty spans under `abstract_only`)
+  - `POST /v1/memory/purge` — irreversible six-layer physical cascade deletion & byte zeroing
+- **Legacy read-only export endpoints** (for Gen-1 / `mr_mem` stores): `POST /v1/export/memories`, `/v1/export/segments`, and `/v1/export/evidence` (all enforce `as_of`, forget-edge exclusion, SHA-256 verification, and zero disk side effects on unknown tenants).
 
-| Old direct SQLite read | New HTTP endpoint | Key guarantees |
-| --- | --- | --- |
-| Scan `memories` table | `POST /v1/export/memories` | `as_of` cutoff, `production_assistant` forget-edge exclusion, live SHA-256 verification, `occurred_at: null` when `time_given=False` |
-| Join `threads` + `thread_members` | `POST /v1/export/segments` | Returns only non-empty summaries whose members are all visible and not forgotten at `as_of` |
-| Read `messages` for evidence drawer | `POST /v1/export/evidence` | Up to 50 `record_ids` or `{memory_id, ref_index}`; refuses forgotten-only records under `production_assistant` |
+---
 
-Under `tenant_isolation="per_user"`, querying an unknown `user_id` on `/v1/export/*` returns `{"total": 0, "data": []}` with **zero disk side effects** (no empty tenant directory or SQLite file is created).
+## 5. Offline Developer Verification (Zero Model Calls, Zero Cost)
+
+```bash
+git clone https://github.com/Jasonatafricanow/MR-Mem.git && cd MR-Mem
+pip install -e ".[dev,aml,lce]"
+ruff check src tests
+python scripts/check_anti_entropy_ratchet.py
+python -m pytest -q
+python scripts/smoke_offline.py
+```
