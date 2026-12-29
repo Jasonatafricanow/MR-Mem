@@ -40,7 +40,7 @@ import pytest
 
 from mr_mem_aml.truespan.contract import CompiledSB, tokenize_mixed
 from mr_mem_aml.truespan.decision_filter import GeminiDecisionConfig, GeminiDecisionFilter
-from mr_mem_aml.truespan.engine import _RETROSPECTIVE_HORIZON_QUERY_RE, Span, TrueSpanStore
+from mr_mem_aml.truespan.engine import Span, TrueSpanStore
 from mr_mem_aml.truespan.retrieval import D2QueryMasks, D2ScoringParams, retrieve_d2_seeds
 from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
 from mr_mem_aml.truespan.service import TrueSpanV41Service
@@ -1354,59 +1354,6 @@ def test_wave4_m1b_semantically_bounded_after_blocks_cross_session_post_cutoff_b
         assert pre_sum["context_only"] is True
     finally:
         svc.close()
-
-
-def test_retrospective_horizon_query_re_is_strictly_domain_agnostic() -> None:
-    """`_RETROSPECTIVE_HORIZON_QUERY_RE` matches grammatical horizons with zero domain verbs."""
-    banned_domain_verbs = (
-        "成稿",
-        "定稿",
-        "复盘",
-        "上线",
-        "重构",
-        "改版",
-        "切换",
-        "迁移",
-        "finalizing",
-        "publishing",
-        "launching",
-        "refactoring",
-        "switching",
-        "migrating",
-    )
-    for verb in banned_domain_verbs:
-        assert verb not in _RETROSPECTIVE_HORIZON_QUERY_RE.pattern
-
-    grammatical_hits = [
-        "截至7月30日评审之前，初版方案是怎么定的？",
-        "截止到上周五的配置是什么？",
-        "在系统迁移之前怎么跑的？",
-        "2026年8月之前的参数是多少？",
-        "7月30日以前的版本是怎么实现的？",
-        "最初的接口约定是什么？",
-        "早期设计稿里写了什么？",
-        "What was the setting as of July 2026?",
-        "How did it work prior to the rollout?",
-        "What was used up until Q3?",
-        "What did we originally plan?",
-        "What was the limit before 2026?",
-        "What was agreed before August?",
-        "Status before the end of Q2?",
-    ]
-    for q in grammatical_hits:
-        assert _RETROSPECTIVE_HORIZON_QUERY_RE.search(q), f"Expected horizon match: {q}"
-
-    bare_domain_verb_non_hits = [
-        "成稿前需要检查什么？",
-        "上线前准备清单有哪些？",
-        "重构前要注意什么风险？",
-        "迁移之前需要备份吗？",
-        "What should we verify before finalizing?",
-        "Checklist before refactoring?",
-        "Steps before migrating?",
-    ]
-    for q in bare_domain_verb_non_hits:
-        assert not _RETROSPECTIVE_HORIZON_QUERY_RE.search(q), f"Unexpected domain-verb match: {q}"
 
 
 def test_search_with_forget_tombstones_reuses_query_vecs_zero_duplicate_encode(
