@@ -527,17 +527,6 @@ def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
     return q, opt_lines
 
 
-_RETROSPECTIVE_HORIZON_QUERY_RE = re.compile(
-    r"(?:截至|截止到?|在[^，。；？\n]{1,20}(?:之前|以前|前夕)|"
-    r"(?:\d{4}\s*年|\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)[^，。；？\n]{0,12}(?:之前|以前|前)|"
-    r"最初|最早|起初|初版|早期|"
-    r"\b(?:as\s+of|prior\s+to|up\s+until|up\s+to|originally|initially|"
-    r"before\s+(?:\d{4}\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|"
-    r"the\s+(?:end|start|beginning)\s+of\b))\b)",
-    re.IGNORECASE,
-)
-
-
 class TrueSpanIndex:
     """Mutable D2 vector, isotropic-centered, BM25, bidirectional binding & mask index over a ``TrueSpanStore``."""
 
@@ -1539,6 +1528,19 @@ def retrieve_d2_seeds(
                 admitted.append(pa)
                 admitted_set.add(pa)
 
+        admitted_uncov_new_sess = 0
+        admitted_rescued_new_sess = 0
+        top1_z_all = max(
+            (
+                max(
+                    float(z_scores[bi_a]),
+                    float(z_opt_max[bi_a]) if z_opt_max is not None else -999.0,
+                )
+                for bi_a in active_bis
+            ),
+            default=0.0,
+        )
+
         if admitted:
             df_pool: dict[str, int] = {}
             for bi in pool:
@@ -1580,7 +1582,35 @@ def retrieve_d2_seeds(
             for bi in pool:
                 if bi in admitted_set:
                     continue
-                if max_admitted_rel > 0.0 or max_admitted_cos > 0.0:
+                is_new_sess = store.blocks[bi].session_id not in admitted_sessions
+                z_cand = max(
+                    float(z_scores[bi]),
+                    float(z_opt_max[bi]) if z_opt_max is not None else -999.0,
+                )
+                if use_bg_med:
+                    if max_admitted_rel > 0.0:
+                        cond_a = (
+                            (
+                                float(eff_rel[bi]) >= cfg.elastic_rel_ratio * max_admitted_rel
+                                or (
+                                    top1_z_all >= 4.0
+                                    and z_cand >= 2.0
+                                    and float(eff_rel[bi]) >= max(0.10, 0.40 * max_admitted_rel)
+                                )
+                                or (
+                                    is_new_sess
+                                    and float(z_scores[bi]) >= cfg.z_sig
+                                    and float(eff_rel[bi]) >= 0.55 * max_admitted_rel
+                                )
+                            )
+                            and _has_signal(bi)
+                        )
+                    else:
+                        cond_a = (
+                            max_admitted_b > 0.0
+                            and float(eff_b[bi]) >= cfg.elastic_lex_ratio * max_admitted_b
+                        )
+                elif max_admitted_rel > 0.0 or max_admitted_cos > 0.0:
                     cond_a = (
                         (
                             (
@@ -1590,14 +1620,6 @@ def retrieve_d2_seeds(
                             or (
                                 max_admitted_cos > 0.0
                                 and float(eff_cos[bi]) >= cfg.elastic_rel_ratio * max_admitted_cos
-                                and (not use_bg_med or float(eff_rel[bi]) >= 0.08)
-                            )
-                            or (
-                                use_bg_med
-                                and max_admitted_rel > 0.0
-                                and store.blocks[bi].session_id not in admitted_sessions
-                                and float(z_scores[bi]) >= cfg.z_sig
-                                and float(eff_rel[bi]) >= 0.55 * max_admitted_rel
                             )
                         )
                         and _has_signal(bi)
@@ -1627,6 +1649,10 @@ def retrieve_d2_seeds(
                     cond_b = False
                 cond_c = _strong_edge_connected(bi)
                 if cond_a or cond_b or cond_c:
+                    if cond_b and is_new_sess:
+                        admitted_uncov_new_sess += 1
+                        if not cond_a:
+                            admitted_rescued_new_sess += 1
                     admitted.append(bi)
                     admitted_set.add(bi)
                     admitted_sessions.add(store.blocks[bi].session_id)
@@ -1712,6 +1738,9 @@ def retrieve_d2_seeds(
                         )[:6]
                         for bi_e in ranked_ext:
                             if bi_e not in admitted_set:
+                                if store.blocks[bi_e].session_id not in admitted_sessions:
+                                    admitted_uncov_new_sess += 1
+                                    admitted_rescued_new_sess += 1
                                 admitted.append(bi_e)
                                 admitted_set.add(bi_e)
                                 admitted_sessions.add(store.blocks[bi_e].session_id)
@@ -1719,8 +1748,14 @@ def retrieve_d2_seeds(
 
             base_set = admitted_set
 
-        # Pure mathematical cross-session score dispersion (0 regex): detects broad multi-session
-        # flat relevance distributions (vs sharp single-topic point queries).
+        # Pure mathematical cross-session score dispersion & multi-event anchor spread (0 regex):
+        # Strictly disabled when `active_session_count < 3` (single/dual-session stores stay 0).
+        # Triggers on >=3 sessions via either:
+        # (a) flat broad dispersion across >=3 sessions (outlier-robust to a single isolated
+        #     top-1 SB spike via top-2 reference when `top1_r > 1.35 * top2_r`), or
+        # (b) explicit multi-session anchor spread where `base_set` already spans >=3 sessions
+        #     with >=2 high-excess sessions and uncovered-token expansion across sessions (even
+        #     when one listed event produces a sharp `top1_z >= 3.90`).
         sess_peak_rel: dict[str, float] = {}
         for bi in active_bis:
             if full_sb_vis[bi] <= 0:
@@ -1733,19 +1768,54 @@ def retrieve_d2_seeds(
         if base_set and active_session_count >= 2:
             rels_sorted = sorted((float(eff_rel[bi]) for bi in active_bis), reverse=True)
             top1_r = rels_sorted[0] if rels_sorted else 0.0
+            top2_r = rels_sorted[1] if len(rels_sorted) > 1 else top1_r
             top1_z = max((float(z_scores[bi]) for bi in active_bis), default=0.0)
             if top1_r > 1e-6:
-                relevant_session_count = sum(
-                    1 for r_s in sess_peak_rel.values() if r_s >= 0.55 * top1_r
+                rel_sc1 = sum(1 for r_s in sess_peak_rel.values() if r_s >= 0.55 * top1_r)
+                isolated_top1 = top1_r > 1.35 * top2_r and top2_r >= 0.06
+                rel_sc2 = (
+                    sum(
+                        1
+                        for r_s in sess_peak_rel.values()
+                        if r_s >= max(0.06, 0.55 * top2_r)
+                    )
+                    if isolated_top1
+                    else rel_sc1
                 )
-                q80_idx = min(len(rels_sorted) - 1, max(0, int(0.20 * len(rels_sorted)) - 1))
-                r_q80_ratio = rels_sorted[q80_idx] / top1_r
-                broad_multi_session = bool(
-                    n_active_sbs >= 6
-                    and relevant_session_count >= 3
-                    and top1_z < 3.90
-                    and r_q80_ratio >= 0.45
-                )
+                relevant_session_count = max(rel_sc1, rel_sc2)
+                if active_session_count >= 3 and n_active_sbs >= 6:
+                    q80_idx = min(len(rels_sorted) - 1, max(0, int(0.20 * len(rels_sorted)) - 1))
+                    r_q80 = rels_sorted[q80_idx]
+                    r_q80_ratio = r_q80 / top1_r
+                    r_q80_ratio2 = (r_q80 / top2_r) if isolated_top1 else 0.0
+                    flat_broad = top1_z < 3.90 and (
+                        (rel_sc1 >= 3 and r_q80_ratio >= 0.50)
+                        or (isolated_top1 and rel_sc2 >= 3 and r_q80_ratio2 >= 0.55 and r_q80 >= 0.05)
+                    )
+                    base_sessions = {
+                        store.blocks[bi].session_id for bi in base_set if full_sb_vis[bi] > 0
+                    }
+                    max_base_rel = max((float(eff_rel[bi]) for bi in base_set), default=0.0)
+                    hi_rel_sessions = {
+                        store.blocks[bi].session_id
+                        for bi in base_set
+                        if full_sb_vis[bi] > 0
+                        and max_base_rel > 0.0
+                        and float(eff_rel[bi]) >= 0.45 * max_base_rel
+                    }
+                    explicit_multi_spread = (
+                        len(base_sessions) >= 3
+                        and len(hi_rel_sessions) >= 2
+                        and (
+                            admitted_uncov_new_sess >= 2
+                            or (
+                                admitted_rescued_new_sess >= 1
+                                and rel_sc1 >= 3
+                                and r_q80_ratio >= 0.52
+                            )
+                        )
+                    )
+                    broad_multi_session = bool(flat_broad or explicit_multi_spread)
 
         standing_woken = set(opt_standing_hits)
         if elig_standing_bis and _is_substantive_standing_query(core_q):

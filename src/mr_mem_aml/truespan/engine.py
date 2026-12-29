@@ -9,7 +9,6 @@ import numpy as np
 from .contract import CompiledSB, tokenize_mixed
 from .readout import build_forget_safe_span_accessor, expand_and_deref_d3
 from .retrieval import (
-    _RETROSPECTIVE_HORIZON_QUERY_RE,
     SMALL_CORPUS_N_THRESHOLD,
     D2QueryMasks,
     D2RetrievalResult,
@@ -74,7 +73,7 @@ __all__ = [
     "CompiledSB", "D2QueryMasks", "D2RetrievalResult", "D2ScoringParams",
     "SMALL_CORPUS_N_THRESHOLD", "SaturatedBM25", "SimpleBM25", "Span", "SpanAssetRef",
     "StoredSB", "TrueSpanIndex", "TrueSpanReadout", "TrueSpanStore",
-    "_RETROSPECTIVE_HORIZON_QUERY_RE", "_compute_whitened_null_z_detailed",
+    "_compute_whitened_null_z_detailed",
     "_is_substantive_standing_query", "_robust_null_scale",
     "_trimmed_bg_std",
     "build_forget_safe_span_accessor", "compute_whitened_null_z", "dewrap_query",
