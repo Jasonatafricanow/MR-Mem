@@ -1580,70 +1580,122 @@ def collect_forget_tombstones(
         ov_fb = len(probe_toks_union & fb_keys)
         adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
 
-        u_fb = [
-            sp_to_si[s]
-            for s in b.spans
-            if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
-        ]
-
         if mature_store and has_sb_scores:
-            rk_sb = sb_ranks.get(bi, 99)
-            iso_sb = float(sb_iso[bi])
-            z_sb = float(sb_z[bi])
-            rel_sb = (iso_sb / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if iso_sb >= 0.25 else 0.0)
+            # Single native pre-seal competition rule:
+            # Concrete forget directives evaluate ONLY the forget directive block itself (so
+            # unrelated sibling wording in an archived parent turn never pollutes non-forget
+            # queries); anaphoric directives ("forget what I just said") inherit their immediate
+            # sealed targets' vectors AND content keys.
+            check_bis = [bi, *adj_bis] if is_anaphoric else [bi]
+            eff_keys = set(fb_keys)
+            if is_anaphoric:
+                for mbi in adj_bis:
+                    eff_keys |= _tombstone_content_keys(store.blocks[mbi].text or "")
+                    for s_m in store.blocks[mbi].spans:
+                        sp_m = store.span_by_id.get(s_m)
+                        if sp_m is not None and sp_m.role != "assistant":
+                            eff_keys |= _tombstone_content_keys(sp_m.full_text)
+            ov_eff = len(probe_toks_union & eff_keys) if is_anaphoric else ov_fb
+            u_chk = [
+                sp_to_si[s]
+                for mbi in check_bis
+                for s in store.blocks[mbi].spans
+                if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
+            ]
+            rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
+            rk_u = min((u_sp_ranks.get(si, 99) for si in u_chk), default=99)
+            iso_sb = max((float(sb_iso[mbi]) for mbi in check_bis), default=0.0)
+            raw_sb = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0)
+            iso_u = (
+                max((float(u_sp_iso[si]) for si in u_chk), default=0.0)
+                if (has_sp_scores and u_chk)
+                else 0.0
+            )
+            raw_u = (
+                max((float(u_sp_raw[si]) for si in u_chk), default=0.0)
+                if (has_sp_scores and u_chk)
+                else 0.0
+            )
+            z_sb = max((float(sb_z[mbi]) for mbi in check_bis), default=-99.0)
+            z_u = (
+                max((float(u_sp_z[si]) for si in u_chk), default=-99.0)
+                if (has_sp_scores and u_chk)
+                else -99.0
+            )
+            rel_sb = (
+                (iso_sb / top_act_sb_iso)
+                if top_act_sb_iso > 0.05
+                else (1.0 if iso_sb >= 0.25 else 0.0)
+            )
+            rel_u = (
+                (iso_u / top_act_u_sp_iso)
+                if top_act_u_sp_iso > 0.05
+                else (1.0 if iso_u >= 0.25 else 0.0)
+            )
+            sb_ok = (
+                iso_sb >= 0.20
+                and raw_sb >= 0.20
+                and z_sb >= 2.8
+                and ((rk_sb <= 2 and rel_sb >= 0.80) or rel_sb >= 1.00)
+            )
+            u_ok = (
+                bool(u_chk)
+                and iso_u >= 0.20
+                and raw_u >= 0.20
+                and z_u >= 2.8
+                and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
+            )
+            r_fb = max(rel_sb if sb_ok else 0.0, rel_u if u_ok else 0.0)
+            fb_hit = (sb_ok or u_ok) and (not eff_keys or ov_eff >= 1 or r_fb >= 1.30)
 
-            rk_u = min((u_sp_ranks.get(si, 99) for si in u_fb), default=99)
-            iso_u = max((float(u_sp_iso[si]) for si in u_fb), default=0.0) if (has_sp_scores and u_fb) else 0.0
-            z_u = max((float(u_sp_z[si]) for si in u_fb), default=-99.0) if (has_sp_scores and u_fb) else -99.0
-            rel_u = (iso_u / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if iso_u >= 0.25 else 0.0)
-
-            fb_sb_ok = iso_sb >= 0.20 and z_sb >= 2.8 and ((rk_sb <= 2 and rel_sb >= 0.80) or rel_sb >= 1.00)
-            fb_u_ok = bool(u_fb) and iso_u >= 0.20 and z_u >= 2.8 and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
-            fb_hit = (fb_sb_ok or fb_u_ok) and (is_anaphoric or ov_fb >= 1 or max(rel_sb, rel_u) >= 1.30)
-
+            # Paraphrased sealed-target fallback (concrete forgets only; anaphoric forgets
+            # already evaluated `adj_bis` in `check_bis`): admit only when the sealed immediate
+            # target dominates pre-seal AND either the forget directive has matching signal or
+            # the sealed target crushes all active blocks in raw cosine (`adj_rrel >= 1.34`).
             adj_hit = False
             adj_rel = 0.0
             adj_z = -99.0
-            adj_rk = 99
-            if adj_bis:
+            if not fb_hit and adj_bis and not is_anaphoric:
                 u_adj = [
                     sp_to_si[s]
                     for mbi in adj_bis
                     for s in store.blocks[mbi].spans
                     if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
                 ]
-                adj_rk_sb = min((sb_ranks.get(mbi, 99) for mbi in adj_bis), default=99)
-                adj_rk_u = min((u_sp_ranks.get(si, 99) for si in u_adj), default=99)
-                adj_rk = min(adj_rk_sb, adj_rk_u)
-                adj_sb_iso = max((float(sb_iso[mbi]) for mbi in adj_bis), default=0.0)
-                adj_u_iso = max((float(u_sp_iso[si]) for si in u_adj), default=0.0) if (has_sp_scores and u_adj) else 0.0
+                ark_sb = min((sb_ranks.get(mbi, 99) for mbi in adj_bis), default=99)
+                ark_u = min((u_sp_ranks.get(si, 99) for si in u_adj), default=99)
                 adj_rel = max(
-                    (adj_sb_iso / top_act_sb_iso) if top_act_sb_iso > 0.05 else (1.0 if adj_sb_iso >= 0.25 else 0.0),
-                    (adj_u_iso / top_act_u_sp_iso) if top_act_u_sp_iso > 0.05 else (1.0 if adj_u_iso >= 0.25 else 0.0),
+                    (max((float(sb_iso[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_iso)
+                    if top_act_sb_iso > 0.05
+                    else 0.0,
+                    (max((float(u_sp_iso[si]) for si in u_adj), default=0.0) / top_act_u_sp_iso)
+                    if (has_sp_scores and u_adj and top_act_u_sp_iso > 0.05)
+                    else 0.0,
                 )
                 adj_rrel = max(
-                    (max((float(sb_raw[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_raw) if top_act_sb_raw > 0.05 else 0.0,
-                    (max((float(u_sp_raw[si]) for si in u_adj), default=0.0) / top_act_u_sp_raw) if (has_sp_scores and u_adj and top_act_u_sp_raw > 0.05) else 0.0,
+                    (max((float(sb_raw[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_raw)
+                    if top_act_sb_raw > 0.05
+                    else 0.0,
+                    (max((float(u_sp_raw[si]) for si in u_adj), default=0.0) / top_act_u_sp_raw)
+                    if (has_sp_scores and u_adj and top_act_u_sp_raw > 0.05)
+                    else 0.0,
                 )
                 adj_z = max(
                     max((float(sb_z[mbi]) for mbi in adj_bis), default=-99.0),
-                    max((float(u_sp_z[si]) for si in u_adj), default=-99.0) if (has_sp_scores and u_adj) else -99.0,
+                    max((float(u_sp_z[si]) for si in u_adj), default=-99.0)
+                    if (has_sp_scores and u_adj)
+                    else -99.0,
                 )
-                adj_hit = adj_rk_sb <= 1 and adj_rk_u <= 1 and adj_z >= 5.0 and (
-                    (is_anaphoric and adj_rel >= 0.96)
-                    or (ov_fb >= 1 and max(z_sb, z_u) >= 2.5 and max(rel_sb, rel_u) >= 0.80 and adj_rel >= 1.20)
-                    or (adj_rk_sb == 0 and adj_rk_u == 0 and adj_rrel >= 1.34 and adj_z >= 6.0)
+                adj_hit = ark_sb <= 1 and ark_u <= 1 and adj_z >= 5.0 and (
+                    (ov_fb >= 1 and max(z_sb, z_u) >= 2.5 and max(rel_sb, rel_u) >= 0.80 and adj_rel >= 1.20)
+                    or (ark_sb == 0 and ark_u == 0 and adj_rrel >= 1.34 and adj_z >= 6.0)
                 )
 
             admit = fb_hit or adj_hit
-            direct_hit = int(rk_sb <= 2 or rk_u <= 4 or adj_rk <= 1)
-            r_score = max(
-                rel_sb if fb_sb_ok else 0.0,
-                rel_u if fb_u_ok else 0.0,
-                adj_rel if adj_hit else 0.0,
-            )
-            z_best = max(z_sb, z_u, adj_z if adj_hit else -99.0)
-            best_rk = min(rk_sb, rk_u, adj_rk)
+            direct_hit = int(fb_hit)
+            r_score = r_fb if fb_hit else adj_rel
+            z_best = max(z_sb if sb_ok else -99.0, z_u if u_ok else -99.0, adj_z if adj_hit else -99.0)
+            best_rk = min(rk_sb, rk_u) if fb_hit else min(ark_sb, ark_u) if adj_hit else 99
         else:
             check_bis = [bi, *adj_bis]
             for tid in b.forgets:
@@ -1690,12 +1742,7 @@ def collect_forget_tombstones(
 
     scored.sort(key=lambda item: item[0], reverse=True)
     out: list[dict[str, Any]] = []
-    if not scored:
-        return out
-    best_r = scored[0][1]
-    for _key, r_m, _bi, b in scored[:max_tombstones]:
-        if best_r > 0.0 and r_m < 0.88 * best_r:
-            continue
+    for _key, _r_m, _bi, b in scored[:max_tombstones]:
         directive = (b.text or "").strip()
         if not directive:
             directive = "The user explicitly asked to forget prior details on this topic."

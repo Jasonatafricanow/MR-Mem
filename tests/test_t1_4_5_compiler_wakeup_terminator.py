@@ -429,3 +429,105 @@ def test_t2_2d_parse_and_lock_window_markdown_unwrap_and_legacy_alias() -> None:
         allow_final_retry_numeric_scrub=True,
     )
     assert "```" not in cbs_legacy_true[0].text and "gateway_router.py" in cbs_legacy_true[0].text
+
+
+def test_pending_frontier_excludes_compiled_unbound_assistant_subspans() -> None:
+    """After a window commits with `carry_from=None`, unbound assistant sub-spans remain in
+    readout subordination and MUST NOT leak into `_pending_frontier_spans` of the next window."""
+    rt = DynamicSessionRuntime(local_ngram_encode, compile_profile="companion")
+    spans = [
+        _mk_span(1, "Please explain how SQLite WAL checkpoints work.", sess="S1", role="user"),
+        Span(
+            span_id="M2.1",
+            msg_id="M2",
+            msg_idx=2,
+            part_idx=1,
+            session_id="S1",
+            role="assistant",
+            speaker="Assistant",
+            timestamp="2026-08-01T10:00:05Z",
+            kind="prose",
+            full_text="SQLite WAL checkpoints flush frames back into the main database file.",
+        ),
+        Span(
+            span_id="M2.2",
+            msg_id="M2",
+            msg_idx=2,
+            part_idx=2,
+            session_id="S1",
+            role="assistant",
+            speaker="Assistant",
+            timestamp="2026-08-01T10:00:05Z",
+            kind="prose",
+            full_text="Optional tutorial appendix explaining passive vs truncate checkpoint modes.",
+        ),
+    ]
+    cbs = [
+        CompiledSB(
+            "B1",
+            "S1",
+            ["M1.1", "M2.1"],
+            "User asks how SQLite WAL checkpoints flush frames to the database.",
+        )
+    ]
+    rt.store.ingest_window(spans, cbs, compile_profile="companion")
+    rt.settle_compiled_spans(spans, carried_spans=())
+    assert rt._pending_frontier_spans("S1") == []
+
+
+def test_resolve_orphan_self_forgets_targets_standing_predecessor_without_collateral_wipe() -> None:
+    """`resolve_orphan_self_forgets` resolves an immediate `standing=True` predecessor cleanly
+    and avoids blindly archiving multiple unrelated collateral blocks."""
+    rt = DynamicSessionRuntime(local_ngram_encode, compile_profile="companion")
+    prior_spans = [
+        _mk_span(1, "I enjoy weekend mountain cycling along coastal trails.", sess="S1"),
+        _mk_span(2, "I prefer black coffee without sugar in the morning.", sess="S1"),
+    ]
+    prior_cbs = [
+        CompiledSB("B1", "S1", ["M1.1"], "User enjoys weekend mountain cycling on coastal trails."),
+        CompiledSB("B2", "S1", ["M2.1"], "User prefers black coffee without sugar in the morning."),
+    ]
+    rt.store.ingest_window(prior_spans, prior_cbs, compile_profile="companion")
+
+    win_spans = [
+        _mk_span(
+            3, "How can I manage intense pressure before major stage performances?", sess="S1"
+        ),
+        Span(
+            span_id="M4.1",
+            msg_id="M4",
+            msg_idx=4,
+            part_idx=1,
+            session_id="S1",
+            role="assistant",
+            speaker="Assistant",
+            timestamp="2026-08-01T10:02:05Z",
+            kind="prose",
+            full_text="Breathing drills help ease pressure to prove your worth to audiences.",
+        ),
+        _mk_span(
+            5,
+            "Please forget the detail about feeling pressure to constantly prove my worth.",
+            sess="S1",
+        ),
+    ]
+    win_cbs = [
+        CompiledSB(
+            "B1",
+            "S1",
+            ["M3.1", "M4.1"],
+            "User asks how to manage intense pressure before major stage performances.",
+            standing=True,
+        ),
+        CompiledSB(
+            "B2",
+            "S1",
+            ["M5.1"],
+            "User asks to forget feeling pressure to prove their worth.",
+            forgets=["SELF"],
+        ),
+    ]
+    resolved = rt.resolve_orphan_self_forgets(win_cbs, win_spans)
+    assert win_cbs[1].forgets == ["B1"]
+    assert resolved == ["B1"]
+    assert "N1" not in win_cbs[1].forgets and "N2" not in win_cbs[1].forgets

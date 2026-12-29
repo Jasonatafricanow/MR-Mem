@@ -585,11 +585,18 @@ def test_hotstart_concurrent_runtime() -> None:
         rt.store.ingest_window(prep["spans"], cbs, compile_profile="work")
         rt.next_msg_idx = max(rt.next_msg_idx, max(sp.msg_idx for sp in prep["spans"]) + 1)
 
-    # Trailing unconfirmed assistant spans stay isolated per session_id
+    # Unbound assistant spans from already-compiled windows belong to readout subordination
+    # (NOT pending frontier), while explicitly recorded pending spans stay isolated per session_id.
     assert len(rt._open_frontier_blocks("S_GATE_0")[1]) >= 1
     assert len(rt._open_frontier_blocks("S_QUANT")[1]) >= 1
-    assert len(rt._pending_frontier_spans("S_GATE_0")) >= 1
+    assert rt._pending_frontier_spans("S_GATE_0") == []
+    sample_uncompiled = [
+        sp for sp in rt.store.spans if sp.session_id == "S_GATE_0" and sp.role == "assistant"
+    ][-1:]
+    rt.record_pending_spans(sample_uncompiled)
+    assert len(rt._pending_frontier_spans("S_GATE_0")) == 1
     assert all(sp.session_id == "S_GATE_0" for sp in rt._pending_frontier_spans("S_GATE_0"))
+    assert rt._pending_frontier_spans("S_QUANT") == []
 
     # Canonical facet alias snapped 'Cron调度异常' -> '定时任务故障'
     quant_sbs = [b for b in rt.store.blocks if b.session_id == "S_QUANT"]

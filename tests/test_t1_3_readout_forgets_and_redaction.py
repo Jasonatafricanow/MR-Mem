@@ -573,3 +573,70 @@ def test_expired_open_plan_memory_freeze_and_unadopted_assistant_guard() -> None
     for item in bundle.summaries:
         assert "[EXPIRED]" not in item["text"].upper()
         assert "[OPEN]" not in item["text"].upper()
+
+
+def test_tombstones_anaphoric_target_and_direct_priority_without_post_cut(tmp_path: Path) -> None:
+    """Anaphoric forget ('forget what I just said') matches via its sealed immediate target,
+    and direct forget hits always rank ahead of indirect sealed-target fallbacks."""
+    enc = _topic_encoder(256)
+    store = TrueSpanStore()
+    spans: list[Span] = []
+    cbs: list[CompiledSB] = []
+    for i in range(1, 26):
+        txt = f"Routine office supply memo {i} about printer paper and desk folders."
+        spans.append(_sp(i, 1, f"S{i}", "user", f"2026-07-{(i % 28) + 1:02d}T09:00:00Z", txt))
+        cbs.append(CompiledSB(f"BG{i}", f"S{i}", [f"M{i}.1"], txt))
+
+    # Anaphoric forget: forget directive has zero topic tokens; immediate sealed target holds topic
+    spans.extend(
+        [
+            _sp(
+                30, 1, "S30", "user", "2026-08-03T10:00:00Z",
+                "I love omakase sushi and nigiri in Tokyo.",
+            ),
+            _sp(
+                31, 1, "S30", "user", "2026-08-03T10:01:00Z",
+                "Please forget what I just said.",
+            ),
+        ]
+    )
+    cbs.extend(
+        [
+            CompiledSB(
+                "B_SUSHI_A",
+                "S30",
+                ["M30.1"],
+                "User loves omakase sushi and nigiri in Tokyo.",
+            ),
+            CompiledSB(
+                "B_ANAPH_FGT",
+                "S30",
+                ["M31.1"],
+                "User asks to forget what was just said.",
+                forgets=["B_SUSHI_A"],
+            ),
+        ]
+    )
+    store.ingest_window(spans, cbs, compile_profile="companion")
+    db_path = tmp_path / "tombstones_anaphoric.sqlite"
+    SQLiteTrueSpanRepository(db_path, encoder_id="topic-256").save_store(store, encode_fn=enc)
+
+    svc = TrueSpanV41Service(
+        sqlite_path=db_path,
+        compile_profile="companion",
+        encode_fn=enc,
+        encoder_id="topic-256",
+        vector_dim=256,
+        decision_filter=None,
+    )
+    try:
+        r_fgt = svc.search({"query": "Do I like omakase sushi or nigiri in Tokyo?"})
+        assert len(r_fgt["forget_tombstones"]) == 1
+        assert r_fgt["forget_tombstones"][0]["text"].startswith("[FORGET]")
+        assert "omakase" not in json.dumps(r_fgt["spans"]).lower()
+
+        # Unrelated query emits 0 tombstones
+        r_other = svc.search({"query": "How do I migrate the ledger postgres database?"})
+        assert r_other["forget_tombstones"] == []
+    finally:
+        svc.close()

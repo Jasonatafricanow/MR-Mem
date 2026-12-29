@@ -1,7 +1,7 @@
 # MR-Mem 机制完成度审计与修复日志（2026-12-28）
 
-> **状态**：`TIER1_MERGED_4REPO_GREEN (S0 + R0 + P0–P5.1 + Tier 1 Lanes A–D & Seam Cleanup COMMITTED; Fresh 5-Store 2P 122Q Verification Running)`
-> **基准快照**：起点 `main @ fac3dae` → `14e98d9` (`P5.1`) → `18d0de7` (Docs) → Tier 1 (`Lanes A–D` 并行 worktree 逐一合入 + 接缝收口)（基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md) v9）
+> **状态**：`GEN1_RETIRED_AND_STEP3_MECHANISM_REFACTORED (8e048af -18.8k src LOC + Step 3 Frontier/Tombstone/Self-Forget Refactor; Ready for Fresh 5-Store Dual-Ruler 2P 122Q Gate)`
+> **基准快照**：起点 `main @ fac3dae` → `14e98d9` (`P5.1`) → `51c4721` (`Tier 1`) → `a17f762` (`Tier 1.1`) → `8e048af` (`Gen-1 退役 -18.8k src LOC`) → Step 3 机制重构（基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md) v9）
 > **核心铁律**：
 > 1. **极端克制 / 奥卡姆剃刀**：拒绝用正则猜意图、拒绝用魔法阈值和特判补丁糊墙（禁止“裱糊匠式迭代”）。
 > 2. **先核机制完成度，再查错因，最后定修法**：一切修复必须对齐冻结机制本身，同时做代码减法。
@@ -408,3 +408,26 @@
   - `BEAM-100K`：`raw_deref` **`694 → 483 (-30.4%)`**，均读出 **`18,954 → 14,218 (-25.0%)`**，`[CONFLICT]` 触发 **`40/60 → 23/60 (-42.5%)`** 且矛盾题保持 **`4/6`** 命中；
   - `PM2-32K`：`raw_deref` **`570 → 408 (-28.4%)`**，均读出 **`9,720 → 8,058 (-17.1%)`**，纯 `[REDACTED]` 残桩 **`64 → 0`**，遗忘漏封 **`1 → 0`**，非遗忘题墓碑溢出 **`13/48 → 4/48`**，遗忘题墓碑覆盖 **`11/14 → 12/14`**，`passive_sidecars = []`。
 - **工程门禁与四仓全绿**：`ruff check src/ tests/` **`0` 错**、`check_anti_entropy_ratchet.py` **`5/5` PASS**（精确 `18` 表、`0` 考题词、`0` `BLE001`、`0` 被动侧车、`do_POST C901 <= 20`）、`SECURITY.md` **`0` 违规**、`MR-Mem pytest` **`745 passed, 1 skipped`**、`Mind-Runtime` **`135/135`**、`Agent-WorkBench` **`12/12` (+1 skipped)**、`LCE` MR-Mem 与边界专项 **`13/13`**；下一步立即启动干净 5 库重编 + 2-Pass D4 原生 122Q 验收。
+
+### [2026-12-29 12:30 CST] `51c4721` 5 库重编复盘、`a17f762`（Tier 1.1 无标度 `cond_a` 修复）零重编 2-Pass 122Q 突破与 `8e048af` 旧 Gen-1 死代码退役
+- **`51c4721` 5 库干净重编 2-Pass 实测与根因定位**：
+  - `ALL 55.46`（`BEAM 56.11`, `PM2 54.84`）；Lane B/C/D 实效显著（`pm232k:689 +12.50 → 65.62`、`BEAM:CR +25.00 → 27.08`、纯 `[REDACTED]` 残桩 `80 → 0`、`beam100k:3` `happened="open"` `73/82 → 2/91`），但 Lane A 原 `cond_a` 存在 `top1_z_all >= 4.0` 悬崖与 `0.10` 绝对底线，导致 `raw_deref` 过度裁切，拉低 `pm232k:656` 与 `knowledge_update`。
+- **`a17f762`（Tier 1.1）无标度 `cond_a` + `core_rel_sb` 脉络骨架修复与零重编 2-Pass 122Q**：
+  - `retrieval.py` 改用纯双项无标度相对比例（`eff_rel >= 0.55 * max_admitted_rel` 或 `z_cand >= 1.50 and eff_rel >= 0.22 * max_admitted_rel`），并将 `broad_multi_session` 色散改由 `core_rel_sb` 计算（避免多选题选项探针拉平色散误触骨架）；
+  - **2-Pass 122Q（Tier 1 5 库免重编，`\$0.00`）**：**`ALL = 58.42`**（P1 `60.42` / P2 `56.43`，较 `bdd9ad2` Base **`+11.17`**、较 `14e98d9` **`+2.45`**）：
+    - **`BEAM-100K = 61.30`**（P1 `62.85` / P2 `59.75`，均读出 `19.3k` 字 = `v0.1` 的 `1/4.7`）——**首次同时反超 `v0.1-aml2026 (58.58, +2.72)` 与 `v0.1.0-gen1 (60.64, +0.66)`**（`KU 100.0`、`IE 91.66`、`CR 37.50`、`summarization 63.95`、`EO 55.27`、`abstention 58.34`）；
+    - **`PM2-32K = 55.64`**（P1 `58.06` / P2 `53.23`，均读出 `10.0k` 字）——同时审计发现评测口径不对称：`v0.1 (62.90)` 与 `v0.1.0-gen1 (65.32)` 在 PM2 检索均传入了 `"options"`，而历次 TrueSpan 评测仅传题干未传 `"options"`；后续正式正面对标将严格同时报告 **双标尺（带 `options` 同尺对标 `v0.1`/Gen1 + 纯题干对标 `a17f762` 零下滑）**。
+- **`8e048af` 退役旧 Gen-1 死代码与路由（`-18,826` `src/` LOC，`122/122` 逐字节零漂移）**：
+  - 删除 10 个已退役 Gen-1 引擎模块（`runtime.py`, `line_read.py`, `moves.py`, `pathb.py`, `compiler.py`, `source_store.py`, `export_api.py`, `telemetry.py`, `raw_arm.py`, `decision.py`）、2 个 Gen-1 脚本与 28 个 Gen-1 旧测试文件（活安全/配置/Topology-A 断言迁入 `tests/test_shared_security_and_config.py`），收口 `server.py` / `config.py` / `__main__.py` / `mcp_server.py` / `smoke_offline.py` 为纯 TrueSpan 主干；
+  - `src/` 总规模 **`68,526 → 49,700` LOC（`-27.5%`）**；`git diff a17f762..8e048af -- src/mr_mem_aml/truespan/` 精确为空；5 库全量 **`122/122` 检索读出 SHA-256 逐字节一致**；`MR-Mem` `411 passed, 1 skipped`、`LCE` `13/13`、`Agent-WorkBench` `12/12`、`Mind-Runtime` TrueSpan 5 套件 `25/25`（记录 `Mind-Runtime` 旧 `MrMemInProcessBinding` 需另立单随行同步）。
+
+### [2026-12-29 15:15 CST] Step 3 写侧前沿、自遗忘消解与墓碑机制重构（净删代码、0 新增正则、0 回归）
+- **机制重构清单（仅动 3 个 `src/` 文件，净变更 `-22` `src/` LOC，`contract.py` 维持 `19` 条正则，0 新增 SQLite 表）**：
+  1. **`runtime_modes.py`（`-39` LOC）**：
+     - `_pending_frontier_spans`：移除 P0 前遗留的 `trailing_asst[-6:]` 强拉已编译未绑定助手切片逻辑（考古定位其导致 `20/21 = 95.2%` 的幻影 `^Assistant` 块，而 P0 读出从属机制已原生覆盖未绑定助手原文）；
+     - `wakeup_historical_candidates`：删除冗余双 AND 条件（`>= 0.70 AND >= 0.90`），统一 `lex_slots` 稀缺词 IDF 排位（同会话存在时跨会话至多占半数名额，余槽按全局 IDF 填充，避免跨会话挤占同会话更新）；
+     - `resolve_orphan_self_forgets`：废除 70 词重复 `_SELF_FORGET_STOPWORDS` 改复并 `_ELASTIC_STOPWORDS | _FORGET_META_STOPWORDS`；移除 `_is_imm_pred` 中错误的 `not standing` 排斥（修复 `pm232k:4859` 漏封，同时 `TrueSpanStore` 局部脱敏已原生保护多属性 `standing`）；将回退目标收紧为至多 `1` 个主目标（加 distinct 紧邻前驱），消除连坐误归档 `3` 个无关块。
+  2. **`readout.py`（`collect_forget_tombstones`）**：
+     - 统一具体遗忘与指代遗忘（`is_anaphoric` 同步继承紧邻封存目标向量与内容词干），补齐 `raw_sb/raw_u >= 0.20` 防止 OOD 查询白化均值相减假尖峰，确立直接遗忘命中严格优先于间接封存目标兜底并删除武断 `0.88 * best_r` 截断（0-LLM 实测：PM2 纯题干维持 `fg=11/14, nf=11/48` 零退化，带 `options` 达 `fg=14/14, nf=9/48` 且 `pm232k:4845` 优先输出金标墓碑 `N47`）。
+  3. **`contract.py`（`+3/-3` LOC，位于 `STATIC_SYSTEM_PREFIX_END` 之上）**：三套提示词模板的 `forgets` 说明统一明确直接填写同窗 `B<y>` / 历史 `N<x>`（含 `standing: true` 块），`["SELF"]` 仅在无持有块时使用。
+- **下一步**：四仓全门禁锁底后，立即启动 Step 4 干净 5 库重编 + 双标尺 2-Pass D4 原生 122Q 正面对标 `v0.1-aml2026`、`v0.1.0-gen1` 与 `a17f762`（严格执行“只有不下滑才能继续推进”门禁）。
