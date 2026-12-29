@@ -1426,22 +1426,39 @@ def collect_forget_tombstones(
             eff_sp_mask=eff_sp_mask,
         )
     )
-    sb_ranks: Mapping[int, int] = psd.get("sb_ranks") or {}
-    u_sp_ranks: Mapping[int, int] = psd.get("u_sp_ranks") or {}
-    sb_z: np.ndarray = psd.get("sb_z", np.zeros(0, dtype=np.float32))
-    sb_iso: np.ndarray = psd.get("sb_iso", np.zeros(0, dtype=np.float32))
-    sb_raw: np.ndarray = psd.get("sb_raw", np.zeros(0, dtype=np.float32))
-    u_sp_z: np.ndarray = psd.get("u_sp_z", np.zeros(0, dtype=np.float32))
-    u_sp_iso: np.ndarray = psd.get("u_sp_iso", np.zeros(0, dtype=np.float32))
-    u_sp_raw: np.ndarray = psd.get("u_sp_raw", np.zeros(0, dtype=np.float32))
-    top_act_sb_iso = float(psd.get("top_act_sb_iso", 0.0))
-    top_act_sb_raw = float(psd.get("top_act_sb_raw", 0.0))
-    top_act_u_sp_iso = float(psd.get("top_act_u_sp_iso", 0.0))
-    top_act_u_sp_raw = float(psd.get("top_act_u_sp_raw", 0.0))
-
-    has_sb_scores = len(sb_iso) == len(store.blocks)
-    has_sp_scores = len(u_sp_iso) == len(store.spans)
-    mature_store = len(store.blocks) >= 24
+    raw_probes = psd.get("probes")
+    if isinstance(raw_probes, list) and raw_probes:
+        probe_entries = raw_probes
+        probe_toks_list = [
+            _tombstone_content_keys(str(pe.get("text") or "")) for pe in probe_entries
+        ]
+    else:
+        probe_entries = [
+            {
+                "text": "",
+                "sb_z": psd.get("sb_z", np.zeros(0, dtype=np.float32)),
+                "sb_iso": psd.get("sb_iso", np.zeros(0, dtype=np.float32)),
+                "sb_raw": psd.get("sb_raw", np.zeros(0, dtype=np.float32)),
+                "top_act_sb_iso": float(psd.get("top_act_sb_iso", 0.0)),
+                "top_act_sb_raw": float(psd.get("top_act_sb_raw", 0.0)),
+                "u_sp_z": psd.get("u_sp_z", np.zeros(0, dtype=np.float32)),
+                "u_sp_iso": psd.get("u_sp_iso", np.zeros(0, dtype=np.float32)),
+                "u_sp_raw": psd.get("u_sp_raw", np.zeros(0, dtype=np.float32)),
+                "top_act_u_sp_iso": float(psd.get("top_act_u_sp_iso", 0.0)),
+                "top_act_u_sp_raw": float(psd.get("top_act_u_sp_raw", 0.0)),
+            }
+        ]
+        probe_toks_list = [probe_toks_union]
+    n_sbs_all = len(store.blocks)
+    n_sps_all = len(store.spans)
+    user_sp_bool = np.array([sp.role != "assistant" for sp in store.spans], dtype=bool)
+    has_sb_scores = any(
+        len(pe.get("sb_iso", ())) == n_sbs_all
+        and len(pe.get("sb_raw", ())) == n_sbs_all
+        and len(pe.get("sb_z", ())) == n_sbs_all
+        for pe in probe_entries
+    )
+    mature_store = n_sbs_all >= 24
     _, _, iso_by_forget = _find_hard_forget_isolated_map(store, index, max_ep=as_of_ep)
 
     def _block_user_keys(mbi: int) -> set[str]:
@@ -1452,6 +1469,33 @@ def collect_forget_tombstones(
             if sp_m is not None and sp_m.role != "assistant":
                 parts.append(sp_m.full_text)
         return _tombstone_content_keys(" ".join(parts))
+
+    def _competitor_masks(
+        fbi: int,
+        check_bis: list[int],
+        u_chk: list[int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exclude `check_bis` and `fbi`'s own sealed targets (`b.forgets` + `iso_by_forget`) so
+        tie-safe `>=` rank is exact and a forget directive is never penalized by its own targets."""
+        blk_f = store.blocks[fbi]
+        excl_bis = set(check_bis)
+        for tid in blk_f.forgets:
+            tbi = id_to_bi.get(tid)
+            if tbi is not None:
+                excl_bis.add(tbi)
+        excl_bis.update(iso_by_forget.get(fbi, ()))
+        comp_sb = np.ones(n_sbs_all, dtype=bool)
+        if excl_bis:
+            comp_sb[list(excl_bis)] = False
+        comp_u = user_sp_bool.copy()
+        if u_chk:
+            comp_u[list(u_chk)] = False
+        for tbi in excl_bis:
+            for sid in store.blocks[tbi].spans:
+                si_t = sp_to_si.get(sid)
+                if si_t is not None:
+                    comp_u[si_t] = False
+        return comp_sb, comp_u
 
     scored: list[tuple[tuple[int, float, float, int], Any]] = []
     for bi in forget_bis:
@@ -1489,47 +1533,71 @@ def collect_forget_tombstones(
             else:
                 check_bis = [bi]
                 eff_keys = set(fb_keys)
-            ov_eff = len(probe_toks_union & eff_keys)
             u_chk = [
                 sp_to_si[s]
                 for mbi in check_bis
                 for s in store.blocks[mbi].spans
                 if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
             ]
-            rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
-            rk_u = min((u_sp_ranks.get(si, 99) for si in u_chk), default=99)
-            iso_sb = max((float(sb_iso[mbi]) for mbi in check_bis), default=0.0)
-            raw_sb = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0)
-            z_sb = max((float(sb_z[mbi]) for mbi in check_bis), default=-99.0)
-            iso_u = max((float(u_sp_iso[si]) for si in u_chk), default=0.0) if (has_sp_scores and u_chk) else 0.0
-            raw_u = max((float(u_sp_raw[si]) for si in u_chk), default=0.0) if (has_sp_scores and u_chk) else 0.0
-            z_u = max((float(u_sp_z[si]) for si in u_chk), default=-99.0) if (has_sp_scores and u_chk) else -99.0
-            if top_act_sb_iso > 0.05:
-                rel_sb = iso_sb / top_act_sb_iso
-            else:
-                rel_sb = 1.0 if iso_sb >= 0.25 else 0.0
-            if top_act_u_sp_iso > 0.05:
-                rel_u = iso_u / top_act_u_sp_iso
-            else:
-                rel_u = 1.0 if iso_u >= 0.25 else 0.0
-            sb_ok = (
-                iso_sb >= 0.20
-                and raw_sb >= 0.20
-                and z_sb >= 2.8
-                and ((rk_sb <= 2 and rel_sb >= 0.80) or rel_sb >= 1.00)
-            )
-            u_ok = (
-                bool(u_chk)
-                and iso_u >= 0.20
-                and raw_u >= 0.20
-                and z_u >= 2.8
-                and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
-            )
-            r_score = max(rel_sb if sb_ok else 0.0, rel_u if u_ok else 0.0)
-            admit = (sb_ok or u_ok) and (not eff_keys or ov_eff >= 1 or r_score >= 1.30)
-            direct_hit = int(admit)
-            z_best = max(z_sb if sb_ok else -99.0, z_u if u_ok else -99.0)
-            best_rk = min(rk_sb, rk_u)
+            comp_sb_mask, comp_u_mask = _competitor_masks(bi, check_bis, u_chk)
+
+            best_key: tuple[int, float, float, int] | None = None
+            for pe, p_toks in zip(probe_entries, probe_toks_list, strict=True):
+                p_sb_z = pe.get("sb_z", np.zeros(0, dtype=np.float32))
+                p_sb_iso = pe.get("sb_iso", np.zeros(0, dtype=np.float32))
+                p_sb_raw = pe.get("sb_raw", np.zeros(0, dtype=np.float32))
+                if not (len(p_sb_iso) == len(p_sb_raw) == len(p_sb_z) == n_sbs_all):
+                    continue
+                p_u_z = pe.get("u_sp_z", np.zeros(0, dtype=np.float32))
+                p_u_iso = pe.get("u_sp_iso", np.zeros(0, dtype=np.float32))
+                p_u_raw = pe.get("u_sp_raw", np.zeros(0, dtype=np.float32))
+                p_has_sp = bool(u_chk) and (
+                    len(p_u_iso) == len(p_u_raw) == len(p_u_z) == n_sps_all
+                )
+                p_top_sb = float(pe.get("top_act_sb_iso", 0.0))
+                p_top_u = float(pe.get("top_act_u_sp_iso", 0.0))
+
+                iso_sb = max((float(p_sb_iso[mbi]) for mbi in check_bis), default=0.0)
+                raw_sb = max((float(p_sb_raw[mbi]) for mbi in check_bis), default=0.0)
+                z_sb = max((float(p_sb_z[mbi]) for mbi in check_bis), default=-99.0)
+                rk_sb = int(np.sum(p_sb_z[comp_sb_mask] >= z_sb))
+                if p_has_sp:
+                    iso_u = max((float(p_u_iso[si]) for si in u_chk), default=0.0)
+                    raw_u = max((float(p_u_raw[si]) for si in u_chk), default=0.0)
+                    z_u = max((float(p_u_z[si]) for si in u_chk), default=-99.0)
+                    rk_u = int(np.sum(p_u_z[comp_u_mask] >= z_u))
+                else:
+                    iso_u = raw_u = 0.0
+                    z_u = -99.0
+                    rk_u = 99
+                rel_sb = (iso_sb / p_top_sb) if p_top_sb > 0.05 else (1.0 if iso_sb >= 0.25 else 0.0)
+                rel_u = (iso_u / p_top_u) if p_top_u > 0.05 else (1.0 if iso_u >= 0.25 else 0.0)
+                sb_ok = (
+                    iso_sb >= 0.20
+                    and raw_sb >= 0.20
+                    and z_sb >= 2.8
+                    and ((rk_sb <= 2 and rel_sb >= 0.80) or rel_sb >= 1.00)
+                )
+                u_ok = (
+                    p_has_sp
+                    and iso_u >= 0.20
+                    and raw_u >= 0.20
+                    and z_u >= 2.8
+                    and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
+                )
+                r_score = max(rel_sb if sb_ok else 0.0, rel_u if u_ok else 0.0)
+                ov_eff = len(p_toks & eff_keys)
+                if (sb_ok or u_ok) and (not eff_keys or ov_eff >= 1 or r_score >= 1.30):
+                    cand_key = (
+                        1,
+                        r_score,
+                        max(z_sb if sb_ok else -99.0, z_u if u_ok else -99.0),
+                        -min(rk_sb, rk_u),
+                    )
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+            if best_key is not None:
+                scored.append((best_key, b))
         else:
             adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
             check_bis = [bi, *adj_bis]
@@ -1545,36 +1613,71 @@ def collect_forget_tombstones(
             cand_keys = set(fb_keys)
             for mbi in check_bis[1:]:
                 cand_keys |= _tombstone_content_keys(store.blocks[mbi].text or "")
-            ov_all = len(probe_toks_union & cand_keys)
             u_all = [
                 sp_to_si[s]
                 for mbi in check_bis
                 for s in store.blocks[mbi].spans
                 if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
             ]
-            rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
-            rk_u = min((u_sp_ranks.get(si, 99) for si in u_all), default=99)
-            r_raw = max(
-                max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0) if has_sb_scores else 0.0,
-                max((float(u_sp_raw[si]) for si in u_all), default=0.0) if (has_sp_scores and u_all) else 0.0,
-            )
-            top_raw = max(top_act_sb_raw, top_act_u_sp_raw)
-            direct_hit = int(rk_sb <= 2 or rk_u <= 4)
-            if top_raw > 0.05:
-                admit = (
-                    r_raw >= 0.22
-                    and ((direct_hit and r_raw >= 0.80 * top_raw) or r_raw >= 0.96 * top_raw)
-                    and (is_anaphoric or ov_all >= 1 or r_raw >= 0.96 * top_raw)
+            comp_sb_mask, comp_u_mask = _competitor_masks(bi, check_bis, u_all)
+            best_key = None
+            for pe, p_toks in zip(probe_entries, probe_toks_list, strict=True):
+                p_sb_z = pe.get("sb_z", np.zeros(0, dtype=np.float32))
+                p_sb_raw = pe.get("sb_raw", np.zeros(0, dtype=np.float32))
+                p_u_z = pe.get("u_sp_z", np.zeros(0, dtype=np.float32))
+                p_u_raw = pe.get("u_sp_raw", np.zeros(0, dtype=np.float32))
+                p_has_sb_raw = len(p_sb_raw) == n_sbs_all
+                p_has_sb_z = len(p_sb_z) == n_sbs_all
+                p_has_sp_raw = bool(u_all) and len(p_u_raw) == n_sps_all
+                p_has_sp_z = bool(u_all) and len(p_u_z) == n_sps_all
+                rk_sb = (
+                    int(
+                        np.sum(
+                            p_sb_z[comp_sb_mask] >= max(float(p_sb_z[mbi]) for mbi in check_bis)
+                        )
+                    )
+                    if p_has_sb_z
+                    else 99
                 )
-                r_score = r_raw / top_raw
-            else:
-                admit = bool((direct_hit and (r_raw >= 0.20 or ov_all >= 1)) or ov_all >= 2)
-                r_score = r_raw
-            z_best = r_raw + 0.1 * ov_all
-            best_rk = min(rk_sb, rk_u)
-
-        if admit:
-            scored.append(((direct_hit, r_score, z_best, -best_rk), b))
+                rk_u = (
+                    int(
+                        np.sum(
+                            p_u_z[comp_u_mask] >= max(float(p_u_z[si]) for si in u_all)
+                        )
+                    )
+                    if p_has_sp_z
+                    else 99
+                )
+                r_raw = max(
+                    max((float(p_sb_raw[mbi]) for mbi in check_bis), default=0.0)
+                    if p_has_sb_raw
+                    else 0.0,
+                    max((float(p_u_raw[si]) for si in u_all), default=0.0)
+                    if p_has_sp_raw
+                    else 0.0,
+                )
+                top_raw = max(
+                    float(pe.get("top_act_sb_raw", 0.0)),
+                    float(pe.get("top_act_u_sp_raw", 0.0)),
+                )
+                ov_all = len(p_toks & cand_keys)
+                direct_hit = int(rk_sb <= 2 or rk_u <= 4)
+                if top_raw > 0.05:
+                    admit = (
+                        r_raw >= 0.22
+                        and ((direct_hit and r_raw >= 0.80 * top_raw) or r_raw >= 0.96 * top_raw)
+                        and (is_anaphoric or ov_all >= 1 or r_raw >= 0.96 * top_raw)
+                    )
+                    r_score = r_raw / top_raw
+                else:
+                    admit = bool((direct_hit and (r_raw >= 0.20 or ov_all >= 1)) or ov_all >= 2)
+                    r_score = r_raw
+                if admit:
+                    cand_key = (direct_hit, r_score, r_raw + 0.1 * ov_all, -min(rk_sb, rk_u))
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+            if best_key is not None:
+                scored.append((best_key, b))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     out: list[dict[str, Any]] = []

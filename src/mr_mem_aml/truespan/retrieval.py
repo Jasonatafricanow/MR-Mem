@@ -905,10 +905,20 @@ class PreSealAccumulator:
         self.top_act_sb_raw: float = 0.0
         self.top_act_u_sp_iso: float = 0.0
         self.top_act_u_sp_raw: float = 0.0
+        self._probe_order: list[str] = []
+        self._probe_sbs: dict[str, dict[str, Any]] = {}
+        self._probe_spans: dict[str, dict[str, Any]] = {}
 
-    def add_spans(self, c_sp: np.ndarray, b_sp: np.ndarray, raw_sp: np.ndarray) -> None:
+    def _register_probe(self, probe_txt: str) -> None:
+        if probe_txt not in self._probe_sbs and probe_txt not in self._probe_spans:
+            self._probe_order.append(probe_txt)
+
+    def add_spans(
+        self, probe_txt: str, c_sp: np.ndarray, b_sp: np.ndarray, raw_sp: np.ndarray
+    ) -> None:
         if self.n_sps == 0 or len(c_sp) != self.n_sps:
             return
+        self._register_probe(probe_txt)
         z_u, _, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, self.user_sp_mask, c_raw=raw_sp)
         for rk, si in enumerate(np.argsort(-z_u)[:24]):
             si_i = int(si)
@@ -920,13 +930,24 @@ class PreSealAccumulator:
         self.u_sp_iso = c_sp.copy() if self.u_sp_iso is None else np.maximum(self.u_sp_iso, c_sp)
         self.u_sp_raw = raw_sp.copy() if self.u_sp_raw is None else np.maximum(self.u_sp_raw, raw_sp)
         unsealed_u = (self.eff_sp_mask > 0) & (self.user_sp_mask > 0)
-        if np.any(unsealed_u):
-            self.top_act_u_sp_iso = max(self.top_act_u_sp_iso, float(np.max(c_sp[unsealed_u])))
-            self.top_act_u_sp_raw = max(self.top_act_u_sp_raw, float(np.max(raw_sp[unsealed_u])))
+        p_top_iso = float(np.max(c_sp[unsealed_u])) if np.any(unsealed_u) else 0.0
+        p_top_raw = float(np.max(raw_sp[unsealed_u])) if np.any(unsealed_u) else 0.0
+        self.top_act_u_sp_iso = max(self.top_act_u_sp_iso, p_top_iso)
+        self.top_act_u_sp_raw = max(self.top_act_u_sp_raw, p_top_raw)
+        self._probe_spans[probe_txt] = {
+            "u_sp_z": z_u,
+            "u_sp_iso": c_sp.copy(),
+            "u_sp_raw": raw_sp.copy(),
+            "top_act_u_sp_iso": p_top_iso,
+            "top_act_u_sp_raw": p_top_raw,
+        }
 
-    def add_sbs(self, c_sb: np.ndarray, b_sb: np.ndarray, raw_sb: np.ndarray) -> None:
+    def add_sbs(
+        self, probe_txt: str, c_sb: np.ndarray, b_sb: np.ndarray, raw_sb: np.ndarray
+    ) -> None:
         if self.n_sbs == 0 or len(c_sb) != self.n_sbs:
             return
+        self._register_probe(probe_txt)
         z_sb, _, _ = _compute_whitened_null_z_detailed(c_sb, b_sb, self.all_sb_mask, c_raw=raw_sb)
         for rk, bi in enumerate(np.argsort(-z_sb)[:20]):
             bi_i = int(bi)
@@ -935,12 +956,40 @@ class PreSealAccumulator:
         self.sb_z = z_sb if self.sb_z is None else np.maximum(self.sb_z, z_sb)
         self.sb_iso = c_sb.copy() if self.sb_iso is None else np.maximum(self.sb_iso, c_sb)
         self.sb_raw = raw_sb.copy() if self.sb_raw is None else np.maximum(self.sb_raw, raw_sb)
-        if np.any(self.eff_sb_mask > 0):
-            self.top_act_sb_iso = max(self.top_act_sb_iso, float(np.max(c_sb[self.eff_sb_mask > 0])))
-            self.top_act_sb_raw = max(self.top_act_sb_raw, float(np.max(raw_sb[self.eff_sb_mask > 0])))
+        has_act_sb = bool(np.any(self.eff_sb_mask > 0))
+        p_top_iso = float(np.max(c_sb[self.eff_sb_mask > 0])) if has_act_sb else 0.0
+        p_top_raw = float(np.max(raw_sb[self.eff_sb_mask > 0])) if has_act_sb else 0.0
+        self.top_act_sb_iso = max(self.top_act_sb_iso, p_top_iso)
+        self.top_act_sb_raw = max(self.top_act_sb_raw, p_top_raw)
+        self._probe_sbs[probe_txt] = {
+            "sb_z": z_sb,
+            "sb_iso": c_sb.copy(),
+            "sb_raw": raw_sb.copy(),
+            "top_act_sb_iso": p_top_iso,
+            "top_act_sb_raw": p_top_raw,
+        }
 
     def to_payload(self) -> dict[str, Any]:
         z0 = np.zeros(0, dtype=np.float32)
+        probes: list[dict[str, Any]] = []
+        for p_txt in self._probe_order:
+            sb_d = self._probe_sbs.get(p_txt)
+            sp_d = self._probe_spans.get(p_txt)
+            probes.append(
+                {
+                    "text": p_txt,
+                    "sb_z": sb_d["sb_z"] if sb_d is not None else z0,
+                    "sb_iso": sb_d["sb_iso"] if sb_d is not None else z0,
+                    "sb_raw": sb_d["sb_raw"] if sb_d is not None else z0,
+                    "top_act_sb_iso": sb_d["top_act_sb_iso"] if sb_d is not None else 0.0,
+                    "top_act_sb_raw": sb_d["top_act_sb_raw"] if sb_d is not None else 0.0,
+                    "u_sp_z": sp_d["u_sp_z"] if sp_d is not None else z0,
+                    "u_sp_iso": sp_d["u_sp_iso"] if sp_d is not None else z0,
+                    "u_sp_raw": sp_d["u_sp_raw"] if sp_d is not None else z0,
+                    "top_act_u_sp_iso": sp_d["top_act_u_sp_iso"] if sp_d is not None else 0.0,
+                    "top_act_u_sp_raw": sp_d["top_act_u_sp_raw"] if sp_d is not None else 0.0,
+                }
+            )
         return {
             "sb_ranks": self.sb_ranks,
             "u_sp_ranks": self.u_sp_ranks,
@@ -954,6 +1003,7 @@ class PreSealAccumulator:
             "top_act_sb_raw": self.top_act_sb_raw,
             "top_act_u_sp_iso": self.top_act_u_sp_iso,
             "top_act_u_sp_raw": self.top_act_u_sp_raw,
+            "probes": probes,
         }
 
 
@@ -989,7 +1039,7 @@ def compute_pre_seal_stats(
                 if (len(index.v_sbs) == len(store.blocks) and q_raw.shape[0] == index.v_sbs.shape[1])
                 else c_sb
             )
-            acc.add_sbs(c_sb, index.sat_bm_sbs.raw_score(p_txt), r_sb)
+            acc.add_sbs(p_txt, c_sb, index.sat_bm_sbs.raw_score(p_txt), r_sb)
         if has_sps:
             c_sp = (index.v_spans_iso @ q_iso).astype(np.float32)
             r_sp = (
@@ -997,7 +1047,7 @@ def compute_pre_seal_stats(
                 if (len(index.v_spans) == len(store.spans) and q_raw.shape[0] == index.v_spans.shape[1])
                 else c_sp
             )
-            acc.add_spans(c_sp, index.sat_bm_spans.raw_score(p_txt), r_sp)
+            acc.add_spans(p_txt, c_sp, index.sat_bm_spans.raw_score(p_txt), r_sp)
     return acc.to_payload()
 
 
@@ -1024,7 +1074,7 @@ def _score_span_probe(
     )
     b_sp = index.sat_bm_spans.raw_score(probe_txt)
     if pre_seal is not None:
-        pre_seal.add_spans(c_sp, b_sp, raw_sp)
+        pre_seal.add_spans(probe_txt, c_sp, b_sp, raw_sp)
     z_sp, zc_sp, max_zb = _compute_whitened_null_z_detailed(
         c_sp, b_sp, primary_sp_mask, c_raw=raw_sp
     )
@@ -1062,7 +1112,7 @@ def _score_sb_probe(
     )
     b_sb = index.sat_bm_sbs.raw_score(probe_txt)
     if pre_seal is not None:
-        pre_seal.add_sbs(c_sb, b_sb, raw_sb)
+        pre_seal.add_sbs(probe_txt, c_sb, b_sb, raw_sb)
     z_dir, zc_sb, _ = _compute_whitened_null_z_detailed(c_sb, b_sb, eff_sb_mask, c_raw=raw_sb)
     z_bnd = np.array(
         [
@@ -1295,12 +1345,69 @@ def retrieve_d2_seeds(
 
         ranked_active = sorted(active_bis, key=_core_rank_key)
         pool_cap = max(1, int(cfg.elastic_pool_size))
-        pool = list(ranked_active[:pool_cap])
-        top_rel_bi = max(
-            active_bis, key=lambda bi: (float(core_rel_sb[bi]), float(b_max_sb[bi]), -bi)
+        core_pool = list(ranked_active[:pool_cap])
+        pool: list[int] = list(core_pool)
+        pool_seen: set[int] = set(pool)
+        ranked_rel = sorted(
+            active_bis,
+            key=lambda bi: (-float(core_rel_sb[bi]), -float(b_max_sb[bi]), bi),
         )
-        if top_rel_bi not in pool:
+        top_rel_bi = ranked_rel[0]
+        if top_rel_bi not in pool_seen:
             pool.append(top_rel_bi)
+            pool_seen.add(top_rel_bi)
+        top1_r_pool = float(core_rel_sb[top_rel_bi])
+        # Complete candidate pool along BOTH elastic axes (`core_rel_sb` peak protection &
+        # O(1)-bounded cross-session fairness) without loosening `cond_a`/`cond_b`/`cond_c`:
+        # 1) top-tier high-`rel` blocks (`>= 0.70 * top1_r`) suppressed out of `z_scores[:12]`
+        #    by a lossy 1-line summary (spares flat moderate-relevance skeleton bands);
+        # 2) top-2 per competitive session (up to 6 sessions with `peak_rel >= 0.45 * top1_r`,
+        #    always including each session's own `core_rel_sb` peak) so one busy session cannot
+        #    starve other sessions out of `pool`.
+        if top1_r_pool > 1e-6:
+            for bi_r in ranked_rel[1:pool_cap]:
+                if float(core_rel_sb[bi_r]) < 0.70 * top1_r_pool:
+                    break
+                if bi_r not in pool_seen:
+                    pool.append(bi_r)
+                    pool_seen.add(bi_r)
+            if use_bg_med:
+                by_sess: dict[str, list[int]] = {}
+                for bi_s in ranked_active:
+                    by_sess.setdefault(store.blocks[bi_s].session_id, []).append(bi_s)
+                if len(by_sess) >= 2:
+                    sess_meta = [
+                        (
+                            float(
+                                core_rel_sb[
+                                    (
+                                        s_top := max(
+                                            s_bis,
+                                            key=lambda b_i: (
+                                                float(core_rel_sb[b_i]),
+                                                float(b_max_sb[b_i]),
+                                                -b_i,
+                                            ),
+                                        )
+                                    )
+                                ]
+                            ),
+                            s_top,
+                            sid,
+                            s_bis,
+                        )
+                        for sid, s_bis in by_sess.items()
+                    ]
+                    sess_meta.sort(key=lambda item: (-item[0], item[2]))
+                    sess_per_cap = min(2, pool_cap)
+                    for s_peak, s_top, _sid, s_bis in sess_meta[:6]:
+                        if s_peak < 0.45 * top1_r_pool:
+                            break
+                        sess_cands = [s_top, *(b_i for b_i in s_bis if b_i != s_top)]
+                        for bi_s in sess_cands[:sess_per_cap]:
+                            if bi_s not in pool_seen:
+                                pool.append(bi_s)
+                                pool_seen.add(bi_s)
 
         cand_toks: dict[int, set[str]] = {bi: _sb_toks(bi) for bi in pool}
 
@@ -1330,11 +1437,11 @@ def retrieve_d2_seeds(
 
         if admitted:
             df_pool: dict[str, int] = {}
-            for bi in pool:
+            for bi in core_pool:
                 for t in cand_toks[bi]:
                     if t in q_subst:
                         df_pool[t] = df_pool.get(t, 0) + 1
-            rare_cap = 1 if len(pool) <= 4 else 2
+            rare_cap = 1 if len(core_pool) <= 4 else 2
             q_specific = {
                 t
                 for t in q_subst
@@ -1437,7 +1544,7 @@ def retrieve_d2_seeds(
 
             # Eliminate the pool[:12] blindspot for multi-event / multi-entity queries via O(1)
             # inverted set intersection across all active visible SBs (bounded, zero regex).
-            if len(active_bis) > len(pool):
+            if len(active_bis) > len(core_pool):
                 uncov_ext = [
                     t
                     for t in (q_subst - covered_tokens)
@@ -1447,7 +1554,7 @@ def retrieve_d2_seeds(
                 ]
                 if uncov_ext:
                     active_set = set(active_bis)
-                    pool_set = set(pool)
+                    core_pool_set = set(core_pool)
                     rare_df_cap = max(2, min(4, int(0.04 * n_active_sbs)))
                     sb_posts = index.sat_bm_sbs._postings
                     sp_posts = index.sat_bm_spans._postings
@@ -1470,7 +1577,7 @@ def retrieve_d2_seeds(
                         if not hit_bis or len(hit_bis) > rare_df_cap or (hit_bis & admitted_set):
                             continue
                         best_bi = min(hit_bis, key=_core_rank_key)
-                        if best_bi in pool_set:
+                        if best_bi in core_pool_set:
                             continue
                         outside_cand_meta.setdefault(best_bi, []).append((tok, len(hit_bis)))
 
@@ -1743,7 +1850,7 @@ def retrieve_d2_seeds(
                         if (len(index.v_sbs) == len(store.blocks) and p_raw.shape[0] == index.v_sbs.shape[1])
                         else c_sb0
                     )
-                    pre_seal.add_sbs(c_sb0, index.sat_bm_sbs.raw_score(p_txt), r_sb0)
+                    pre_seal.add_sbs(p_txt, c_sb0, index.sat_bm_sbs.raw_score(p_txt), r_sb0)
                 if need_sp:
                     c_sp0 = (index.v_spans_iso @ p_iso).astype(np.float32)
                     r_sp0 = (
@@ -1751,7 +1858,7 @@ def retrieve_d2_seeds(
                         if (len(index.v_spans) == len(store.spans) and p_raw.shape[0] == index.v_spans.shape[1])
                         else c_sp0
                     )
-                    pre_seal.add_spans(c_sp0, index.sat_bm_spans.raw_score(p_txt), r_sp0)
+                    pre_seal.add_spans(p_txt, c_sp0, index.sat_bm_spans.raw_score(p_txt), r_sp0)
         pre_seal_payload = pre_seal.to_payload()
 
     return D2RetrievalResult(

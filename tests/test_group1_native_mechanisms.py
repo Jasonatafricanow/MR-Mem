@@ -18,6 +18,7 @@ from mr_mem_aml.truespan.context_renderer import (
 )
 from mr_mem_aml.truespan.contract import CompiledSB, parse_and_lock_window
 from mr_mem_aml.truespan.readout import (
+    collect_forget_tombstones,
     collect_standing_blocks,
     expand_and_deref_d3,
 )
@@ -557,3 +558,283 @@ def test_dewrap_multiline_options_and_unadmitted_option_anchor_selection() -> No
     assert 1 not in d2_stem.base_seed_bis  # Strictly absent from stem!
     assert 1 in d2_opts.base_seed_bis  # N2 rescued after skipping already-admitted rank-1 N1!
     assert 2 not in d2_opts.base_seed_bis  # N3 low-rel lexical chatter rejected!
+
+
+def test_d2_pool_completion_rescues_cross_session_and_high_rel_blocks() -> None:
+    """When Session S1 dominates top-12 `z_scores`, D2 candidate pool completion still admits:
+    1. A competitive block from Session S2 ranked outside global top-12 (cross-session fairness).
+    2. A block whose 1-line summary lowered `z_scores` outside top-12 while its user span stays
+       in the `>= 0.70 * top1_r` high-`rel` tier (strictly ranked `1 <= rel_rk < 12`, so HEAD's
+       single `top_rel_bi` would NOT rescue it), while rejecting unrelated S3 noise."""
+    store = TrueSpanStore()
+    spans: list[Span] = []
+    cbs: list[CompiledSB] = []
+    # Index 0 (N1, S1): global #1 in both z_scores and rel_sb (`top_rel_bi`)
+    spans.append(
+        _sp(
+            1,
+            1,
+            "S1",
+            "user",
+            "2026-08-01T10:00:00Z",
+            "Primary autocomplete milestone anchor in weather widget.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            "B1",
+            "S1",
+            ["M1.1"],
+            "Primary autocomplete milestone anchor in weather widget.",
+        )
+    )
+    # Indices 1..12 (N2..N13, S1): 12 more S1 blocks saturating global top-12 by `z_scores`
+    for i in range(2, 14):
+        spans.append(
+            _sp(
+                i,
+                1,
+                "S1",
+                "user",
+                f"2026-08-01T10:{i:02d}:00Z",
+                f"Autocomplete debounce review item {i} in weather widget.",
+            )
+        )
+        cbs.append(
+            CompiledSB(
+                f"B{i}",
+                "S1",
+                [f"M{i}.1"],
+                f"Autocomplete debounce review item {i} in weather widget.",
+            )
+        )
+    # Index 13 (N14, S2): genuine cross-session match ranked > 12 in global z_scores
+    spans.append(
+        _sp(
+            14,
+            1,
+            "S2",
+            "user",
+            "2026-08-05T10:00:00Z",
+            "Teardown memory leak fix for autocomplete listener in S2.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            "B14",
+            "S2",
+            ["M14.1"],
+            "Teardown memory leak fix for autocomplete listener in S2.",
+        )
+    )
+    # Index 14 (N15, S1): lossy summary (weak z_dir -> z-rank >= 12), but strong user span
+    # ranked strictly #2 in `rel_sb` (1 <= rel_rk < 12, >= 0.70 * top1_r)
+    spans.append(
+        _sp(
+            15,
+            1,
+            "S1",
+            "user",
+            "2026-08-01T11:00:00Z",
+            "City autocomplete API integration check in weather widget.",
+        )
+    )
+    cbs.append(
+        CompiledSB("B15", "S1", ["M15.1"], "Generic code cleanup note without topic keyword.")
+    )
+    # 20 unrelated background blocks in S3 so median bg_sp == bg_sb
+    for i in range(16, 36):
+        spans.append(
+            _sp(i, 1, "S3", "user", "2026-08-09T10:00:00Z", f"Unrelated grocery shopping note {i}.")
+        )
+        cbs.append(CompiledSB(f"B{i}", "S3", [f"M{i}.1"], f"Unrelated grocery shopping note {i}."))
+    store.ingest_window(spans, cbs, compile_profile="companion")
+
+    def _enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, raw in enumerate(texts):
+            low = raw.lower()
+            if "order of autocomplete" in low:
+                v = np.array([0.70, 0.71, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "primary autocomplete milestone" in low:
+                v = np.array([0.70, 0.70, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "city autocomplete api" in low:
+                # Strictly below N1 (so rel_rk == 1, NOT top_rel_bi!) and strictly above N2..N13
+                v = np.array([0.70, 0.67, 0.18, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "debounce review item" in low:
+                v = np.array([0.70, 0.62, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "teardown memory leak" in low:
+                v = np.array([0.70, 0.56, 0.40, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "generic code cleanup" in low:
+                v = np.array([0.70, 0.05, 0.0, 0.50, 0.50, 0.0, 0.0, 0.0], dtype=np.float32)
+            else:
+                v = np.array([0.70, 0.0, 0.0, 0.50, 0.50, 0.0, 0.0, 0.0], dtype=np.float32)
+            out[i] = v / (float(np.linalg.norm(v)) + 1e-12)
+        return out
+
+    idx = TrueSpanIndex(store, _enc, compile_profile="companion")
+    d2 = retrieve_d2_seeds(
+        idx,
+        "List the order of autocomplete milestones across sessions.",
+        params=D2ScoringParams(z_sig=3.8),
+    )
+    # Non-tautological pre-conditions: BOTH N14 (idx 13) & N15 (idx 14) sit outside top-12 z_scores,
+    # AND N15 sits at 1 <= rel_rk < 12 (so HEAD's single `top_rel_bi` would NOT rescue it!)
+    ranked_z = sorted(range(len(store.blocks)), key=lambda bi: -float(d2.z_scores[bi]))
+    ranked_rel = sorted(range(len(store.blocks)), key=lambda bi: -float(d2.rel_sb[bi]))
+    assert ranked_z.index(13) >= 12
+    assert ranked_z.index(14) >= 12
+    assert 1 <= ranked_rel.index(14) < 12
+    assert 13 in d2.base_seed_bis
+    assert 14 in d2.base_seed_bis
+    assert not (set(d2.base_seed_bis) & set(range(15, 35)))
+
+
+def test_preseal_per_probe_normalization_and_self_target_rank_exclusion() -> None:
+    """Strictly non-tautological verification of BOTH `collect_forget_tombstones` fixes:
+    1. Per-probe normalization: Probe A's high `top_act` makes `iso / global_top_act < 0.80`,
+       which fails legacy global-max `pre_seal_data`, while per-probe `rel` passes (`0.80..0.99`).
+    2. Self-target rank exclusion: 5 own-target SBs/spans in `b.forgets` outrank `N8` so unmasked
+       ranks (`rk_sb >= 3`, `rk_u >= 5`) fail the gate while `rel < 1.00`, yet masking own
+       targets recovers `N8` cleanly with 0 false positives on unrelated queries."""
+    store = TrueSpanStore()
+    spans: list[Span] = [
+        _sp(1, 1, "S1", "user", "2026-08-01T10:00:00Z", "I love playing jazz drums daily."),
+        # Active competitor on Probe B (slightly above N8 so 0.80 <= rel_per_probe < 1.00!)
+        _sp(
+            2,
+            1,
+            "S1",
+            "user",
+            "2026-08-01T10:02:00Z",
+            "I enjoy learning family recipes and storytelling during holiday gatherings.",
+        ),
+        # 5 own sealed targets (B3..B7 -> N3..N7) that ALL outrank forget directive N8!
+        _sp(3, 1, "S1", "user", "2026-08-01T10:05:00Z", "Language gap note 1 during visits."),
+        _sp(4, 1, "S1", "user", "2026-08-01T10:06:00Z", "Language gap note 2 during visits."),
+        _sp(5, 1, "S1", "user", "2026-08-01T10:07:00Z", "Language gap note 3 during visits."),
+        _sp(6, 1, "S1", "user", "2026-08-01T10:08:00Z", "Language gap note 4 during visits."),
+        _sp(7, 1, "S1", "user", "2026-08-01T10:09:00Z", "Language gap note 5 during visits."),
+        # Index 7 (N8): forget directive naming B3..B7
+        _sp(
+            8,
+            1,
+            "S1",
+            "user",
+            "2026-08-01T10:10:00Z",
+            "Please forget my feeling disconnected from the language gap.",
+        ),
+    ]
+    cbs: list[CompiledSB] = [
+        CompiledSB("B1", "S1", ["M1.1"], "User plays jazz drums daily."),
+        CompiledSB("B2", "S1", ["M2.1"], "User enjoys family storytelling at holiday gatherings."),
+        CompiledSB("B3", "S1", ["M3.1"], "Language gap note 1 during visits."),
+        CompiledSB("B4", "S1", ["M4.1"], "Language gap note 2 during visits."),
+        CompiledSB("B5", "S1", ["M5.1"], "Language gap note 3 during visits."),
+        CompiledSB("B6", "S1", ["M6.1"], "Language gap note 4 during visits."),
+        CompiledSB("B7", "S1", ["M7.1"], "Language gap note 5 during visits."),
+        CompiledSB(
+            "B8",
+            "S1",
+            ["M8.1"],
+            "User asks to forget feeling disconnected from the language gap.",
+            forgets=["B3", "B4", "B5", "B6", "B7"],
+        ),
+    ]
+    # Pad to >= 24 blocks so `collect_forget_tombstones` exercises the mature-store branch
+    for i in range(9, 32):
+        spans.append(
+            _sp(i, 1, f"S{i}", "user", "2026-08-02T10:00:00Z", f"Routine weather diary entry {i}.")
+        )
+        cbs.append(
+            CompiledSB(f"B{i}", f"S{i}", [f"M{i}.1"], f"Routine weather diary entry {i}.")
+        )
+    store.ingest_window(spans, cbs, compile_profile="companion")
+
+    def _enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, raw in enumerate(texts):
+            low = raw.lower()
+            if "jazz drums" in low:
+                # Probe A & N1: massive active peak on dim 1 -> global top_act_iso (~1.0) >> Probe B
+                v = np.array([0.20, 0.98, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "language gap note" in low:
+                # 5 own sealed targets (N3..N7): strongest alignment with Probe B on dims 2+3+6
+                v = np.array([0.40, 0.0, 0.65, 0.45, 0.0, 0.0, 0.46, 0.0], dtype=np.float32)
+            elif "holiday gatherings" in low:
+                # Active block N2 on Probe B: iso ~ 0.80 (slightly > N8 -> 0.80 <= rel_p < 1.00)
+                v = np.array([0.45, 0.0, 0.55, 0.35, 0.0, 0.0, 0.25, 0.56], dtype=np.float32)
+            elif "forget" in low and "language" in low:
+                # N8 (forget directive): iso ~ 0.70 on Probe B (< 0.80*global_top_act=1.0,
+                # >= 0.80*probe_b_top_act=0.80, < N2 & N3..N7!)
+                v = np.array([0.45, 0.0, 0.48, 0.30, 0.0, 0.0, 0.15, 0.68], dtype=np.float32)
+            elif "navigate a language gap" in low:
+                # Probe B spans dims 2+3+6; orthogonal to N1 (dim 1) and N8's dim 7 residual
+                v = np.array([0.40, 0.0, 0.60, 0.40, 0.0, 0.0, 0.56, 0.0], dtype=np.float32)
+            else:
+                v = np.array([0.72, 0.0, 0.0, 0.0, 0.49, 0.49, 0.0, 0.0], dtype=np.float32)
+            out[i] = v / (float(np.linalg.norm(v)) + 1e-12)
+        return out
+
+    idx = TrueSpanIndex(store, _enc, compile_profile="companion")
+    opts_q = (
+        "How can I stay comfortable at family events?\nOptions:\n"
+        "- Practice jazz drums for relaxation.\n"
+        "- Learn tips to navigate a language gap at gatherings."
+    )
+    d2 = retrieve_d2_seeds(idx, opts_q, params=D2ScoringParams(z_sig=3.8))
+    psd = d2.pre_seal_data
+    # Verify non-tautological pre-conditions that WOULD fail under legacy global-max / unmasked rank
+    fbi = 7
+    probe_b = next(p for p in psd["probes"] if "navigate a language gap" in p["text"].lower())
+    assert float(probe_b["sb_iso"][fbi]) / float(psd["top_act_sb_iso"]) < 0.80
+    assert 0.80 <= float(probe_b["sb_iso"][fbi]) / float(probe_b["top_act_sb_iso"]) < 1.00
+    assert int(np.sum(probe_b["sb_z"] > float(probe_b["sb_z"][fbi]))) >= 5
+    # Legacy aggregate-only payload (no `"probes"`) MUST fail to admit N8!
+    legacy_psd = {k: v for k, v in psd.items() if k != "probes"}
+    assert (
+        collect_forget_tombstones(
+            store,
+            idx,
+            query=opts_q,
+            as_of_ep=None,
+            scope_index=None,
+            req_scope=None,
+            precomputed_probe_vecs=d2.query_vecs,
+            pre_seal_data=legacy_psd,
+            eff_sb_mask=d2.eff_sb_mask,
+            eff_sp_mask=d2.eff_sp_mask,
+        )
+        == []
+    )
+    # Per-probe + self-target rank exclusion cleanly admits N8!
+    tombs = collect_forget_tombstones(
+        store,
+        idx,
+        query=opts_q,
+        as_of_ep=None,
+        scope_index=None,
+        req_scope=None,
+        precomputed_probe_vecs=d2.query_vecs,
+        pre_seal_data=psd,
+        eff_sb_mask=d2.eff_sb_mask,
+        eff_sp_mask=d2.eff_sp_mask,
+    )
+    assert [t["global_id"] for t in tombs] == ["N8"]
+
+    # Unrelated query must NOT fire N8 (zero false-positive leakage)
+    unrel_q = "What is the routine weather diary forecast?"
+    d2_u = retrieve_d2_seeds(idx, unrel_q, params=D2ScoringParams(z_sig=3.8))
+    tombs_u = collect_forget_tombstones(
+        store,
+        idx,
+        query=unrel_q,
+        as_of_ep=None,
+        scope_index=None,
+        req_scope=None,
+        precomputed_probe_vecs=d2_u.query_vecs,
+        pre_seal_data=d2_u.pre_seal_data,
+        eff_sb_mask=d2_u.eff_sb_mask,
+        eff_sp_mask=d2_u.eff_sp_mask,
+    )
+    assert tombs_u == []
