@@ -153,7 +153,8 @@ _PARTIAL_FORGET_EN_STOPWORDS: frozenset[str] = frozenset(
         "taking", "talk", "talking", "tell", "tend", "than", "that", "their", "them", "then",
         "there", "these", "they", "thing", "things", "think", "this", "those", "though", "through",
         "time", "times", "told", "topic", "tried", "trying", "under", "until", "used", "user",
-        "using", "usually", "very", "want", "wanted", "wants", "watch", "watching", "week",
+        "using", "usually", "very", "visit", "visited", "visiting", "visits", "want", "wanted",
+        "wants", "watch", "watching", "week",
         "weekend", "weekly", "well", "were", "what", "when", "where", "which", "while", "with",
         "within", "without", "work", "working", "would", "write", "writing", "year", "years",
         "your",
@@ -190,10 +191,21 @@ def _en_content_stem(word: str) -> str:
     return cand
 
 
+def _split_object_head_clause(clause: str) -> str:
+    """Return the primary forgotten-object head before a situational modifier (`during`/`when`/`while`)."""
+    low = clause.lower()
+    cut = len(clause)
+    for sep in (" during ", " when ", " while "):
+        idx = low.find(sep)
+        if 0 < idx < cut:
+            cut = idx
+    return clause[:cut].strip()
+
+
 def _build_partial_forget_spec(
     forget_blocks: Sequence[Any], store: Any
-) -> tuple[str, set[str], set[tuple[str, str]]]:
-    """Extract `(object_src_text, object_en_stems, object_en_bigrams)` from narrow forget directives."""
+) -> tuple[str, set[str], set[tuple[str, str]], set[str]]:
+    """Extract `(object_src, object_en_stems, object_en_bigrams, head_en_stems)` from narrow forget directives."""
     obj_clauses: list[str] = []
     for fb in forget_blocks:
         if getattr(fb, "text", ""):
@@ -208,6 +220,7 @@ def _build_partial_forget_spec(
                     obj_clauses.append(c)
     obj_src = "\n".join(obj_clauses)
     en_stems: set[str] = set()
+    head_stems: set[str] = set()
     en_bigrams: set[tuple[str, str]] = set()
     for clause in obj_clauses:
         words = _EN_WORD_RE.findall(clause)
@@ -216,6 +229,11 @@ def _build_partial_forget_spec(
             st = _en_content_stem(w)
             if st:
                 en_stems.add(st)
+        head_clause = _split_object_head_clause(clause)
+        for w in _EN_WORD_RE.findall(head_clause):
+            st = _en_content_stem(w)
+            if st:
+                head_stems.add(st)
         for i in range(len(low_words) - 1):
             w1, w2 = low_words[i], low_words[i + 1]
             st1, st2 = _en_content_stem(w1), _en_content_stem(w2)
@@ -223,39 +241,49 @@ def _build_partial_forget_spec(
                 en_bigrams.add((w1, st2))
             elif st1 and st2:
                 en_bigrams.add((st1, st2))
-    return obj_src, en_stems, en_bigrams
+    return obj_src, en_stems, en_bigrams, (head_stems or set(en_stems))
 
 
 def _redact_partial_forget_text(
     text: str,
-    spec: tuple[str, set[str], set[tuple[str, str]]],
+    spec: tuple[str, set[str], set[tuple[str, str]], set[str]] | tuple[str, set[str], set[tuple[str, str]]],
 ) -> str:
     """Surgically redact narrow forgotten sub-attributes from an active multi-attribute standing SB."""
     if not text:
         return text
-    obj_src, en_stems, en_bigrams = spec
+    if len(spec) == 4:
+        obj_src, en_stems, en_bigrams, head_stems = spec
+    else:
+        obj_src, en_stems, en_bigrams = spec
+        head_stems = en_stems
     # 1. Mask technical ASCII IDs, proper noun phrases, and CJK phrases from the forget object clause
     out = _mask_span_text(text, obj_src, "") if obj_src else text
     if not en_stems:
         return out
 
-    # Compute per-stem clause prevalence to guard against redacting pervasive persona words
+    # Compute per-stem clause prevalence to guard against redacting pervasive persona words;
+    # prefer primary forgotten-object head stems (excluding situational `during/when/while` context)
+    # for standalone inline masking while retaining full `en_stems` for multi-stem clause matches.
     lines = out.splitlines()
     stem_line_hits: dict[str, int] = {}
     for ln in lines:
         ln_stems = {st for w in _EN_WORD_RE.findall(ln) if (st := _en_content_stem(w))}
         for st in ln_stems & en_stems:
             stem_line_hits[st] = stem_line_hits.get(st, 0) + 1
+    inline_pool = head_stems if head_stems else en_stems
     distinctive_stems = {
         st
-        for st in en_stems
-        if (len(en_stems) == 1 or len(st) >= 5)
+        for st in inline_pool
+        if (len(inline_pool) == 1 or len(st) >= 5)
         and (len(lines) <= 2 or stem_line_hits.get(st, 0) <= 2)
     }
 
     def _mask_prose_segment(seg: str) -> str:
-        # Check clause-level multi-stem hits (e.g. "slight stuttering when speaking with strangers")
+        # Check clause-level multi-stem hits ONLY for subordinate clauses inside multi-clause
+        # segments; never wipe an entire single-clause SB.text trunk (>60% of the full segment).
         parts = _CLAUSE_SEP_RE.split(seg)
+        non_empty_clauses = sum(1 for i, p in enumerate(parts) if i % 2 == 0 and p.strip())
+        seg_len = len(seg.strip())
         rebuilt: list[str] = []
         for idx_p, part in enumerate(parts):
             if idx_p % 2 == 1 or not part.strip():
@@ -264,7 +292,13 @@ def _redact_partial_forget_text(
             words_with_pos = [(m.start(), m.end(), m.group(0)) for m in _EN_WORD_RE.finditer(part)]
             part_stems = {st for _, _, w in words_with_pos if (st := _en_content_stem(w))}
             shared = part_stems & en_stems
-            if len(shared) >= 2 and len(part.strip()) <= 160:
+            part_len = len(part.strip())
+            if (
+                len(shared) >= 2
+                and part_len <= 160
+                and non_empty_clauses > 1
+                and part_len <= 0.60 * seg_len
+            ):
                 lead = part[: len(part) - len(part.lstrip())]
                 trail = part[len(part.rstrip()) :]
                 rebuilt.append(f"{lead}[REDACTED]{trail}")
@@ -273,15 +307,26 @@ def _redact_partial_forget_text(
             intervals: list[tuple[int, int]] = []
             for wi, (ws, we, w) in enumerate(words_with_pos):
                 st = _en_content_stem(w)
-                if not st or st not in distinctive_stems:
+                if not st:
                     continue
                 ms, me = ws, we
+                matched = st in distinctive_stems
                 if wi > 0:
                     ps, _, pw = words_with_pos[wi - 1]
                     pl = pw.lower().strip("'-")
                     pst = _en_content_stem(pw)
                     if (pl, st) in en_bigrams or (pst and (pst, st) in en_bigrams):
                         ms = ps
+                        matched = True
+                if not matched:
+                    continue
+                if wi + 1 < len(words_with_pos):
+                    _, ne, nw = words_with_pos[wi + 1]
+                    nst = _en_content_stem(nw)
+                    if nst and (
+                        (w.lower().strip("'-"), nst) in en_bigrams or (st, nst) in en_bigrams
+                    ):
+                        me = ne
                 intervals.append((ms, me))
             if not intervals:
                 rebuilt.append(part)
