@@ -85,7 +85,7 @@ class DynamicSessionRuntime:
         max_open_frontier_spans: int = 12,
         max_spans_per_sb: int = 16,
         wakeup_top_k: int | None = None,
-        wakeup_z_sig: float = 2.8,
+        wakeup_z_sig: float = 1.6,
         canonical_facets: Sequence[str] = (),
     ) -> None:
         self.store = TrueSpanStore()
@@ -325,10 +325,11 @@ class DynamicSessionRuntime:
         anaphora_context: Sequence[str] = (),
     ) -> tuple[list[str], set[str]]:
         """
-        Human-primary Bidirectional Whitened Null Z-Score Historical Wakeup + Rare-Entity Lexical Slots.
-        All substantive user spans in the window participate (zero `[:6]` truncation), using
-        human-primary `bound_user_sidxs_per_sb`, plus up to 4 reserved rare-entity lexical slots
-        (`older_closed` cross-session wakeup).
+        Human-primary Relative Top-K Cross-Session Semantic + Rare-Entity IDF Lexical Wakeup.
+        Replaces hard `wakeup_z_sig=2.8` truncation with positive-excess relative-cliff admission
+        (default budget 20 slots total) and reserves dedicated prior-session semantic (`>= 6`) +
+        rare-entity IDF lexical (`>= 4`) slots so same-session blocks never crowd out cross-session
+        updates, contradictions, or continuations.
         """
         elig_mask = np.array(
             [
@@ -347,6 +348,31 @@ class DynamicSessionRuntime:
         n_elig = int(np.sum(elig_mask))
         if n_elig == 0:
             return [], set()
+
+        current_sessions = {sp.session_id for sp in window_spans if sp.session_id}
+        cross_elig_mask = np.array(
+            [
+                1.0
+                if (
+                    elig_mask[bi] > 0
+                    and bool(current_sessions)
+                    and b.session_id not in current_sessions
+                )
+                else 0.0
+                for bi, b in enumerate(self.store.blocks)
+            ],
+            dtype=np.float32,
+        )
+        has_cross = int(np.sum(cross_elig_mask)) > 0
+
+        total_cap = 20 if self.wakeup_top_k is None else max(1, int(self.wakeup_top_k))
+        lex_slots = (
+            4
+            if self.wakeup_top_k is None
+            else min(4, max(1, total_cap // 3))
+        )
+        sem_cap = max(0, total_cap - lex_slots)
+        cross_sem_min = min(6, sem_cap) if has_cross else 0
 
         ro = self.readout()
         user_queries = list(
@@ -376,23 +402,58 @@ class DynamicSessionRuntime:
         )
         use_whitened_z = len(self.store.blocks) >= 24 and int(np.sum(ro.active_sb_mask)) >= 20
 
+        def _round_robin_merge(
+            probe_lists: Sequence[Sequence[int]],
+            fallback_order: Sequence[int],
+            allowed: set[int],
+            limit: int,
+            already: set[int],
+        ) -> list[int]:
+            picked: list[int] = []
+            if limit <= 0 or not allowed:
+                return picked
+            max_depth = max((len(lst) for lst in probe_lists), default=0)
+            for depth in range(max_depth):
+                for lst in probe_lists:
+                    if depth < len(lst):
+                        bi = lst[depth]
+                        if bi in allowed and bi not in already and bi not in picked:
+                            picked.append(bi)
+                            if len(picked) >= limit:
+                                return picked
+            for bi in fallback_order:
+                if bi in allowed and bi not in already and bi not in picked:
+                    picked.append(bi)
+                    if len(picked) >= limit:
+                        return picked
+            return picked
+
+        ranked: list[int] = []
         if use_whitened_z:
-            max_z_fused = np.full(len(self.store.blocks), -999.0, dtype=np.float32)
-            max_z_chan = np.full(len(self.store.blocks), -999.0, dtype=np.float32)
+            n_blks = len(self.store.blocks)
+            max_z_fused = np.full(n_blks, -999.0, dtype=np.float32)
+            max_z_chan = np.full(n_blks, -999.0, dtype=np.float32)
+            max_cos_exc = np.full(n_blks, -999.0, dtype=np.float32)
+            per_probe_cross: list[list[int]] = []
+            per_probe_all: list[list[int]] = []
             for q_txt, q_raw in zip(probe_texts, q_vecs, strict=True):
                 if q_raw.shape[0] == ro.corpus_mean_vec.shape[1]:
                     qc = q_raw - ro.corpus_mean_vec[0]
                     q_iso = (qc / (float(np.linalg.norm(qc)) + 1e-12)).astype(np.float32)
                 else:
                     q_iso = q_raw
+                c_sp_iso = (ro.v_spans_iso @ q_iso).astype(np.float32)
+                c_sb_iso = (ro.v_sbs_iso @ q_iso).astype(np.float32)
+                bm_sp_raw = ro.sat_bm_spans.raw_score(q_txt)
+                bm_sb_raw = ro.sat_bm_sbs.raw_score(q_txt)
                 z_sp = compute_whitened_null_z(
-                    (ro.v_spans_iso @ q_iso).astype(np.float32),
-                    ro.sat_bm_spans.raw_score(q_txt),
+                    c_sp_iso,
+                    bm_sp_raw,
                     prim_sp_mask,
                 )
                 z_dir = compute_whitened_null_z(
-                    (ro.v_sbs_iso @ q_iso).astype(np.float32),
-                    ro.sat_bm_sbs.raw_score(q_txt),
+                    c_sb_iso,
+                    bm_sb_raw,
                     ro.active_sb_mask,
                 )
                 z_bnd = np.array(
@@ -411,30 +472,154 @@ class DynamicSessionRuntime:
                 mad = max(
                     float(np.median(np.abs(av - med))) * 1.4826, 0.5 * float(np.std(av)), 1e-4
                 )
-                zf = np.where(elig_mask > 0, (z_raw - med) / mad, -999.0).astype(np.float32)
-                zc = np.where(elig_mask > 0, np.maximum(z_dir, z_bnd), -999.0).astype(np.float32)
+
+                c_bnd_iso = np.array(
+                    [
+                        max(
+                            (float(c_sp_iso[si]) for si in sidxs if prim_sp_mask[si] > 0),
+                            default=float(c_sb_iso[bi]),
+                        )
+                        for bi, sidxs in enumerate(ro.bound_user_sidxs_per_sb)
+                    ],
+                    dtype=np.float32,
+                )
+                c_comb_iso = 0.50 * c_sb_iso + 0.50 * c_bnd_iso
+                c_act = c_comb_iso[ro.active_sb_mask > 0]
+                c_med = float(np.median(c_act)) if len(c_act) else 0.0
+                c_iso_exc = c_comb_iso - c_med
+
+                if q_raw.shape[0] == ro.v_sbs.shape[1] and q_raw.shape[0] == ro.v_spans.shape[1]:
+                    c_sb_raw = (ro.v_sbs @ q_raw).astype(np.float32)
+                    c_sp_raw = (ro.v_spans @ q_raw).astype(np.float32)
+                    c_bnd_raw = np.array(
+                        [
+                            max(
+                                (float(c_sp_raw[si]) for si in sidxs if prim_sp_mask[si] > 0),
+                                default=float(c_sb_raw[bi]),
+                            )
+                            for bi, sidxs in enumerate(ro.bound_user_sidxs_per_sb)
+                        ],
+                        dtype=np.float32,
+                    )
+                    c_raw_comb = 0.50 * c_sb_raw + 0.50 * c_bnd_raw
+                    c_raw_act = c_raw_comb[ro.active_sb_mask > 0]
+                    c_raw_med = float(np.median(c_raw_act)) if len(c_raw_act) else 0.0
+                    c_raw_exc = c_raw_comb - c_raw_med
+                    bm_bnd = np.array(
+                        [
+                            max(
+                                (float(bm_sp_raw[si]) for si in sidxs if prim_sp_mask[si] > 0),
+                                default=float(bm_sb_raw[bi]),
+                            )
+                            for bi, sidxs in enumerate(ro.bound_user_sidxs_per_sb)
+                        ],
+                        dtype=np.float32,
+                    )
+                    eff_exc = np.minimum(c_iso_exc, c_raw_exc)
+                    has_probe_sig = (np.maximum(bm_sb_raw, bm_bnd) > 0.0) | (
+                        (c_raw_comb > 0.12) & (eff_exc >= 0.08)
+                    )
+                else:
+                    has_probe_sig = np.ones(n_blks, dtype=bool)
+                    eff_exc = c_iso_exc
+
+                active_sig = (elig_mask > 0) & has_probe_sig
+                zf = np.where(active_sig, (z_raw - med) / mad, -999.0).astype(np.float32)
+                zc = np.where(active_sig, np.maximum(z_dir, z_bnd), -999.0).astype(np.float32)
+                c_exc = np.where(active_sig, eff_exc, -999.0).astype(np.float32)
+
                 max_z_fused = np.maximum(max_z_fused, zf)
                 max_z_chan = np.maximum(max_z_chan, zc)
+                max_cos_exc = np.maximum(max_cos_exc, c_exc)
 
-            admitted_bis = [
-                bi
-                for bi in range(len(self.store.blocks))
-                if elig_mask[bi] > 0
-                and (
-                    float(max_z_fused[bi]) >= self.wakeup_z_sig
-                    or float(max_z_chan[bi]) >= self.wakeup_z_sig + 1.1
-                )
-            ]
-            if len(admitted_bis) < 3:
-                fallback_top = [
+                if has_cross:
+                    p_cross = [
+                        int(i)
+                        for i in np.argsort(-np.where(cross_elig_mask > 0, zf, -999.0))
+                        if cross_elig_mask[int(i)] > 0
+                        and (
+                            float(zf[int(i)]) >= 0.70
+                            or float(zc[int(i)]) >= 1.25
+                            or float(c_exc[int(i)]) >= 0.08
+                        )
+                    ][:3]
+                    if p_cross:
+                        per_probe_cross.append(p_cross)
+                p_all = [
                     int(i)
-                    for i in np.argsort(-max_z_fused)
-                    if elig_mask[int(i)] > 0 and float(max_z_fused[int(i)]) >= 1.2
+                    for i in np.argsort(-zf)
+                    if elig_mask[int(i)] > 0
+                    and (
+                        float(zf[int(i)]) >= 0.85
+                        or float(zc[int(i)]) >= 1.40
+                        or float(c_exc[int(i)]) >= 0.08
+                    )
                 ][:3]
-                admitted_bis = list(dict.fromkeys(admitted_bis + fallback_top))
-            ranked = sorted(admitted_bis, key=lambda i: -float(max_z_fused[i]))
+                if p_all:
+                    per_probe_all.append(p_all)
+
+            all_order = sorted(
+                (int(i) for i in np.flatnonzero(elig_mask > 0)),
+                key=lambda i: (-float(max_z_fused[i]), -float(max_cos_exc[i])),
+            )
+            if has_cross and cross_sem_min > 0:
+                cross_bis = [i for i in all_order if cross_elig_mask[i] > 0]
+                top_cross_exc = max(
+                    (float(max_cos_exc[i]) for i in cross_bis), default=0.0
+                )
+                cross_exc_floor = max(0.08, 0.50 * top_cross_exc) if top_cross_exc > 0.0 else 0.08
+                qual_cross = {
+                    i
+                    for i in cross_bis
+                    if (
+                        float(max_z_fused[i]) >= 0.70
+                        or float(max_z_chan[i]) >= 1.25
+                        or float(max_cos_exc[i]) >= cross_exc_floor
+                    )
+                    and (
+                        float(max_z_fused[i]) >= 0.90
+                        or float(max_cos_exc[i]) >= cross_exc_floor
+                        or float(max_z_chan[i]) >= 1.60
+                    )
+                }
+                ranked.extend(
+                    _round_robin_merge(
+                        per_probe_cross,
+                        cross_bis,
+                        qual_cross,
+                        cross_sem_min,
+                        set(ranked),
+                    )
+                )
+
+            rem_sem = max(0, sem_cap - len(ranked))
+            if rem_sem > 0 and all_order:
+                top_all_z = max((float(max_z_fused[i]) for i in all_order), default=0.0)
+                top_all_exc = max((float(max_cos_exc[i]) for i in all_order), default=0.0)
+                z_cliff = max(1.0, min(1.8, 0.45 * top_all_z))
+                exc_cliff = max(0.08, 0.60 * top_all_exc) if top_all_exc > 0.0 else 0.08
+                qual_all = {
+                    i
+                    for i in all_order
+                    if (
+                        float(max_z_fused[i]) >= z_cliff
+                        or float(max_cos_exc[i]) >= exc_cliff
+                        or float(max_z_chan[i]) >= 2.2
+                    )
+                }
+                ranked.extend(
+                    _round_robin_merge(
+                        per_probe_all,
+                        all_order,
+                        qual_all,
+                        rem_sem,
+                        set(ranked),
+                    )
+                )
         else:
             best_scores = np.zeros(len(self.store.blocks), dtype=np.float32)
+            per_probe_cross_sm: list[list[int]] = []
+            per_probe_all_sm: list[list[int]] = []
             for q_txt, q_vec in zip(probe_texts, q_vecs, strict=True):
                 s_rel = (
                     hybrid_norm_score(ro.v_spans @ q_vec, ro.bm_spans.score(q_txt))
@@ -453,19 +638,70 @@ class DynamicSessionRuntime:
                 )
                 fused = (0.55 * sb_rel + 0.45 * sb_up) * elig_mask
                 best_scores = np.maximum(best_scores, fused)
-            ranked = [
+                if has_cross:
+                    pc = [
+                        int(i)
+                        for i in np.argsort(-(fused * cross_elig_mask))
+                        if cross_elig_mask[int(i)] > 0 and float(fused[int(i)]) > 0.12
+                    ][:3]
+                    if pc:
+                        per_probe_cross_sm.append(pc)
+                pa = [
+                    int(i)
+                    for i in np.argsort(-fused)
+                    if elig_mask[int(i)] > 0 and float(fused[int(i)]) > 0.15
+                ][:3]
+                if pa:
+                    per_probe_all_sm.append(pa)
+
+            all_order_sm = [
                 int(i)
                 for i in np.argsort(-best_scores)
-                if elig_mask[int(i)] > 0 and float(best_scores[int(i)]) > 0.15
+                if elig_mask[int(i)] > 0 and float(best_scores[int(i)]) > 0.12
             ]
+            bg_med_sm = (
+                float(np.median(best_scores[elig_mask > 0])) if n_elig >= 4 else 0.0
+            )
+            if has_cross and cross_sem_min > 0:
+                cross_order_sm = [i for i in all_order_sm if cross_elig_mask[i] > 0]
+                top_cross_sm = max(
+                    (float(best_scores[i]) for i in cross_order_sm), default=0.0
+                )
+                cross_floor_sm = max(0.12, bg_med_sm + 0.01, 0.50 * top_cross_sm)
+                qual_cross_sm = {
+                    i for i in cross_order_sm if float(best_scores[i]) >= cross_floor_sm
+                }
+                ranked.extend(
+                    _round_robin_merge(
+                        per_probe_cross_sm,
+                        cross_order_sm,
+                        qual_cross_sm,
+                        cross_sem_min,
+                        set(ranked),
+                    )
+                )
+            rem_sem = max(0, sem_cap - len(ranked))
+            if rem_sem > 0:
+                top_all_sm = max(
+                    (float(best_scores[i]) for i in all_order_sm), default=0.0
+                )
+                all_floor_sm = max(0.15, min(0.25, 0.50 * top_all_sm))
+                qual_all_sm = {
+                    i for i in all_order_sm if float(best_scores[i]) >= all_floor_sm
+                }
+                ranked.extend(
+                    _round_robin_merge(
+                        per_probe_all_sm,
+                        all_order_sm,
+                        qual_all_sm,
+                        rem_sem,
+                        set(ranked),
+                    )
+                )
 
-        # Reserve up to 4 rare-entity lexical slots (0fd31e9 `_link_steps` older_closed fallback)
-        # so cross-session historical facts sharing rare entities wake up even under semantic drift.
-        lex_slots = 4 if self.wakeup_top_k is None else min(4, max(1, self.wakeup_top_k // 3))
-        if self.wakeup_top_k is not None:
-            sem_cap = max(0, self.wakeup_top_k - lex_slots)
-            ranked = ranked[:sem_cap]
-
+        # Reserve dedicated rare-entity IDF lexical slots (0fd31e9 `_link_steps` older_closed),
+        # prioritizing prior-session active blocks FIRST so same-session terms never crowd out
+        # cross-session historical facts sharing rare entities under semantic drift.
         q_lex_toks = {
             t
             for q_txt in user_queries
@@ -495,7 +731,8 @@ class DynamicSessionRuntime:
                 for tok in toks:
                     df_w[tok] = df_w.get(tok, 0) + 1
             ranked_set = set(ranked)
-            lex_scored: list[tuple[float, int, int]] = []
+            cross_lex_scored: list[tuple[float, int, int]] = []
+            same_lex_scored: list[tuple[float, int, int]] = []
             max_rare_df = max(2, int(0.08 * len(elig_bis))) if len(elig_bis) >= 25 else len(elig_bis)
             for bi in elig_bis:
                 if bi in ranked_set:
@@ -504,13 +741,22 @@ class DynamicSessionRuntime:
                 rare_shared = {tok for tok in shared if 0 < df_w.get(tok, 0) <= max_rare_df}
                 if rare_shared:
                     idf_sum = sum(1.0 / df_w[tok] for tok in rare_shared)
-                    lex_scored.append((-idf_sum, -len(rare_shared), bi))
-            lex_scored.sort()
-            for _, _, bi in lex_scored[:lex_slots]:
-                ranked.append(bi)
+                    entry = (-idf_sum, -len(rare_shared), bi)
+                    if has_cross and cross_elig_mask[bi] > 0:
+                        cross_lex_scored.append(entry)
+                    else:
+                        same_lex_scored.append(entry)
+            cross_lex_scored.sort()
+            same_lex_scored.sort()
+            lex_picked: list[int] = []
+            for _, _, bi in cross_lex_scored[:lex_slots]:
+                lex_picked.append(bi)
+            if len(lex_picked) < lex_slots:
+                for _, _, bi in same_lex_scored[: lex_slots - len(lex_picked)]:
+                    lex_picked.append(bi)
+            ranked.extend(lex_picked)
 
-        if self.wakeup_top_k is not None:
-            ranked = ranked[: self.wakeup_top_k]
+        ranked = ranked[:total_cap]
 
         # Forget-directive guarantee: always inject up to 3 recent same-session active blocks
         # (`forget_local_prev`) and top-6 dense semantic candidates so online forget turns
