@@ -21,7 +21,12 @@ from mr_mem_aml.truespan.readout import (
     collect_standing_blocks,
     expand_and_deref_d3,
 )
-from mr_mem_aml.truespan.retrieval import D2RetrievalResult, TrueSpanIndex
+from mr_mem_aml.truespan.retrieval import (
+    D2RetrievalResult,
+    D2ScoringParams,
+    TrueSpanIndex,
+    retrieve_d2_seeds,
+)
 from mr_mem_aml.truespan.runtime_modes import DynamicSessionRuntime, local_ngram_encode
 from mr_mem_aml.truespan.segmenter import Span
 from mr_mem_aml.truespan.storage_sqlite import SQLiteTrueSpanRepository
@@ -317,3 +322,149 @@ def test_concrete_forget_seals_unlisted_immediate_predecessor_and_scoped_header(
         }
     )
     assert rendered.sections["FORGET"].startswith(f"{FORGET_SECTION_HEADER}\n")
+
+
+def test_mcq_option_probes_never_evict_core_seeds_or_subordinate_assistant_spans() -> None:
+    """MCQ distractor options with stronger vector alignment than core-question matches must
+    NEVER evict core-question seeds in D2 or subordinate assistant spans in D3 (`opts >= stem`)."""
+    store = TrueSpanStore()
+    spans: list[Span] = []
+    cbs: list[CompiledSB] = []
+    # Core gold block N1 (moderate match to core question) + 3 subordinate assistant details
+    # (> asst_cap=2 so we verify a distractor option matching M2.3 never evicts core M2.1/M2.2!).
+    spans.append(
+        _sp(1, 1, "S1", "user", "2026-08-01T10:00:00Z", "I love watching wildlife documentaries.")
+    )
+    spans.append(
+        _sp(
+            2,
+            1,
+            "S1",
+            "assistant",
+            "2026-08-01T10:00:05Z",
+            "Nature films on mountain predators are great.",
+        )
+    )
+    spans.append(
+        _sp(
+            2,
+            2,
+            "S1",
+            "assistant",
+            "2026-08-01T10:00:06Z",
+            "Alpine wildlife documentaries also cover snow leopards.",
+        )
+    )
+    spans.append(
+        _sp(
+            2,
+            3,
+            "S1",
+            "assistant",
+            "2026-08-01T10:00:07Z",
+            "By contrast, thriller musical comedy genres have fast pacing.",
+        )
+    )
+    cbs.append(
+        CompiledSB(
+            "B1",
+            "S1",
+            ["M1.1", "M2.1", "M2.2", "M2.3"],
+            "User enjoys wildlife documentaries about mountain predators.",
+        )
+    )
+    # 14 distractor SBs that match distractor MCQ options MUCH harder than N1 matches core query,
+    # PLUS 18 neutral filler SBs and 1 forget directive (exercises non-empty `pre_seal_data`).
+    m = 3
+    for i in range(14):
+        spans.append(
+            _sp(
+                m,
+                1,
+                f"SD{i}",
+                "user",
+                "2026-08-02T10:00:00Z",
+                f"Distractor genre club note {i} thriller musical.",
+            )
+        )
+        spans.append(
+            _sp(
+                m + 1,
+                1,
+                f"SD{i}",
+                "assistant",
+                "2026-08-02T10:00:05Z",
+                f"Thriller musical comedy reply {i}.",
+            )
+        )
+        cbs.append(
+            CompiledSB(
+                f"BD{i}",
+                f"SD{i}",
+                [f"M{m}.1", f"M{m + 1}.1"],
+                f"User discussed thriller musical comedy genre {i}.",
+            )
+        )
+        m += 2
+    for i in range(18):
+        spans.append(
+            _sp(m, 1, f"SF{i}", "user", "2026-08-03T10:00:00Z", f"Routine schedule log entry {i}.")
+        )
+        cbs.append(CompiledSB(f"BF{i}", f"SF{i}", [f"M{m}.1"], f"Routine schedule log entry {i}."))
+        m += 1
+    spans.append(_sp(m, 1, "S_FGT", "user", "2026-08-04T10:00:00Z", "I tried opera once."))
+    spans.append(
+        _sp(m + 1, 1, "S_FGT", "user", "2026-08-04T10:01:00Z", "Please forget I tried opera.")
+    )
+    cbs.append(CompiledSB("B_OP", "S_FGT", [f"M{m}.1"], "User tried opera once."))
+    cbs.append(
+        CompiledSB(
+            "B_OP_FGT",
+            "S_FGT",
+            [f"M{m + 1}.1"],
+            "User asks to forget trying opera.",
+            forgets=["B_OP"],
+        )
+    )
+    store.ingest_window(spans, cbs, compile_profile="companion")
+
+    def _enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, raw in enumerate(texts):
+            low = raw.lower()
+            if "movie tonight" in low:
+                # Core query aligns moderately with wildlife (dim 1)
+                v = np.array([0.75, 0.45, 0.0, 0.48, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "wildlife" in low or "predator" in low:
+                # Gold N1 aligns with core query (cos ~ 0.85 vs bg ~ 0.60)
+                v = np.array([0.75, 0.55, 0.0, 0.36, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "thriller" in low or "musical" in low or "comedy" in low:
+                # Distractor options & distractor SBs align almost identically (cos ~ 0.99!)
+                v = np.array([0.75, 0.0, 0.66, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            else:
+                v = np.array([0.75, 0.0, 0.0, 0.0, 0.45, 0.48, 0.0, 0.0], dtype=np.float32)
+            out[i] = v / (float(np.linalg.norm(v)) + 1e-12)
+        return out
+
+    idx = TrueSpanIndex(store, _enc, compile_profile="companion")
+    core_q = "What kind of movie tonight would I enjoy watching?"
+    opts_q = (
+        f"{core_q}\nOptions:\n"
+        "- A thrilling mystery thriller\n"
+        "- A Bollywood musical comedy\n"
+        "- A stand-up comedy thriller\n"
+        "- A quiet wildlife nature film"
+    )
+    d2_stem = retrieve_d2_seeds(idx, core_q, params=D2ScoringParams(z_sig=3.5))
+    d2_opts = retrieve_d2_seeds(idx, opts_q, params=D2ScoringParams(z_sig=3.5))
+    assert 0 in d2_stem.base_seed_bis
+    assert set(d2_stem.base_seed_bis).issubset(set(d2_opts.base_seed_bis))
+
+    d3_stem = expand_and_deref_d3(store, idx, d2_stem, enable_hot_tail=False)
+    d3_opts = expand_and_deref_d3(store, idx, d2_opts, enable_hot_tail=False)
+    assert len(d3_stem["attached_asst_by_sb"].get(0, ())) == 2
+    assert set(d3_stem["attached_asst_by_sb"].get(0, ())).issubset(
+        set(d3_opts["attached_asst_by_sb"].get(0, ()))
+    )
+    assert d2_opts.pre_seal_data and "sb_ranks" in d2_opts.pre_seal_data
+    assert "a_sp_ranks" not in d2_opts.pre_seal_data

@@ -19,15 +19,16 @@ from .colocated_redaction import (
     build_colocated_span_redactor,
     build_partial_forget_redactors,
 )
-from .contract import FORGET_DIRECTIVE_GUARD_RE, en_light_stem, tokenize_mixed
+from .contract import FORGET_DIRECTIVE_GUARD_RE, tokenize_mixed
 from .retrieval import (
     D2QueryMasks,
     D2RetrievalResult,
     D2ScoringParams,
     TrueSpanIndex,
-    _compute_whitened_null_z_detailed,
     _is_substantive_standing_query,
+    compute_pre_seal_stats,
     dewrap_query,
+    extract_forget_content_keys,
     retrieve_d2_seeds,
 )
 from .security import match_scope
@@ -35,41 +36,6 @@ from .segmenter import Span
 from .store import TrueSpanStore, format_bitemporal_text
 
 _CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[。！？!?\n；;])")
-
-_TOMBSTONE_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "to", "in", "of", "on", "at", "by", "as", "an", "is", "it", "be", "do", "or",
-        "if", "so", "up", "no", "my", "we", "me", "us", "he", "she", "his", "her",
-        "its", "our", "am", "not", "but", "all", "out", "any", "one", "get", "got",
-        "did", "does", "don", "doesn", "didn", "won", "own", "off", "new", "now", "too",
-        "the", "and", "for", "with", "from", "that", "this", "have", "has", "had",
-        "what", "when", "where", "which", "who", "how", "about", "user", "assistant",
-        "ask", "asks", "asked", "asking", "explicitly", "request", "requested", "requests",
-        "instruct", "instructs", "instructed", "forget", "forgot", "forgetting", "please",
-        "delete", "deleted", "erase", "erased", "remove", "removed", "retract", "retracted",
-        "memory", "remember", "prior", "earlier", "previous", "topic", "detail", "details",
-        "information", "mention", "mentioned", "told", "said", "personal", "preference",
-        "prefer", "prefers", "preferred", "recommend", "recommendation", "suggest", "suggestion",
-        "option", "options", "would", "could", "should", "they", "their", "them", "your",
-        "you", "are", "was", "were", "can", "will", "just", "also", "like", "likes", "liked",
-        "love", "loves", "enjoy", "enjoys", "enjoyed", "enjoying", "avoid", "avoids", "without",
-        "know", "want", "wants", "wanted", "some", "more", "most", "less", "very", "pretty",
-        "quite", "into", "make", "makes", "making", "made", "take", "takes", "taking",
-        "give", "gives", "giving", "keep", "keeps", "keeping", "stay", "staying", "help",
-        "good", "best", "great", "nice", "fun", "little", "lot", "lots", "few",
-        "time", "times", "day", "days", "week", "weeks", "month", "months", "year", "years",
-        "work", "life", "feel", "feels", "felt", "feeling", "think", "need", "going",
-        "look", "looks", "looking", "try", "trying", "tried", "use", "uses", "used", "using",
-        "way", "ways", "thing", "things", "people", "person", "others", "someone", "nothing",
-        "there", "here", "been", "being", "other", "than", "then", "only", "even", "still",
-        "well", "back", "down", "much", "many", "something", "anything", "everything",
-        "really", "actually", "often", "usually", "sometimes", "always", "never",
-        "maybe", "might", "plan", "around", "through", "over", "after", "before", "during",
-        "between", "under", "again", "while", "because", "since", "though", "until", "able",
-        "sure",
-        "用户", "助手", "要求", "请求", "遗忘", "忘记", "之前", "有关", "关于", "记录",
-    }
-)
 
 
 def parse_iso_epoch(ts: str | None) -> float | None:
@@ -152,22 +118,7 @@ def _is_redacted_only_stub(text: str) -> bool:
 
 def _tombstone_content_keys(text: str) -> set[str]:
     """Canonical deduplicated content tokens for tombstone matching (each word counted once)."""
-    keys: set[str] = set()
-    for t in tokenize_mixed(text):
-        if t.startswith("~") or len(t) < 2:
-            continue
-        low = t.lower()
-        if low in _TOMBSTONE_STOPWORDS:
-            continue
-        if len(low) >= 4 and low.isascii() and low.isalpha():
-            st = en_light_stem(low)
-            if st and st not in _TOMBSTONE_STOPWORDS:
-                keys.add(st)
-            elif not st:
-                keys.add(low)
-        else:
-            keys.add(low)
-    return keys
+    return extract_forget_content_keys(text, min_ascii_len=2)
 
 
 def build_forget_safe_span_accessor(
@@ -655,18 +606,20 @@ def expand_and_deref_d3(
             if d2_result.z_sp_opt_max_all is not None
             else z_sp_opt_max
         )
-        unified_sp = (
-            np.maximum(z_sp_all, z_sp_opt_all)
-            if (z_sp_opt_all is not None and len(z_sp_opt_all) == len(z_sp_all))
-            else z_sp_all
+        # Monotonic subordinate assistant attachment: core query selects its own top-30 pool and
+        # fills per-SB slots first; MCQ option probes only fill remaining unused slots (`opts >= stem`).
+        core_pos = sorted(
+            (int(si) for si in np.flatnonzero(eff_sp_mask > 0) if float(z_sp_all[int(si)]) > 0.0),
+            key=lambda si: (-float(z_sp_all[si]), si),
         )
-        valid_pos_sidxs = [
-            int(si)
-            for si in np.flatnonzero(eff_sp_mask > 0)
-            if float(unified_sp[int(si)]) > 0.0
-        ]
-        valid_pos_sidxs.sort(key=lambda si: (-float(unified_sp[si]), si))
-        top_k_hit_set = set(valid_pos_sidxs[:30])
+        core_top_k: set[int] = set(core_pos[:30])
+        opt_top_k: set[int] = set()
+        if z_sp_opt_all is not None and len(z_sp_opt_all) == len(z_sp_all):
+            opt_pos = sorted(
+                (int(si) for si in np.flatnonzero(eff_sp_mask > 0) if float(z_sp_opt_all[int(si)]) > 0.0),
+                key=lambda si: (-float(z_sp_opt_all[si]), si),
+            )
+            opt_top_k = set(opt_pos[:12])
 
         for bi in sorted(raw_deref_sbs):
             sub_cands = [
@@ -680,15 +633,32 @@ def expand_and_deref_d3(
                 1 if _is_unadopted_open_question_sb(store, index, bi, eff_sp_mask) else 2
             )
             ranked_hits = sorted(
-                (si for si in sub_cands if si in top_k_hit_set),
-                key=lambda si: (-float(unified_sp[si]), si),
+                (si for si in sub_cands if si in core_top_k),
+                key=lambda si: (-float(z_sp_all[si]), si),
             )[:asst_cap]
+            if (
+                len(ranked_hits) < asst_cap
+                and z_sp_opt_all is not None
+                and len(z_sp_opt_all) == len(z_sp_all)
+                and opt_top_k
+            ):
+                taken = set(ranked_hits)
+                opt_extra = sorted(
+                    (si for si in sub_cands if si in opt_top_k and si not in taken),
+                    key=lambda si: (-float(z_sp_opt_all[si]), si),
+                )[: asst_cap - len(ranked_hits)]
+                ranked_hits.extend(opt_extra)
             if not ranked_hits and not any(
                 eff_sp_mask[si] > 0 for si in index.bound_user_sidxs_per_sb[bi]
             ):
+                fallback_scores = (
+                    np.maximum(z_sp_all, z_sp_opt_all)
+                    if (z_sp_opt_all is not None and len(z_sp_opt_all) == len(z_sp_all))
+                    else z_sp_all
+                )
                 ranked_hits = sorted(
                     sub_cands,
-                    key=lambda si: (-float(unified_sp[si]), si),
+                    key=lambda si: (-float(fallback_scores[si]), si),
                 )[:2]
             if ranked_hits:
                 chosen = sorted(ranked_hits)
@@ -830,18 +800,10 @@ def _find_hard_forget_isolated_map(
     *,
     max_ep: float | None = None,
 ) -> tuple[frozenset[int], frozenset[int], dict[int, frozenset[int]]]:
-    """Readout-time hard-forget isolation for compile-missed immediate-predecessor turns (`0fd31e9` Tier 3).
-
-    Inspects ALL `forgets` directives — including `"SELF"`-only / self-only `[fb.global_id]` directives
-    with zero external targets. When `fb` immediately follows (`1 <= gap <= 2`) an unsealed,
-    non-standing active SB `pb` in the same session whose spans show strong semantic alignment
-    (`max cosine >= 0.35`) with `fb`'s spans, isolate `pb` (and its non-shared spans) from readout
-    and link `pb` under `iso_by_forget[fbi]` without mutating physical storage. Respects `max_ep`.
-    """
-    if len(store.blocks) < 2 or len(index.v_spans_iso) != len(store.spans):
-        return frozenset(), frozenset(), {}
+    """Readout boundary guard for legacy/direct-ingested stores where a `forgets` turn missed
+    archiving an aligned immediate predecessor (`1 <= gap <= 2`, non-standing)."""
     cmd_bis = [bi for bi, b in enumerate(store.blocks) if b.forgets]
-    if not cmd_bis:
+    if not cmd_bis or len(store.blocks) < 2 or len(index.v_spans_iso) != len(store.spans):
         return frozenset(), frozenset(), {}
 
     cache_sig = (len(store.blocks), len(store.spans), len(store.sealed_span_ids), max_ep)
@@ -850,7 +812,7 @@ def _find_hard_forget_isolated_map(
         return cached[1], cached[2], cached[3]
 
     sp_map = index.span_id_to_idx
-    use_raw_fallback = len(store.blocks) < 8 and len(index.v_spans) == len(store.spans)
+    use_raw = len(store.blocks) < 8 and len(index.v_spans) == len(store.spans)
     iso_bis: set[int] = set()
     iso_by_forget_mut: dict[int, set[int]] = {}
     for fbi in cmd_bis:
@@ -860,17 +822,16 @@ def _find_hard_forget_isolated_map(
             if fb_ep is not None and fb_ep > max_ep + 1e-6:
                 continue
         f_ms = [store.span_by_id[s].msg_idx for s in fb.spans if s in store.span_by_id]
-        if not f_ms:
+        f_sidxs = [sp_map[s] for s in fb.spans if s in sp_map]
+        if not f_ms or not f_sidxs:
             continue
         f_min = min(f_ms)
-        f_sidxs = [sp_map[s] for s in fb.spans if s in sp_map]
-        if not f_sidxs:
-            continue
-        fb_toks = _tombstone_content_keys(fb.text or "")
-        for sid_f in fb.spans:
-            sp_f = store.span_by_id.get(sid_f)
-            if sp_f is not None and sp_f.role != "assistant":
-                fb_toks |= _tombstone_content_keys(sp_f.full_text)
+        fb_parts = [fb.text or ""] + [
+            store.span_by_id[s].full_text
+            for s in fb.spans
+            if s in store.span_by_id and store.span_by_id[s].role != "assistant"
+        ]
+        fb_toks = _tombstone_content_keys(" ".join(fb_parts))
         for pbi, pb in enumerate(store.blocks):
             if (
                 pb.lifecycle != "active"
@@ -881,33 +842,30 @@ def _find_hard_forget_isolated_map(
             ):
                 continue
             p_spans = [store.span_by_id[s] for s in pb.spans if s in store.span_by_id]
-            if not p_spans:
-                continue
-            if any(sp.role == "user" and sp.msg_idx >= f_min for sp in p_spans):
+            if not p_spans or any(sp.role == "user" and sp.msg_idx >= f_min for sp in p_spans):
                 continue
             p_pre_ms = [sp.msg_idx for sp in p_spans if sp.msg_idx < f_min]
-            if not p_pre_ms or not (1 <= f_min - max(p_pre_ms) <= 2):
-                continue
             p_sidxs = [sp_map[s] for s in pb.spans if s in sp_map]
-            if not p_sidxs:
+            if not p_pre_ms or not (1 <= f_min - max(p_pre_ms) <= 2) or not p_sidxs:
                 continue
             max_sim = max(
-                (float(index.v_spans_iso[fi] @ index.v_spans_iso[si]) for fi in f_sidxs for si in p_sidxs),
-                default=0.0,
+                float(index.v_spans_iso[fi] @ index.v_spans_iso[si])
+                for fi in f_sidxs
+                for si in p_sidxs
             )
-            if use_raw_fallback:
+            if use_raw:
                 max_raw = max(
-                    (float(index.v_spans[fi] @ index.v_spans[si]) for fi in f_sidxs for si in p_sidxs),
-                    default=0.0,
+                    float(index.v_spans[fi] @ index.v_spans[si])
+                    for fi in f_sidxs
+                    for si in p_sidxs
                 )
                 max_sim = max(max_sim, max_raw)
             aligned = max_sim >= 0.35
             if not aligned and max_sim >= 0.18 and fb_toks:
-                pb_toks = _tombstone_content_keys(pb.text or "")
-                for sp_p in p_spans:
-                    if sp_p.role != "assistant":
-                        pb_toks |= _tombstone_content_keys(sp_p.full_text)
-                aligned = bool(fb_toks & pb_toks)
+                pb_parts = [pb.text or ""] + [
+                    sp.full_text for sp in p_spans if sp.role != "assistant"
+                ]
+                aligned = bool(fb_toks & _tombstone_content_keys(" ".join(pb_parts)))
             if aligned:
                 iso_bis.add(pbi)
                 iso_by_forget_mut.setdefault(fbi, set()).add(pbi)
@@ -921,7 +879,7 @@ def _find_hard_forget_isolated_map(
         store._hard_forget_iso_cache = (cache_sig, *res_empty)
         return res_empty
 
-    non_iso_active_sids = {
+    non_iso_active = {
         s
         for bi, b in enumerate(store.blocks)
         if b.lifecycle == "active" and bi not in iso_bis
@@ -931,10 +889,13 @@ def _find_hard_forget_isolated_map(
         sp_map[s]
         for bi in iso_bis
         for s in store.blocks[bi].spans
-        if s in sp_map and s not in non_iso_active_sids
+        if s in sp_map and s not in non_iso_active
     }
-    iso_by_forget = {k: frozenset(v) for k, v in iso_by_forget_mut.items()}
-    out_triple = (frozenset(iso_bis), frozenset(iso_sidxs), iso_by_forget)
+    out_triple = (
+        frozenset(iso_bis),
+        frozenset(iso_sidxs),
+        {k: frozenset(v) for k, v in iso_by_forget_mut.items()},
+    )
     store._hard_forget_iso_cache = (cache_sig, *out_triple)
     return out_triple
 
@@ -1391,119 +1352,6 @@ def collect_standing_blocks(
     return [item for _, item in packed]
 
 
-def _compute_pre_seal_on_the_fly(
-    store: TrueSpanStore,
-    index: TrueSpanIndex,
-    probes: list[str],
-    precomputed_probe_vecs: Mapping[str, np.ndarray] | None,
-) -> dict[str, Any]:
-    """Fallback pre-seal rank/cosine computation when `collect_forget_tombstones` is called directly."""
-    n_sbs = len(store.blocks)
-    n_sps = len(store.spans)
-    vmap: dict[str, np.ndarray] = dict(precomputed_probe_vecs) if precomputed_probe_vecs else {}
-    missing = [p for p in dict.fromkeys(probes) if p not in vmap]
-    if missing:
-        for m_txt, m_vec in zip(missing, index.encode_fn(missing), strict=True):
-            vmap[m_txt] = m_vec
-    all_sb_mask = np.ones(n_sbs, dtype=np.float32)
-    all_sp_mask = np.ones(n_sps, dtype=np.float32)
-    user_sp_mask = np.array(
-        [1.0 if sp.role != "assistant" else 0.0 for sp in store.spans], dtype=np.float32
-    )
-    sb_ranks: dict[int, int] = {}
-    u_sp_ranks: dict[int, int] = {}
-    a_sp_ranks: dict[int, int] = {}
-    sb_z: np.ndarray | None = None
-    sb_iso: np.ndarray | None = None
-    sb_raw: np.ndarray | None = None
-    u_sp_z: np.ndarray | None = None
-    u_sp_iso: np.ndarray | None = None
-    u_sp_raw: np.ndarray | None = None
-    a_sp_z: np.ndarray | None = None
-    a_sp_iso: np.ndarray | None = None
-    top_act_sb_iso = top_act_sb_raw = 0.0
-    top_act_u_sp_iso = top_act_u_sp_raw = top_act_a_sp_iso = 0.0
-    has_sbs = len(index.v_sbs_iso) == n_sbs and n_sbs > 0
-    has_sps = len(index.v_spans_iso) == n_sps and n_sps > 0
-
-    for p_txt in probes:
-        q_raw = vmap[p_txt]
-        if q_raw.shape[0] == index.corpus_mean_vec.shape[1]:
-            q_c = q_raw - index.corpus_mean_vec[0]
-            q_iso = (q_c / (float(np.linalg.norm(q_c)) + 1e-12)).astype(np.float32)
-        else:
-            q_iso = q_raw
-        if has_sbs:
-            c_sb = (index.v_sbs_iso @ q_iso).astype(np.float32)
-            r_sb = (
-                (index.v_sbs @ q_raw).astype(np.float32)
-                if (len(index.v_sbs) == n_sbs and q_raw.shape[0] == index.v_sbs.shape[1])
-                else c_sb
-            )
-            b_sb = index.sat_bm_sbs.raw_score(p_txt)
-            z_sb_k, _, _ = _compute_whitened_null_z_detailed(c_sb, b_sb, all_sb_mask, c_raw=r_sb)
-            for rk, bi in enumerate(np.argsort(-z_sb_k)[:20]):
-                bi_i = int(bi)
-                if bi_i not in sb_ranks or rk < sb_ranks[bi_i]:
-                    sb_ranks[bi_i] = rk
-            sb_z = z_sb_k if sb_z is None else np.maximum(sb_z, z_sb_k)
-            sb_iso = c_sb.copy() if sb_iso is None else np.maximum(sb_iso, c_sb)
-            sb_raw = r_sb.copy() if sb_raw is None else np.maximum(sb_raw, r_sb)
-            if np.any(index.active_sb_mask > 0):
-                top_act_sb_iso = max(top_act_sb_iso, float(np.max(c_sb[index.active_sb_mask > 0])))
-                top_act_sb_raw = max(top_act_sb_raw, float(np.max(r_sb[index.active_sb_mask > 0])))
-        if has_sps:
-            c_sp = (index.v_spans_iso @ q_iso).astype(np.float32)
-            r_sp = (
-                (index.v_spans @ q_raw).astype(np.float32)
-                if (len(index.v_spans) == n_sps and q_raw.shape[0] == index.v_spans.shape[1])
-                else c_sp
-            )
-            b_sp = index.sat_bm_spans.raw_score(p_txt)
-            z_u_k, _, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, user_sp_mask, c_raw=r_sp)
-            z_a_k, _, _ = _compute_whitened_null_z_detailed(c_sp, b_sp, all_sp_mask, c_raw=r_sp)
-            for rk, si in enumerate(np.argsort(-z_u_k)[:24]):
-                si_i = int(si)
-                if user_sp_mask[si_i] > 0 and (si_i not in u_sp_ranks or rk < u_sp_ranks[si_i]):
-                    u_sp_ranks[si_i] = rk
-            for rk, si in enumerate(np.argsort(-z_a_k)[:24]):
-                si_i = int(si)
-                if si_i not in a_sp_ranks or rk < a_sp_ranks[si_i]:
-                    a_sp_ranks[si_i] = rk
-            u_sp_z = z_u_k if u_sp_z is None else np.maximum(u_sp_z, z_u_k)
-            u_sp_iso = c_sp.copy() if u_sp_iso is None else np.maximum(u_sp_iso, c_sp)
-            u_sp_raw = r_sp.copy() if u_sp_raw is None else np.maximum(u_sp_raw, r_sp)
-            a_sp_z = z_a_k if a_sp_z is None else np.maximum(a_sp_z, z_a_k)
-            a_sp_iso = c_sp.copy() if a_sp_iso is None else np.maximum(a_sp_iso, c_sp)
-            unsealed_u = (index.unsealed_span_mask > 0) & (user_sp_mask > 0)
-            if np.any(unsealed_u):
-                top_act_u_sp_iso = max(top_act_u_sp_iso, float(np.max(c_sp[unsealed_u])))
-                top_act_u_sp_raw = max(top_act_u_sp_raw, float(np.max(r_sp[unsealed_u])))
-            if np.any(index.unsealed_span_mask > 0):
-                top_act_a_sp_iso = max(
-                    top_act_a_sp_iso, float(np.max(c_sp[index.unsealed_span_mask > 0]))
-                )
-
-    return {
-        "sb_ranks": sb_ranks,
-        "u_sp_ranks": u_sp_ranks,
-        "a_sp_ranks": a_sp_ranks,
-        "sb_z": sb_z if sb_z is not None else np.zeros(0, dtype=np.float32),
-        "sb_iso": sb_iso if sb_iso is not None else np.zeros(0, dtype=np.float32),
-        "sb_raw": sb_raw if sb_raw is not None else np.zeros(0, dtype=np.float32),
-        "u_sp_z": u_sp_z if u_sp_z is not None else np.zeros(0, dtype=np.float32),
-        "u_sp_iso": u_sp_iso if u_sp_iso is not None else np.zeros(0, dtype=np.float32),
-        "u_sp_raw": u_sp_raw if u_sp_raw is not None else np.zeros(0, dtype=np.float32),
-        "a_sp_z": a_sp_z if a_sp_z is not None else np.zeros(0, dtype=np.float32),
-        "a_sp_iso": a_sp_iso if a_sp_iso is not None else np.zeros(0, dtype=np.float32),
-        "top_act_sb_iso": top_act_sb_iso,
-        "top_act_sb_raw": top_act_sb_raw,
-        "top_act_u_sp_iso": top_act_u_sp_iso,
-        "top_act_u_sp_raw": top_act_u_sp_raw,
-        "top_act_a_sp_iso": top_act_a_sp_iso,
-    }
-
-
 def _adjacent_sealed_targets(
     store: TrueSpanStore,
     id_to_bi: Mapping[str, int],
@@ -1512,8 +1360,7 @@ def _adjacent_sealed_targets(
 ) -> list[int]:
     """Return isolated or archived immediate-predecessor (`1 <= gap <= 2`) targets of forget block `fbi`."""
     fb = store.blocks[fbi]
-    f_ms = [store.span_by_id[s].msg_idx for s in fb.spans if s in store.span_by_id]
-    f_min = min(f_ms) if f_ms else -1
+    f_min = min((store.span_by_id[s].msg_idx for s in fb.spans if s in store.span_by_id), default=-1)
     adj: set[int] = set(iso_by_forget.get(fbi, ()))
     if f_min >= 0:
         for tid in fb.forgets:
@@ -1544,6 +1391,8 @@ def collect_forget_tombstones(
     max_tombstones: int = 2,
     precomputed_probe_vecs: Mapping[str, np.ndarray] | None = None,
     pre_seal_data: Mapping[str, Any] | None = None,
+    eff_sb_mask: np.ndarray | None = None,
+    eff_sp_mask: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """On-demand third-person `[FORGET]` tombstones gated by `pre_seal_hits` (0 raw span leak, 0 extra encodes)."""
     if not query.strip() or max_tombstones <= 0:
@@ -1560,10 +1409,22 @@ def collect_forget_tombstones(
     for p in probes:
         probe_toks_union.update(_tombstone_content_keys(p))
 
+    psd_valid = (
+        pre_seal_data is not None
+        and len(pre_seal_data.get("sb_iso", ())) == len(store.blocks)
+        and (len(store.spans) == 0 or len(pre_seal_data.get("u_sp_iso", ())) == len(store.spans))
+    )
     psd = (
         pre_seal_data
-        if (pre_seal_data and len(pre_seal_data.get("sb_iso", ())) == len(store.blocks))
-        else _compute_pre_seal_on_the_fly(store, index, probes, precomputed_probe_vecs)
+        if psd_valid
+        else compute_pre_seal_stats(
+            store,
+            index,
+            probes,
+            precomputed_probe_vecs,
+            eff_sb_mask=eff_sb_mask,
+            eff_sp_mask=eff_sp_mask,
+        )
     )
     sb_ranks: Mapping[int, int] = psd.get("sb_ranks") or {}
     u_sp_ranks: Mapping[int, int] = psd.get("u_sp_ranks") or {}
@@ -1583,7 +1444,16 @@ def collect_forget_tombstones(
     mature_store = len(store.blocks) >= 24
     _, _, iso_by_forget = _find_hard_forget_isolated_map(store, index, max_ep=as_of_ep)
 
-    scored: list[tuple[tuple[int, float, float, int], float, int, Any]] = []
+    def _block_user_keys(mbi: int) -> set[str]:
+        blk = store.blocks[mbi]
+        parts = [blk.text or ""]
+        for s_m in blk.spans:
+            sp_m = store.span_by_id.get(s_m)
+            if sp_m is not None and sp_m.role != "assistant":
+                parts.append(sp_m.full_text)
+        return _tombstone_content_keys(" ".join(parts))
+
+    scored: list[tuple[tuple[int, float, float, int], Any]] = []
     for bi in forget_bis:
         b = store.blocks[bi]
         if as_of_ep is not None:
@@ -1604,31 +1474,22 @@ def collect_forget_tombstones(
             ):
                 continue
 
-        fb_keys = _tombstone_content_keys(b.text or "")
-        for sid_f in b.spans:
-            sp_f = store.span_by_id.get(sid_f)
-            if sp_f is not None and sp_f.role != "assistant":
-                fb_keys |= _tombstone_content_keys(sp_f.full_text)
-        is_anaphoric = len(fb_keys) == 0
-        ov_fb = len(probe_toks_union & fb_keys)
-        adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
+        fb_keys = _block_user_keys(bi)
+        is_anaphoric = not fb_keys
 
         if mature_store and has_sb_scores:
-            # Single native pre-seal competition rule:
-            # Concrete forget directives evaluate ONLY the forget directive block itself (so
-            # unrelated sibling wording in an archived parent turn never pollutes non-forget
-            # queries); anaphoric directives ("forget what I just said") inherit their immediate
-            # sealed targets' vectors AND content keys.
-            check_bis = [bi, *adj_bis] if is_anaphoric else [bi]
-            eff_keys = set(fb_keys)
+            # Concrete forgets evaluate only the forget directive block itself (zero sibling
+            # pollution); anaphoric forgets inherit their immediate sealed target(s).
             if is_anaphoric:
+                adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
+                check_bis = [bi, *adj_bis]
+                eff_keys = set(fb_keys)
                 for mbi in adj_bis:
-                    eff_keys |= _tombstone_content_keys(store.blocks[mbi].text or "")
-                    for s_m in store.blocks[mbi].spans:
-                        sp_m = store.span_by_id.get(s_m)
-                        if sp_m is not None and sp_m.role != "assistant":
-                            eff_keys |= _tombstone_content_keys(sp_m.full_text)
-            ov_eff = len(probe_toks_union & eff_keys) if is_anaphoric else ov_fb
+                    eff_keys |= _block_user_keys(mbi)
+            else:
+                check_bis = [bi]
+                eff_keys = set(fb_keys)
+            ov_eff = len(probe_toks_union & eff_keys)
             u_chk = [
                 sp_to_si[s]
                 for mbi in check_bis
@@ -1639,32 +1500,18 @@ def collect_forget_tombstones(
             rk_u = min((u_sp_ranks.get(si, 99) for si in u_chk), default=99)
             iso_sb = max((float(sb_iso[mbi]) for mbi in check_bis), default=0.0)
             raw_sb = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0)
-            iso_u = (
-                max((float(u_sp_iso[si]) for si in u_chk), default=0.0)
-                if (has_sp_scores and u_chk)
-                else 0.0
-            )
-            raw_u = (
-                max((float(u_sp_raw[si]) for si in u_chk), default=0.0)
-                if (has_sp_scores and u_chk)
-                else 0.0
-            )
             z_sb = max((float(sb_z[mbi]) for mbi in check_bis), default=-99.0)
-            z_u = (
-                max((float(u_sp_z[si]) for si in u_chk), default=-99.0)
-                if (has_sp_scores and u_chk)
-                else -99.0
-            )
-            rel_sb = (
-                (iso_sb / top_act_sb_iso)
-                if top_act_sb_iso > 0.05
-                else (1.0 if iso_sb >= 0.25 else 0.0)
-            )
-            rel_u = (
-                (iso_u / top_act_u_sp_iso)
-                if top_act_u_sp_iso > 0.05
-                else (1.0 if iso_u >= 0.25 else 0.0)
-            )
+            iso_u = max((float(u_sp_iso[si]) for si in u_chk), default=0.0) if (has_sp_scores and u_chk) else 0.0
+            raw_u = max((float(u_sp_raw[si]) for si in u_chk), default=0.0) if (has_sp_scores and u_chk) else 0.0
+            z_u = max((float(u_sp_z[si]) for si in u_chk), default=-99.0) if (has_sp_scores and u_chk) else -99.0
+            if top_act_sb_iso > 0.05:
+                rel_sb = iso_sb / top_act_sb_iso
+            else:
+                rel_sb = 1.0 if iso_sb >= 0.25 else 0.0
+            if top_act_u_sp_iso > 0.05:
+                rel_u = iso_u / top_act_u_sp_iso
+            else:
+                rel_u = 1.0 if iso_u >= 0.25 else 0.0
             sb_ok = (
                 iso_sb >= 0.20
                 and raw_sb >= 0.20
@@ -1678,58 +1525,13 @@ def collect_forget_tombstones(
                 and z_u >= 2.8
                 and ((rk_u <= 4 and rel_u >= 0.80) or rel_u >= 1.00)
             )
-            r_fb = max(rel_sb if sb_ok else 0.0, rel_u if u_ok else 0.0)
-            fb_hit = (sb_ok or u_ok) and (not eff_keys or ov_eff >= 1 or r_fb >= 1.30)
-
-            # Paraphrased sealed-target fallback (concrete forgets only; anaphoric forgets
-            # already evaluated `adj_bis` in `check_bis`): admit only when the sealed immediate
-            # target dominates pre-seal AND either the forget directive has matching signal or
-            # the sealed target crushes all active blocks in raw cosine (`adj_rrel >= 1.34`).
-            adj_hit = False
-            adj_rel = 0.0
-            adj_z = -99.0
-            if not fb_hit and adj_bis and not is_anaphoric:
-                u_adj = [
-                    sp_to_si[s]
-                    for mbi in adj_bis
-                    for s in store.blocks[mbi].spans
-                    if s in sp_to_si and store.spans[sp_to_si[s]].role != "assistant"
-                ]
-                ark_sb = min((sb_ranks.get(mbi, 99) for mbi in adj_bis), default=99)
-                ark_u = min((u_sp_ranks.get(si, 99) for si in u_adj), default=99)
-                adj_rel = max(
-                    (max((float(sb_iso[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_iso)
-                    if top_act_sb_iso > 0.05
-                    else 0.0,
-                    (max((float(u_sp_iso[si]) for si in u_adj), default=0.0) / top_act_u_sp_iso)
-                    if (has_sp_scores and u_adj and top_act_u_sp_iso > 0.05)
-                    else 0.0,
-                )
-                adj_rrel = max(
-                    (max((float(sb_raw[mbi]) for mbi in adj_bis), default=0.0) / top_act_sb_raw)
-                    if top_act_sb_raw > 0.05
-                    else 0.0,
-                    (max((float(u_sp_raw[si]) for si in u_adj), default=0.0) / top_act_u_sp_raw)
-                    if (has_sp_scores and u_adj and top_act_u_sp_raw > 0.05)
-                    else 0.0,
-                )
-                adj_z = max(
-                    max((float(sb_z[mbi]) for mbi in adj_bis), default=-99.0),
-                    max((float(u_sp_z[si]) for si in u_adj), default=-99.0)
-                    if (has_sp_scores and u_adj)
-                    else -99.0,
-                )
-                adj_hit = ark_sb <= 1 and ark_u <= 1 and adj_z >= 5.0 and (
-                    (ov_fb >= 1 and max(z_sb, z_u) >= 2.5 and max(rel_sb, rel_u) >= 0.80 and adj_rel >= 1.20)
-                    or (ark_sb == 0 and ark_u == 0 and adj_rrel >= 1.34 and adj_z >= 6.0)
-                )
-
-            admit = fb_hit or adj_hit
-            direct_hit = int(fb_hit)
-            r_score = r_fb if fb_hit else adj_rel
-            z_best = max(z_sb if sb_ok else -99.0, z_u if u_ok else -99.0, adj_z if adj_hit else -99.0)
-            best_rk = min(rk_sb, rk_u) if fb_hit else min(ark_sb, ark_u) if adj_hit else 99
+            r_score = max(rel_sb if sb_ok else 0.0, rel_u if u_ok else 0.0)
+            admit = (sb_ok or u_ok) and (not eff_keys or ov_eff >= 1 or r_score >= 1.30)
+            direct_hit = int(admit)
+            z_best = max(z_sb if sb_ok else -99.0, z_u if u_ok else -99.0)
+            best_rk = min(rk_sb, rk_u)
         else:
+            adj_bis = _adjacent_sealed_targets(store, id_to_bi, iso_by_forget, bi)
             check_bis = [bi, *adj_bis]
             for tid in b.forgets:
                 tbi = id_to_bi.get(tid)
@@ -1752,33 +1554,32 @@ def collect_forget_tombstones(
             ]
             rk_sb = min((sb_ranks.get(mbi, 99) for mbi in check_bis), default=99)
             rk_u = min((u_sp_ranks.get(si, 99) for si in u_all), default=99)
-            b_sb_raw = max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0) if has_sb_scores else 0.0
-            b_u_raw = max((float(u_sp_raw[si]) for si in u_all), default=0.0) if (has_sp_scores and u_all) else 0.0
-            r_raw = max(b_sb_raw, b_u_raw)
+            r_raw = max(
+                max((float(sb_raw[mbi]) for mbi in check_bis), default=0.0) if has_sb_scores else 0.0,
+                max((float(u_sp_raw[si]) for si in u_all), default=0.0) if (has_sp_scores and u_all) else 0.0,
+            )
             top_raw = max(top_act_sb_raw, top_act_u_sp_raw)
             direct_hit = int(rk_sb <= 2 or rk_u <= 4)
-            rel_raw = (r_raw / top_raw) if top_raw > 0.05 else (1.0 if r_raw >= 0.20 else 0.0)
             if top_raw > 0.05:
                 admit = (
                     r_raw >= 0.22
                     and ((direct_hit and r_raw >= 0.80 * top_raw) or r_raw >= 0.96 * top_raw)
                     and (is_anaphoric or ov_all >= 1 or r_raw >= 0.96 * top_raw)
                 )
+                r_score = r_raw / top_raw
             else:
                 admit = bool((direct_hit and (r_raw >= 0.20 or ov_all >= 1)) or ov_all >= 2)
-            r_score = rel_raw if top_raw > 0.05 else r_raw
+                r_score = r_raw
             z_best = r_raw + 0.1 * ov_all
             best_rk = min(rk_sb, rk_u)
 
         if admit:
-            scored.append(((direct_hit, r_score, z_best, -best_rk), r_score, bi, b))
+            scored.append(((direct_hit, r_score, z_best, -best_rk), b))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     out: list[dict[str, Any]] = []
-    for _key, _r_m, _bi, b in scored[:max_tombstones]:
-        directive = (b.text or "").strip()
-        if not directive:
-            directive = "The user explicitly asked to forget prior details on this topic."
+    for _key, b in scored[:max_tombstones]:
+        directive = (b.text or "").strip() or "The user explicitly asked to forget prior details on this topic."
         if not directive.startswith("[FORGET]"):
             directive = f"[FORGET] {directive}"
         out.append(
@@ -1947,6 +1748,8 @@ def execute_d3_readout(
             store, index, query=request.query, as_of_ep=request.event_window_ep,
             scope_index=scope_index, req_scope=request.req_scope, precomputed_probe_vecs=query_vecs,
             pre_seal_data=pre_seal_data,
+            eff_sb_mask=masks.eff_sb_mask,
+            eff_sp_mask=masks.eff_sp_mask,
         )
         if request.query.strip()
         else []

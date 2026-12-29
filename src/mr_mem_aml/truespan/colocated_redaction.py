@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contract import en_light_stem
+from .retrieval import FORGET_META_STOPWORDS
 
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{2,}")
 _ENGLISH_PROPER_PHRASE_RE = re.compile(
@@ -26,77 +27,15 @@ _EDGE_PARTICLES = "为叫是的了与和及在于把将对给从到中上下这�
 
 _GENERIC_STOPWORDS: frozenset[str] = frozenset(
     {
-        "临时",
-        "备忘",
-        "临时备忘",
-        "记录",
-        "临时记录",
-        "旧版",
-        "旧的",
-        "历史",
-        "先前",
-        "之前",
-        "已经",
-        "已暂存",
-        "暂存",
-        "删除",
-        "遗忘",
-        "清除",
-        "作废",
-        "抹掉",
-        "用户",
-        "助手",
-        "合作方",
-        "我们",
-        "你们",
-        "他们",
-        "这个",
-        "那个",
-        "这些",
-        "那些",
-        "一条",
-        "两条",
-        "几条",
-        "还有",
-        "另外",
-        "以及",
-        "或者",
-        "并且",
-        "因为",
-        "所以",
-        "如果",
-        "需要",
-        "要求",
-        "确认",
-        "以后",
-        "不再",
-        "保留",
-        "规则",
-        "账号",
-        "域名",
-        "名称",
-        "名字",
-        "内容",
-        "信息",
-        "配置",
-        "参数",
-        "方案",
-        "项目",
-        "问题",
-        "the",
-        "and",
-        "for",
-        "with",
-        "from",
-        "that",
-        "this",
-        "old",
-        "temp",
-        "test",
-        "user",
-        "note",
-        "record",
-        "item",
+        "临时", "备忘", "临时备忘", "记录", "临时记录", "旧版", "旧的", "历史",
+        "先前", "之前", "已经", "已暂存", "暂存", "删除", "遗忘", "清除", "作废",
+        "抹掉", "用户", "助手", "合作方", "我们", "你们", "他们", "这个", "那个",
+        "这些", "那些", "一条", "两条", "几条", "还有", "另外", "以及", "或者",
+        "并且", "因为", "所以", "如果", "需要", "要求", "确认", "以后", "不再",
+        "保留", "规则", "账号", "域名", "名称", "名字", "内容", "信息", "配置",
+        "参数", "方案", "项目", "问题",
+        "the", "and", "for", "with", "from", "that", "this", "old", "temp",
+        "test", "user", "note", "record", "item",
     }
 )
 
@@ -119,54 +58,12 @@ _FORGET_PREFIX_STRIP_RE = re.compile(
     r"(?:之前|此前|先前)?(?:关于|有关)?(?:我|本人|用户)?(?:有|的)?)",
     re.IGNORECASE,
 )
-_FORGET_SUFFIX_STRIP_RE = re.compile(
-    r"(?:,?\s+and\s+(?:the\s+)?assistant\s+(?:confirms?|agrees?|acknowledges?)\.?|\s*[。.]\s*)$",
-    re.IGNORECASE,
-)
 _EN_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'-]{2,}\b")
 _CLAUSE_SEP_RE = re.compile(r"([,;；，。！？!?]+|\n)")
-_JSON_KV_LINE_RE = re.compile(r'^(\s*"[^"]+"\s*:\s*")([^"]*)(".*)$')
-
-_PARTIAL_FORGET_EN_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "about", "after", "again", "against", "almost", "also", "always", "among", "another",
-        "around", "asked", "assistant", "avoid", "back", "became", "because", "become", "been",
-        "before", "being", "between", "both", "came", "come", "confirm", "confirmed", "confirms",
-        "conscious", "could", "daily", "delete", "deleted", "detail", "details", "does", "doing",
-        "done", "down", "during", "each", "earlier", "enjoy", "enjoyed", "enjoying", "enjoys",
-        "erase", "erased", "even", "evening", "ever", "every", "everything", "fact", "family",
-        "feel", "feeling", "feelings", "feels", "felt", "find", "first", "forget", "forgetting",
-        "forgot", "forgotten", "friend", "friends", "from", "front", "general", "getting", "give",
-        "going", "good", "great", "habit", "habits", "have", "having", "help", "here", "high",
-        "hobby", "home", "info", "information", "instruct", "instructed", "instructs", "into",
-        "just", "keep", "kept", "kind", "know", "last", "later", "life", "like", "liked", "likes",
-        "little", "live", "lived", "living", "long", "look", "looking", "made", "make", "making",
-        "many", "maybe", "memory", "mention", "mentioned", "might", "minor", "more", "morning",
-        "most", "much", "must", "need", "never", "next", "night", "note", "noted", "often",
-        "only", "other", "others", "over", "part", "past", "people", "person", "personal",
-        "play", "played", "playing", "plays", "please", "prefer", "preference", "preferences",
-        "preferred", "previous", "prior", "public", "really", "record", "remember", "remove",
-        "removed", "request", "requested", "requests", "retract", "retracted", "said", "same",
-        "school", "self", "self-conscious", "setting", "settings", "several", "share", "shared",
-        "short", "should", "since", "slight", "slightly", "small", "social", "some", "something",
-        "sometimes", "speak", "speaking", "spoken", "still", "stop", "such", "sure", "take",
-        "taking", "talk", "talking", "tell", "tend", "than", "that", "their", "them", "then",
-        "there", "these", "they", "thing", "things", "think", "this", "those", "though", "through",
-        "time", "times", "told", "topic", "tried", "trying", "under", "until", "used", "user",
-        "using", "usually", "very", "visit", "visited", "visiting", "visits", "want", "wanted",
-        "wants", "watch", "watching", "week",
-        "weekend", "weekly", "well", "were", "what", "when", "where", "which", "while", "with",
-        "within", "without", "work", "working", "would", "write", "writing", "year", "years",
-        "your",
-    }
-)
 
 
 def _strip_forget_directive_prefix(text: str) -> str:
     s = (text or "").strip()
-    if not s:
-        return ""
-    s = _FORGET_SUFFIX_STRIP_RE.sub("", s).strip()
     for _ in range(2):
         nxt = _FORGET_PREFIX_STRIP_RE.sub("", s).strip()
         if nxt == s:
@@ -177,18 +74,13 @@ def _strip_forget_directive_prefix(text: str) -> str:
 
 def _en_content_stem(word: str) -> str:
     low = word.lower().strip("'-")
-    if len(low) < 4 or low in _PARTIAL_FORGET_EN_STOPWORDS:
+    if len(low) < 4 or low in FORGET_META_STOPWORDS:
         return ""
     if "-" in low:
         parts = [p for p in low.split("-") if p]
-        if all(p in _PARTIAL_FORGET_EN_STOPWORDS for p in parts):
-            return ""
-        return low
-    st = en_light_stem(low) if low.isalpha() else low
-    cand = st or low
-    if len(cand) < 4 or cand in _PARTIAL_FORGET_EN_STOPWORDS:
-        return ""
-    return cand
+        return "" if all(p in FORGET_META_STOPWORDS for p in parts) else low
+    cand = (en_light_stem(low) if low.isalpha() else low) or low
+    return "" if (len(cand) < 4 or cand in FORGET_META_STOPWORDS) else cand
 
 
 def _split_object_head_clause(clause: str) -> str:
@@ -204,145 +96,92 @@ def _split_object_head_clause(clause: str) -> str:
 
 def _build_partial_forget_spec(
     forget_blocks: Sequence[Any], store: Any
-) -> tuple[str, set[str], set[tuple[str, str]], set[str]]:
-    """Extract `(object_src, object_en_stems, object_en_bigrams, head_en_stems)` from narrow forget directives."""
+) -> tuple[str, set[str], set[str]]:
+    """Extract `(object_src, object_en_stems, head_en_stems)` from narrow forget directives."""
     obj_clauses: list[str] = []
     for fb in forget_blocks:
         if getattr(fb, "text", ""):
-            c = _strip_forget_directive_prefix(fb.text)
-            if c:
+            if c := _strip_forget_directive_prefix(fb.text):
                 obj_clauses.append(c)
         for sid in getattr(fb, "spans", ()):
             sp = store.span_by_id.get(sid)
             if sp is not None and sp.role != "assistant":
-                c = _strip_forget_directive_prefix(sp.full_text)
-                if c:
+                if c := _strip_forget_directive_prefix(sp.full_text):
                     obj_clauses.append(c)
-    obj_src = "\n".join(obj_clauses)
     en_stems: set[str] = set()
     head_stems: set[str] = set()
-    en_bigrams: set[tuple[str, str]] = set()
     for clause in obj_clauses:
-        words = _EN_WORD_RE.findall(clause)
-        low_words = [w.lower().strip("'-") for w in words]
-        for w in words:
-            st = _en_content_stem(w)
-            if st:
+        for w in _EN_WORD_RE.findall(clause):
+            if st := _en_content_stem(w):
                 en_stems.add(st)
-        head_clause = _split_object_head_clause(clause)
-        for w in _EN_WORD_RE.findall(head_clause):
-            st = _en_content_stem(w)
-            if st:
+        for w in _EN_WORD_RE.findall(_split_object_head_clause(clause)):
+            if st := _en_content_stem(w):
                 head_stems.add(st)
-        for i in range(len(low_words) - 1):
-            w1, w2 = low_words[i], low_words[i + 1]
-            st1, st2 = _en_content_stem(w1), _en_content_stem(w2)
-            if st2 and (st1 or w1 in {"slight", "mild", "severe", "chronic", "minor", "heavy"}):
-                en_bigrams.add((w1, st2))
-            elif st1 and st2:
-                en_bigrams.add((st1, st2))
-    return obj_src, en_stems, en_bigrams, (head_stems or set(en_stems))
+    return "\n".join(obj_clauses), en_stems, (head_stems or set(en_stems))
 
 
 def _redact_partial_forget_text(
     text: str,
-    spec: tuple[str, set[str], set[tuple[str, str]], set[str]] | tuple[str, set[str], set[tuple[str, str]]],
+    spec: tuple[str, set[str], set[str]],
 ) -> str:
     """Surgically redact narrow forgotten sub-attributes from an active multi-attribute standing SB."""
     if not text:
         return text
-    if len(spec) == 4:
-        obj_src, en_stems, en_bigrams, head_stems = spec
-    else:
-        obj_src, en_stems, en_bigrams = spec
-        head_stems = en_stems
-    # 1. Mask technical ASCII IDs, proper noun phrases, and CJK phrases from the forget object clause
+    obj_src, en_stems, head_stems = spec
     out = _mask_span_text(text, obj_src, "") if obj_src else text
     if not en_stems:
         return out
 
-    # Compute per-stem clause prevalence to guard against redacting pervasive persona words;
-    # prefer primary forgotten-object head stems (excluding situational `during/when/while` context)
-    # for standalone inline masking while retaining full `en_stems` for multi-stem clause matches.
     lines = out.splitlines()
     stem_line_hits: dict[str, int] = {}
     for ln in lines:
-        ln_stems = {st for w in _EN_WORD_RE.findall(ln) if (st := _en_content_stem(w))}
-        for st in ln_stems & en_stems:
+        for st in {s for w in _EN_WORD_RE.findall(ln) if (s := _en_content_stem(w))} & en_stems:
             stem_line_hits[st] = stem_line_hits.get(st, 0) + 1
-    inline_pool = head_stems if head_stems else en_stems
     distinctive_stems = {
         st
-        for st in inline_pool
-        if (len(inline_pool) == 1 or len(st) >= 5)
-        and (len(lines) <= 2 or stem_line_hits.get(st, 0) <= 2)
+        for st in head_stems
+        if len(lines) <= 2 or stem_line_hits.get(st, 0) <= 2
     }
 
-    def _mask_prose_segment(seg: str) -> str:
-        # Check clause-level multi-stem hits ONLY for subordinate clauses inside multi-clause
-        # segments; never wipe an entire single-clause SB.text trunk (>60% of the full segment).
+    def _mask_line(seg: str) -> str:
         parts = _CLAUSE_SEP_RE.split(seg)
-        non_empty_clauses = sum(1 for i, p in enumerate(parts) if i % 2 == 0 and p.strip())
+        non_empty = sum(1 for i, p in enumerate(parts) if i % 2 == 0 and p.strip())
         seg_len = len(seg.strip())
         rebuilt: list[str] = []
         for idx_p, part in enumerate(parts):
             if idx_p % 2 == 1 or not part.strip():
                 rebuilt.append(part)
                 continue
-            words_with_pos = [(m.start(), m.end(), m.group(0)) for m in _EN_WORD_RE.finditer(part)]
-            part_stems = {st for _, _, w in words_with_pos if (st := _en_content_stem(w))}
-            shared = part_stems & en_stems
+            words_pos = [(m.start(), m.end(), m.group(0)) for m in _EN_WORD_RE.finditer(part)]
+            part_stems = {s for _, _, w in words_pos if (s := _en_content_stem(w))}
             part_len = len(part.strip())
             if (
-                len(shared) >= 2
+                len(part_stems & en_stems) >= 2
                 and part_len <= 160
-                and non_empty_clauses > 1
+                and non_empty > 1
                 and part_len <= 0.60 * seg_len
             ):
                 lead = part[: len(part) - len(part.lstrip())]
                 trail = part[len(part.rstrip()) :]
                 rebuilt.append(f"{lead}[REDACTED]{trail}")
                 continue
-            # Inline bigram or distinctive single-stem masking (preserves surrounding attributes!)
-            intervals: list[tuple[int, int]] = []
-            for wi, (ws, we, w) in enumerate(words_with_pos):
-                st = _en_content_stem(w)
-                if not st:
-                    continue
-                ms, me = ws, we
-                matched = st in distinctive_stems
-                if wi > 0:
-                    ps, _, pw = words_with_pos[wi - 1]
-                    pl = pw.lower().strip("'-")
-                    pst = _en_content_stem(pw)
-                    if (pl, st) in en_bigrams or (pst and (pst, st) in en_bigrams):
-                        ms = ps
-                        matched = True
-                if not matched:
-                    continue
-                if wi + 1 < len(words_with_pos):
-                    _, ne, nw = words_with_pos[wi + 1]
-                    nst = _en_content_stem(nw)
-                    if nst and (
-                        (w.lower().strip("'-"), nst) in en_bigrams or (st, nst) in en_bigrams
-                    ):
-                        me = ne
-                intervals.append((ms, me))
+            intervals = [
+                (ws, we)
+                for ws, we, w in words_pos
+                if (st := _en_content_stem(w)) and st in distinctive_stems
+            ]
             if not intervals:
                 rebuilt.append(part)
                 continue
-            intervals.sort()
-            merged: list[tuple[int, int]] = []
-            for s_i, e_i in intervals:
-                if merged and s_i <= merged[-1][1]:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], e_i))
-                else:
-                    merged.append((s_i, e_i))
             chunks: list[str] = []
             cur = 0
-            for s_i, e_i in merged:
+            for s_i, e_i in intervals:
                 if s_i > cur:
-                    chunks.append(part[cur:s_i])
+                    gap = part[cur:s_i]
+                    if chunks and chunks[-1] == "[REDACTED]" and not gap.strip():
+                        cur = e_i
+                        continue
+                    chunks.append(gap)
                 if not chunks or chunks[-1] != "[REDACTED]":
                     chunks.append("[REDACTED]")
                 cur = e_i
@@ -351,19 +190,7 @@ def _redact_partial_forget_text(
             rebuilt.append("".join(chunks))
         return "".join(rebuilt)
 
-    out_lines: list[str] = []
-    for ln in out.splitlines():
-        m_kv = _JSON_KV_LINE_RE.match(ln)
-        if m_kv:
-            prefix, val, suffix = m_kv.group(1), m_kv.group(2), m_kv.group(3)
-            val_stems = {st for w in _EN_WORD_RE.findall(val) if (st := _en_content_stem(w))}
-            if len(val_stems & en_stems) >= 2:
-                out_lines.append(f"{prefix}[REDACTED]{suffix}")
-            else:
-                out_lines.append(f"{prefix}{_mask_prose_segment(val)}{suffix}")
-        else:
-            out_lines.append(_mask_prose_segment(ln))
-    return "\n".join(out_lines)
+    return "\n".join(_mask_line(ln) for ln in lines)
 
 
 def build_partial_forget_redactors(
@@ -407,8 +234,7 @@ def build_partial_forget_redactors(
     }
     fblocks_by_sid: dict[str, list[Any]] = {}
     for gid, fbs in fblocks_by_active_gid.items():
-        tb = store.block_by_id[gid]
-        for sid in tb.spans:
+        for sid in store.block_by_id[gid].spans:
             if sid in store.sealed_span_ids:
                 continue
             bucket = fblocks_by_sid.setdefault(sid, [])
@@ -419,12 +245,10 @@ def build_partial_forget_redactors(
     span_overrides: dict[str, str] = {}
     for sid, fbs in fblocks_by_sid.items():
         sp = store.span_by_id.get(sid)
-        if sp is None:
-            continue
-        sp_spec = _build_partial_forget_spec(fbs, store)
-        masked = _redact_partial_forget_text(sp.full_text, sp_spec)
-        if masked != sp.full_text:
-            span_overrides[sid] = masked
+        if sp is not None:
+            masked = _redact_partial_forget_text(sp.full_text, _build_partial_forget_spec(fbs, store))
+            if masked != sp.full_text:
+                span_overrides[sid] = masked
 
     store._partial_forget_redactor_cache = (cache_sig, span_overrides, specs_by_gid)
     return (
