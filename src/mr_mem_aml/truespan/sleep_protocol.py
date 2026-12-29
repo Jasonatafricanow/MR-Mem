@@ -773,7 +773,7 @@ def _commit_deferred_compile(
                 pending_frontier_spans=online_prep.get("pending_spans", ()),
                 domain=pjob.eff_domain,
                 compile_profile=pjob.engine_profile,
-                allow_final_retry_numeric_scrub=True,
+                allow_final_retry_markdown_unwrap=True,
             )
         except (ValueError, ContractViolation) as exc:
             remaining_tasks[tid] = ctx

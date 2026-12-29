@@ -1465,7 +1465,7 @@ def admit_or_fallback(
             scene=scene,
             compile_profile=profile,
             min_user_coverage=min_u_cov,
-            allow_final_retry_numeric_scrub=False,
+            allow_final_retry_markdown_unwrap=False,
         )
         noop_sids = extract_noop_span_ids(raw_wire, window_spans) | explicit_noop_sids
         canonical_wire = _render_canonical_wire(
@@ -1515,7 +1515,7 @@ def admit_or_fallback(
                 scene=scene,
                 compile_profile=profile,
                 min_user_coverage=min_u_cov,
-                allow_final_retry_numeric_scrub=True,
+                allow_final_retry_markdown_unwrap=True,
             )
             noop_sids = extract_noop_span_ids(raw_wire, window_spans) | explicit_noop_sids
             canonical_wire = _render_canonical_wire(

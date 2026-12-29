@@ -85,20 +85,12 @@ _UNSET_DECISION_FILTER: Any = object()
 READOUT_PRESETS: dict[str, dict[str, Any]] = {
     "v4.1_benchmark": {
         "z_sig": 4.05,
-        "z_span_or": 5.45,
-        "z_dir_or": 4.80,
-        "dag_hop2_z": 2.10,
         "stage_d_z": None,
-        "sup_deref_z": 1.80,
         "raw_fallback_z": 5.30,
     },
     "v4.1_interactive": {
         "z_sig": 3.80,
-        "z_span_or": 5.15,
-        "z_dir_or": 4.55,
-        "dag_hop2_z": 2.10,
         "stage_d_z": None,
-        "sup_deref_z": 1.80,
         "raw_fallback_z": 5.30,
     },
 }
@@ -1447,7 +1439,7 @@ class TrueSpanV41Service:
                     domain=eff_domain,
                     compile_profile=engine_profile,
                     atomic_truespan=True,
-                    allow_final_retry_numeric_scrub=(attempt >= 1),
+                    allow_final_retry_markdown_unwrap=(attempt >= 1),
                 )
                 last_err = None
                 break
@@ -1977,7 +1969,7 @@ class TrueSpanV41Service:
                         pending_frontier_spans=pending_spans,
                         domain=eff_domain,
                         compile_profile=engine_profile,
-                        allow_final_retry_numeric_scrub=True,
+                        allow_final_retry_markdown_unwrap=True,
                     )
                     consumed_ovr = (
                         [sp for sp in spans if sp.msg_idx <= stop_msg_idx]
@@ -2310,7 +2302,7 @@ class TrueSpanV41Service:
         if preset not in READOUT_PRESETS:
             raise ValueError(f"Unsupported preset {preset!r}; valid presets: {sorted(READOUT_PRESETS)}")
         preset_cfg = dict(READOUT_PRESETS[preset])
-        for opt_k in ("z_sig", "z_span_or", "z_dir_or", "dag_hop2_z", "stage_d_z", "raw_fallback_z", "sup_deref_z"):
+        for opt_k in ("z_sig", "stage_d_z", "raw_fallback_z"):
             if payload.get(opt_k) is not None:
                 preset_cfg[opt_k] = float(payload[opt_k])
 

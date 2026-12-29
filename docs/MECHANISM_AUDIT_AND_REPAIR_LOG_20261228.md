@@ -1,7 +1,7 @@
 # MR-Mem 机制完成度审计与修复日志（2026-12-28）
 
-> **状态**：`COMPLETED_VERIFIED @ 14e98d9 (S0 + R0 + P0–P5.1 COMMITTED & 5-STORE FRESH-RECOMPILE 2P 122Q VERIFIED)`
-> **基准快照**：起点 `main @ fac3dae` → 验收锁底 `14e98d9`（基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md) v9）
+> **状态**：`TIER1_MERGED_4REPO_GREEN (S0 + R0 + P0–P5.1 + Tier 1 Lanes A–D & Seam Cleanup COMMITTED; Fresh 5-Store 2P 122Q Verification Running)`
+> **基准快照**：起点 `main @ fac3dae` → `14e98d9` (`P5.1`) → `18d0de7` (Docs) → Tier 1 (`Lanes A–D` 并行 worktree 逐一合入 + 接缝收口)（基准宪章：[LCE_FROZEN.md](LCE_FROZEN.md) + [LCE_DESIGN.md](LCE_DESIGN.md) v9）
 > **核心铁律**：
 > 1. **极端克制 / 奥卡姆剃刀**：拒绝用正则猜意图、拒绝用魔法阈值和特判补丁糊墙（禁止“裱糊匠式迭代”）。
 > 2. **先核机制完成度，再查错因，最后定修法**：一切修复必须对齐冻结机制本身，同时做代码减法。
@@ -396,3 +396,15 @@
   1. 局部遗忘遮罩后，若某条 `standing` 片段内容全部变为 `[REDACTED]`，需清理纯 `[REDACTED]` 残桩避免无意义占位；
   2. `PM2-32K` `ask_to_forget` 存在 `1/14` 跨未关联独立 `SB` 的遗忘残留待补强。
 - **全仓文档同步刷新（2026-12-29）**：依据历史考古与 `14e98d9` 实盘代码，经授权刷新 [LCE_FROZEN.md](LCE_FROZEN.md)，原样归档 v8 至 [docs/archive/LCE_DESIGN_V8_ANNOTATED_202610_202612.md](archive/LCE_DESIGN_V8_ANNOTATED_202610_202612.md) 并定稿干净 [LCE_DESIGN.md](LCE_DESIGN.md)（v9），新增 [ADR-0003](ADR-0003-DUAL-DEPLOYMENT-SOURCE-AUTHORITY.md) 与 [AGENTS.md](../AGENTS.md)，并全面对齐 `ARCHITECTURE.md`、`docs/ARCHITECTURE.md`、`STORAGE_SCHEMA_AND_MIGRATION_V41.md`、`CONFIG_GUIDE_V41.md`、`DEPLOYMENT.md`、`PRODUCT_QUICKSTART.md`、`WORKBENCH_*`、`BENCHMARKS.md`、`DEVLOG.md`、`README*`、`llms.txt` 与 Gen-1 归档横幅。
+
+### [2026-12-29 09:35 CST] `Tier 1` 四路并行 worktree 开发、零冲突串行合入与接缝收口（四仓全绿，待 5 库重编终验）
+- **开发模式与文件正交边界**：针对二次机制完成度复审（`14e98d9 = 13.10/18 = 72.8%`）定位的 `T1.1–T1.5` 与 `T2.2` 残留债务，拆分为 **4 个严格文件互不相交的独立 git worktree 并行实施**，并按 `Lane A → B → C → 5 库 0-LLM 联验 → Lane D → service.py 接缝收口` 顺序串行合入本地 `main`（零合并冲突，已清理临时 worktree 与分支，未 push）：
+  1. **Lane A (`cee9b66` → `929d716`，D2 检索收紧与跨会话多事件骨架)**：`retrieval.py`、`engine.py` + `tests/test_t1_1_retrieval_elastic_tightening.py` — 成熟库取消原始余弦绕过背景中心化的 `cond_a` 漏洞（改由 `eff_rel` + 防单尖峰次优援救），修复 `broad_multi_session` 多事件排序触发（`6/6 EO`、`6/6 sum`、`0/62 PM2`），删除死正则 `_RETROSPECTIVE_HORIZON_QUERY_RE`；
+  2. **Lane B (`573c229` → `1fc94c5`，D3 局部遗忘防残桩、隔块隔离与过期 `open` 冻结)**：`colocated_redaction.py`、`readout.py` + `tests/test_t1_3_readout_forgets_and_redaction.py` — 单子句多属性 `standing` 不再被整句抹白成纯 `[REDACTED]` 残桩（短语级精准脱敏 + 残桩过滤），`_find_hard_forget_isolated_map` 补齐 `1 <= gap <= 2` 词法/语义隔离，收紧 `collect_forget_tombstones` 降低非遗忘题墓碑溢出，新增记忆侧过期 `happened="open"` 冻结与未采纳开放问句助手截断（`<= 1`），`summaries[i]` 显式透出 `direct_seed`，清理 `del sup_deref_z, dag_hop2_z`；
+  3. **Lane C (`c7a4eba` → `9d5b74e`，D4 `[CONFLICT]` 中性对账容器与去时效正则)**：`context_renderer.py` + `tests/test_t1_2_conflict_d4_presentation.py` — 改用中性 `CONFLICT_SECTION_HEADER`、接入 `direct_seed` 晋升门控、`conflict_user_primary=True` 过滤 `[CONFLICT]` 冗长助手话术而不外泄 `[HOT_TAIL]`，彻底删除 `_RECENCY_QUERY_RE` 与无用 `import math`（保持 `0` 内部导入）；
+  4. **Lane D (`8e33c79` → `be02126`，D1 跨会话唤醒保底槽位与晨昏线提示词校准)**：`contract.py`、`runtime_modes.py` + `tests/test_t1_4_5_compiler_wakeup_terminator.py` — 取消 `wakeup_z_sig=2.8` 硬截断并切换为相对悬崖 + 跨会话保底 `>= 6` 语义 + `4` 稀缺实体 IDF 词法槽位（上限 `<= 20`，`beam5` 零命中轮 `24/84 → 0/84`），在 `STATIC_SYSTEM_PREFIX_END` 之上校准 `happened`（默认 `past`，仅未闭环未来计划用 `open`）、`retracts` vs `updates` 及人主主体（`contract.py` 维持 `19` 条正则），主参数更名为 `allow_final_retry_markdown_unwrap`（保留旧别名兼容）；
+  5. **接缝收口（本次提交）**：清理 `service.py` `READOUT_PRESETS` 4 个已无用死键（`z_span_or` / `z_dir_or` / `dag_hop2_z` / `sup_deref_z`），并将 `service.py` / `body_proposal.py` / `sleep_protocol.py` 共 5 处调用点统一切换为 `allow_final_retry_markdown_unwrap`。
+- **`A+B+C` 合并后 5 库 `\$0` 只读联验实证（对比 `14e98d9` 实盘 5 库，无重编）**：
+  - `BEAM-100K`：`raw_deref` **`694 → 483 (-30.4%)`**，均读出 **`18,954 → 14,218 (-25.0%)`**，`[CONFLICT]` 触发 **`40/60 → 23/60 (-42.5%)`** 且矛盾题保持 **`4/6`** 命中；
+  - `PM2-32K`：`raw_deref` **`570 → 408 (-28.4%)`**，均读出 **`9,720 → 8,058 (-17.1%)`**，纯 `[REDACTED]` 残桩 **`64 → 0`**，遗忘漏封 **`1 → 0`**，非遗忘题墓碑溢出 **`13/48 → 4/48`**，遗忘题墓碑覆盖 **`11/14 → 12/14`**，`passive_sidecars = []`。
+- **工程门禁与四仓全绿**：`ruff check src/ tests/` **`0` 错**、`check_anti_entropy_ratchet.py` **`5/5` PASS**（精确 `18` 表、`0` 考题词、`0` `BLE001`、`0` 被动侧车、`do_POST C901 <= 20`）、`SECURITY.md` **`0` 违规**、`MR-Mem pytest` **`745 passed, 1 skipped`**、`Mind-Runtime` **`135/135`**、`Agent-WorkBench` **`12/12` (+1 skipped)**、`LCE` MR-Mem 与边界专项 **`13/13`**；下一步立即启动干净 5 库重编 + 2-Pass D4 原生 122Q 验收。
