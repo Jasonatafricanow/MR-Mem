@@ -372,141 +372,37 @@ class TrueSpanStore:
             cb_happened = normalize_happened(getattr(cb, "happened", "unknown"))
             cb_settles = list(getattr(cb, "settles", ()) or ())
             cb_retracts = list(getattr(cb, "retracts", ()) or ())
-            if cb.op == "extend" and cb.id in self.block_by_id:
-                existing = self.block_by_id[cb.id]
-                # Enforce 100% Append-Only Immutable SBs: never overwrite existing.text or existing.spans in-place.
-                # Fork a fresh immutable SB chained via `after = [existing.global_id]` (or archive if `forgets`).
-                delta_spans = sorted(
-                    set(cb.spans) - set(existing.spans), key=self._span_key
-                ) or list(cb.spans)
-                gid = self._next_global_id()
-                local_to_global[cb.id] = gid
-                ts = next(
-                    (
-                        self.span_by_id[s].timestamp
-                        for s in delta_spans
-                        if s in self.span_by_id
-                        and getattr(self.span_by_id[s], "time_given", True)
-                        and self.span_by_id[s].timestamp
-                    ),
-                    existing.timestamp,
-                )
-                self_forget_ext = any(r.strip().upper() == "SELF" for r in cb.forgets)
-                g_forgets_ext = [
-                    x
-                    for r in cb.forgets
-                    if r.strip().upper() != "SELF" and (x := resolve_ref(r)) is not None
-                ]
-                if cb.forgets:
-                    if existing.global_id not in g_forgets_ext:
-                        g_forgets_ext.insert(0, existing.global_id)
-                g_updates = list(
-                    dict.fromkeys(
-                        x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
-                    )
-                )
-                g_settles = list(
-                    dict.fromkeys(
-                        x for r in cb_settles if (x := resolve_ref(r)) is not None and x != gid
-                    )
-                )
-                g_retracts = list(
-                    dict.fromkeys(
-                        x for r in cb_retracts if (x := resolve_ref(r)) is not None and x != gid
-                    )
-                )
-                g_contra = list(
-                    dict.fromkeys(
-                        x
-                        for r in cb_contra
-                        if (x := resolve_ref(r)) is not None
-                        and x != gid
-                        and x not in g_updates
-                        and x not in g_retracts
-                        and not self.block_by_id[x].contradicts
-                    )
-                )[:2]
-                g_after_base = (
-                    []
-                    if (
-                        cb.forgets
-                        or existing.global_id in g_updates
-                        or existing.global_id in g_contra
-                        or existing.global_id in g_settles
-                        or existing.global_id in g_retracts
-                    )
-                    else [existing.global_id]
-                )
-                g_after = g_after_base + [
-                    x
-                    for r in cb.after
-                    if (x := resolve_ref(r)) is not None
-                    and x != existing.global_id
-                    and x != gid
-                    and x not in g_updates
-                ]
-                lifecycle_ext = "archived" if (g_forgets_ext or self_forget_ext) else "active"
-                sb_fork = StoredSB(
-                    global_id=gid,
-                    session_id=existing.session_id,
-                    spans=delta_spans,
-                    text=cb.text,
-                    timestamp=ts,
-                    standing=cb.standing,
-                    facets=list(dict.fromkeys(list(cb.facets) or list(existing.facets)))[:2],
-                    lifecycle=lifecycle_ext,
-                    after=g_after,
-                    updates=g_updates,
-                    forgets=g_forgets_ext + ([gid] if self_forget_ext else []),
-                    occurred_at_hint=cb_occ,
-                    compile_profile=compile_profile or existing.compile_profile,
-                    contradicts=g_contra,
-                    happened=cb_happened,
-                    settles=g_settles,
-                    retracts=g_retracts,
-                )
-                self.blocks.append(sb_fork)
-                self.block_by_id[gid] = sb_fork
-                touched_ids.append(gid)
-                for aid in g_after:
-                    if gid not in self.block_by_id[aid].continued_by:
-                        self.block_by_id[aid].continued_by.append(gid)
-                for uid in g_updates:
-                    if gid not in self.block_by_id[uid].updated_by:
-                        self.block_by_id[uid].updated_by.append(gid)
-                for cid in g_contra:
-                    if gid not in self.block_by_id[cid].contradicted_by:
-                        self.block_by_id[cid].contradicted_by.append(gid)
-                for sid_st in g_settles:
-                    if gid not in self.block_by_id[sid_st].settled_by:
-                        self.block_by_id[sid_st].settled_by.append(gid)
-                for rid in g_retracts:
-                    if gid not in self.block_by_id[rid].retracted_by:
-                        self.block_by_id[rid].retracted_by.append(gid)
-                for fid in g_forgets_ext:
-                    target_ext = self.block_by_id[fid]
-                    if not self._is_protected_multi_attr_standing(target_ext, sb_fork):
-                        target_ext.lifecycle = "archived"
-                continue
 
+            # Enforce 100% Append-Only Immutable SBs: `extend` forks a new immutable SB chained
+            # via `after = [existing.global_id]` (or archives `existing` on `forgets`).
+            existing = self.block_by_id.get(cb.id) if cb.op == "extend" else None
             gid = self._next_global_id()
             local_to_global[cb.id] = gid
+
+            if existing is not None:
+                sb_spans = sorted(set(cb.spans) - set(existing.spans), key=self._span_key) or list(cb.spans)
+                default_ts = existing.timestamp
+                sb_session_id = existing.session_id
+                sb_facets = list(dict.fromkeys(list(cb.facets) or list(existing.facets)))[:2]
+                sb_profile = compile_profile or existing.compile_profile
+            else:
+                sb_spans = list(cb.spans)
+                default_ts = ""
+                sb_session_id = cb.session_id
+                sb_facets = list(cb.facets)
+                sb_profile = compile_profile
+
             ts = next(
                 (
                     self.span_by_id[s].timestamp
-                    for s in cb.spans
+                    for s in sb_spans
                     if s in self.span_by_id
                     and getattr(self.span_by_id[s], "time_given", True)
                     and self.span_by_id[s].timestamp
                 ),
-                "",
+                default_ts,
             )
 
-            g_after = list(
-                dict.fromkeys(
-                    x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid
-                )
-            )
             g_updates = list(
                 dict.fromkeys(
                     x for r in cb.updates if (x := resolve_ref(r)) is not None and x != gid
@@ -539,22 +435,48 @@ class TrueSpanStore:
                 for r in cb.forgets
                 if r.strip().upper() != "SELF" and (x := resolve_ref(r)) is not None
             ]
+            if existing is not None and cb.forgets and existing.global_id not in g_forgets:
+                g_forgets.insert(0, existing.global_id)
+
+            if existing is not None:
+                skip_after_base = (
+                    bool(cb.forgets)
+                    or existing.global_id in g_updates
+                    or existing.global_id in g_contra
+                    or existing.global_id in g_settles
+                    or existing.global_id in g_retracts
+                )
+                g_after_base = [] if skip_after_base else [existing.global_id]
+                g_after = g_after_base + [
+                    x
+                    for r in cb.after
+                    if (x := resolve_ref(r)) is not None
+                    and x != existing.global_id
+                    and x != gid
+                    and x not in g_updates
+                ]
+            else:
+                g_after = list(
+                    dict.fromkeys(
+                        x for r in cb.after if (x := resolve_ref(r)) is not None and x != gid
+                    )
+                )
 
             lifecycle = "archived" if (g_forgets or self_forget) else "active"
             sb = StoredSB(
                 global_id=gid,
-                session_id=cb.session_id,
-                spans=list(cb.spans),
+                session_id=sb_session_id,
+                spans=sb_spans,
                 text=cb.text,
                 timestamp=ts,
                 standing=cb.standing,
-                facets=list(cb.facets),
+                facets=sb_facets,
                 lifecycle=lifecycle,
                 after=g_after,
                 updates=g_updates,
                 forgets=g_forgets + ([gid] if self_forget else []),
                 occurred_at_hint=cb_occ,
-                compile_profile=compile_profile,
+                compile_profile=sb_profile,
                 contradicts=g_contra,
                 happened=cb_happened,
                 settles=g_settles,

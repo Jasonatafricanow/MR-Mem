@@ -25,6 +25,7 @@ from mr_mem_aml.truespan.retrieval import (
     D2RetrievalResult,
     D2ScoringParams,
     TrueSpanIndex,
+    dewrap_query,
     retrieve_d2_seeds,
 )
 from mr_mem_aml.truespan.runtime_modes import DynamicSessionRuntime, local_ngram_encode
@@ -468,3 +469,91 @@ def test_mcq_option_probes_never_evict_core_seeds_or_subordinate_assistant_spans
     )
     assert d2_opts.pre_seal_data and "sb_ranks" in d2_opts.pre_seal_data
     assert "a_sp_ranks" not in d2_opts.pre_seal_data
+
+
+def test_dewrap_multiline_options_and_unadmitted_option_anchor_selection() -> None:
+    """1. `dewrap_query` preserves multi-line, indented, and leading-minus options intact.
+    2. When an option's rank-1 hit (`N1`) is already in `core_admitted_set`, option probing skips
+       `N1` AND rejects low-`rel` lexical chatter (`N3`) to rescue the genuine unadmitted match
+       (`N2`, strictly absent from `d2_stem`)."""
+    raw_multi = (
+        "Draft a concise note?\nOptions:\n"
+        "- Dear Coordinator,\n\nI can confirm Tuesday rehearsal.\nBest, Alex\n"
+        "- Quick update:\n  - skip Thursday\n  - keep Friday"
+    )
+    core_q, opts = dewrap_query(raw_multi)
+    assert core_q == "Draft a concise note?"
+    assert len(opts) == 2
+    assert "confirm Tuesday rehearsal." in opts[0] and "Best, Alex" in opts[0]
+    assert "skip Thursday" in opts[1] and "keep Friday" in opts[1]
+
+    _, indented_opts = dewrap_query("Temp?\nOptions:\n  - -5C tomorrow\n  - +10C tomorrow")
+    assert indented_opts == ["-5C tomorrow", "+10C tomorrow"]
+
+    store = TrueSpanStore()
+    spans = [
+        _sp(1, 1, "S1", "user", "2026-08-01T10:00:00Z", "Tips for longer drum sessions?"),
+        _sp(
+            2,
+            1,
+            "S2",
+            "user",
+            "2026-08-02T10:00:00Z",
+            "Email draft: pacing rehearsals carefully due to mild wrist strain.",
+        ),
+        _sp(
+            3,
+            1,
+            "S3",
+            "user",
+            "2026-08-03T10:00:00Z",
+            "Random office memo mentioning regular warm-up checklist for server rack.",
+        ),
+    ]
+    cbs = [
+        CompiledSB("B1", "S1", ["M1.1"], "User asks general question about long drum sessions."),
+        CompiledSB("B2", "S2", ["M2.1"], "User drafts email about mild wrist strain schedule."),
+        CompiledSB("B3", "S3", ["M3.1"], "User logged server rack warm-up checklist."),
+    ]
+    for i in range(4, 29):
+        spans.append(_sp(i, 1, f"S{i}", "user", "2026-08-04T10:00:00Z", f"Routine daily log {i}."))
+        cbs.append(CompiledSB(f"B{i}", f"S{i}", [f"M{i}.1"], f"Routine daily log {i}."))
+    store.ingest_window(spans, cbs, compile_profile="companion")
+
+    def _enc(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 8), dtype=np.float32)
+        for i, raw in enumerate(texts):
+            low = raw.lower()
+            if "sore afterward" in low and "wrist strain" not in low:
+                # Core query aligns ONLY with N1 on dim 1 (orthogonal to N2 on dim 2!)
+                v = np.array([0.75, 0.66, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "long drum sessions" in low or "longer drum sessions" in low:
+                # N1 aligns with core query on dim 1 (will rank #1 on core AND #1 on Option A!)
+                v = np.array([0.75, 0.66, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "add a regular warm-up" in low:
+                # Option A aligns stronger with N1 (dim 1 = 0.54) than N2 (dim 2 = 0.38)
+                v = np.array([0.75, 0.54, 0.38, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "wrist strain" in low:
+                # N2 sits on dim 2 -> missed by core query, rescued as Option A's unadmitted #1!
+                v = np.array([0.75, 0.0, 0.66, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            elif "server rack" in low:
+                # N3 shares lexical "warm-up" but near-background semantic alignment (rel < 0.04)
+                v = np.array([0.75, 0.02, 0.02, 0.0, 0.48, 0.45, 0.0, 0.0], dtype=np.float32)
+            else:
+                v = np.array([0.75, 0.0, 0.0, 0.0, 0.48, 0.45, 0.0, 0.0], dtype=np.float32)
+            out[i] = v / (float(np.linalg.norm(v)) + 1e-12)
+        return out
+
+    idx = TrueSpanIndex(store, _enc, compile_profile="companion")
+    core_only = "Any tips for longer drum sessions without feeling sore afterward?"
+    with_opt = (
+        f"{core_only}\nOptions:\n"
+        "- Since you had wrist strain, add a regular warm-up before drumming.\n"
+        "- Try a general regular warm-up checklist for routine daily schedules."
+    )
+    d2_stem = retrieve_d2_seeds(idx, core_only, params=D2ScoringParams(z_sig=3.5))
+    d2_opts = retrieve_d2_seeds(idx, with_opt, params=D2ScoringParams(z_sig=3.5))
+    assert 0 in d2_stem.base_seed_bis
+    assert 1 not in d2_stem.base_seed_bis  # Strictly absent from stem!
+    assert 1 in d2_opts.base_seed_bis  # N2 rescued after skipping already-admitted rank-1 N1!
+    assert 2 not in d2_opts.base_seed_bis  # N3 low-rel lexical chatter rejected!

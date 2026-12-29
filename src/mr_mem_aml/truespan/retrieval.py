@@ -60,16 +60,22 @@ class SimpleBM25:
         if docs:
             self.append_docs(docs)
 
+    def _tokenize_doc(self, text: str) -> list[str]:
+        return tokenize_mixed(text)
+
+    def _max_df_cutoff(self) -> int | None:
+        return None
+
     def _recompute_idf(self) -> None:
         self.avgdl = self._total_len / max(self.n, 1)
         eff_avgdl = max(self.avgdl, 1e-6)
-        k1 = self.k1
-        b = self.b
+        k1, b = self.k1, self.b
         self._denom_base = [k1 * (1.0 - b + b * dl / eff_avgdl) for dl in self.doc_lens]
+        max_df = self._max_df_cutoff()
         self.idf = {
             w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
             for w, freq in self.df.items()
-            if freq > 0
+            if freq > 0 and (max_df is None or freq <= max_df)
         }
 
     def append_docs(self, new_docs: Sequence[str]) -> None:
@@ -80,7 +86,7 @@ class SimpleBM25:
         new_dls: list[int] = []
         for d in new_docs:
             idx = self.n
-            toks = tokenize_mixed(d)
+            toks = self._tokenize_doc(d)
             tf = Counter(toks)
             self.doc_tfs.append(tf)
             dl = sum(1 for t in toks if not t.startswith("~"))
@@ -104,175 +110,10 @@ class SimpleBM25:
             k1, b = self.k1, self.b
             for dl in new_dls:
                 self._denom_base.append(k1 * (1.0 - b + b * dl / eff_avgdl))
+            max_df = self._max_df_cutoff()
             for w in touched_words:
                 freq = self.df.get(w, 0)
-                if freq > 0:
-                    self.idf[w] = math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
-        else:
-            self._inc_since_recompute = 0
-            self._recompute_idf()
-
-    def replace_doc(self, idx: int, new_doc: str) -> None:
-        old_tf = self.doc_tfs[idx]
-        old_dl = self.doc_lens[idx]
-        for w in old_tf:
-            self.df[w] -= 1
-            if self.df[w] <= 0:
-                del self.df[w]
-            post = self._postings.get(w)
-            if post is not None:
-                post.pop(idx, None)
-                if not post:
-                    del self._postings[w]
-        toks = tokenize_mixed(new_doc)
-        new_tf = Counter(toks)
-        new_dl = sum(1 for t in toks if not t.startswith("~"))
-        self.doc_tfs[idx] = new_tf
-        self.doc_lens[idx] = new_dl
-        self._total_len += new_dl - old_dl
-        for w, freq in new_tf.items():
-            self.df[w] += 1
-            post = self._postings.get(w)
-            if post is None:
-                self._postings[w] = {idx: freq}
-            else:
-                post[idx] = freq
-        self._recompute_idf()
-
-    def score(self, query: str) -> np.ndarray:
-        scores = np.zeros(self.n, dtype=np.float32)
-        if self.n == 0:
-            return scores
-        q_toks = tokenize_mixed(query)
-        if not q_toks:
-            return scores
-        acc: dict[int, float] = {}
-        k1_plus_1 = self.k1 + 1.0
-        denom_base = self._denom_base
-        postings = self._postings
-        idf = self.idf
-        exact_by_stem: dict[str, set[int]] = {}
-        for tok in q_toks:
-            if tok.startswith("~"):
-                continue
-            post = postings.get(tok)
-            if not post:
-                continue
-            idf_t = idf.get(tok, 0.0)
-            if idf_t == 0.0:
-                continue
-            stem_k = (
-                f"~{st}"
-                if (len(tok) >= 4 and tok.isascii() and tok.isalpha() and (st := en_light_stem(tok)))
-                else None
-            )
-            hit_set = exact_by_stem.setdefault(stem_k, set()) if stem_k else None
-            for idx, freq in post.items():
-                acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
-                if hit_set is not None:
-                    hit_set.add(idx)
-        for tok in q_toks:
-            if not tok.startswith("~"):
-                continue
-            post = postings.get(tok)
-            if not post:
-                continue
-            idf_t = idf.get(tok, 0.0)
-            if idf_t == 0.0:
-                continue
-            covered = exact_by_stem.get(tok)
-            for idx, freq in post.items():
-                if covered and idx in covered:
-                    continue
-                acc[idx] = (
-                    acc.get(idx, 0.0)
-                    + 0.85 * idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
-                )
-        for idx, val in acc.items():
-            scores[idx] = val
-        return scores
-
-
-class SaturatedBM25:
-    """
-    Specificity-filtered Okapi BM25 with O(Delta) incremental append/replace support:
-    - Eliminates conversational stop-word bigrams (`df > max_df_ratio * N` when `N >= 50` contributes 0.0).
-    - Exposes uncompressed `raw_score(query)` for Stouffer whitened two-channel null Z-score standardization.
-    """
-
-    def __init__(
-        self,
-        docs: Sequence[str],
-        k1: float = 1.5,
-        b: float = 0.75,
-        k_sat: float = 7.0,
-        max_df_ratio: float = 0.08,
-    ):
-        self.k1 = k1
-        self.b = b
-        self.k_sat = k_sat
-        self.max_df_ratio = max_df_ratio
-        self.n = 0
-        self.doc_tfs: list[Counter[str]] = []
-        self.doc_lens: list[int] = []
-        self.df: Counter[str] = Counter()
-        self._postings: dict[str, dict[int, int]] = {}
-        self._denom_base: list[float] = []
-        self._total_len = 0
-        self.avgdl = 0.0
-        self.idf: dict[str, float] = {}
-        if docs:
-            self.append_docs(docs)
-
-    def _recompute_idf(self) -> None:
-        self.avgdl = self._total_len / max(self.n, 1)
-        eff_avgdl = max(self.avgdl, 1e-6)
-        k1 = self.k1
-        b = self.b
-        self._denom_base = [k1 * (1.0 - b + b * dl / eff_avgdl) for dl in self.doc_lens]
-        max_df = max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
-        self.idf = {
-            w: math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
-            for w, freq in self.df.items()
-            if 0 < freq <= max_df
-        }
-
-    def append_docs(self, new_docs: Sequence[str]) -> None:
-        if not new_docs:
-            return
-        prev_n = self.n
-        touched_words: set[str] = set()
-        new_dls: list[int] = []
-        for d in new_docs:
-            idx = self.n
-            toks = [t for t in tokenize_mixed(d) if len(t) >= 2]
-            tf = Counter(toks)
-            self.doc_tfs.append(tf)
-            dl = sum(1 for t in toks if not t.startswith("~"))
-            self.doc_lens.append(dl)
-            new_dls.append(dl)
-            self._total_len += dl
-            self.n += 1
-            for w, freq in tf.items():
-                self.df[w] += 1
-                touched_words.add(w)
-                post = self._postings.get(w)
-                if post is None:
-                    self._postings[w] = {idx: freq}
-                else:
-                    post[idx] = freq
-        inc_count = getattr(self, "_inc_since_recompute", 0) + len(new_docs)
-        if prev_n >= 64 and len(new_docs) <= max(4, prev_n // 50) and inc_count < 32:
-            self._inc_since_recompute = inc_count
-            self.avgdl = self._total_len / max(self.n, 1)
-            eff_avgdl = max(self.avgdl, 1e-6)
-            k1, b = self.k1, self.b
-            for dl in new_dls:
-                self._denom_base.append(k1 * (1.0 - b + b * dl / eff_avgdl))
-            max_df = max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else self.n + 1
-            for w in touched_words:
-                freq = self.df.get(w, 0)
-                if 0 < freq <= max_df:
+                if freq > 0 and (max_df is None or freq <= max_df):
                     self.idf[w] = math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5))
                 else:
                     self.idf.pop(w, None)
@@ -292,7 +133,7 @@ class SaturatedBM25:
                 post.pop(idx, None)
                 if not post:
                     del self._postings[w]
-        toks = [t for t in tokenize_mixed(new_doc) if len(t) >= 2]
+        toks = self._tokenize_doc(new_doc)
         new_tf = Counter(toks)
         new_dl = sum(1 for t in toks if not t.startswith("~"))
         self.doc_tfs[idx] = new_tf
@@ -307,27 +148,29 @@ class SaturatedBM25:
                 post[idx] = freq
         self._recompute_idf()
 
-    def raw_score(self, query: str) -> np.ndarray:
-        raw = np.zeros(self.n, dtype=np.float32)
+    def _score_query(self, query: str, *, dedup_query: bool) -> np.ndarray:
+        scores = np.zeros(self.n, dtype=np.float32)
         if self.n == 0:
-            return raw
+            return scores
         q_toks = [t for t in tokenize_mixed(query) if t in self.idf]
         if not q_toks:
-            return raw
-        q_set = list(dict.fromkeys(q_toks))
+            return scores
+        q_iter = list(dict.fromkeys(q_toks)) if dedup_query else q_toks
         acc: dict[int, float] = {}
         k1_plus_1 = self.k1 + 1.0
         denom_base = self._denom_base
         postings = self._postings
         idf = self.idf
         exact_by_stem: dict[str, set[int]] = {}
-        for tok in q_set:
+        for tok in q_iter:
             if tok.startswith("~"):
                 continue
             post = postings.get(tok)
             if not post:
                 continue
             idf_t = idf[tok]
+            if idf_t == 0.0:
+                continue
             stem_k = (
                 f"~{st}"
                 if (len(tok) >= 4 and tok.isascii() and tok.isalpha() and (st := en_light_stem(tok)))
@@ -338,13 +181,15 @@ class SaturatedBM25:
                 acc[idx] = acc.get(idx, 0.0) + idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
                 if hit_set is not None:
                     hit_set.add(idx)
-        for tok in q_set:
+        for tok in q_iter:
             if not tok.startswith("~"):
                 continue
             post = postings.get(tok)
             if not post:
                 continue
             idf_t = idf[tok]
+            if idf_t == 0.0:
+                continue
             covered = exact_by_stem.get(tok)
             for idx, freq in post.items():
                 if covered and idx in covered:
@@ -354,8 +199,37 @@ class SaturatedBM25:
                     + 0.85 * idf_t * (freq * k1_plus_1) / (freq + denom_base[idx])
                 )
         for idx, val in acc.items():
-            raw[idx] = val
-        return raw
+            scores[idx] = val
+        return scores
+
+    def score(self, query: str) -> np.ndarray:
+        return self._score_query(query, dedup_query=False)
+
+
+class SaturatedBM25(SimpleBM25):
+    """Specificity-filtered Okapi BM25 (`df <= max_df_ratio * N` for `N >= 50`) exposing uncompressed
+    `raw_score(query)` for whitened two-channel null Z-score standardization."""
+
+    def __init__(
+        self,
+        docs: Sequence[str],
+        k1: float = 1.5,
+        b: float = 0.75,
+        k_sat: float = 7.0,
+        max_df_ratio: float = 0.08,
+    ):
+        self.k_sat = k_sat
+        self.max_df_ratio = max_df_ratio
+        super().__init__(docs, k1=k1, b=b)
+
+    def _tokenize_doc(self, text: str) -> list[str]:
+        return [t for t in tokenize_mixed(text) if len(t) >= 2]
+
+    def _max_df_cutoff(self) -> int | None:
+        return max(3, int(self.max_df_ratio * self.n)) if self.n >= 50 else None
+
+    def raw_score(self, query: str) -> np.ndarray:
+        return self._score_query(query, dedup_query=True)
 
     def score(self, query: str) -> np.ndarray:
         raw = self.raw_score(query)
@@ -507,9 +381,25 @@ def dewrap_query(raw_query: str) -> tuple[str, list[str]]:
     if "\nOptions:\n" in q:
         head, tail = q.split("\nOptions:\n", 1)
         q = head.strip()
-        opt_lines = [
-            ln.lstrip("- ").strip() for ln in tail.splitlines() if ln.strip().startswith("-")
-        ]
+        cur_opt: list[str] = []
+        base_indent: int | None = None
+        for ln in tail.splitlines():
+            stripped = ln.lstrip(" \t")
+            indent = len(ln) - len(stripped)
+            if stripped.startswith("-") and (base_indent is None or indent == base_indent):
+                if base_indent is None:
+                    base_indent = indent
+                if cur_opt:
+                    opt_lines.append("\n".join(cur_opt).strip())
+                body = stripped[1:]
+                if body.startswith(" "):
+                    body = body[1:]
+                cur_opt = [body]
+            elif cur_opt:
+                cur_opt.append(ln)
+        if cur_opt:
+            opt_lines.append("\n".join(cur_opt).strip())
+        opt_lines = [o for o in opt_lines if o]
     elif "\nOption (" in q:
         parts = re.split(r"\nOption \([a-dA-D]\):?", q)
         q = parts[0].strip()
@@ -1377,70 +1267,6 @@ def retrieve_d2_seeds(
         standing_z_thr = 1.90 + 0.75 * standing_mult_log
         standing_cos_margin = 0.03 + 0.03 * standing_mult_log
 
-        # Additive MCQ option probing: each option selects at most its own top-1 validated anchor
-        # without ever polluting the core question's pool ranking or `max_admitted_rel` cliff.
-        rel_opt_max: np.ndarray | None = None
-        priority_anchors: list[int] = []
-        if opt_span_scored:
-            rel_opt_max = np.zeros(n_sbs, dtype=np.float32)
-            for op_txt, op_raw, op_iso, oz_sp, ozc_sp, oraw_sp, ob_sp in opt_span_scored:
-                op_sc = _score_sb_probe(
-                    index, op_txt, op_raw, op_iso, oz_sp, ozc_sp, oraw_sp, ob_sp,
-                    eff_sb_mask, eff_sp_mask, primary_sp_mask, active_bis, use_bg_med, pre_seal,
-                )
-                z_k = op_sc["z_scores"]
-                op_rel_k = op_sc["rel_sb"]
-                op_bmax_k = op_sc["b_max_sb"]
-                op_cmax_k = op_sc["max_cos_sb"]
-                rel_opt_max = np.maximum(rel_opt_max, op_rel_k)
-
-                op_top = max(
-                    active_bis,
-                    key=lambda bi: (
-                        float(z_k[bi]) if use_bg_med else float(op_rel_k[bi]),
-                        float(op_rel_k[bi]),
-                        float(op_bmax_k[bi]),
-                        -bi,
-                    ),
-                )
-                bm_floor = 0.8 if n_active_sbs < 50 else 1e-6
-                if float(op_bmax_k[op_top]) >= bm_floor:
-                    op_has_sig = True
-                elif not use_bg_med:
-                    op_has_sig = float(op_cmax_k[op_top]) >= cfg.small_corpus_min_cos
-                else:
-                    op_z_peak = max(
-                        float(z_k[op_top]),
-                        float(op_sc["zc_sb"][op_top]),
-                        float(op_sc["zc_bnd"][op_top]),
-                    )
-                    op_has_sig = float(op_rel_k[op_top]) >= 0.08 and (
-                        op_z_peak >= 2.0 or float(op_cmax_k[op_top]) >= cfg.small_corpus_min_cos
-                    )
-                if op_has_sig and op_top not in priority_anchors:
-                    priority_anchors.append(op_top)
-
-                if elig_standing_bis and _is_substantive_standing_query(op_txt):
-                    bg_med_k = float(np.median(op_sc["raw_sb"][eff_sb_mask > 0]))
-                    for bi in elig_standing_bis:
-                        k_sp = max(
-                            sum(
-                                1
-                                for si in index.bound_user_sidxs_per_sb[bi]
-                                if eff_sp_mask[si] > 0
-                            ),
-                            1,
-                        )
-                        z_st_k = max(
-                            float(op_sc["zc_sb"][bi]),
-                            0.85 * (float(op_sc["zc_bnd"][bi]) - 0.35 * math.log(k_sp)),
-                        )
-                        if (
-                            z_st_k >= standing_z_thr + 0.35
-                            and float(op_sc["raw_sb"][bi]) >= bg_med_k + standing_cos_margin + 0.01
-                        ):
-                            opt_standing_hits.add(bi)
-
         # Core-question elastic anchor selection over top-12 core pool (strictly isolated from
         # distractor MCQ option inflation so `opts` recall is strictly monotonic over `stem`).
         def _sb_toks(bi: int) -> set[str]:
@@ -1685,8 +1511,76 @@ def retrieve_d2_seeds(
                                 covered_tokens.update(_sb_toks(bi_e))
 
         core_admitted_set = set(admitted_set)
+
+        # Additive MCQ option probing: each option selects at most 1 unadmitted block passing
+        # the same semantic signal floor (`rel >= 0.08 & z >= 2.0`) so already-admitted core hits
+        # never shadow genuine incremental evidence and distractor options never evict core seeds.
+        rel_opt_max: np.ndarray | None = None
+        priority_set: set[int] = set()
+        if opt_span_scored:
+            rel_opt_max = np.zeros(n_sbs, dtype=np.float32)
+            for op_txt, op_raw, op_iso, oz_sp, ozc_sp, oraw_sp, ob_sp in opt_span_scored:
+                op_sc = _score_sb_probe(
+                    index, op_txt, op_raw, op_iso, oz_sp, ozc_sp, oraw_sp, ob_sp,
+                    eff_sb_mask, eff_sp_mask, primary_sp_mask, active_bis, use_bg_med, pre_seal,
+                )
+                z_k = op_sc["z_scores"]
+                op_rel_k = op_sc["rel_sb"]
+                op_bmax_k = op_sc["b_max_sb"]
+                op_cmax_k = op_sc["max_cos_sb"]
+                rel_opt_max = np.maximum(rel_opt_max, op_rel_k)
+
+                ranked_op = sorted(
+                    active_bis,
+                    key=lambda bi: (
+                        -(float(z_k[bi]) if use_bg_med else float(op_rel_k[bi])),
+                        -float(op_rel_k[bi]),
+                        -float(op_bmax_k[bi]),
+                        bi,
+                    ),
+                )
+                for cand in ranked_op[:8]:
+                    if cand in core_admitted_set or cand in priority_set:
+                        continue
+                    if use_bg_med:
+                        op_z_peak = max(
+                            float(z_k[cand]),
+                            float(op_sc["zc_sb"][cand]),
+                            float(op_sc["zc_bnd"][cand]),
+                        )
+                        cand_ok = float(op_rel_k[cand]) >= 0.08 and op_z_peak >= 2.0
+                    else:
+                        cand_ok = (
+                            float(op_cmax_k[cand]) >= cfg.small_corpus_min_cos
+                            or float(op_bmax_k[cand]) >= 0.8
+                        )
+                    if cand_ok:
+                        priority_set.add(cand)
+                        break
+
+                if elig_standing_bis and _is_substantive_standing_query(op_txt):
+                    bg_med_k = float(np.median(op_sc["raw_sb"][eff_sb_mask > 0]))
+                    for bi in elig_standing_bis:
+                        k_sp = max(
+                            sum(
+                                1
+                                for si in index.bound_user_sidxs_per_sb[bi]
+                                if eff_sp_mask[si] > 0
+                            ),
+                            1,
+                        )
+                        z_st_k = max(
+                            float(op_sc["zc_sb"][bi]),
+                            0.85 * (float(op_sc["zc_bnd"][bi]) - 0.35 * math.log(k_sp)),
+                        )
+                        if (
+                            z_st_k >= standing_z_thr + 0.35
+                            and float(op_sc["raw_sb"][bi]) >= bg_med_k + standing_cos_margin + 0.01
+                        ):
+                            opt_standing_hits.add(bi)
+
         # Strictly additive union of validated MCQ option anchors (zero core-hit eviction!)
-        base_set = core_admitted_set | set(priority_anchors)
+        base_set = core_admitted_set | priority_set
         rel_sb = (
             core_rel_sb
             if (core_admitted_set or rel_opt_max is None)
