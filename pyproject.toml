@@ -28,10 +28,10 @@ Repository = "https://github.com/Jasonatafricanow/MR-Mem"
 Issues = "https://github.com/Jasonatafricanow/MR-Mem/issues"
 
 [project.optional-dependencies]
-aml = ["numpy>=1.26,<3", "qdrant-client==1.19.0"]
+aml = ["numpy>=1.26,<3", "qdrant-client==1.21.0"]
 vector = [
-    "qdrant-client==1.19.0",
-    "fastembed==0.8.0",
+    "qdrant-client==1.21.0",
+    "fastembed==0.10.0",
 ]
 lce = []
 dev = [
